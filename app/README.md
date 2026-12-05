@@ -87,7 +87,8 @@ held by another app), `?view=settings|sessions`.
   `Status.hotkey_registered` is false when no shortcut could be registered
   (for example another app holds it at launch); the window then hides the
   shortcut from the pause button and shows a warning with a link to
-  Settings.
+  Settings. Saving other settings is not blocked by a shortcut that was
+  already failing and was not changed.
 - **Server address.** Validated with the `url` crate: https, or http only
   for a loopback host; user info, paths, queries and fragments are refused.
   The origin is stored. Only `enroll` changes it; `save_settings` keeps the

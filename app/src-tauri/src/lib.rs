@@ -133,10 +133,21 @@ fn save_settings(
     state: State<'_, AppState>,
     mut settings: Settings,
 ) -> CmdResult<Settings> {
+    let current = state.engine.settings();
     // Only `enroll` changes the server.
-    settings.server_url = state.engine.settings().server_url;
+    settings.server_url = current.server_url;
     engine::validate_settings(&settings)?;
-    let swap = register_hotkey(&app, &settings.pause_hotkey)?;
+    let swap = match register_hotkey(&app, &settings.pause_hotkey) {
+        Ok(swap) => swap,
+        // The shortcut was not changed and was already not registered (for
+        // example another app held it at launch): the user is saving other
+        // settings, so do not block them. `hotkey_registered` stays false
+        // and the window keeps showing the warning.
+        Err(_) if same_shortcut(&current.pause_hotkey, &settings.pause_hotkey) => {
+            HotkeySwap::Unchanged
+        }
+        Err(e) => return Err(e),
+    };
     match state.engine.save_settings(settings) {
         Ok(saved) => {
             commit_hotkey(&app, swap);
