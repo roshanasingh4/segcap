@@ -7,6 +7,17 @@
 //!   SigV4 auth, so presigned URLs are exercised for real;
 //! - the real segcap server on a random localhost port.
 //!
+//! The server, its database pool, its workers and the S3 fake run on a
+//! runtime of their own (two threads), not on the test's. Dropping a
+//! [`TestServer`] can therefore shut the server down properly from a
+//! plain `Drop`, also in a single-threaded test whose runtime stands
+//! still while `Drop` runs: stop accepting, let requests finish, stop
+//! the workers and the listener, close the pool, and only then drop the
+//! database. Dropping the database under a server that is still running
+//! is what must not happen: a connection the pool is just opening stays
+//! in backend startup, and `DROP DATABASE` waits for it until Postgres
+//! gives up on that backend (`authentication_timeout`, a minute).
+//!
 //! Returns `None` (and prints why) when `TEST_DATABASE_URL` is unset, so
 //! `cargo test` stays green on machines without Postgres. When the `CI`
 //! environment variable is set, a missing `TEST_DATABASE_URL` panics
@@ -64,7 +75,12 @@ pub struct TestServer {
     _s3_dir: tempfile::TempDir,
     admin: PgConnectOptions,
     db_name: String,
+    /// Runs everything of the server. `None` once it has been shut down.
+    runtime: Option<tokio::runtime::Runtime>,
 }
+
+/// How long a dropped server's in-flight work gets before it is cut off.
+const DROP_DRAIN: Duration = Duration::from_secs(5);
 
 /// Prints a skip notice and returns `None` when Postgres is not configured
 /// (panics instead under `CI`).
@@ -125,7 +141,33 @@ impl TestServer {
     }
 
     async fn start_inner(url: &str, opts: TestOptions) -> anyhow::Result<Self> {
-        let admin = PgConnectOptions::from_str(url)?.disable_statement_logging();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("segcap-test-server")
+            .enable_all()
+            .build()
+            .context("server runtime")?;
+        // Everything is set up on the server's runtime, so that every
+        // connection it opens is driven by that runtime's threads.
+        let url = url.to_owned();
+        match runtime.spawn(Self::start_on_runtime(url, opts)).await {
+            Ok(Ok(mut srv)) => {
+                srv.runtime = Some(runtime);
+                Ok(srv)
+            }
+            Ok(Err(e)) => {
+                runtime.shutdown_background();
+                Err(e)
+            }
+            Err(e) => {
+                runtime.shutdown_background();
+                Err(anyhow::anyhow!("server start task: {e}"))
+            }
+        }
+    }
+
+    async fn start_on_runtime(url: String, opts: TestOptions) -> anyhow::Result<Self> {
+        let admin = PgConnectOptions::from_str(&url)?.disable_statement_logging();
         let db_name = format!("segcap_test_{}", Uuid::new_v4().simple());
         let mut conn = admin.connect().await.context("connect TEST_DATABASE_URL")?;
         conn.execute(format!("CREATE DATABASE {db_name}").as_str())
@@ -186,6 +228,7 @@ impl TestServer {
             _s3_dir: s3_dir,
             admin,
             db_name,
+            runtime: None,
         })
     }
 
@@ -237,26 +280,43 @@ impl TestServer {
 impl Drop for TestServer {
     fn drop(&mut self) {
         self.shutdown.cancel();
-        if let Some(h) = self.server.take() {
-            h.abort();
-        }
-        self.s3_task.abort();
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        let server = self.server.take();
+        let db = self.state.db.clone();
         let admin = self.admin.clone();
         let name = self.db_name.clone();
-        // Drop the database from a separate thread: Drop cannot be async
-        // and may run inside a runtime.
+        let s3_task = self.s3_task.abort_handle();
+        // From a thread of its own: `Drop` cannot be async and may run
+        // inside the test's runtime, where blocking on another runtime
+        // is not allowed.
         let _ = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("runtime");
-            rt.block_on(async move {
+            runtime.block_on(async move {
+                // The server first: requests, workers, listener.
+                if let Some(mut h) = server {
+                    if tokio::time::timeout(DROP_DRAIN, &mut h).await.is_err() {
+                        h.abort();
+                        let _ = h.await;
+                    }
+                }
+                // Then its connections. Anything a test still holds on
+                // to is given a moment and then cut off below.
+                let _ = tokio::time::timeout(Duration::from_secs(2), db.close()).await;
+                s3_task.abort();
                 if let Ok(mut c) = admin.connect().await {
+                    // No new connection can get in between the two.
+                    let _ = c
+                        .execute(
+                            format!("ALTER DATABASE {name} WITH ALLOW_CONNECTIONS false").as_str(),
+                        )
+                        .await;
                     let _ = c
                         .execute(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)").as_str())
                         .await;
                 }
             });
+            runtime.shutdown_timeout(Duration::from_secs(1));
         })
         .join();
     }

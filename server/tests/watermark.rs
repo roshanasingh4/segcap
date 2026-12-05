@@ -1068,3 +1068,40 @@ async fn lagging_waiters_look_again_spread_out() {
     );
     srv.stop().await;
 }
+
+/// A deploy must not wait for the longest long poll: on shutdown a
+/// waiting poll answers with what it has, as if its wait had run out,
+/// and the server is down as soon as its in-flight requests are.
+#[tokio::test]
+async fn shutdown_answers_waiting_long_polls() {
+    let Some(srv) = no_workers().await else {
+        return;
+    };
+    let (_, token) = srv.enroll("A").await;
+    let dev = Api::new(&srv, &token);
+    let viewer = Api::viewer(&srv);
+    let sid = SessionId::new();
+    dev.register(sid).await;
+    let path = format!("/v1/sessions/{sid}/watermark?after=0&wait=20");
+    let poll = tokio::spawn(async move { viewer.get(&path).await });
+    // Let the poll get as far as waiting.
+    for _ in 0..100 {
+        if srv.state.long_polls.waiting() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(srv.state.long_polls.waiting(), 1);
+    let pool = srv.state.db.clone();
+    let asked = Instant::now();
+    srv.stop().await;
+    let (st, v) = poll.await.unwrap();
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["final_through"], 0);
+    assert!(
+        asked.elapsed() < Duration::from_secs(10),
+        "shutdown waited for the long poll: {:?}",
+        asked.elapsed()
+    );
+    assert!(pool.is_closed(), "the pool outlived the server");
+}

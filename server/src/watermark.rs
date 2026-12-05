@@ -475,6 +475,8 @@ pub async fn wait_for_advance_as(
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => return Ok(Some(view)),
+                // Shutting down: answer as if the wait had run out.
+                _ = state.closing.cancelled() => return Ok(Some(view)),
                 _ = &mut recheck => break,
                 msg = rx.recv() => match msg {
                     Ok(id) if id == session => break,

@@ -28,6 +28,7 @@ use anyhow::Context;
 use axum::Router;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,6 +60,10 @@ pub struct AppState {
     pub long_polls: Arc<watermark::LongPolls>,
     /// The last `/readyz` result, reused for a short while.
     pub readiness: Arc<api::watermark::ReadinessCache>,
+    /// Cancelled when the server starts to shut down. Requests that only
+    /// wait (watermark long polls) answer with what they have, so the
+    /// drain does not take as long as the longest poll.
+    pub closing: CancellationToken,
 }
 
 impl AppState {
@@ -78,6 +83,7 @@ impl AppState {
             watermark_tx: broadcast::channel(1024).0,
             long_polls: Arc::new(watermark::LongPolls::default()),
             readiness: Arc::new(api::watermark::ReadinessCache::default()),
+            closing: CancellationToken::new(),
         }
     }
 }
@@ -93,9 +99,22 @@ pub async fn connect_db(url: &str) -> anyhow::Result<PgPool> {
     Ok(pool)
 }
 
+/// How long in-flight requests get to finish once shutdown has begun.
+/// Past that the remaining connections are dropped: an orchestrator
+/// would kill the process soon after anyway, without the workers having
+/// handed their jobs back.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long closing the database pool may take at shutdown.
+const POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Serve the API on `listener` and run the verification workers until
-/// `shutdown` is cancelled. In-flight requests and the job each worker is
-/// on are allowed to finish.
+/// `shutdown` is cancelled. Then, in this order: the listener stops
+/// accepting, waiting long polls answer with what they have, in-flight
+/// requests finish (for at most [`DRAIN_TIMEOUT`]), each worker hands
+/// the job it is on back to the queue, and the watermark listener ends.
+/// The database pool is left open: it belongs to the caller (see
+/// [`close_db`]).
 pub async fn serve(
     state: AppState,
     listener: TcpListener,
@@ -103,15 +122,36 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let workers = jobs::spawn_workers(&state, state.config.verify_workers, shutdown.clone());
     let listener_task = watermark::spawn_listener(&state, shutdown.clone());
+    let closing = state.closing.clone();
     let app: Router = api::router(state);
     let addr = listener.local_addr()?;
     tracing::info!(%addr, "listening");
-    let result = axum::serve(
+    let http = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown.clone().cancelled_owned())
-    .await;
+    .with_graceful_shutdown({
+        let shutdown = shutdown.clone();
+        async move {
+            shutdown.cancelled().await;
+            closing.cancel();
+        }
+    })
+    .into_future();
+    let drain_over = async {
+        shutdown.cancelled().await;
+        tokio::time::sleep(DRAIN_TIMEOUT).await;
+    };
+    let result = tokio::select! {
+        r = http => r,
+        _ = drain_over => {
+            tracing::warn!(
+                timeout = ?DRAIN_TIMEOUT,
+                "requests still in flight after the drain timeout; dropping them"
+            );
+            Ok(())
+        }
+    };
     // The HTTP side is down; stop the workers too (no-op if already cancelled).
     shutdown.cancel();
     for w in workers {
@@ -122,13 +162,27 @@ pub async fn serve(
     result.context("HTTP server")
 }
 
+/// Close the database pool: idle connections now, the others as they
+/// are given back, waiting at most a few seconds for those. For the end
+/// of a shutdown, after [`serve`] has returned.
+pub async fn close_db(db: &PgPool) {
+    if tokio::time::timeout(POOL_CLOSE_TIMEOUT, db.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("database connections still in use at shutdown");
+    }
+}
+
 /// Production entry point: config from env, real prober, Ctrl-C/SIGTERM.
+/// On either signal the server shuts down as [`serve`] describes and
+/// then closes its database connections.
 pub async fn run(config: Config) -> anyhow::Result<()> {
     let db = connect_db(&config.database_url).await?;
     let listener = TcpListener::bind(config.bind)
         .await
         .with_context(|| format!("bind {}", config.bind))?;
-    let state = AppState::new(config, db, Arc::new(verify::CoreProber));
+    let state = AppState::new(config, db.clone(), Arc::new(verify::CoreProber));
     let shutdown = CancellationToken::new();
     tokio::spawn({
         let shutdown = shutdown.clone();
@@ -138,7 +192,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
             shutdown.cancel();
         }
     });
-    serve(state, listener, shutdown).await
+    let result = serve(state, listener, shutdown).await;
+    close_db(&db).await;
+    result
 }
 
 async fn shutdown_signal() {

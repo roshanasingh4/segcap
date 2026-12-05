@@ -140,9 +140,12 @@ Without Docker: `cargo run --release -p segcap-server` with the same
 environment variables.
 
 Health check: `GET /healthz` (no auth). The process shuts down gracefully on
-SIGTERM or Ctrl-C: it stops accepting connections, finishes in-flight
-requests, and hands each verification worker's current job back to the
-queue. A job interrupted by a hard kill is picked up again when its
+SIGTERM or Ctrl-C: it stops accepting connections, answers waiting
+watermark long polls with what they have, finishes in-flight requests
+(for at most 20 seconds, then drops what is left), hands each
+verification worker's current job back to the queue, and closes its
+database connections. Give the container a stop timeout of 30 seconds
+or more. A job interrupted by a hard kill is picked up again when its
 5-minute lease runs out (workers renew it every minute while they run).
 
 ## 5. Limits
