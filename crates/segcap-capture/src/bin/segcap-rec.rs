@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// File name of the journal inside the data directory.
+/// File name of the journal inside the data directory. Must stay identical
+/// to the name the other segcap tools use for the same data directory; it is
+/// meant to be replaced by the shared constant from `segcap_core::journal`
+/// once that exists.
 const JOURNAL_FILE: &str = "journal.sqlite3";
 
 #[derive(Parser)]

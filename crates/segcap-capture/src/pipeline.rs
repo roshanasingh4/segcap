@@ -71,6 +71,23 @@ pub fn rfc3339_utc(t: SystemTime) -> String {
     )
 }
 
+/// Join `h`, giving up after `timeout`. `None` means the thread is still
+/// running; it is detached (it keeps running until it finishes on its own).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn join_within<T>(
+    h: std::thread::JoinHandle<T>,
+    timeout: std::time::Duration,
+) -> Option<std::thread::Result<T>> {
+    let deadline = std::time::Instant::now() + timeout;
+    while !h.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Some(h.join())
+}
+
 pub fn default_session_dir(data_dir: &Path, id: SessionId) -> PathBuf {
     data_dir.join("sessions").join(id.to_string())
 }
@@ -178,17 +195,21 @@ mod win {
     use crate::stats::Counters;
     use crate::sysinfo::{self, CpuMeter};
     use crate::video::{VideoReady, VideoSettings, VideoThread};
-    use anyhow::{anyhow, Context};
+    use anyhow::{anyhow, bail, Context};
     use crossbeam_channel::{bounded, Sender};
     use segcap_core::journal::Journal;
     use segcap_core::model::{InputEvent, InputEventKind, SessionMeta, SessionState};
     use segcap_core::segmenter::{Segmenter, SegmenterConfig};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     const CHANNEL_CAPACITY: usize = 2048;
+    const INPUT_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+    /// Finishing the last segment includes an fsync; allow it time, but
+    /// never hang `stop()` on a dead disk.
+    const SEGMENTER_JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 
     pub struct Inner {
         pub session_id: SessionId,
@@ -202,7 +223,7 @@ mod win {
         audio: bool,
         video: Option<JoinHandle<()>>,
         audio_thread: Option<JoinHandle<()>>,
-        input_thread: Option<(JoinHandle<()>, Option<u32>)>,
+        input_thread: Option<(JoinHandle<()>, Arc<AtomicU32>)>,
         segmenter: Option<JoinHandle<Result<Vec<SealedInfo>>>>,
         cpu: Mutex<CpuMeter>,
         started: Instant,
@@ -367,23 +388,23 @@ mod win {
                 capture_titles: cfg.capture_window_titles,
                 counters: counters.clone(),
                 frame_interval: segcap_core::model::HNS_PER_SEC / cfg.fps as i64,
+                thread_id: Arc::new(AtomicU32::new(0)),
             };
+            let tid = it.thread_id.clone();
             let h = spawn("segcap-input", move || it.run(clock, iready_tx))?;
-            let tid = match iready_rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok(tid)) => Some(tid),
+            match iready_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     let _ = journal.log_event(
                         session_id,
                         "input_hooks_failed",
                         &serde_json::json!({ "error": format!("{e:#}") }),
                     );
-                    None
                 }
                 Err(_) => {
                     tracing::warn!("input hook thread did not report readiness within 5 s");
-                    None
                 }
-            };
+            }
             input_thread = Some((h, tid));
         }
 
@@ -476,6 +497,11 @@ mod win {
                     fail(source, error);
                     break;
                 }
+                SinkMsg::Notice { kind, detail } => {
+                    if let Err(e) = journal.log_event(session_id, kind, &detail) {
+                        tracing::warn!(error = %format!("{e:#}"), kind, "could not log a session event to the journal");
+                    }
+                }
                 msg => match gate.handle(msg) {
                     Ok(sealed) => sealed.into_iter().for_each(|s| report(s, &mut sealed_all)),
                     Err(e) => {
@@ -544,10 +570,16 @@ mod win {
             self.done = true;
             self.stop.store(true, Ordering::Release);
             if let Some((h, tid)) = self.input_thread.take() {
-                if let Some(tid) = tid {
+                // The thread id is published before the hooks are installed,
+                // so WM_QUIT always reaches the message loop. A thread that
+                // still does not exit is abandoned rather than hanging stop().
+                let tid = tid.load(Ordering::Acquire);
+                if tid != 0 {
                     input::post_quit(tid);
                 }
-                let _ = h.join();
+                if join_within(h, INPUT_JOIN_TIMEOUT).is_none() {
+                    tracing::warn!("input hook thread did not exit within 2 s; abandoning it");
+                }
             }
             if let Some(h) = self.video.take() {
                 if h.join().is_err() {
@@ -561,9 +593,18 @@ mod win {
             }
             self.tx = None;
             let segments = match self.segmenter.take() {
-                Some(h) => h
-                    .join()
-                    .map_err(|_| anyhow!("segmenter thread panicked"))??,
+                Some(h) => match join_within(h, SEGMENTER_JOIN_TIMEOUT) {
+                    Some(r) => r.map_err(|_| anyhow!("segmenter thread panicked"))??,
+                    None => {
+                        let msg = format!(
+                            "segmenter did not finish within {} s (disk stalled?); the open segment will be recovered on the next start",
+                            SEGMENTER_JOIN_TIMEOUT.as_secs()
+                        );
+                        tracing::error!("{msg}");
+                        self.counters.set_error(msg.clone());
+                        bail!(msg);
+                    }
+                },
                 None => Vec::new(),
             };
             let stats = self.stats();
@@ -595,6 +636,18 @@ mod win {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn join_within_times_out_and_joins() {
+        let h = std::thread::spawn(|| 7);
+        assert_eq!(join_within(h, Duration::from_secs(5)).unwrap().unwrap(), 7);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let h = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        assert!(join_within(h, Duration::from_millis(20)).is_none());
+        drop(tx);
+    }
 
     #[test]
     fn rfc3339() {

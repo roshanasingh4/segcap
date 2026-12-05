@@ -12,7 +12,11 @@
 //!   why logging can be paused at any time (`set_input_logging(false)`):
 //!   while paused nothing is recorded or traced, not even mouse moves or
 //!   focus changes;
-//! - window titles are only recorded when `capture_window_titles` is on;
+//! - window titles are only recorded when `capture_window_titles` is on.
+//!   Title changes of the foreground window are picked up by polling it a
+//!   few times per second from this thread's timer, not by a global
+//!   EVENT_OBJECT_NAMECHANGE hook (which fires for every caption and
+//!   control in the session and is far too chatty);
 //! - while the secure desktop is active (UAC prompt, Ctrl+Alt+Del, lock
 //!   screen password entry) low-level hooks are not called at all, so
 //!   nothing typed there can ever be logged. This is an OS guarantee, not
@@ -27,8 +31,9 @@ use anyhow::Result;
 use crossbeam_channel::{Sender, TrySendError};
 use segcap_core::model::{Hns, InputEvent, InputEventKind, MouseButton};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -47,7 +52,13 @@ pub struct InputThread {
     pub counters: Arc<Counters>,
     /// Mouse moves are coalesced to one per video frame interval.
     pub frame_interval: Hns,
+    /// Set to this thread's id as soon as its message queue exists (before
+    /// any hook is installed), so `post_quit` can always reach it.
+    pub thread_id: Arc<AtomicU32>,
 }
+
+/// How often the foreground window is re-checked for title changes.
+const FOCUS_POLL: Duration = Duration::from_millis(250);
 
 struct HookState {
     tx: Sender<SinkMsg>,
@@ -58,6 +69,9 @@ struct HookState {
     coalescer: MouseCoalescer,
     mods: ModifierTracker,
     last_focus: Option<(String, String, u32)>,
+    /// Executable name of the last foreground window, keyed by (hwnd, pid),
+    /// so the 4 Hz poll does not open the process every time.
+    exe_cache: Option<(isize, u32, String)>,
 }
 
 thread_local! {
@@ -235,7 +249,14 @@ fn report_focus(hwnd: HWND) {
         if !st.enabled() {
             return;
         }
-        let app = exe_name(pid);
+        let app = match &st.exe_cache {
+            Some((h, p, name)) if *h == hwnd.0 as isize && *p == pid => name.clone(),
+            _ => {
+                let name = exe_name(pid);
+                st.exe_cache = Some((hwnd.0 as isize, pid, name.clone()));
+                name
+            }
+        };
         let title = if st.capture_titles {
             window_title(hwnd)
         } else {
@@ -258,29 +279,22 @@ unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
-    id_object: i32,
-    id_child: i32,
+    _id_object: i32,
+    _id_child: i32,
     _thread: u32,
     _time: u32,
 ) {
     let _ = std::panic::catch_unwind(|| {
-        let title_of_foreground = event == EVENT_OBJECT_NAMECHANGE
-            && id_object == OBJID_WINDOW.0
-            && id_child == CHILDID_SELF as i32
-            // SAFETY: no preconditions.
-            && hwnd == unsafe { GetForegroundWindow() };
-        if event == EVENT_SYSTEM_FOREGROUND || title_of_foreground {
+        if event == EVENT_SYSTEM_FOREGROUND {
             report_focus(hwnd);
         }
     });
 }
 
-const TIMER_ID: usize = 1;
-
 impl InputThread {
-    /// Install hooks, report the thread id through `ready` (used to post
-    /// WM_QUIT), and pump messages until WM_QUIT.
-    pub fn run(self, clock: SessionClock, ready: crossbeam_channel::Sender<Result<u32>>) {
+    /// Publish the thread id, install hooks, report readiness through
+    /// `ready`, and pump messages until WM_QUIT.
+    pub fn run(self, clock: SessionClock, ready: crossbeam_channel::Sender<Result<()>>) {
         let r = self.run_inner(clock, &ready);
         if let Err(e) = r {
             tracing::error!(error = %format!("{e:#}"), "input hook thread failed; no input events will be recorded");
@@ -292,7 +306,7 @@ impl InputThread {
     fn run_inner(
         &self,
         clock: SessionClock,
-        ready: &crossbeam_channel::Sender<Result<u32>>,
+        ready: &crossbeam_channel::Sender<Result<()>>,
     ) -> Result<()> {
         let mut mods = ModifierTracker::default();
         for vk in [0xA0u32, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C] {
@@ -310,6 +324,7 @@ impl InputThread {
                 coalescer: MouseCoalescer::new(self.frame_interval),
                 mods,
                 last_focus: None,
+                exe_cache: None,
             })
         });
         // SAFETY: all calls below are plain Win32 calls on this thread; the
@@ -318,6 +333,8 @@ impl InputThread {
             // Create the message queue before anyone posts to it.
             let mut msg = MSG::default();
             let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+            self.thread_id
+                .store(GetCurrentThreadId(), Ordering::Release);
             let module = GetModuleHandleW(None).ctx("GetModuleHandleW(NULL)")?;
             let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(module.into()), 0)
                 .ctx("SetWindowsHookExW(WH_MOUSE_LL)")?;
@@ -343,40 +360,45 @@ impl InputThread {
                 0,
                 flags,
             );
-            let names = SetWinEventHook(
-                EVENT_OBJECT_NAMECHANGE,
-                EVENT_OBJECT_NAMECHANGE,
-                None,
-                Some(win_event_proc),
-                0,
-                0,
-                flags,
-            );
-            if fg.is_invalid() || names.is_invalid() {
-                tracing::warn!("SetWinEventHook failed; focus changes will not be recorded");
+            if fg.is_invalid() {
+                tracing::warn!("SetWinEventHook(EVENT_SYSTEM_FOREGROUND) failed; focus changes are picked up by polling only");
             }
             let interval_ms = ((self.frame_interval / 10_000).max(1)) as u32;
-            let _ = SetTimer(None, TIMER_ID, interval_ms, None);
+            // With no window, SetTimer ignores the id argument and returns
+            // a new one; that returned id is what KillTimer needs.
+            let timer = SetTimer(None, 0, interval_ms, None);
+            if timer == 0 {
+                tracing::warn!("SetTimer failed; mouse moves are flushed only by other input and focus is not polled");
+            }
             tracing::info!(
                 capture_titles = self.capture_titles,
                 coalesce_ms = interval_ms,
-                "input hooks installed (WH_MOUSE_LL, WH_KEYBOARD_LL, WinEvent foreground/name change)"
+                focus_poll_ms = FOCUS_POLL.as_millis() as u64,
+                "input hooks installed (WH_MOUSE_LL, WH_KEYBOARD_LL, WinEvent foreground)"
             );
-            let _ = ready.send(Ok(GetCurrentThreadId()));
+            let _ = ready.send(Ok(()));
             report_focus(GetForegroundWindow());
+            let mut last_focus_poll = Instant::now();
 
             loop {
                 let r = GetMessageW(&mut msg, None, 0, 0);
                 if r.0 <= 0 {
                     break; // WM_QUIT (0) or error (-1)
                 }
-                if msg.message == WM_TIMER {
+                if msg.message == WM_TIMER && msg.hwnd.is_invalid() {
                     with_state(|st| {
                         let now = st.clock.now();
                         if let Some(e) = st.coalescer.poll(now) {
                             st.emit(e);
                         }
                     });
+                    if last_focus_poll.elapsed() >= FOCUS_POLL {
+                        last_focus_poll = Instant::now();
+                        // Catches title changes of the foreground window
+                        // (and any foreground change the WinEvent missed);
+                        // report_focus only emits when something changed.
+                        report_focus(GetForegroundWindow());
+                    }
                     continue;
                 }
                 DispatchMessageW(&msg);
@@ -386,12 +408,11 @@ impl InputThread {
                     st.emit(e);
                 }
             });
-            let _ = KillTimer(None, TIMER_ID);
+            if timer != 0 {
+                let _ = KillTimer(None, timer);
+            }
             if !fg.is_invalid() {
                 let _ = UnhookWinEvent(fg);
-            }
-            if !names.is_invalid() {
-                let _ = UnhookWinEvent(names);
             }
             let _ = UnhookWindowsHookEx(keyboard);
             let _ = UnhookWindowsHookEx(mouse);
