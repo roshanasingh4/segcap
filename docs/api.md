@@ -563,8 +563,8 @@ place of the video is taken for:
 |---|---|
 | has the sealed size and SHA-256 | the sealed file: the server is asked, as above |
 | is longer than the sealed file | another file: left alone, the loss stands, the event is sent |
-| has the sealed size and another SHA-256, and three looks in a row found its size and modification time unchanged | another file, as above |
-| has the sealed size and another SHA-256, and was written to since the look before | not decided |
+| has the sealed size and another SHA-256, and had that same SHA-256 the last three times it was read | another file, as above |
+| has the sealed size and another SHA-256, read fewer than three times or with bytes that changed since | not decided |
 | is shorter than the sealed file | not decided |
 | cannot be read | not decided |
 
@@ -573,6 +573,15 @@ back (a copy that grows the file, or one that gives it its full size
 first and fills it in), or while another program has it open. Such a
 file is looked at again at every look, and the `segment_lost` event
 stays held back.
+
+An undecided file is read again no sooner than `absence_relook` after it
+was last read, however often the recorder's loop runs in between (a held
+event asks for a look on every pass, and every sealed segment wakes the
+loop). So the three reads that make a file of the sealed size another
+file span at least two times `absence_relook`: two minutes by default.
+What is compared across them is the SHA-256 of the bytes, not the
+modification time, which a file system may leave unchanged while the
+writer still has the file open.
 
 It is not held back for ever. The journal counts for how long the event
 of a segment has been held back over an undecided file
@@ -583,7 +592,9 @@ across restarts and whatever the file does in the meantime (it grows, it
 is written to, it goes away and comes back). When it reaches
 `absence_grace`, a file that is not the sealed one is taken for another
 file: the event is sent and the loss stands. The count ends only when
-the loss is taken back.
+the loss is taken back. A copy back whose undecided time adds up to more
+than `absence_grace` therefore ends with the segment lost on the server
+and its file kept on the device, also if the copy completes later.
 
 #### An events file that is given up
 
@@ -679,6 +690,8 @@ events follows from the events file the server's row names:
 |---|---|
 | the events file that was sealed (same SHA-256 and size) | marks the segment `uploaded`. Nothing was lost and no event is logged. If the events file had been given up earlier, the flag is taken back and one `events_found` event is logged |
 | an empty events file, and the journal sealed events | flags the segment and logs one `events_lost` event, as for an events file that is given up (unless that was done already), and marks it `uploaded`. An events file on disk stays there |
+| the events file that was just offered (another start of the same upload got there first) | marks the segment `uploaded`. No event is logged |
+| some events file, while there is none on disk and the journal has no seal-time record | marks the segment `uploaded`. Nothing is known to be wrong, and no event is logged |
 | any other events file, or its row does not say | marks the segment `uploaded` and logs one `events_mismatch` event. Nothing is flagged as lost or found |
 
 ```json
@@ -688,11 +701,17 @@ events follows from the events file the server's row names:
             "sealed_events_sha256": "64 hex", "local_events": "present"}}
 ```
 
+The rows are tried from the top, and the first that applies decides.
 `sealed_events_sha256` is `null` when the journal has no seal-time
-record; `local_events` is `present` or `missing`. In the last two cases
-the server does not hold the events that were sealed, so the segment's
-local files are never pruned (condition 5 of "Local pruning" cannot
-hold) and stay on the device with the journal row.
+record; `local_events` is `present` or `missing`.
+
+Where the server holds an empty file or a mismatching one, it does not
+hold the events of this segment. Its local files are then kept, never
+pruned, in two cases: the journal has a seal-time record of the events
+file, or an events file is on disk (condition 5 of "Local pruning"
+cannot hold in either). With neither, there is nothing on the device
+that the server lacks, and the video is pruned like any other once the
+server has verified it.
 
 ### Local pruning
 
