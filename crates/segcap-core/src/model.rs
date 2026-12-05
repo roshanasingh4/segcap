@@ -54,6 +54,10 @@ pub type SegmentIndex = u32;
 ///     |                     |  ^
 ///     |                     +--+ (retry: Uploading -> Sealed on hard failure)
 ///     +-> Lost (crash left nothing salvageable)
+///
+/// Also: Sealed -> Uploaded (server already has it), Uploaded -> Sealed
+/// (verification failed, re-upload), and Sealed/Uploading/Uploaded -> Lost
+/// (terminal failure after the retry budget).
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,8 +72,9 @@ pub enum SegmentState {
     Uploaded,
     /// The server confirmed size, checksum and container integrity.
     Verified,
-    /// Crash recovery found nothing playable. Kept as a tombstone so the
-    /// server and dashboard can show the gap honestly.
+    /// Nothing playable survived (crash, missing file, or repeated server
+    /// rejection). Kept as a tombstone so the server and dashboard can show
+    /// the gap honestly.
     Lost,
 }
 
@@ -110,6 +115,14 @@ impl SegmentState {
                 | (Uploading, Uploaded)
                 | (Uploaded, Verified)
                 | (Uploaded, Sealed)
+                // Server says it already has this exact segment (crash between
+                // `complete` and the journal update).
+                | (Sealed, Uploaded)
+                // Terminal failure: file missing or corrupt, or the server
+                // rejected it after the retry budget. Reason in `last_error`.
+                | (Sealed, Lost)
+                | (Uploading, Lost)
+                | (Uploaded, Lost)
         )
     }
 }
@@ -213,15 +226,18 @@ pub enum InputEventKind {
         delta: i32,
         horizontal: bool,
     },
-    /// Virtual-key code and scan code only. Typed text is never reconstructed
-    /// or stored, by design.
+    /// Virtual-key code and scan code. segcap never stores text, but an
+    /// ordered key stream can be turned back into what was typed, so event
+    /// files are as sensitive as the video itself. The user can pause input
+    /// logging at any time; see `InputLogging`.
     Key {
         vk: u32,
         scan: u32,
         down: bool,
         modifiers: Modifiers,
     },
-    /// The foreground window changed (or its title changed).
+    /// The foreground window changed (or its title changed). Titles can
+    /// contain document names; `title` is empty when title capture is off.
     FocusChange {
         app: String,
         title: String,
@@ -268,6 +284,9 @@ mod tests {
         assert!(!Sealed.can_transition_to(Recording));
         assert!(!Verified.can_transition_to(Sealed));
         assert!(!Lost.can_transition_to(Sealed));
+        assert!(Sealed.can_transition_to(Uploaded));
+        assert!(Uploaded.can_transition_to(Lost));
+        assert!(!Verified.can_transition_to(Lost));
         for s in [Recording, Sealed, Uploading, Uploaded, Verified, Lost] {
             assert_eq!(SegmentState::parse(s.as_str()), Some(s));
         }

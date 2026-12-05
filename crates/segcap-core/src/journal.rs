@@ -3,8 +3,10 @@
 //! uploader. File operations always happen in this order:
 //!   1. journal row inserted (`recording`)  2. file written
 //!   3. file fsynced + hashed               4. journal updated (`sealed`)
-//! so after any crash the journal never points at a segment it thinks is
-//! sealed but whose bytes are not on disk.
+//!
+//! The connection runs with `synchronous=FULL`, so after any crash the journal never points at a segment it thinks is
+//! sealed but whose bytes are not on disk, and never loses a `begin_segment`
+//! row for a file that exists.
 //!
 //! CONTRACT (used by segmenter, recovery, uploader, app; keep stable):
 

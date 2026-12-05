@@ -52,32 +52,54 @@ pub struct EncodedSample {
 }
 
 /// Convert Annex B (start-code delimited) H.264 into AVCC length-prefixed
-/// NAL units, dropping parameter sets (7, 8) and access unit delimiters (9).
-/// Returns the AVCC payload plus any SPS/PPS found, so the encoder side can
-/// learn its parameter sets from the first keyframe.
-pub fn annexb_to_avcc(input: &[u8]) -> (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>) {
-    let mut out = Vec::with_capacity(input.len() + 16);
-    let mut sps = None;
-    let mut pps = None;
-    for nal in split_annexb(input) {
-        if nal.is_empty() {
-            continue;
-        }
+/// NAL units. Parameter sets (7, 8) are returned separately; access unit
+/// delimiters (9), end of sequence/stream (10, 11) and filler (12) are
+/// dropped. If several SPS or PPS appear, the last of each wins: segcap
+/// encoders are configured to emit a single parameter set pair.
+///
+/// Errors if the buffer does not begin with a start code, which is how an
+/// AVCC buffer passed by mistake is caught instead of silently mangled.
+pub fn annexb_to_avcc(input: &[u8]) -> Result<AvccAccessUnit, AnnexBError> {
+    let mut out = AvccAccessUnit {
+        data: Vec::with_capacity(input.len() + 16),
+        sps: None,
+        pps: None,
+    };
+    for nal in split_annexb(input)? {
         match nal[0] & 0x1f {
-            7 => sps = Some(nal.to_vec()),
-            8 => pps = Some(nal.to_vec()),
-            9 => {}
+            7 => out.sps = Some(nal.to_vec()),
+            8 => out.pps = Some(nal.to_vec()),
+            9..=12 => {}
             _ => {
-                out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-                out.extend_from_slice(nal);
+                out.data
+                    .extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                out.data.extend_from_slice(nal);
             }
         }
     }
-    (out, sps, pps)
+    Ok(out)
 }
 
-/// Iterate NAL units in an Annex B byte stream (3- or 4-byte start codes).
-pub fn split_annexb(data: &[u8]) -> Vec<&[u8]> {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AvccAccessUnit {
+    /// Length-prefixed slice NALs (and SEI), ready for `EncodedSample::data`.
+    pub data: Vec<u8>,
+    pub sps: Option<Vec<u8>>,
+    pub pps: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AnnexBError {
+    #[error("buffer does not start with an Annex B start code")]
+    MissingStartCode,
+}
+
+/// Split an Annex B byte stream (3- or 4-byte start codes) into NAL units.
+/// Leading zero bytes before the first start code are allowed. Trailing
+/// zero bytes are stripped from every NAL: a NAL never ends in 0x00
+/// (H.264 7.4.1), so they are start-code prefix or stream padding.
+/// Empty NALs are skipped. Empty input yields no NALs.
+pub fn split_annexb(data: &[u8]) -> Result<Vec<&[u8]>, AnnexBError> {
     let mut starts = Vec::new();
     let mut i = 0;
     while i + 3 <= data.len() {
@@ -88,20 +110,28 @@ pub fn split_annexb(data: &[u8]) -> Vec<&[u8]> {
             i += 1;
         }
     }
+    match starts.first() {
+        None if data.iter().all(|&b| b == 0) => return Ok(Vec::new()),
+        None => return Err(AnnexBError::MissingStartCode),
+        Some(&first) if data[..first - 3].iter().any(|&b| b != 0) => {
+            return Err(AnnexBError::MissingStartCode)
+        }
+        Some(_) => {}
+    }
     let mut nals = Vec::with_capacity(starts.len());
     for (k, &s) in starts.iter().enumerate() {
-        let mut end = if k + 1 < starts.len() {
-            starts[k + 1] - 3
-        } else {
-            data.len()
+        let mut end = match starts.get(k + 1) {
+            Some(&next) => next - 3,
+            None => data.len(),
         };
-        // Trailing zero belongs to a 4-byte start code of the next NAL.
-        while end > s && data[end - 1] == 0 && k + 1 < starts.len() {
+        while end > s && data[end - 1] == 0 {
             end -= 1;
         }
-        nals.push(&data[s..end]);
+        if end > s {
+            nals.push(&data[s..end]);
+        }
     }
-    nals
+    Ok(nals)
 }
 
 #[cfg(test)]
@@ -113,11 +143,45 @@ mod tests {
         let stream = [
             0, 0, 0, 1, 0x67, 1, 2, 3, // SPS
             0, 0, 1, 0x68, 4, 5, // PPS
+            0, 0, 0, 1, 0x09, 0xf0, // AUD, dropped
             0, 0, 0, 1, 0x65, 9, 9, 9, 9, // IDR slice
         ];
-        let (avcc, sps, pps) = annexb_to_avcc(&stream);
-        assert_eq!(sps.unwrap(), vec![0x67, 1, 2, 3]);
-        assert_eq!(pps.unwrap(), vec![0x68, 4, 5]);
-        assert_eq!(avcc, vec![0, 0, 0, 5, 0x65, 9, 9, 9, 9]);
+        let au = annexb_to_avcc(&stream).unwrap();
+        assert_eq!(au.sps.unwrap(), vec![0x67, 1, 2, 3]);
+        assert_eq!(au.pps.unwrap(), vec![0x68, 4, 5]);
+        assert_eq!(au.data, vec![0, 0, 0, 5, 0x65, 9, 9, 9, 9]);
+    }
+
+    #[test]
+    fn rejects_data_before_first_start_code() {
+        assert_eq!(
+            split_annexb(&[0x65, 1, 2, 0, 0, 1, 0x41, 7]),
+            Err(AnnexBError::MissingStartCode)
+        );
+        assert_eq!(split_annexb(&[1, 2, 3]), Err(AnnexBError::MissingStartCode));
+    }
+
+    #[test]
+    fn strips_trailing_zeros_and_handles_empties() {
+        assert_eq!(
+            split_annexb(&[0, 0, 0, 1, 0x65, 9, 9, 0, 0]).unwrap(),
+            vec![&[0x65u8, 9, 9][..]]
+        );
+        assert!(split_annexb(&[]).unwrap().is_empty());
+        assert!(split_annexb(&[0, 0, 0]).unwrap().is_empty());
+        assert!(split_annexb(&[0, 0, 1]).unwrap().is_empty());
+        // Leading zero padding is legal.
+        assert_eq!(
+            split_annexb(&[0, 0, 0, 0, 0, 1, 0x41, 7]).unwrap(),
+            vec![&[0x41u8, 7][..]]
+        );
+    }
+
+    #[test]
+    fn keeps_emulation_prevention_bytes() {
+        let nal = [0x65u8, 0, 0, 3, 1, 0xff];
+        let mut s = vec![0, 0, 1];
+        s.extend_from_slice(&nal);
+        assert_eq!(split_annexb(&s).unwrap(), vec![&nal[..]]);
     }
 }

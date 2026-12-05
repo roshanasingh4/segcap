@@ -11,11 +11,15 @@ on:
     branches: [main]
     paths: [.github/workflows/runner-probe.yml]
 
+permissions:
+  contents: read
+
 jobs:
   probe:
     runs-on: windows-latest
     steps:
       - name: Session and display facts
+        continue-on-error: true
         shell: pwsh
         run: |
           "whoami: $(whoami)"
@@ -24,19 +28,23 @@ jobs:
           Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber | Format-List
           Get-CimInstance Win32_VideoController | Select-Object Name, VideoModeDescription, CurrentHorizontalResolution, CurrentVerticalResolution | Format-List
           query session 2>$null
+          exit 0
+      # WinRT type projection only exists in Windows PowerShell 5.1.
       - name: Windows.Graphics.Capture support
-        shell: pwsh
+        continue-on-error: true
+        shell: powershell
         run: |
-          Add-Type -AssemblyName System.Runtime.WindowsRuntime
           $null = [Windows.Graphics.Capture.GraphicsCaptureSession, Windows.Graphics.Capture, ContentType = WindowsRuntime]
           "GraphicsCaptureSession.IsSupported: $([Windows.Graphics.Capture.GraphicsCaptureSession]::IsSupported())"
       - name: Media Foundation H.264 encoders
+        continue-on-error: true
         shell: pwsh
         run: |
           Get-ChildItem 'HKLM:\SOFTWARE\Classes\MediaFoundation\Transforms' -ErrorAction SilentlyContinue |
             ForEach-Object { (Get-ItemProperty $_.PSPath).'(default)' } |
             Where-Object { $_ -match 'H264|H.264|AAC' } | Sort-Object -Unique
       - name: Screenshot via GDI (proves a desktop exists)
+        continue-on-error: true
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -48,11 +56,13 @@ jobs:
           $bmp.Save("$env:RUNNER_TEMP\screen.png")
           "saved"
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: runner-screen
           path: ${{ runner.temp }}/screen.png
           if-no-files-found: warn
       - name: Tooling
+        continue-on-error: true
         shell: pwsh
         run: |
           "ffmpeg: $((Get-Command ffmpeg -ErrorAction SilentlyContinue).Source)"
