@@ -11,7 +11,7 @@
  * About section shows (default: a stable build that is up to date).
  */
 import type { Backend } from "./backend";
-import type { Commands, Events, RecentSession, SegmentTile, Settings, Status, UpdateStatus } from "./types";
+import type { Commands, Events, RecentSession, RedactionReason, SegmentTile, Settings, Status, UpdateStatus } from "./types";
 
 const HNS = 10_000_000;
 const SEGMENT_MS = 4000;
@@ -38,6 +38,7 @@ export class PreviewBackend implements Backend {
     },
   };
   private enrolled = false;
+  private redaction: RedactionReason | null = null;
   private hotkeyOk = true;
   private recording = false;
   private startedAt = 0;
@@ -79,6 +80,8 @@ export class PreviewBackend implements Backend {
     if (q.get("hotkey") === "0") this.hotkeyOk = false;
     this.previewUpdate(q.get("update"));
     if (q.get("paused") === "1") this.settings.input_logging = false;
+    // ?redaction=blocked_app shows the recorder as it looks while leaving something out.
+    this.redaction = q.get("redaction") as RedactionReason | null;
     if (q.get("recovery") === "1") {
       this.recovery = { session_id: this.sessions[0].session_id, kept_segments: 6, missing_segments: q.get("files") === "1" ? 2 : 0, unreachable_segments: q.get("files") === "1" ? 1 : 0, repaired_segments: 1, lost_segments: 0, recovered_at: new Date().toISOString() };
     }
@@ -205,7 +208,7 @@ export class PreviewBackend implements Backend {
       encoder_name: this.settings.encoder === "software" ? "Microsoft H.264 Video Encoder MFT" : "NVIDIA H.264 Encoder MFT",
       hardware_encoder: this.settings.encoder !== "software",
       input_logging: this.settings.input_logging,
-      redaction: null,
+      redaction: rec ? this.redaction : null,
       backlog_segments: this.queue.length,
       backlog_bytes: this.queue.reduce((a, q) => a + q.size - q.sent, 0),
       upload_rate_bps: this.rate,
