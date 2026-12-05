@@ -54,9 +54,24 @@ const FEED_LOCK: i64 = 0x5345_4743_4150_574d;
 /// Longest `wait` a long poll may ask for.
 pub const MAX_WAIT: Duration = Duration::from_secs(25);
 
-/// A waiting request looks again this often even without a notification,
-/// so a listener that is reconnecting only delays an answer.
+/// A waiting request looks again about this often even without a
+/// notification, so a listener that is reconnecting only delays an
+/// answer. Each wait is this plus a random part of [`RECHECK_SPREAD`]:
+/// requests that started waiting together (a fleet reconnecting after a
+/// restart) do not keep coming back for a database connection together.
 const RECHECK_EVERY: Duration = Duration::from_secs(5);
+const RECHECK_SPREAD: Duration = Duration::from_millis(2500);
+
+/// When the broadcast channel overflows, every waiting request learns at
+/// the same instant that it may have missed its notification. Each then
+/// looks after a random part of this, not at once, so the waiters come
+/// for the connection pool spread out and not as one burst.
+const LAG_SPREAD: Duration = Duration::from_secs(2);
+
+/// A random duration in `[0, spread)`.
+fn jitter(spread: Duration) -> Duration {
+    spread.mul_f64(rand::random::<f64>())
+}
 
 /// SQL condition (over `sessions s`) for a recording session nobody has
 /// heard from: no heartbeat and no segment activity for `$param` seconds.
@@ -404,6 +419,13 @@ pub async fn wait_for_advance(
 /// is first. `None`: no such session. No database connection is held
 /// between looks.
 ///
+/// Once the request waits, it always has an answer: the view of its last
+/// look. If a later look cannot get a database connection in time (the
+/// pool is exhausted), that view is returned, as if `wait` had run out,
+/// and the caller asks again. Only the first look can fail that way,
+/// with [`sqlx::Error::PoolTimedOut`], which the API answers with `503`
+/// and `Retry-After`.
+///
 /// Waiting is capped per caller and in total ([`LongPolls`]): over a cap
 /// the current view is returned at once, as if `wait` had run out, never
 /// an error. `about_to_wait` is called once, just before the first wait:
@@ -448,7 +470,7 @@ pub async fn wait_for_advance_as(
     state.metrics.long_poll_started();
     let _guard = LongPollGuard(state);
     loop {
-        let recheck = tokio::time::sleep(RECHECK_EVERY);
+        let recheck = tokio::time::sleep(RECHECK_EVERY + jitter(RECHECK_SPREAD));
         tokio::pin!(recheck);
         loop {
             tokio::select! {
@@ -457,17 +479,34 @@ pub async fn wait_for_advance_as(
                 msg = rx.recv() => match msg {
                     Ok(id) if id == session => break,
                     Ok(_) => {}
-                    // Fell behind or the listener restarted: just look.
+                    // Fell behind (or the channel is gone): this session's
+                    // notification may be among those missed, so look,
+                    // but not at the same instant as every other waiter.
                     Err(_) => {
                         rx = state.watermark_tx.subscribe();
+                        let at = tokio::time::Instant::now() + jitter(LAG_SPREAD);
+                        if at >= deadline {
+                            tokio::time::sleep_until(deadline).await;
+                            return Ok(Some(view));
+                        }
+                        tokio::time::sleep_until(at).await;
                         break;
                     }
                 },
             }
         }
-        match load(state, session).await? {
-            Some(v) => view = v,
-            None => return Ok(None),
+        match load(state, session).await {
+            Ok(Some(v)) => view = v,
+            Ok(None) => return Ok(None),
+            // No connection in time: the pool is exhausted. The caller
+            // gets what was last seen and comes back later; that takes
+            // load off the pool, where an error would invite a retry.
+            Err(sqlx::Error::PoolTimedOut) => {
+                state.metrics.long_poll_pool_timeout();
+                tracing::warn!(%session, "long poll could not get a database connection; answering with the last known state");
+                return Ok(Some(view));
+            }
+            Err(e) => return Err(e),
         }
         if done(&view) {
             return Ok(Some(view));

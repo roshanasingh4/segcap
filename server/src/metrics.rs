@@ -84,6 +84,7 @@ pub struct Metrics {
     watermark_advances: AtomicU64,
     long_polls: AtomicI64,
     long_polls_over_cap: AtomicU64,
+    long_polls_pool_timeout: AtomicU64,
     stale_copies_deleted: AtomicU64,
 }
 
@@ -116,6 +117,12 @@ impl Metrics {
     /// A long poll was answered at once because a long-poll cap was full.
     pub fn long_poll_over_cap(&self) {
         self.long_polls_over_cap.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A waiting long poll got no database connection in time and was
+    /// answered with the last state it had seen.
+    pub fn long_poll_pool_timeout(&self) {
+        self.long_polls_pool_timeout.fetch_add(1, Ordering::Relaxed);
     }
 
     /// `result`: `verified` or a failure code such as `checksum_mismatch`.
@@ -242,6 +249,11 @@ pub async fn render(state: &AppState) -> sqlx::Result<String> {
             "segcap_watermark_long_polls_over_cap_total",
             "Long polls answered at once because a long-poll cap was reached.",
             m.long_polls_over_cap.load(Ordering::Relaxed),
+        ),
+        (
+            "segcap_watermark_long_polls_pool_timeout_total",
+            "Long polls answered with their last known state because no database connection came free in time.",
+            m.long_polls_pool_timeout.load(Ordering::Relaxed),
         ),
         (
             "segcap_stale_verified_copies_deleted_total",

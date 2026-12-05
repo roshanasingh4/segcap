@@ -951,3 +951,120 @@ async fn upload_progress_wakes_a_long_poll() {
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     srv.stop().await;
 }
+
+/// A long poll that is waiting when the database pool runs dry must not
+/// fail: it answers with the last state it saw. A request that finds no
+/// connection at all is told to come back (`503` with `Retry-After`),
+/// not that the server is broken.
+#[tokio::test]
+async fn a_long_poll_survives_an_exhausted_pool() {
+    let Some(srv) = no_workers().await else {
+        return;
+    };
+    let (_, token) = srv.enroll("A").await;
+    let dev = Api::new(&srv, &token);
+    let sid = SessionId::new();
+    dev.register(sid).await;
+    upload_segments(&dev, sid, &[0]).await;
+
+    // A second "process" on the same database whose pool is one
+    // connection that gives up quickly.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_millis(300))
+        .connect_with((*srv.state.db.connect_options()).clone())
+        .await
+        .unwrap();
+    let other = AppState::new((*srv.state.config).clone(), pool, srv.state.prober.clone());
+    let waiter = tokio::spawn({
+        let other = other.clone();
+        async move { watermark::wait_for_advance(&other, sid.0, 0, Duration::from_secs(20), &[]).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiter.is_finished());
+
+    // Something else takes the only connection, and the waiter is woken.
+    let held = other.db.acquire().await.unwrap();
+    let t = Instant::now();
+    other.watermark_tx.send(sid.0).unwrap();
+    let view = waiter
+        .await
+        .unwrap()
+        .expect("a waiting long poll failed for want of a connection")
+        .unwrap();
+    assert_eq!(view.final_through, 0, "the last state it saw");
+    assert_eq!(view.blocked_on.as_ref().unwrap().state, "uploaded");
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+
+    // With no state to fall back on, the error is the pool's own, which
+    // the API answers with 503 and Retry-After.
+    let err = watermark::wait_for_advance(&other, sid.0, 0, Duration::from_secs(5), &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, sqlx::Error::PoolTimedOut), "{err}");
+    let answer =
+        axum::response::IntoResponse::into_response(segcap_server::error::ApiError::from(err));
+    assert_eq!(answer.status(), 503);
+    assert!(answer.headers().contains_key("retry-after"));
+    drop(held);
+    srv.stop().await;
+}
+
+/// When the broadcast channel overflows, the waiters that fell behind do
+/// not all look at the database in the same instant, and none of them
+/// misses its change.
+#[tokio::test]
+async fn lagging_waiters_look_again_spread_out() {
+    let Some(srv) = no_workers().await else {
+        return;
+    };
+    let (_, token) = srv.enroll("A").await;
+    let dev = Api::new(&srv, &token);
+    let sid = SessionId::new();
+    dev.register(sid).await;
+    upload_segments(&dev, sid, &[0]).await;
+
+    let mut waiters = Vec::new();
+    for _ in 0..12 {
+        let state = srv.state.clone();
+        waiters.push(tokio::spawn(async move {
+            let view = watermark::wait_for_advance(&state, sid.0, 0, Duration::from_secs(20), &[])
+                .await
+                .unwrap()
+                .unwrap();
+            (Instant::now(), view.final_through)
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The watermark moves, and its notification never arrives: it is
+    // among those lost when a flood of others overflows every waiter's
+    // queue. (Written directly, so that no notification is sent.)
+    sqlx::query("UPDATE sessions SET final_through = 1 WHERE id = $1")
+        .bind(sid.0)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    let noise = uuid::Uuid::now_v7();
+    let flood = Instant::now();
+    for _ in 0..5000 {
+        let _ = srv.state.watermark_tx.send(noise);
+    }
+    let mut done = Vec::new();
+    for w in waiters {
+        let (at, final_through) = tokio::time::timeout(Duration::from_secs(10), w)
+            .await
+            .expect("a waiter that fell behind never looked again")
+            .unwrap();
+        assert_eq!(final_through, 1);
+        done.push(at);
+    }
+    // Because they fell behind, not at their periodic look seconds later.
+    let last = *done.iter().max().unwrap() - flood;
+    assert!(last < Duration::from_secs(4), "{last:?}");
+    let spread = *done.iter().max().unwrap() - *done.iter().min().unwrap();
+    assert!(
+        spread >= Duration::from_millis(100),
+        "all waiters looked at once: {spread:?}"
+    );
+    srv.stop().await;
+}

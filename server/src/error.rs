@@ -60,7 +60,14 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: ErrorCode,
     pub message: String,
+    /// Seconds for a `Retry-After` header, if the caller should come
+    /// back later.
+    pub retry_after: Option<u32>,
 }
+
+/// `Retry-After` of the answer to a request that found no free database
+/// connection in time.
+pub const POOL_RETRY_AFTER_SECS: u32 = 2;
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
@@ -70,6 +77,7 @@ impl ApiError {
             status: code.default_status(),
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
     pub fn unauthorized() -> Self {
@@ -129,13 +137,32 @@ impl IntoResponse for ApiError {
             error: self.code.as_str(),
             message: &self.message,
         };
-        (self.status, Json(body)).into_response()
+        let mut response = (self.status, Json(body)).into_response();
+        if let Some(secs) = self.retry_after {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, secs.into());
+        }
+        response
     }
 }
 
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
-        Self::internal(format_args!("database: {e}"))
+        match e {
+            // Every connection is in use and none came free in time: the
+            // server is overloaded, not broken. `503` with `Retry-After`
+            // tells clients (and long polls in particular, which come
+            // back by themselves) to wait instead of failing.
+            sqlx::Error::PoolTimedOut => {
+                tracing::warn!("no database connection in time; answering 503");
+                Self {
+                    retry_after: Some(POOL_RETRY_AFTER_SECS),
+                    ..Self::unavailable("the database is busy; retry later")
+                }
+            }
+            e => Self::internal(format_args!("database: {e}")),
+        }
     }
 }
 
@@ -164,5 +191,30 @@ impl From<axum::extract::rejection::PathRejection> for ApiError {
 impl From<axum::extract::rejection::QueryRejection> for ApiError {
     fn from(e: axum::extract::rejection::QueryRejection) -> Self {
         Self::invalid(e.body_text())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pool_timeout_is_503_with_retry_after_not_500() {
+        let e = ApiError::from(sqlx::Error::PoolTimedOut);
+        assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(e.code, ErrorCode::Unavailable);
+        let response = e.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers()[axum::http::header::RETRY_AFTER],
+            POOL_RETRY_AFTER_SECS.to_string().as_str()
+        );
+        let other = ApiError::from(sqlx::Error::RowNotFound);
+        assert_eq!(other.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(other.retry_after.is_none());
+        assert!(!ApiError::invalid("x")
+            .into_response()
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER));
     }
 }
