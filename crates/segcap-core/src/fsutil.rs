@@ -1,0 +1,120 @@
+//! Small filesystem helpers shared by the segmenter, recovery and uploader.
+
+use anyhow::Context;
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::path::Path;
+
+/// Lowercase hex SHA-256 of a whole file, streamed in 64 KiB chunks.
+pub fn sha256_file(path: &Path) -> anyhow::Result<String> {
+    let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        };
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Make a directory entry change (create, rename, delete) durable.
+///
+/// On Unix a new file's name lives in its parent directory, which must be
+/// fsynced separately from the file. On Windows, NTFS journals metadata and
+/// directories cannot be opened as plain files, so this is a no-op there.
+pub fn sync_dir(dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let d = File::open(dir).with_context(|| format!("open dir {}", dir.display()))?;
+        d.sync_all()
+            .with_context(|| format!("fsync dir {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+/// Delete a file, treating "already gone" as success (keeps recovery idempotent).
+pub fn remove_file_if_exists(path: &Path) -> anyhow::Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+    }
+}
+
+/// Truncate a JSON Lines file after its last newline, dropping a partial
+/// final line left by a crash, and fsync it. Returns the bytes dropped.
+/// A missing file is left missing and reports 0.
+pub fn truncate_to_last_line(path: &Path) -> anyhow::Result<u64> {
+    let mut f = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+    };
+    let len = f.metadata()?.len();
+    // Scan backwards in chunks for the last '\n'.
+    let mut end = len;
+    let mut keep = 0u64;
+    let mut buf = vec![0u8; 8192];
+    'outer: while end > 0 {
+        let start = end.saturating_sub(buf.len() as u64);
+        let chunk = &mut buf[..(end - start) as usize];
+        f.seek(SeekFrom::Start(start))?;
+        f.read_exact(chunk)?;
+        for (i, &b) in chunk.iter().enumerate().rev() {
+            if b == b'\n' {
+                keep = start + i as u64 + 1;
+                break 'outer;
+            }
+        }
+        end = start;
+    }
+    if keep < len {
+        f.set_len(keep)
+            .with_context(|| format!("truncate {}", path.display()))?;
+        f.sync_all()?;
+    }
+    Ok(len - keep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_partial_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("e.jsonl");
+        std::fs::write(&p, b"{\"a\":1}\n{\"b\":2}\n{\"c\"").unwrap();
+        assert_eq!(truncate_to_last_line(&p).unwrap(), 4);
+        assert_eq!(std::fs::read(&p).unwrap(), b"{\"a\":1}\n{\"b\":2}\n");
+        assert_eq!(truncate_to_last_line(&p).unwrap(), 0);
+        std::fs::write(&p, b"partial").unwrap();
+        assert_eq!(truncate_to_last_line(&p).unwrap(), 7);
+        assert_eq!(std::fs::read(&p).unwrap(), b"");
+        assert_eq!(
+            truncate_to_last_line(&dir.path().join("missing")).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn sha256_known_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x");
+        std::fs::write(&p, b"abc").unwrap();
+        assert_eq!(
+            sha256_file(&p).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}

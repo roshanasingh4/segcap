@@ -2,12 +2,17 @@
 //!
 //! - [`model`]: wire and storage types shared by client and server
 //! - [`media`]: encoded samples and track configs
+//! - [`codec`]: H.264 SPS / access unit and ADTS helpers
 //! - [`fmp4`]: fragmented MP4 writer and parser (salvage + verification)
 //! - [`journal`]: SQLite journal of sessions, segments and upload parts
 //! - [`segmenter`]: samples in, sealed segment files out
 //! - [`recovery`]: repair state after a crash or power loss
+//! - [`fsutil`]: hashing and durability helpers
+//! - [`sim`]: feeds elementary stream files through the segmenter (simulator, tests)
 
+pub mod codec;
 pub mod fmp4;
+pub mod fsutil;
 pub mod journal;
 pub mod media;
 pub mod model;
