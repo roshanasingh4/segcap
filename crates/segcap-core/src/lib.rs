@@ -8,11 +8,13 @@
 //! - [`segmenter`]: samples in, sealed segment files out
 //! - [`recovery`]: repair state after a crash or power loss
 //! - [`fsutil`]: hashing and durability helpers
+//! - [`instance`]: single-instance lock for a data directory
 //! - [`sim`]: feeds elementary stream files through the segmenter (simulator, tests)
 
 pub mod codec;
 pub mod fmp4;
 pub mod fsutil;
+pub mod instance;
 pub mod journal;
 pub mod media;
 pub mod model;

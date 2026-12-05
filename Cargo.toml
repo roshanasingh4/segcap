@@ -12,6 +12,8 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/roshanasingh4/segcap"
+# File::try_lock (segcap-core instance lock) is stable since 1.89.
+rust-version = "1.89"
 
 [workspace.dependencies]
 anyhow = "1"

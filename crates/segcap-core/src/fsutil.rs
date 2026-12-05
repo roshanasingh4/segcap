@@ -26,8 +26,17 @@ pub fn sha256_file(path: &Path) -> anyhow::Result<String> {
 /// Make a directory entry change (create, rename, delete) durable.
 ///
 /// On Unix a new file's name lives in its parent directory, which must be
-/// fsynced separately from the file. On Windows, NTFS journals metadata and
-/// directories cannot be opened as plain files, so this is a no-op there.
+/// fsynced separately from the file: this opens the directory and calls
+/// `fsync`, and errors are returned.
+///
+/// On Windows the directory is opened with `FILE_FLAG_BACKUP_SEMANTICS`
+/// (required to get a directory handle) and flushed with
+/// `FlushFileBuffers`, which on NTFS commits the metadata log covering the
+/// entry. This is best effort: some file systems and filters refuse a
+/// write handle on a directory or the flush itself, and then the call
+/// returns `Ok` without a guarantee beyond what NTFS metadata journaling
+/// gives on its own (entries become durable at the next log flush, which
+/// a later `sync_data` on any file of the volume also forces).
 pub fn sync_dir(dir: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
@@ -35,7 +44,30 @@ pub fn sync_dir(dir: &Path) -> anyhow::Result<()> {
         d.sync_all()
             .with_context(|| format!("fsync dir {}", dir.display()))?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let opened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir);
+        match opened {
+            Ok(d) => {
+                if let Err(e) = d.sync_all() {
+                    tracing::debug!(dir = %dir.display(), error = %e, "directory flush refused");
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("open dir {}", dir.display()));
+            }
+            Err(e) => {
+                tracing::debug!(dir = %dir.display(), error = %e, "directory open for flush refused");
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = dir;
     }
