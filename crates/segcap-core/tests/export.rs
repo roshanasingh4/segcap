@@ -6,7 +6,8 @@ mod common;
 
 use segcap_core::export::{
     export_session, export_session_with_stats, ExportError, ExportOptions, GapReason, Manifest,
-    ACTIONS_FILE, EPISODES_FILE, EVENTS_FILE, MANIFEST_FILE, SCHEMA_VERSION, STEPS_FILE,
+    ACTIONS_FILE, CARD_FILE, EPISODES_FILE, EVENTS_FILE, MANIFEST_FILE, SCHEMA_VERSION,
+    SEGMENTS_FILE, STEPS_FILE,
 };
 use segcap_core::fmp4;
 use segcap_core::fsutil::sha256_file;
@@ -19,6 +20,7 @@ use segcap_core::model::{
 use segcap_core::segmenter::{Segmenter, SegmenterConfig};
 use segcap_core::sim::SimInput;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -471,6 +473,7 @@ fn check_export(out: &Path, m: &Manifest) -> Vec<Value> {
     check_actions(out, m, &events, &frame_tables);
     check_episodes(out, m);
     check_steps(out, m);
+    check_provenance(out, m);
     let mut by_type: BTreeMap<String, u64> = BTreeMap::new();
     let mut without_frame = 0u64;
     let mut prev_t = i64::MIN;
@@ -672,6 +675,139 @@ fn check_episodes(out: &Path, m: &Manifest) {
     );
 }
 
+/// The segment list matches the clips, and the chain is the documented
+/// hash over it. The card is there and names the export.
+fn check_provenance(out: &Path, m: &Manifest) {
+    let segments = read_jsonl(out, SEGMENTS_FILE);
+    assert_eq!(m.provenance.segments as usize, segments.len());
+    assert_eq!(m.totals.segments_exported as usize, segments.len());
+    let mut chain = [0u8; 32];
+    let mut bytes = 0u64;
+    for seg in &segments {
+        let index = seg["index"].as_u64().unwrap() as u32;
+        let clip = &m.clips[seg["clip"].as_u64().unwrap() as usize];
+        assert!(
+            clip.first_segment <= index && index <= clip.last_segment,
+            "{seg}"
+        );
+        bytes += seg["bytes"].as_u64().unwrap();
+        let mut h = Sha256::new();
+        h.update(chain);
+        h.update(index.to_be_bytes());
+        h.update(hex::decode(seg["sha256"].as_str().unwrap()).unwrap());
+        chain = h.finalize().into();
+    }
+    assert_eq!(m.provenance.segment_chain_sha256, hex::encode(chain));
+    assert_eq!(m.totals.source_bytes, bytes);
+    assert!(segments
+        .windows(2)
+        .all(|w| w[0]["index"].as_u64() < w[1]["index"].as_u64()));
+
+    let card = std::fs::read_to_string(out.join(CARD_FILE)).unwrap();
+    for needle in [
+        m.session.session_id.to_string(),
+        m.provenance.segment_chain_sha256.clone(),
+        format!("schema version {}", m.schema_version),
+        format!("clips: {}; frames: {} |", m.totals.clips, m.totals.frames),
+        format!("| Steps | {} rows |", m.totals.steps),
+        "## Known limitations".to_string(),
+    ] {
+        assert!(card.contains(&needle), "the card lacks {needle:?}");
+    }
+    assert!(!card.contains('\u{2014}') && !card.contains('\u{2013}'));
+}
+
+#[test]
+fn dataset_card_and_provenance() {
+    let s = scripted_session();
+    let m = s.export("plain", ExportOptions::default()).unwrap();
+    let out = s.out("plain");
+    check_export(&out, &m);
+    // The chain is over the checksums the recorder journaled.
+    let journaled = s.journal.segments(s.id).unwrap();
+    let listed = read_jsonl(&out, SEGMENTS_FILE);
+    assert_eq!(listed.len(), 3);
+    for (row, line) in journaled.iter().zip(&listed) {
+        let info = row.info.as_ref().unwrap();
+        assert_eq!(line["index"], row.index);
+        assert_eq!(line["sha256"], info.sha256.as_str());
+        assert_eq!(line["bytes"], info.size_bytes);
+        assert_eq!(line["start_hns"], info.start_hns);
+        assert_eq!(line["duration_hns"], info.duration_hns);
+        assert_eq!(line["clip"], 0);
+    }
+    // Nobody said who recorded this or under which terms: null, not a guess.
+    let p = &m.provenance;
+    assert_eq!(
+        (&p.contributor_id, &p.consent_version, &p.content_license),
+        (&None, &None, &None)
+    );
+    let raw: Value =
+        serde_json::from_slice(&std::fs::read(out.join(MANIFEST_FILE)).unwrap()).unwrap();
+    assert!(raw["provenance"]["contributor_id"].is_null());
+    let card = std::fs::read_to_string(out.join(CARD_FILE)).unwrap();
+    assert!(card.contains("| `contributor_id` | null (not supplied) |"));
+    assert!(card.contains("| Actions | 9: `click` 2, `double_click` 1, `drag` 1,"));
+    assert!(card.contains("| Video | 0.0033 hours (12.0000000 s); clips: 1; frames: 360 |"));
+    assert!(card.contains("| Primary application | `editor.exe` |"));
+    assert!(card.contains("| Key events removed (`--no-keys`) | no |"));
+    for limitation in [
+        "One monitor",
+        "cursor may or may not be in the pixels",
+        "virtual-desktop physical pixels",
+        "keyboard layout, which is not recorded",
+        "Idle means no input",
+    ] {
+        assert!(card.contains(limitation), "the card lacks {limitation:?}");
+    }
+    assert!(!card.contains(TITLE));
+
+    let labelled = ExportOptions {
+        no_keys: true,
+        contributor_id: Some("c-0042".into()),
+        consent_version: Some("2026-11 | v3".into()),
+        content_license: Some("CC-BY-4.0".into()),
+        ..Default::default()
+    };
+    let m = s.export("labelled", labelled.clone()).unwrap();
+    check_export(&s.out("labelled"), &m);
+    assert_eq!(m.provenance.contributor_id.as_deref(), Some("c-0042"));
+    assert_eq!(m.provenance.content_license.as_deref(), Some("CC-BY-4.0"));
+    let card = std::fs::read_to_string(s.out("labelled").join(CARD_FILE)).unwrap();
+    assert!(card.contains("| `contributor_id` | `c-0042` |"));
+    // A pipe would break the table; it is replaced in the card only.
+    assert!(card.contains("| `consent_version` | `2026-11 / v3` |"));
+    assert_eq!(
+        m.provenance.consent_version.as_deref(),
+        Some("2026-11 | v3")
+    );
+    assert!(card.contains("| Key events removed (`--no-keys`) | yes |"));
+    // Labels change the card and the manifest and nothing else.
+    let unlabelled = ExportOptions {
+        contributor_id: None,
+        consent_version: None,
+        content_license: None,
+        ..labelled
+    };
+    let other = s.export("unlabelled", unlabelled).unwrap();
+    let differing: Vec<_> = m
+        .files
+        .iter()
+        .zip(&other.files)
+        .filter(|(a, b)| a != b)
+        .map(|(a, _)| a.path.as_str())
+        .collect();
+    assert_eq!(differing, [CARD_FILE]);
+    for bad in ["two\nlines", "", &"x".repeat(201)] {
+        let opts = ExportOptions {
+            contributor_id: Some(bad.to_string()),
+            ..Default::default()
+        };
+        assert!(s.export("bad", opts).is_err());
+        assert!(!s.out("bad").exists());
+    }
+}
+
 /// The rows of the steps table, each as column name to value.
 fn read_steps(out: &Path) -> Vec<BTreeMap<String, Value>> {
     use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -791,7 +927,7 @@ fn episodes_split_at_idle_focus_pauses_and_gaps() {
         idle_gap_hns: 3 * sec,
         ..Default::default()
     };
-    let m = s.export("whole", opts).unwrap();
+    let m = s.export("whole", opts.clone()).unwrap();
     check_export(&s.out("whole"), &m);
     let episodes = read_jsonl(&s.out("whole"), EPISODES_FILE);
     assert_eq!(
@@ -888,7 +1024,7 @@ fn episodes_split_at_idle_focus_pauses_and_gaps() {
             "holed",
             ExportOptions {
                 include_lost_gaps: true,
-                ..opts
+                ..opts.clone()
             },
         )
         .unwrap();

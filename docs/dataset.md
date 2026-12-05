@@ -12,6 +12,8 @@ segcap-sim export --data-dir <dir> --session <id> --out <dir>
                   [--include-lost-gaps] [--no-keys] [--no-titles]
                   [--reconstruct-text] [--drag-path-tolerance <px>]
                   [--idle-gap-secs <seconds>]
+                  [--contributor-id <id>] [--consent-version <v>]
+                  [--content-license <name>]
 ```
 
 ## Why this shape
@@ -55,6 +57,8 @@ Three further properties follow from the data being used for training:
   actions.jsonl
   episodes.jsonl
   steps.parquet
+  segments.jsonl
+  DATASET_CARD.md
   README.md
   video/
     clip_0000.mp4
@@ -600,6 +604,67 @@ contain project and client names.
 The manifest leaves out the recording machine's name (`device_name` in
 the journal) and contains no file system paths.
 
+## Provenance and the dataset card
+
+`segments.jsonl` lists the source segments that went into the export,
+one line each, in order:
+
+```json
+{"index":0,"clip":0,"start_hns":0,"duration_hns":40000000,"bytes":25046,"sha256":"3aef..."}
+```
+
+`sha256` is the checksum the recorder journaled when it sealed the
+segment, which the exporter verified before using the file (and which
+the upload server verified independently, if the segment was uploaded).
+The manifest folds the list into one value, `provenance.segment_chain_sha256`:
+
+```
+chain = 32 zero bytes
+for every line of segments.jsonl, in order:
+    chain = sha256(chain || index as 4 bytes big endian || the 32 bytes of sha256)
+```
+
+Two exports with the same chain were made from the same recorded bytes
+in the same order; an export whose chain is known can be matched to the
+segments a server holds without comparing video.
+
+`provenance` also carries three fields the exporter cannot know and
+therefore never invents: `contributor_id`, `consent_version` and
+`content_license`. They are `null` unless given on the command line
+(one line, at most 200 characters each), and are copied as given.
+
+`DATASET_CARD.md` is generated from the manifest and describes the one
+export it sits in: schema version, hours, frames, clips and gaps, events,
+actions and episodes by type, the alignment rule and what its tolerance
+does and does not cover, which redaction flags were applied, the known
+limitations below, and the provenance fields. It contains nothing that
+is not in the manifest or in this document.
+
+## Known limitations
+
+These are properties of the recordings as they are today. The card of
+every export repeats them.
+
+- **One monitor.** The video is one monitor. Input on other monitors is
+  in the events, with coordinates outside the picture.
+- **The cursor may or may not be in the pixels.** Whether the pointer is
+  drawn into the frames depends on the capture method, and
+  `SessionMeta` does not record which was used.
+- **Coordinates are virtual-desktop physical pixels.** `x` and `y` are
+  what the input hook reported. Monitor origin, size and scaling are not
+  in the session metadata yet, so a coordinate maps exactly onto a video
+  pixel only for a single monitor at the origin captured without
+  scaling. Pixel thresholds in the action reduction are in the same
+  unscaled pixels.
+- **The keyboard layout is not recorded.** `vk` and `scan` are what the
+  system reported and mean different characters on different layouts.
+  Key names and `--reconstruct-text` assume a US layout.
+- **Idle means no input**, not no activity on screen.
+- **Recorder latency is not measured.** The time-to-frame mapping is
+  exact up to half a tick, but how long after an input the frame showing
+  its effect was captured is unknown. `frame_before` is safe against
+  this by construction; `frame_after` relies on its settle time.
+
 ## manifest.json
 
 ```json
@@ -647,6 +712,12 @@ the journal) and contains no file system paths.
     "primary_app": "Resolve.exe",
     "steps_schema": "message steps { ... }"
   },
+  "provenance": {
+    "segments": 4,
+    "segment_chain_sha256": "...",
+    "segment_chain_rule": "...",
+    "contributor_id": null, "consent_version": null, "content_license": null
+  },
   "clips": [
     {
       "index": 0,
@@ -675,10 +746,12 @@ the journal) and contains no file system paths.
     "steps": 0
   },
   "files": [
+    { "path": "DATASET_CARD.md", "bytes": 4630, "sha256": "..." },
     { "path": "README.md", "bytes": 4301, "sha256": "..." },
     { "path": "actions.jsonl", "bytes": 0, "sha256": "..." },
     { "path": "episodes.jsonl", "bytes": 356, "sha256": "..." },
     { "path": "events.jsonl", "bytes": 15281, "sha256": "..." },
+    { "path": "segments.jsonl", "bytes": 592, "sha256": "..." },
     { "path": "steps.parquet", "bytes": 1022, "sha256": "..." },
     { "path": "video/clip_0000.mp4", "bytes": 133914, "sha256": "..." }
   ]

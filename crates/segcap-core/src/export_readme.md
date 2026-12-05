@@ -13,6 +13,8 @@ shared clock. This file describes export schema version 2.
 | `actions.jsonl` | The events reduced to actions (click, drag, scroll, hotkey, ...), each with the frame to look at before it. Start here for training. |
 | `episodes.jsonl` | The session cut into spans of continuous work, with idle time, pauses and holes labelled. |
 | `steps.parquet` | The actions as a table, one row each, with the episode they belong to. |
+| `segments.jsonl` | The recorder's original segment files that this export was built from, with their checksums. |
+| `DATASET_CARD.md` | A one-page summary of this export: how much is in it, what was redacted, known limitations, where it came from. |
 | `video/clip_NNNN.mp4` | The screen recording. Each clip is one unbroken stretch of video as a fragmented MP4 (H.264, plus AAC audio if the session recorded it). |
 | `video/clip_NNNN.frames.jsonl` | Only for a clip whose frames are not evenly spaced: the exact time of every frame. |
 

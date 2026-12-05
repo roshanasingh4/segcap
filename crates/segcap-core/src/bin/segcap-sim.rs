@@ -100,6 +100,16 @@ enum Cmd {
         /// episode.
         #[arg(long, value_name = "SECONDS", default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
         idle_gap_secs: u32,
+        /// Opaque id of the person who recorded the session, for the
+        /// manifest and the dataset card. Left null if not given.
+        #[arg(long)]
+        contributor_id: Option<String>,
+        /// Version of the consent terms the recording was made under.
+        #[arg(long)]
+        consent_version: Option<String>,
+        /// Licence the content is offered under.
+        #[arg(long)]
+        content_license: Option<String>,
     },
 }
 
@@ -146,6 +156,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             reconstruct_text,
             drag_path_tolerance,
             idle_gap_secs,
+            contributor_id,
+            consent_version,
+            content_license,
         } => {
             let journal_path = data_dir.join(JOURNAL_FILE_NAME);
             // Opening would create an empty journal in a mistyped directory.
@@ -164,6 +177,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 reconstruct_text,
                 drag_path_tolerance_px: drag_path_tolerance,
                 idle_gap_hns: i64::from(idle_gap_secs) * HNS_PER_SEC,
+                contributor_id,
+                consent_version,
+                content_license,
             };
             let m = export::export_session(&journal, session, &out, &opts)?;
             print_line(&json!({

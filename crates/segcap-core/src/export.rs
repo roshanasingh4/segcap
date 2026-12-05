@@ -11,6 +11,8 @@
 //!   steps.parquet                  one row per action with its episode, as a table
 //!   video/clip_0000.mp4            contiguous segments joined into one fMP4
 //!   video/clip_0000.frames.jsonl   only for a clip that is not constant frame rate
+//!   segments.jsonl                 the source segments and their checksums
+//!   DATASET_CARD.md                counts, limitations and provenance of this export
 //!   README.md                      the format in plain language
 //! ```
 //!
@@ -76,6 +78,8 @@ pub const EVENTS_FILE: &str = "events.jsonl";
 pub const ACTIONS_FILE: &str = "actions.jsonl";
 pub const EPISODES_FILE: &str = "episodes.jsonl";
 pub const STEPS_FILE: &str = "steps.parquet";
+pub const SEGMENTS_FILE: &str = "segments.jsonl";
+pub const CARD_FILE: &str = "DATASET_CARD.md";
 pub const README_FILE: &str = "README.md";
 pub const VIDEO_DIR: &str = "video";
 
@@ -97,6 +101,11 @@ const MAX_EVENT_TYPE_BYTES: usize = 64;
 /// Distinct event types counted in the manifest.
 const MAX_EVENT_TYPES: usize = 256;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
+/// Longest contributor id, consent version or content license.
+const MAX_LABEL_CHARS: usize = 200;
+const SEGMENT_CHAIN_RULE: &str = "chain = 32 zero bytes; for every line of segments.jsonl in \
+     order: chain = sha256(chain || index as 4 bytes big endian || the 32 bytes of sha256); \
+     segment_chain_sha256 is the final chain in hex";
 
 /// Fields the export adds to every event; an input field of the same name
 /// is dropped so the meaning of these is never in doubt.
@@ -112,7 +121,7 @@ const RESERVED_EVENT_FIELDS: [&str; 8] = [
 ];
 
 /// What the caller can choose. Start from `ExportOptions::default()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportOptions {
     /// Export a session that has unusable segments (lost according to the
     /// journal, or failing verification now), recording each run of them
@@ -136,6 +145,14 @@ pub struct ExportOptions {
     /// No input for this long is an `idle` span in `episodes.jsonl`.
     /// Default 30 s, at least 1 s.
     pub idle_gap_hns: i64,
+    /// Opaque identifier of whoever recorded the session, copied to the
+    /// manifest and the dataset card. The exporter knows none of these
+    /// three; they are `null` unless the caller supplies them.
+    pub contributor_id: Option<String>,
+    /// Version of the consent terms the recording was made under.
+    pub consent_version: Option<String>,
+    /// Licence the content is offered under.
+    pub content_license: Option<String>,
 }
 
 impl Default for ExportOptions {
@@ -147,6 +164,9 @@ impl Default for ExportOptions {
             reconstruct_text: false,
             drag_path_tolerance_px: 0,
             idle_gap_hns: DEFAULT_IDLE_GAP_HNS,
+            contributor_id: None,
+            consent_version: None,
+            content_license: None,
         }
     }
 }
@@ -232,6 +252,7 @@ pub struct Manifest {
     pub redaction: Redaction,
     /// How the derived files were made from the events.
     pub derivation: Derivation,
+    pub provenance: Provenance,
     pub clips: Vec<Clip>,
     pub gaps: Vec<Gap>,
     /// Segments left out because the recorder had not sealed them yet.
@@ -310,6 +331,20 @@ pub struct Derivation {
     pub primary_app: Option<String>,
     /// Schema of `steps.parquet`, in Parquet's message notation.
     pub steps_schema: String,
+}
+
+/// Where the export came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Provenance {
+    /// Source segments in the export (lines of `segments.jsonl`).
+    pub segments: u32,
+    /// One hash over the checksums of all of them, in order.
+    pub segment_chain_sha256: String,
+    pub segment_chain_rule: String,
+    /// Supplied by the caller; `null` if not.
+    pub contributor_id: Option<String>,
+    pub consent_version: Option<String>,
+    pub content_license: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,6 +462,22 @@ pub fn export_session_with_stats(
         opts.idle_gap_hns >= MIN_IDLE_GAP_HNS,
         "the idle gap must be at least one second"
     );
+    for (name, value) in [
+        ("contributor id", &opts.contributor_id),
+        ("consent version", &opts.consent_version),
+        ("content license", &opts.content_license),
+    ] {
+        // These end up in a JSON file and a Markdown file as they are.
+        let ok = value.as_ref().is_none_or(|v| {
+            !v.is_empty()
+                && v.chars().count() <= MAX_LABEL_CHARS
+                && !v.chars().any(char::is_control)
+        });
+        anyhow::ensure!(
+            ok,
+            "the {name} must be one line of 1 to {MAX_LABEL_CHARS} characters"
+        );
+    }
     let row = journal
         .session(session)?
         .ok_or(ExportError::UnknownSession(session))?;
@@ -1239,6 +1290,9 @@ struct Builder<'a> {
     frames: u64,
     totals: Totals,
     events_out: HashingWriter,
+    segments_out: HashingWriter,
+    /// Running hash over the checksums of the exported segments.
+    chain: [u8; 32],
     /// Events not yet written, ascending by time.
     held: Vec<Event>,
     peak_held: usize,
@@ -1501,6 +1555,22 @@ impl Builder<'_> {
         self.known_until_hns = Some(self.known_until_hns.map_or(end_hns, |k| k.max(end_hns)));
         self.totals.segments_exported += 1;
         self.totals.source_bytes += p.source_bytes;
+        let digest = hex::decode(&p.sha256).context("the journal's sha256 is not hex")?;
+        let mut hasher = Sha256::new();
+        hasher.update(self.chain);
+        hasher.update(row.index.to_be_bytes());
+        hasher.update(&digest);
+        self.chain = hasher.finalize().into();
+        let (start_hns, duration_hns) = row
+            .info
+            .as_ref()
+            .map_or((0, 0), |i| (i.start_hns, i.duration_hns));
+        let line = format!(
+            "{{\"index\":{},\"clip\":{},\"start_hns\":{start_hns},\"duration_hns\":{duration_hns},\
+             \"bytes\":{},\"sha256\":\"{}\"}}\n",
+            row.index, clip.index, p.source_bytes, p.sha256
+        );
+        self.segments_out.put(line.as_bytes())?;
 
         // Merge this segment's events with the ones held back, then write
         // everything before this segment's first frame: nothing a later
@@ -1868,6 +1938,8 @@ fn build(
         frames: 0,
         totals: Totals::default(),
         events_out: HashingWriter::create(root, EVENTS_FILE)?,
+        segments_out: HashingWriter::create(root, SEGMENTS_FILE)?,
+        chain: [0u8; 32],
         held: Vec::new(),
         peak_held: 0,
         types: BTreeSet::new(),
@@ -1909,11 +1981,14 @@ fn build(
         frames,
         mut totals,
         events_out,
+        segments_out,
+        chain,
         peak_held,
         dropped,
         ..
     } = b;
     files.push(events_out.finish()?);
+    files.push(segments_out.finish()?);
     let (actions, primary_app) = derive_actions(root, &clips, &timelines, opts, &mut totals)?;
     files.push(actions);
     files.extend(derive_episodes(
@@ -1926,13 +2001,11 @@ fn build(
         &mut totals,
     )?);
     files.push(write_small(root, README_FILE, README.as_bytes())?);
-    files.sort_by(|a, b| a.path.cmp(&b.path));
     totals.clips = clips.len() as u32;
     totals.gaps = gaps.len() as u32;
     totals.frames = frames;
-    totals.bytes = files.iter().map(|f| f.bytes).sum();
 
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         schema_version: SCHEMA_VERSION,
         format: "segcap-dataset".into(),
         complete: gaps.is_empty() && skipped.is_empty(),
@@ -1987,12 +2060,30 @@ fn build(
             primary_app,
             steps_schema: STEPS_SCHEMA.to_string(),
         },
+        provenance: Provenance {
+            segments: totals.segments_exported,
+            segment_chain_sha256: hex::encode(chain),
+            segment_chain_rule: SEGMENT_CHAIN_RULE.to_string(),
+            contributor_id: opts.contributor_id.clone(),
+            consent_version: opts.consent_version.clone(),
+            content_license: opts.content_license.clone(),
+        },
         clips,
         gaps,
         skipped_recording_segments: skipped,
         totals,
-        files,
+        files: Vec::new(),
     };
+    // The card is written from the manifest, and is itself a file of the
+    // export, so it comes last and says nothing about files.
+    files.push(write_small(
+        root,
+        CARD_FILE,
+        dataset_card(&manifest).as_bytes(),
+    )?);
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    manifest.totals.bytes = files.iter().map(|f| f.bytes).sum();
+    manifest.files = files;
     let mut json = serde_json::to_vec_pretty(&manifest)?;
     json.push(b'\n');
     write_small(root, MANIFEST_FILE, &json)?;
@@ -2004,6 +2095,201 @@ fn build(
 
 /// The README written into every export.
 const README: &str = include_str!("export_readme.md");
+
+/// A value from outside (an application name, a caller's label) made
+/// safe to sit in a Markdown table cell.
+fn cell(value: &str) -> String {
+    let clean: String = value
+        .chars()
+        .map(|c| match c {
+            '|' => '/',
+            '`' => '\'',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    format!("`{clean}`")
+}
+
+fn optional(value: &Option<String>) -> String {
+    value.as_deref().map_or("null (not supplied)".into(), cell)
+}
+
+fn counts(by: &BTreeMap<String, u64>) -> String {
+    if by.is_empty() {
+        return "none".into();
+    }
+    let parts: Vec<String> = by.iter().map(|(k, n)| format!("{} {n}", cell(k))).collect();
+    parts.join(", ")
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+/// `DATASET_CARD.md`: what this particular export contains and what it
+/// cannot tell, generated from its manifest alone.
+fn dataset_card(m: &Manifest) -> String {
+    use std::fmt::Write as _;
+    let t = &m.totals;
+    let s = &m.session;
+    let hours = t.duration_hns as f64 / (3600.0 * HNS_PER_SEC as f64);
+    let lost: usize = m.gaps.iter().map(|g| g.segments.len()).sum();
+    let mut c = String::new();
+    let _ = write!(
+        c,
+        "# Dataset card\n\n\
+         Generated by the exporter from `manifest.json`. It describes this export only.\n\
+         `README.md` explains the format.\n\n\
+         ## Contents\n\n\
+         | | |\n| --- | --- |\n\
+         | Format | `{}`, schema version {} |\n\
+         | Session | `{}`, started {}, state `{}` |\n\
+         | Complete | {} |\n\
+         | Video | {hours:.4} hours ({} s); clips: {}; frames: {} |\n\
+         | Picture | {} x {}, {} fps nominal, `{}`, audio: {} |\n\
+         | Gaps | {} ({lost} segments), plus {} segments not yet sealed |\n\
+         | Events | {}: {} |\n\
+         | Actions | {}: {} |\n\
+         | Episodes | {}: {} |\n\
+         | Steps | {} rows |\n\
+         | Primary application | {} |\n\n",
+        m.format,
+        m.schema_version,
+        s.session_id,
+        cell(&s.started_at),
+        s.state,
+        if m.complete {
+            "yes"
+        } else {
+            "no: see `gaps` and `skipped_recording_segments` in the manifest"
+        },
+        seconds(t.duration_hns),
+        t.clips,
+        t.frames,
+        s.width,
+        s.height,
+        s.fps,
+        serde_json::to_value(s.video_codec)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default(),
+        yes_no(s.audio),
+        t.gaps,
+        m.skipped_recording_segments.len(),
+        t.events,
+        counts(&t.events_by_type),
+        t.actions,
+        counts(&t.actions_by_type),
+        t.episodes,
+        counts(&t.episodes_by_kind),
+        t.steps,
+        m.derivation
+            .primary_app
+            .as_deref()
+            .map_or("not known (focus was never reported)".into(), cell),
+    );
+    let settle = m.derivation.action_thresholds.post_action_settle_hns;
+    let _ = write!(
+        c,
+        "## Alignment\n\n\
+         Video, audio and events share one clock, the session clock. An event at `t_hns` is on\n\
+         video tick `round_half_away(t_hns * 9 / 1000)` (1/{} s per tick), the rounding the\n\
+         recorder applied to frame times. `frame` is the last frame that starts at or before\n\
+         that tick. `frame_before`, which actions use as their pre-action frame, is the last\n\
+         frame that starts strictly before it, within the same clip. `frame_after` is the first\n\
+         frame at least {} s after the action's last event.\n\n\
+         Tolerance: the mapping from time to frame is exact arithmetic, up to the rounding of\n\
+         event times to one tick (at most half a tick, about 5.6 microseconds). It does not\n\
+         include the recorder's own latency: how long after an input reached the system the\n\
+         frame showing its effect was captured is not measured and not recorded. Events\n\
+         without a frame (outside every clip): {}.\n\n",
+        m.clock.video_timescale,
+        seconds(settle),
+        t.events_without_frame,
+    );
+    let r = &m.redaction;
+    let _ = write!(
+        c,
+        "## Redaction\n\n\
+         | | |\n| --- | --- |\n\
+         | Key events removed (`--no-keys`) | {} |\n\
+         | Window titles blanked (`--no-titles`) | {} |\n\
+         | Allowlist of event types and fields applied | {} |\n\
+         | Unknown events dropped | {} |\n\
+         | Unknown fields dropped | {} |\n\
+         | Typed text reconstructed (`--reconstruct-text`) | {} |\n\n\
+         Redaction applies to the event-derived files only. The video and audio are copied\n\
+         unchanged and still show window titles, typed text and anything else that was on\n\
+         screen. Application names, process ids and the session start time are kept.\n\n",
+        yes_no(r.keys_removed),
+        yes_no(r.titles_removed),
+        yes_no(r.allowlist),
+        r.events_dropped_unknown,
+        r.fields_dropped_unknown,
+        yes_no(m.derivation.reconstruct_text),
+    );
+    c.push_str(CARD_LIMITATIONS);
+    let p = &m.provenance;
+    let _ = write!(
+        c,
+        "## Provenance\n\n\
+         | | |\n| --- | --- |\n\
+         | Source segments | {} (`segments.jsonl`), {} bytes |\n\
+         | Segment chain SHA-256 | `{}` |\n\
+         | Encoder | {} ({}) |\n\
+         | Operating system | {} |\n\
+         | `contributor_id` | {} |\n\
+         | `consent_version` | {} |\n\
+         | `content_license` | {} |\n\n\
+         Every source segment was checked against the SHA-256 the recorder journaled when it\n\
+         sealed the file. The chain is one hash over those checksums in order:\n\
+         {}.\n\
+         `manifest.json` lists the size and SHA-256 of every file of the export, this one\n\
+         included; the SHA-256 of `manifest.json` identifies the export.\n",
+        p.segments,
+        t.source_bytes,
+        p.segment_chain_sha256,
+        cell(&s.encoder_name),
+        if s.hardware_encoder {
+            "hardware"
+        } else {
+            "software"
+        },
+        cell(&s.os_version),
+        optional(&p.contributor_id),
+        optional(&p.consent_version),
+        optional(&p.content_license),
+        p.segment_chain_rule,
+    );
+    c
+}
+
+const CARD_LIMITATIONS: &str = "## Known limitations
+
+- **One monitor.** The video is one monitor. Input on other monitors is in the events, with
+  coordinates outside the picture, and has no matching pixels.
+- **The cursor may or may not be in the pixels.** Whether the capture method draws the
+  pointer into the frames depends on how the session was recorded, and the session metadata
+  does not record which. Check a frame before relying on either.
+- **Coordinates are virtual-desktop physical pixels.** Monitor position, size and scaling
+  are not in the session metadata yet. A mouse coordinate maps exactly onto a pixel of the
+  video only for a single monitor at the origin, captured without scaling.
+- **Key codes depend on the keyboard layout, which is not recorded.** `vk` and `scan` are
+  what the system reported. Key names and reconstructed text assume a US layout.
+- **Idle means no input.** An `idle` episode may be a render or a playback review with the
+  screen changing throughout. The export does not look at pixels.
+- **Typing and single keys are told apart by timing only**, and actions by fixed thresholds
+  (`derivation` in the manifest). The raw events are kept so this can be redone.
+- **Lost video is lost.** Gaps are listed, never filled; events of a lost segment are not
+  exported either.
+- **Timestamps are session relative.** The wall-clock start time is for display only.
+
+";
 
 #[cfg(test)]
 mod tests {
