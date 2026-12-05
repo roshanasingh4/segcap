@@ -837,15 +837,15 @@ segments/1/media
             "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:12\n\
              #EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n\
              #EXT-X-MAP:URI=\"segments/0/media\",BYTERANGE=\"700@0\"\n\
-             #EXTINF:2.0000000,\n#EXT-X-BYTERANGE:1000@700\nsegments/0/media\n\
-             #EXTINF:2.0000000,\n#EXT-X-BYTERANGE:1200@1700\nsegments/0/media\n\
+             #EXTINF:2.000000,\n#EXT-X-BYTERANGE:1000@700\nsegments/0/media\n\
+             #EXTINF:2.000000,\n#EXT-X-BYTERANGE:1200@1700\nsegments/0/media\n\
              #EXT-X-DISCONTINUITY\n\
-             #EXT-X-GAP\n#EXTINF:2.0000000,\nexpired-000001-0.mp4\n\
-             #EXT-X-GAP\n#EXTINF:2.0000000,\nexpired-000001-1.mp4\n\
+             #EXT-X-GAP\n#EXTINF:2.000000,\nexpired-000001-0.mp4\n\
+             #EXT-X-GAP\n#EXTINF:2.000000,\nexpired-000001-1.mp4\n\
              #EXT-X-DISCONTINUITY\n\
              #EXT-X-MAP:URI=\"segments/2/media\",BYTERANGE=\"700@0\"\n\
-             #EXTINF:2.0000000,\n#EXT-X-BYTERANGE:1000@700\nsegments/2/media\n\
-             #EXTINF:2.0000000,\n#EXT-X-BYTERANGE:1200@1700\nsegments/2/media\n"
+             #EXTINF:2.000000,\n#EXT-X-BYTERANGE:1000@700\nsegments/2/media\n\
+             #EXTINF:2.000000,\n#EXT-X-BYTERANGE:1200@1700\nsegments/2/media\n"
         );
         // Nothing points at the deleted file any more.
         assert!(!after.text.contains("segments/1/media"));
