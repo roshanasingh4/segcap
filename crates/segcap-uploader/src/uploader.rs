@@ -42,20 +42,38 @@
 //! first) and everything else (oldest session first, by session id, which
 //! is a UUIDv7 and so does not depend on the wall clock).
 //!
-//! A session the server refuses (401, 403, a quota) is parked: nothing is
-//! sent for it until the park runs out, and the reason is shown in the
-//! stats and the heartbeat. A session the server does not know (404) is
-//! registered again.
+//! A session the server refuses as a whole (401, 403, or a registration
+//! it will not take, such as the per-device session quota) is parked:
+//! nothing is sent for it until the park runs out, and the reason is shown
+//! in the stats and the heartbeat. A session the server does not know
+//! (404) is registered again.
+//!
+//! A single segment the server will not take as it is (too large, beyond
+//! the session's index limit, invalid) is a different thing: only that
+//! segment is set aside, as `refused`. Its file stays, it is not marked
+//! lost, the rest of the session carries on, and it is tried again once
+//! per park interval in case the server's limits changed. It shows in the
+//! stats, the heartbeat and a `segment_refused` journal event.
+//!
+//! Local pruning fails closed. A file is deleted only when, in the same
+//! prune pass, the server said (1) in a watermark answer that is about
+//! this session and this device that the index is below `final_through`,
+//! and (2) in a segment range read that it holds that index as `verified`
+//! with the SHA-256 and size the journal recorded. Nothing remembered from
+//! an earlier answer counts, and any doubt (no answer, an answer about
+//! something else, a different checksum, storage that cannot be seen)
+//! means the files stay. See [`Uploader::prune`].
 
 use crate::client::{
-    ApiClient, ApiError, ApiResult, EventsDecl, Heartbeat, ParkedSession, PartUrl,
-    SessionWatermark, StartUpload,
+    ApiClient, ApiError, ApiResult, EventsDecl, Heartbeat, ParkedSession, PartUrl, RefusedSegment,
+    RemoteSegment, SessionWatermark, StartUpload, MAX_SEGMENTS_PAGE,
 };
 use crate::throttle::{RateMeter, Throttle};
 use bytes::Bytes;
 use futures_util::FutureExt;
 use segcap_core::events::JsonlSummary;
-use segcap_core::journal::{Journal, PartRow, SegmentRow, SessionRow};
+use segcap_core::fsutil::Absence;
+use segcap_core::journal::{Journal, JournalError, PartRow, SegmentRow, SessionRow};
 use segcap_core::model::{SegmentIndex, SegmentState, SessionId, SessionState};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -93,21 +111,36 @@ const WATERMARK_MIN_GAP: Duration = Duration::from_secs(2);
 const SLOW_POLL_AFTER: Duration = Duration::from_secs(30);
 /// Default for [`UploaderConfig::prune_interval`].
 pub const DEFAULT_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
-/// How often the pruner asks again for a session's watermark.
+/// How long the pruner leaves a session alone after the server did not
+/// vouch for everything it asked about.
 const PRUNE_RELOOK: Duration = Duration::from_secs(600);
-/// Watermark lookups per prune pass for sessions not otherwise followed.
+/// Sessions the pruner asks the server about per pass (each costs a
+/// watermark request and a few segment range reads).
 const PRUNE_LOOKUPS: usize = 8;
+/// Segment range reads per session and prune pass. What they do not
+/// cover waits for the next pass.
+const PRUNE_CONFIRM_PAGES: usize = 4;
+/// Segment range reads per watermark answer when lost segments have to
+/// be told apart from verified ones.
+const RECONCILE_PAGES: usize = 8;
 /// Default for [`UploaderConfig::local_retention`].
 pub const DEFAULT_LOCAL_RETENTION: Duration = Duration::from_secs(24 * 3600);
 /// Default for [`UploaderConfig::park_retry`].
 pub const DEFAULT_PARK_RETRY: Duration = Duration::from_secs(3600);
 /// Parked sessions listed in a heartbeat, and the length of each reason.
 const HEARTBEAT_PARKED: usize = 16;
+/// Refused segments listed in a heartbeat.
+const HEARTBEAT_REFUSED: usize = 16;
 const HEARTBEAT_REASON_CHARS: usize = 300;
 
 pub struct UploaderConfig {
     pub server_url: String,
     pub device_token: String,
+    /// This device's id on the server (from enrollment), if the caller
+    /// knows it. Answers about sessions are then also checked to be about
+    /// this device. `None`: all answers must at least name the same
+    /// device.
+    pub device_id: Option<String>,
     /// The uploader opens its own connection to this journal
     /// ([`Journal::open_additional`]), so it never waits on the recorder's.
     pub journal: Journal,
@@ -124,15 +157,17 @@ pub struct UploaderConfig {
     /// An upload that makes no progress for this long is abandoned and
     /// retried.
     pub stall_timeout: Duration,
-    /// Delete the local files of a segment once the server's processed
-    /// watermark has passed it (so it is verified there and nothing
-    /// before it is outstanding) and it was verified at least this long
-    /// ago. `None`: never delete anything.
+    /// Delete the local files of a segment once it was verified at least
+    /// this long ago and the server confirms, when asked at that moment,
+    /// that its processed watermark has passed the segment and that it
+    /// holds a verified copy with the recorded SHA-256. `None`: never
+    /// delete anything. Default: 24 hours.
     pub local_retention: Option<Duration>,
-    /// How often expired local files are looked for.
+    /// How often expired local files are looked for. Default: a minute.
     pub prune_interval: Duration,
     /// How long a session the server refuses stays parked before it is
-    /// tried again.
+    /// tried again, and how long a refused segment waits for its next
+    /// try. Default: an hour.
     pub park_retry: Duration,
 }
 
@@ -145,6 +180,7 @@ impl UploaderConfig {
         Self {
             server_url: server_url.into(),
             device_token: device_token.into(),
+            device_id: None,
             journal,
             part_size: DEFAULT_PART_SIZE,
             max_concurrent_segments: 2,
@@ -163,6 +199,7 @@ impl std::fmt::Debug for UploaderConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UploaderConfig")
             .field("server_url", &self.server_url)
+            .field("device_id", &self.device_id)
             .field("journal", &self.journal.path())
             .field("part_size", &self.part_size)
             .field("max_concurrent_segments", &self.max_concurrent_segments)
@@ -196,6 +233,10 @@ pub struct UploaderStats {
     /// Sessions the server refuses, with the reason. Nothing is sent for
     /// them until the park runs out or the app restarts.
     pub parked_sessions: Vec<ParkedSession>,
+    /// Segments the server will not take as they are, with the reason.
+    /// Their files are kept and nothing is marked lost; each is tried
+    /// again once per park interval.
+    pub refused_segments: Vec<RefusedSegment>,
     /// Local files deleted by this process after the server verified
     /// them (see [`UploaderConfig::local_retention`]).
     pub pruned_segments: u64,
@@ -247,8 +288,14 @@ struct Inner {
     in_flight: AtomicU64,
     last_error: Mutex<Option<String>>,
     parked: Mutex<Vec<ParkedSession>>,
+    refused: Mutex<Vec<RefusedSegment>>,
     pruned_segments: AtomicU64,
     pruned_bytes: AtomicU64,
+    /// The configured device id, if any.
+    device_id: Option<String>,
+    /// Without one: the device the server's first answer named. Every
+    /// later answer has to name the same one.
+    seen_device: Mutex<Option<String>>,
 }
 
 pub struct Uploader {
@@ -278,6 +325,8 @@ enum Outcome {
     SessionMissing(String),
     /// The server refuses the session: park it.
     Park(String),
+    /// The server refuses this segment as it is: set it aside.
+    Refused(String),
     Cancelled,
 }
 
@@ -419,16 +468,79 @@ impl Sessions {
     }
 }
 
-/// Why the server's answer means the session should be parked, if it does:
-/// the device is refused (401, 403) or a quota is used up.
+/// Why the server's answer to a request about a segment means the whole
+/// session should be parked, if it does: the device is refused for it
+/// (401, 403). A size cap or the index quota (`limit_exceeded`) is about
+/// that one segment and does not park anything: see [`refusal_reason`].
 fn park_reason(e: &ApiError) -> Option<String> {
-    (e.is_refused() || e.code() == Some("limit_exceeded")).then(|| e.to_string())
+    e.is_refused().then(|| e.to_string())
+}
+
+/// Why the server's answer to a request about a segment means the server
+/// will never take that segment as it is, if it does: a size cap (413),
+/// the session's index quota (429 `limit_exceeded`) or a validation error
+/// (400, 422).
+fn refusal_reason(e: &ApiError) -> Option<String> {
+    e.is_permanent().then(|| e.to_string())
+}
+
+/// Segments the server refuses as they are. In memory: after a restart
+/// each is offered once more and refused again.
+#[derive(Default)]
+struct Refusals {
+    segments: BTreeMap<Key, String>,
+    /// A refusal the server has not been told about in a heartbeat yet:
+    /// the next heartbeat goes out without waiting for its turn.
+    unreported: bool,
+}
+
+impl Refusals {
+    fn set(&mut self, inner: &Inner, key: Key, reason: String) {
+        if self.segments.insert(key, reason.clone()).as_ref() != Some(&reason) {
+            tracing::error!(session = %key.0, index = key.1, %reason, "segment refused by the server; kept on disk, the rest of the session goes on");
+            inner.note_error(format!("segment {}/{} refused: {reason}", key.0, key.1));
+            self.unreported = true;
+            self.publish(inner);
+        }
+    }
+
+    fn clear(&mut self, inner: &Inner, key: &Key) {
+        if self.segments.remove(key).is_some() {
+            self.publish(inner);
+        }
+    }
+
+    /// Forget segments that are no longer waiting to be uploaded.
+    fn retain_pending(&mut self, inner: &Inner, pending: &HashSet<Key>) {
+        let before = self.segments.len();
+        self.segments.retain(|k, _| pending.contains(k));
+        if self.segments.len() != before {
+            self.publish(inner);
+        }
+    }
+
+    fn list(&self) -> Vec<RefusedSegment> {
+        self.segments
+            .iter()
+            .map(|(k, reason)| RefusedSegment {
+                session_id: k.0,
+                index: k.1,
+                reason: reason.clone(),
+            })
+            .collect()
+    }
+
+    fn publish(&self, inner: &Inner) {
+        *inner.refused.lock().unwrap_or_else(|e| e.into_inner()) = self.list();
+    }
 }
 
 /// What is known about one session's processed watermark.
 #[derive(Default)]
 struct Mark {
-    /// The server's `final_through`, once asked.
+    /// The server's `final_through` as of the last long poll. Only used
+    /// as the `after` of the next one: never to decide what may be
+    /// deleted (see [`Uploader::prune`]).
     final_through: Option<u32>,
     /// Names the view this was taken from; sent with the next long poll.
     etag: Option<String>,
@@ -436,8 +548,11 @@ struct Mark {
     running: bool,
     gate: Gate,
     not_before: Option<Instant>,
-    /// When the pruner last asked for it outside the long polls.
-    looked_at: Option<Instant>,
+    /// The pruner asked about this session's files and the server did
+    /// not vouch for all of them: not asked again before this.
+    prune_not_before: Option<Instant>,
+    /// The same for the session's journal rows.
+    rows_not_before: Option<Instant>,
     /// The server waits for a segment this journal has not delivered yet
     /// (still recording, or uploads running out of order), so the
     /// watermark will not speak for the uploaded segments above it any
@@ -450,6 +565,9 @@ struct Watermarks {
     /// server): every uploaded segment is polled on its own, as before.
     supported: bool,
     sessions: HashMap<SessionId, Mark>,
+    /// The last session the pruner asked the server about: the next pass
+    /// starts after it, so no session waits behind others forever.
+    prune_cursor: Option<SessionId>,
 }
 
 impl Default for Watermarks {
@@ -457,6 +575,7 @@ impl Default for Watermarks {
         Self {
             supported: true,
             sessions: HashMap::new(),
+            prune_cursor: None,
         }
     }
 }
@@ -543,8 +662,11 @@ impl Uploader {
                 in_flight: AtomicU64::new(0),
                 last_error: Mutex::new(None),
                 parked: Mutex::new(Vec::new()),
+                refused: Mutex::new(Vec::new()),
                 pruned_segments: AtomicU64::new(0),
                 pruned_bytes: AtomicU64::new(0),
+                device_id: cfg.device_id.filter(|d| !d.trim().is_empty()),
+                seen_device: Mutex::new(None),
             }),
             max_concurrent: cfg.max_concurrent_segments.max(1),
             local_retention: cfg.local_retention,
@@ -572,8 +694,9 @@ impl Uploader {
         let inner = self.inner.clone();
         let tasks_cancel = shutdown.child_token();
         let mut tasks: JoinSet<(Key, Outcome)> = JoinSet::new();
-        let mut wm_tasks: JoinSet<(SessionId, Option<ApiResult<Option<SessionWatermark>>>)> =
-            JoinSet::new();
+        let mut wm_tasks: JoinSet<WatermarkTaskOutput> = JoinSet::new();
+        let mut wm_ids: HashMap<tokio::task::Id, SessionId> = HashMap::new();
+        let mut refusals = Refusals::default();
         let mut inflight: HashSet<Key> = HashSet::new();
         let mut sched: HashMap<Key, Sched> = HashMap::new();
         let mut sessions = Sessions::default();
@@ -669,6 +792,7 @@ impl Uploader {
                     let pending: HashSet<Key> =
                         rows.iter().map(|r| (r.session_id, r.index)).collect();
                     sched.retain(|k, _| pending.contains(k) || inflight.contains(k));
+                    refusals.retain_pending(&inner, &pending);
 
                     let now = Instant::now();
                     // One watermark long poll per session that has
@@ -705,7 +829,7 @@ impl Uploader {
                             let known = m.etag.clone();
                             let api = inner.api.clone();
                             let cancel = tasks_cancel.clone();
-                            wm_tasks.spawn(async move {
+                            let task = wm_tasks.spawn(async move {
                                 let wait = after.map(|_| WATERMARK_WAIT);
                                 tokio::select! {
                                     _ = cancel.cancelled() => (id, None),
@@ -714,6 +838,7 @@ impl Uploader {
                                     }
                                 }
                             });
+                            wm_ids.insert(task.id(), id);
                         }
                     }
 
@@ -797,9 +922,11 @@ impl Uploader {
 
             // Heartbeat: every HEARTBEAT_EVERY, backing off on failure.
             let now = Instant::now();
-            let hb_due = last_heartbeat.is_none_or(|t| t.elapsed() >= HEARTBEAT_EVERY);
+            let hb_due = refusals.unreported
+                || last_heartbeat.is_none_or(|t| t.elapsed() >= HEARTBEAT_EVERY);
             if hb_due && hb_gate.ready(now) {
                 last_heartbeat = Some(now);
+                refusals.unreported = false;
                 let m = metrics_rx.borrow().clone();
                 let head = match live {
                     Some(id) => inner.j(move |j| j.sealed_head(id)).await.ok().flatten(),
@@ -822,6 +949,15 @@ impl Uploader {
                         .map(|mut p| {
                             p.reason = p.reason.chars().take(HEARTBEAT_REASON_CHARS).collect();
                             p
+                        })
+                        .collect(),
+                    refused: refusals
+                        .list()
+                        .into_iter()
+                        .take(HEARTBEAT_REFUSED)
+                        .map(|mut r| {
+                            r.reason = r.reason.chars().take(HEARTBEAT_REASON_CHARS).collect();
+                            r
                         })
                         .collect(),
                 };
@@ -848,14 +984,20 @@ impl Uploader {
                 _ = self.notify.notified() => {}
                 _ = tokio::time::sleep_until(next_wake.into()) => {}
                 Some(res) = tasks.join_next(), if !tasks.is_empty() => {
-                    handle_done(res, &mut inflight, &mut sched, &inner, &mut signals);
+                    let mut done = |res| handle_done(
+                        res, &mut inflight, &mut sched, &inner, &mut signals,
+                        &mut refusals, self.park_retry,
+                    );
+                    done(res);
                     // Drain whatever else finished without blocking.
                     while let Some(res) = tasks.try_join_next() {
-                        handle_done(res, &mut inflight, &mut sched, &inner, &mut signals);
+                        done(res);
                     }
                 }
-                Some(res) = wm_tasks.join_next(), if !wm_tasks.is_empty() => {
-                    if let Ok((id, Some(res))) = res {
+                Some(res) = wm_tasks.join_next_with_id(), if !wm_tasks.is_empty() => {
+                    if let Some((id, res)) =
+                        watermark_task_ended(res, &mut wm_ids, &mut marks, &inner)
+                    {
                         self.watermark_done(
                             id, res, &mut marks, &mut sched, &mut retombstoned, &mut signals,
                         )
@@ -867,7 +1009,15 @@ impl Uploader {
 
         tasks_cancel.cancel();
         while let Some(res) = tasks.join_next().await {
-            handle_done(res, &mut inflight, &mut sched, &inner, &mut signals);
+            handle_done(
+                res,
+                &mut inflight,
+                &mut sched,
+                &inner,
+                &mut signals,
+                &mut refusals,
+                self.park_retry,
+            );
         }
         while wm_tasks.join_next().await.is_some() {}
         let _ = stats_task.await;
@@ -924,18 +1074,37 @@ impl Uploader {
                 m.gate.ok();
                 m.not_before = Some(now + WATERMARK_MIN_GAP);
             }
-            Ok(Some(w)) => {
-                m.gate.ok();
-                // An answer that is no news (a complete session never
-                // waits) must not turn into a busy loop.
-                let news = m.etag.is_none() || m.etag != w.etag;
-                m.not_before = (!news).then_some(now + WATERMARK_MIN_GAP);
-                marks.record(id, &w);
-                match self.apply_watermark(id, &w, sched, retombstoned).await {
-                    Ok(gapped) => marks.sessions.entry(id).or_default().gapped = gapped,
-                    Err(e) => self.inner.note_error(format!("watermark {id}: {e:#}")),
-                }
+            // An answer about another session or device is not this
+            // session's watermark, whatever it says: nothing is taken
+            // from it.
+            Ok(Some(w)) if !self.inner.accepts(id, w.session_id, &w.device_id) => {
+                m.gate.fail(now);
             }
+            Ok(Some(w)) => match self.apply_watermark(id, &w, sched, retombstoned).await {
+                Ok(gapped) => {
+                    let m = marks.sessions.entry(id).or_default();
+                    m.gate.ok();
+                    // An answer that is no news (a complete session never
+                    // waits) must not turn into a busy loop.
+                    let news = m.etag.is_none() || m.etag != w.etag;
+                    m.not_before = (!news).then_some(now + WATERMARK_MIN_GAP);
+                    m.gapped = gapped;
+                    if m.final_through != Some(w.final_through) || m.complete != w.complete {
+                        // The watermark moved: worth asking again on the
+                        // next prune pass. (What may be deleted is decided
+                        // by what the server says then, not by this.)
+                        m.prune_not_before = None;
+                        m.rows_not_before = None;
+                    }
+                    marks.record(id, &w);
+                }
+                Err(e) => {
+                    // Not recorded: the same answer is asked for and
+                    // applied again after a backoff.
+                    self.inner.note_error(format!("watermark {id}: {e:#}"));
+                    marks.sessions.entry(id).or_default().gate.fail(now);
+                }
+            },
             Err(e) if e.is_session_missing() => {
                 signals.push((id, Signal::Missing(e.to_string())));
             }
@@ -955,9 +1124,17 @@ impl Uploader {
     }
 
     /// Bring the journal in line with the server's watermark for one
-    /// session: everything below `final_through` is final there. Returns
-    /// whether the server waits for a segment this journal has not
-    /// uploaded yet (see [`Mark::gapped`]).
+    /// session: everything below `final_through` is final there, that is,
+    /// verified or lost. Returns whether the server waits for a segment
+    /// this journal has not uploaded yet (see [`Mark::gapped`]).
+    ///
+    /// Which of the two an uploaded segment is, is never guessed from
+    /// counts. With no lost segment in the prefix (`lost_in_prefix` 0)
+    /// every index below the watermark is verified. Otherwise the server
+    /// is asked for those rows (a bounded range read) and each segment
+    /// follows its own row: `verified` with the recorded SHA-256 here,
+    /// `lost` there is lost here, anything else is left to the segment's
+    /// own status poll.
     async fn apply_watermark(
         &self,
         id: SessionId,
@@ -967,33 +1144,54 @@ impl Uploader {
     ) -> anyhow::Result<bool> {
         let inner = &self.inner;
         let segs = inner.j(move |j| j.segments(id)).await?;
-        let below = |r: &&SegmentRow| r.index < w.final_through;
-        let lost_here = segs
+        let uploaded: Vec<&SegmentRow> = segs
             .iter()
-            .filter(below)
-            .filter(|r| r.state == SegmentState::Lost)
-            .count();
-        let uploaded: Vec<SegmentIndex> = segs
-            .iter()
-            .filter(below)
-            .filter(|r| r.state == SegmentState::Uploaded)
-            .map(|r| r.index)
+            .filter(|r| r.index < w.final_through && r.state == SegmentState::Uploaded)
             .collect();
-        if w.lost_in_prefix as usize <= lost_here {
-            // Every segment the server counts as lost is one this journal
-            // gave up itself, so what it holds as uploaded was verified.
-            // (The server may count fewer: a tombstone that arrived after
-            // the bytes were verified is ignored there.)
-            for idx in uploaded {
-                inner.j(move |j| j.mark_verified(id, idx)).await?;
-                inner.verified.fetch_add(1, Ordering::Relaxed);
-                tracing::info!(session = %id, index = idx, "segment verified");
+        if w.lost_in_prefix == 0 {
+            for r in &uploaded {
+                inner.verified_now(id, r.index).await?;
             }
-        } else {
-            // The server lost something this journal still counts on:
-            // let each segment's own status decide.
-            for idx in uploaded {
-                sched.entry((id, idx)).or_default().ask_now();
+        } else if !uploaded.is_empty() {
+            match inner.remote_rows(id, &uploaded, RECONCILE_PAGES).await {
+                Ok(remote) => {
+                    for r in &uploaded {
+                        let idx = r.index;
+                        match remote.get(&idx) {
+                            Some(row) if row.state == "verified" => {
+                                if holds_same_file(r, row) {
+                                    inner.verified_now(id, idx).await?;
+                                } else {
+                                    inner.note_error(format!(
+                                        "segment {id}/{idx}: the server's verified copy is not the file uploaded from here; left as uploaded"
+                                    ));
+                                }
+                            }
+                            Some(row) if row.state == "lost" => {
+                                let reason = row
+                                    .error
+                                    .clone()
+                                    .unwrap_or_else(|| "marked lost on the server".into());
+                                tracing::warn!(session = %id, index = idx, %reason, "server reports the segment lost");
+                                inner.j(move |j| j.mark_lost(id, idx, &reason)).await?;
+                            }
+                            // Not final after all, or the server has no
+                            // row for it: its own status decides.
+                            Some(_) => sched.entry((id, idx)).or_default().ask_now(),
+                            // Not covered by the pages read this time:
+                            // the slow status poll gets to it.
+                            None => {}
+                        }
+                    }
+                }
+                // An older server without the range read: ask about
+                // each segment on its own.
+                Err(e) if e.is_route_missing() => {
+                    for r in &uploaded {
+                        sched.entry((id, r.index)).or_default().ask_now();
+                    }
+                }
+                Err(e) => return Err(e.into()),
             }
         }
         let Some(blocked) = &w.blocked_on else {
@@ -1036,36 +1234,28 @@ impl Uploader {
         Ok(gapped)
     }
 
-    /// The server's `final_through` for a session that is not being
-    /// long-polled, asked at most once per [`PRUNE_RELOOK`]. `None`: not
-    /// known (and not to be asked right now).
-    async fn looked_up_watermark(
+    /// The session's watermark as the server gives it right now, for the
+    /// pruner. `None`: the server did not give one that can be trusted
+    /// (no such session, refused, about another session or device).
+    /// Never served from anything remembered. `Err`: trouble worth
+    /// stopping the pass for.
+    async fn fresh_watermark(
         &self,
         id: SessionId,
         marks: &mut Watermarks,
-        lookups: &mut usize,
-    ) -> anyhow::Result<Option<u32>> {
-        let m = marks.sessions.entry(id).or_default();
-        let recently = m.looked_at.is_some_and(|t| t.elapsed() < PRUNE_RELOOK);
-        if m.running || recently || *lookups >= PRUNE_LOOKUPS {
-            return Ok(m.final_through);
-        }
-        *lookups += 1;
-        m.looked_at = Some(Instant::now());
+    ) -> anyhow::Result<Option<SessionWatermark>> {
+        // No `If-None-Match`: the full answer, every time.
         match self.inner.api.session_watermark(id, None, None, None).await {
-            Ok(Some(w)) => {
-                marks.record(id, &w);
-                Ok(Some(w.final_through))
-            }
-            Ok(None) => Ok(m.final_through),
+            Ok(Some(w)) if self.inner.accepts(id, w.session_id, &w.device_id) => Ok(Some(w)),
+            Ok(_) => Ok(None),
             Err(e) if e.is_route_missing() => {
                 marks.supported = false;
                 Ok(None)
             }
             Err(e) if e.is_transient() => Err(e.into()),
             Err(e) => {
-                // Not found, refused: the server does not vouch for these
-                // files, so they stay.
+                // Not found, refused: the server does not vouch for
+                // anything of this session.
                 tracing::debug!(session = %id, error = %e, "no watermark; nothing pruned");
                 Ok(None)
             }
@@ -1075,82 +1265,206 @@ impl Uploader {
     /// Delete local files the server has verified and whose retention has
     /// run out, then the journal rows of sessions that are complete on
     /// the server and have no local files left.
+    ///
+    /// Everything deleted here is confirmed by the server during this
+    /// very pass; nothing remembered from long polls or earlier passes is
+    /// used. For a segment's files, all of these must hold:
+    ///
+    /// 1. A watermark fetched now, which names this session (and this
+    ///    device), puts the index below `final_through`.
+    /// 2. A segment range read made now, which names this session (and
+    ///    this device), lists the index as `verified` with the SHA-256
+    ///    and size the journal recorded when the segment was sealed.
+    /// 3. The files can be reached (see
+    ///    [`Journal::prune_segment_files`]).
+    ///
+    /// For a session's journal rows: none of its verified segments has
+    /// local files left (certainly, not merely out of sight), and a
+    /// watermark fetched now for this session says it is complete with
+    /// the same number of segments the journal has.
+    ///
+    /// Any doubt keeps the files and the rows. A server whose database
+    /// was restored from before these segments answers with a lower
+    /// watermark or without their rows, so nothing is deleted and the
+    /// segments are still there to be uploaded again.
     async fn prune(&self, sessions: &Sessions, marks: &mut Watermarks) -> anyhow::Result<()> {
         let Some(retention) = self.local_retention else {
             return Ok(());
         };
+        // Without the server's watermark nothing proves that a session's
+        // earlier segments are safe there: keep everything.
+        if !marks.supported {
+            return Ok(());
+        }
         let inner = &self.inner;
         let rows = inner.j(move |j| j.verified_with_files(retention)).await?;
-        let mut by_session: BTreeMap<SessionId, Vec<SegmentIndex>> = BTreeMap::new();
+        let mut by_session: BTreeMap<SessionId, Vec<SegmentRow>> = BTreeMap::new();
         for r in rows {
-            by_session.entry(r.session_id).or_default().push(r.index);
+            by_session.entry(r.session_id).or_default().push(r);
         }
         let mut lookups = 0;
-        for (id, indexes) in by_session {
-            // Without the server's watermark nothing proves that a
-            // session's earlier segments are safe there: keep everything.
-            if !marks.supported {
-                return Ok(());
-            }
-            if !sessions.usable(id) {
+        for id in rotated(by_session.keys().copied().collect(), marks.prune_cursor) {
+            let now = Instant::now();
+            let waiting = marks
+                .sessions
+                .get(&id)
+                .and_then(|m| m.prune_not_before)
+                .is_some_and(|t| t > now);
+            if !marks.supported || !sessions.usable(id) || waiting {
                 continue;
             }
-            let known = marks.sessions.get(&id).and_then(|m| m.final_through);
-            let highest = indexes.iter().copied().max().unwrap_or(0);
-            let final_through = if known.is_some_and(|ft| highest < ft) {
-                known
-            } else {
-                self.looked_up_watermark(id, marks, &mut lookups).await?
-            };
-            let Some(final_through) = final_through else {
-                continue;
-            };
-            for idx in indexes.into_iter().filter(|i| *i < final_through) {
-                let freed = inner.j(move |j| j.prune_segment_files(id, idx)).await?;
-                inner.pruned_segments.fetch_add(1, Ordering::Relaxed);
-                inner.pruned_bytes.fetch_add(freed, Ordering::Relaxed);
-                tracing::debug!(session = %id, index = idx, freed, "pruned verified segment files");
+            if lookups >= PRUNE_LOOKUPS {
+                break;
+            }
+            lookups += 1;
+            marks.prune_cursor = Some(id);
+            let candidates = &by_session[&id];
+            let pruned = self.prune_session_files(id, candidates, marks).await?;
+            if pruned < candidates.len() {
+                // The server did not vouch for all of them (or their
+                // storage is away): no point in asking every pass.
+                marks.sessions.entry(id).or_default().prune_not_before = Some(now + PRUNE_RELOOK);
             }
         }
 
         // Finished sessions with nothing left on disk: their rows go once
-        // the server confirms it holds the complete session.
-        let complete: HashSet<SessionId> = marks
-            .sessions
-            .iter()
-            .filter(|(_, m)| m.complete)
-            .map(|(id, _)| *id)
-            .collect();
-        let (pruned, unconfirmed) = inner
+        // the server confirms, now, that it holds the complete session.
+        let emptied: Vec<(SessionId, PathBuf)> = inner
             .j(move |j| {
                 let files = j.clone();
-                let unconfirmed = Mutex::new(Vec::new());
-                let pruned = j.prune_verified_where(0, true, |s| {
+                let found = Mutex::new(Vec::new());
+                // Nothing is deleted here: the filter only collects.
+                j.prune_verified_where(0, false, |s| {
                     let id = s.meta.session_id;
-                    let emptied = files.segments(id).is_ok_and(|segs| {
-                        segs.iter()
-                            .filter(|r| r.state == SegmentState::Verified)
-                            .all(|r| !r.path.exists() && !r.events_path.exists())
-                    });
-                    if emptied && !complete.contains(&id) {
-                        unconfirmed.lock().unwrap().push(id);
+                    if files.verified_files_all_gone(id).unwrap_or(false) {
+                        found
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((id, s.dir.clone()));
                     }
-                    emptied && complete.contains(&id)
+                    false
                 })?;
-                Ok((pruned, unconfirmed.into_inner().unwrap()))
+                Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
+            })
+            .await?;
+        let mut confirmed: HashMap<SessionId, PathBuf> = HashMap::new();
+        for (id, dir) in emptied {
+            let now = Instant::now();
+            let waiting = marks
+                .sessions
+                .get(&id)
+                .and_then(|m| m.rows_not_before)
+                .is_some_and(|t| t > now);
+            if !marks.supported || !sessions.usable(id) || waiting {
+                continue;
+            }
+            if lookups >= PRUNE_LOOKUPS {
+                break;
+            }
+            lookups += 1;
+            let count = inner
+                .j(move |j| Ok(j.segments(id)?.iter().map(|r| r.index + 1).max()))
+                .await?
+                .unwrap_or(0);
+            let complete = self.fresh_watermark(id, marks).await?.is_some_and(|w| {
+                w.complete && w.segment_count == Some(count) && w.final_through >= count
+            });
+            if complete {
+                confirmed.insert(id, dir);
+            } else {
+                marks.sessions.entry(id).or_default().rows_not_before = Some(now + PRUNE_RELOOK);
+            }
+        }
+        if confirmed.is_empty() {
+            return Ok(());
+        }
+        let ids: HashSet<SessionId> = confirmed.keys().copied().collect();
+        let pruned = inner
+            .j(move |j| {
+                let files = j.clone();
+                // Files are never deleted here, only rows; and only if
+                // the session still has no local files left.
+                j.prune_verified_where(0, false, |s| {
+                    let id = s.meta.session_id;
+                    ids.contains(&id) && files.verified_files_all_gone(id).unwrap_or(false)
+                })
             })
             .await?;
         for id in pruned {
             tracing::info!(session = %id, "pruned a finished session from the journal");
             marks.sessions.remove(&id);
-        }
-        for id in unconfirmed {
-            if marks.supported && sessions.usable(id) {
-                // Pruned on a later pass, if the answer is "complete".
-                self.looked_up_watermark(id, marks, &mut lookups).await?;
+            if let Some(dir) = confirmed.remove(&id) {
+                // Only succeeds if the directory is empty.
+                let _ = tokio::fs::remove_dir(&dir).await;
             }
         }
         Ok(())
+    }
+
+    /// One session's part of a prune pass: ask the server now, delete what
+    /// it vouches for. Returns how many of `candidates` were pruned.
+    async fn prune_session_files(
+        &self,
+        id: SessionId,
+        candidates: &[SegmentRow],
+        marks: &mut Watermarks,
+    ) -> anyhow::Result<usize> {
+        let inner = &self.inner;
+        let Some(w) = self.fresh_watermark(id, marks).await? else {
+            return Ok(0);
+        };
+        let below: Vec<&SegmentRow> = candidates
+            .iter()
+            .filter(|r| r.index < w.final_through)
+            .collect();
+        if below.is_empty() {
+            return Ok(0);
+        }
+        let remote = match inner.remote_rows(id, &below, PRUNE_CONFIRM_PAGES).await {
+            Ok(remote) => remote,
+            Err(e) if e.is_transient() => return Err(e.into()),
+            Err(e) => {
+                // No range read (an older server), not found, refused:
+                // the copies cannot be confirmed, so the files stay.
+                tracing::debug!(session = %id, error = %e, "segments not confirmed; nothing pruned");
+                return Ok(0);
+            }
+        };
+        let mut pruned = 0;
+        for r in below {
+            let idx = r.index;
+            let Some(row) = remote.get(&idx) else {
+                continue; // not covered this pass, or the server has no row
+            };
+            if row.state != "verified" || !holds_same_file(r, row) {
+                tracing::warn!(
+                    session = %id, index = idx, state = %row.state,
+                    "the server does not hold a verified copy of this segment as recorded here; local files kept"
+                );
+                continue;
+            }
+            match inner.j(move |j| j.prune_segment_files(id, idx)).await {
+                Ok(freed) => {
+                    pruned += 1;
+                    inner.pruned_segments.fetch_add(1, Ordering::Relaxed);
+                    inner.pruned_bytes.fetch_add(freed, Ordering::Relaxed);
+                    tracing::debug!(session = %id, index = idx, freed, "pruned verified segment files");
+                }
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<JournalError>(),
+                        Some(JournalError::FilesUnreachable { .. })
+                    ) =>
+                {
+                    // The storage is away: nothing was changed. The whole
+                    // session is on it, so stop here until the next look.
+                    tracing::debug!(session = %id, index = idx, "segment files are not reachable; nothing pruned");
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(pruned)
     }
 
     /// Register new sessions and forward state changes, at most
@@ -1314,12 +1628,70 @@ impl Uploader {
     }
 }
 
+/// What a watermark long poll task returns: its session, and the answer
+/// unless it was cancelled.
+type WatermarkTaskOutput = (SessionId, Option<ApiResult<Option<SessionWatermark>>>);
+
+/// A watermark task ended. Returns its session and answer, if it has one.
+/// A task that ended without returning (it panicked) still frees its
+/// session for the next poll, after a backoff: otherwise that session
+/// would never be asked about again.
+fn watermark_task_ended(
+    res: Result<(tokio::task::Id, WatermarkTaskOutput), tokio::task::JoinError>,
+    ids: &mut HashMap<tokio::task::Id, SessionId>,
+    marks: &mut Watermarks,
+    inner: &Inner,
+) -> Option<(SessionId, ApiResult<Option<SessionWatermark>>)> {
+    match res {
+        Ok((task, (id, answer))) => {
+            ids.remove(&task);
+            if answer.is_none() {
+                // Cancelled (shutdown).
+                marks.sessions.entry(id).or_default().running = false;
+            }
+            answer.map(|a| (id, a))
+        }
+        Err(e) => {
+            if let Some(id) = ids.remove(&e.id()) {
+                let m = marks.sessions.entry(id).or_default();
+                m.running = false;
+                m.gate.fail(Instant::now());
+                inner.note_error(format!("watermark task for {id} ended abnormally: {e}"));
+            }
+            None
+        }
+    }
+}
+
+/// `ids` (sorted) starting just after `after`, wrapping around.
+fn rotated(mut ids: Vec<SessionId>, after: Option<SessionId>) -> Vec<SessionId> {
+    ids.sort();
+    if let Some(after) = after {
+        let split = ids.partition_point(|id| *id <= after);
+        ids.rotate_left(split);
+    }
+    ids
+}
+
+/// Whether the server's row is about the very file the journal recorded
+/// for this segment: same SHA-256, same size. `false` whenever either
+/// side does not say.
+fn holds_same_file(local: &SegmentRow, remote: &RemoteSegment) -> bool {
+    let (Some(info), Some(sha), Some(size)) = (&local.info, &remote.sha256, remote.size_bytes)
+    else {
+        return false;
+    };
+    local.index == remote.index && sha.eq_ignore_ascii_case(&info.sha256) && size == info.size_bytes
+}
+
 fn handle_done(
     res: Result<(Key, Outcome), tokio::task::JoinError>,
     inflight: &mut HashSet<Key>,
     sched: &mut HashMap<Key, Sched>,
     inner: &Inner,
     signals: &mut Vec<(SessionId, Signal)>,
+    refusals: &mut Refusals,
+    refused_retry: Duration,
 ) {
     let (key, outcome) = match res {
         Ok(v) => v,
@@ -1342,8 +1714,17 @@ fn handle_done(
             s.polls = 0;
             s.not_before = None;
             s.force_poll = false;
+            refusals.clear(inner, &key);
+        }
+        Outcome::Refused(reason) => {
+            // Not a failure to back off from and not a reason to hold
+            // the session: this segment waits, everything else goes on.
+            s.failures = 0;
+            s.not_before = Some(now + refused_retry);
+            refusals.set(inner, key, reason);
         }
         Outcome::AwaitVerify => {
+            refusals.clear(inner, &key);
             s.failures = 0;
             s.force_poll = false;
             s.asked_at = Some(now);
@@ -1403,6 +1784,11 @@ async fn publish_stats(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone(),
+                refused_segments: inner
+                    .refused
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
                 pruned_segments: inner.pruned_segments.load(Ordering::Relaxed),
                 pruned_bytes: inner.pruned_bytes.load(Ordering::Relaxed),
                 ..s.clone()
@@ -1458,78 +1844,16 @@ async fn is_missing(path: &Path) -> bool {
     matches!(tokio::fs::try_exists(path).await, Ok(false))
 }
 
-/// What a `NotFound` on a sealed segment's file means.
-#[derive(Debug, PartialEq, Eq)]
-enum Absence {
-    /// The file is gone for good: its directory is there without it, or
-    /// the directory itself was deleted from a recordings root that is
-    /// there.
-    Gone,
-    /// The storage may only be away for now, or the file is back.
-    Unsure,
-}
-
-/// `Some(true)`: there. `Some(false)`: certainly not. `None`: cannot tell.
-async fn present(path: &Path) -> Option<bool> {
-    tokio::fs::try_exists(path).await.ok()
-}
-
-/// Decide what a missing segment file means. `root` is the recordings
-/// root (every recorded path is below it) and `marker` a file known to
-/// live in it (the journal): while the marker can be seen, the root's
-/// volume is there.
-///
-/// The order matters, because a volume can go away or come back between
-/// two looks: the file is looked at first and the directory last, and
-/// each is looked at again after the other, so no single change in
-/// between can produce `Gone`.
+/// Decide what a missing segment file means: see
+/// [`segcap_core::fsutil::classify_absence`], which this runs off the
+/// async workers. If that cannot run, nothing is called gone.
 async fn classify(path: &Path, root: &Path, marker: &Path) -> Absence {
-    if present(path).await != Some(false) {
-        return Absence::Unsure; // back, or cannot tell
-    }
-    let Some(dir) = path.parent() else {
-        return Absence::Unsure;
-    };
-    match present(dir).await {
-        Some(true) => {
-            if present(path).await == Some(false) && present(dir).await == Some(true) {
-                Absence::Gone
-            } else {
-                Absence::Unsure
-            }
-        }
-        // The session directory is not there. That is a verdict only if
-        // it was deleted from a recordings root that is there, as
-        // opposed to being on storage that is away.
-        Some(false) => {
-            if dir == root || !dir.starts_with(root) || present(marker).await != Some(true) {
-                return Absence::Unsure;
-            }
-            // Walk up to the nearest path that still has a directory
-            // entry. If that entry resolves, everything below it was
-            // deleted. If it does not (a link, junction or mount point
-            // whose target cannot be reached), the storage is away.
-            let mut at = dir;
-            loop {
-                match tokio::fs::symlink_metadata(at).await {
-                    Ok(_) if present(at).await == Some(true) => break,
-                    Ok(_) => return Absence::Unsure,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Absence::Unsure,
-                }
-                match at.parent() {
-                    Some(up) if at != root && up.starts_with(root) => at = up,
-                    _ => return Absence::Unsure,
-                }
-            }
-            if present(dir).await == Some(false) && present(marker).await == Some(true) {
-                Absence::Gone
-            } else {
-                Absence::Unsure
-            }
-        }
-        None => Absence::Unsure,
-    }
+    let (path, root, marker) = (path.to_owned(), root.to_owned(), marker.to_owned());
+    tokio::task::spawn_blocking(move || {
+        segcap_core::fsutil::classify_absence(&path, &root, &marker)
+    })
+    .await
+    .unwrap_or(Absence::Unsure)
 }
 
 async fn classify_absence(path: &Path, journal: &Journal) -> Absence {
@@ -1598,6 +1922,74 @@ impl Inner {
         tokio::task::spawn_blocking(move || f(&j)).await?
     }
 
+    /// Whether an answer naming `session` and `device` may be used for
+    /// session `asked`: it is about that session, and about this device
+    /// (the configured id, or else the one every answer so far named).
+    fn accepts(&self, asked: SessionId, session: SessionId, device: &str) -> bool {
+        let mut seen = self.seen_device.lock().unwrap_or_else(|e| e.into_inner());
+        let expected = self.device_id.as_deref().or(seen.as_deref());
+        let ok = session == asked
+            && !device.is_empty()
+            && expected.is_none_or(|d| d.eq_ignore_ascii_case(device));
+        if !ok {
+            drop(seen);
+            tracing::error!(asked = %asked, answered = %session, device, "the server's answer is about another session or device; discarded");
+            self.note_error(format!(
+                "session {asked}: the server answered about session {session} of device {device:?}; discarded"
+            ));
+        } else if self.device_id.is_none() && seen.is_none() {
+            *seen = Some(device.to_owned());
+        }
+        ok
+    }
+
+    async fn verified_now(&self, id: SessionId, idx: SegmentIndex) -> anyhow::Result<()> {
+        self.j(move |j| j.mark_verified(id, idx)).await?;
+        self.verified.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(session = %id, index = idx, "segment verified");
+        Ok(())
+    }
+
+    /// The server's rows for the indexes of `rows`, read now in at most
+    /// `max_pages` range requests. Indexes it has no row for, and indexes
+    /// beyond the pages read, are not in the result. Every page has to be
+    /// about this session and device.
+    async fn remote_rows(
+        &self,
+        id: SessionId,
+        rows: &[&SegmentRow],
+        max_pages: usize,
+    ) -> ApiResult<HashMap<SegmentIndex, RemoteSegment>> {
+        let wanted: HashSet<SegmentIndex> = rows.iter().map(|r| r.index).collect();
+        let (Some(mut from), Some(last)) =
+            (wanted.iter().copied().min(), wanted.iter().copied().max())
+        else {
+            return Ok(HashMap::new());
+        };
+        let mut found = HashMap::new();
+        for _ in 0..max_pages {
+            let page = self
+                .api
+                .session_segments(id, from, MAX_SEGMENTS_PAGE)
+                .await?;
+            if !self.accepts(id, page.session_id, &page.device_id) {
+                return Err(ApiError::Protocol(
+                    "segment rows of another session or device".into(),
+                ));
+            }
+            for seg in page.segments {
+                if seg.index >= from && wanted.contains(&seg.index) {
+                    found.insert(seg.index, seg);
+                }
+            }
+            match page.next_from {
+                Some(next) if next > from && next <= last => from = next,
+                _ => break,
+            }
+        }
+        Ok(found)
+    }
+
     fn note_error(&self, e: impl Into<String>) {
         let e = e.into();
         tracing::warn!(error = %e, "uploader");
@@ -1629,12 +2021,42 @@ impl Inner {
                     if let Some(reason) = park_reason(api) {
                         return Outcome::Park(reason);
                     }
+                    if let Some(reason) = refusal_reason(api) {
+                        self.record_refusal(&row, &reason).await;
+                        return Outcome::Refused(reason);
+                    }
                 }
                 let msg = format!("segment {}/{}: {e:#}", row.session_id, row.index);
                 let (id, idx, m) = (row.session_id, row.index, msg.clone());
                 let _ = self.j(move |j| j.record_attempt_error(id, idx, &m)).await;
                 Outcome::Retry(msg)
             }
+        }
+    }
+
+    /// Write a refusal down where it outlives this process and reaches
+    /// the server: the segment's `last_error`, and one `segment_refused`
+    /// event per distinct reason. The segment's state does not change.
+    async fn record_refusal(&self, row: &SegmentRow, reason: &str) {
+        let (id, idx) = (row.session_id, row.index);
+        let reason = reason.to_owned();
+        let logged = self
+            .j(move |j| {
+                j.record_attempt_error(id, idx, &format!("refused by the server: {reason}"))?;
+                let known = j.events(id)?.iter().any(|(_, kind, detail)| {
+                    kind == "segment_refused"
+                        && detail["index"] == idx
+                        && detail["reason"] == reason.as_str()
+                });
+                if !known {
+                    let detail = serde_json::json!({"index": idx, "reason": reason});
+                    j.log_event(id, "segment_refused", &detail)?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(e) = logged {
+            self.note_error(format!("journal: {e:#}"));
         }
     }
 
@@ -2213,7 +2635,7 @@ mod tests {
     }
 
     #[test]
-    fn only_refusals_and_quotas_park() {
+    fn only_refused_devices_park_and_limits_refuse_one_segment() {
         let e = |status, code: &str, message: &str| ApiError::Server {
             status,
             code: code.into(),
@@ -2221,7 +2643,33 @@ mod tests {
         };
         assert!(park_reason(&e(403, "forbidden", "not your session")).is_some());
         assert!(park_reason(&e(401, "unauthorized", "")).is_some());
-        assert!(park_reason(&e(429, "limit_exceeded", "too many segments")).is_some());
+        // A size cap or the index quota is about one segment: it never
+        // parks the session, the segment is set aside instead.
+        for per_segment in [
+            e(
+                429,
+                "limit_exceeded",
+                "a session may have at most 3 segments",
+            ),
+            e(
+                413,
+                "limit_exceeded",
+                "size_bytes is over the segment limit",
+            ),
+            e(400, "invalid", "the session ended with 2 segments"),
+        ] {
+            assert!(park_reason(&per_segment).is_none(), "{per_segment}");
+            assert!(refusal_reason(&per_segment).is_some(), "{per_segment}");
+        }
+        for not_a_refusal in [
+            e(403, "forbidden", "not your session"),
+            e(429, "rate_limited", ""),
+            e(404, "not_found", "session not found"),
+            e(409, "conflict", ""),
+            e(503, "unavailable", ""),
+        ] {
+            assert!(refusal_reason(&not_a_refusal).is_none(), "{not_a_refusal}");
+        }
         assert!(park_reason(&e(429, "rate_limited", "")).is_none());
         assert!(park_reason(&e(404, "not_found", "session not found")).is_none());
         assert!(park_reason(&e(409, "conflict", "")).is_none());
@@ -2231,6 +2679,122 @@ mod tests {
         assert!(e(404, "not_found", "no such route").is_route_missing());
         assert!(e(404, "http", "<html>").is_route_missing());
         assert!(!e(404, "not_found", "session not found").is_route_missing());
+    }
+
+    fn test_inner(device_id: Option<&str>) -> (tempfile::TempDir, Arc<Inner>) {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join("journal.db")).unwrap();
+        let mut cfg = UploaderConfig::new("http://127.0.0.1:9", "sct_test", journal);
+        cfg.device_id = device_id.map(str::to_owned);
+        let inner = Uploader::new(cfg).unwrap().inner;
+        (dir, inner)
+    }
+
+    /// A watermark task that ends without returning (a panic) must not
+    /// leave its session marked as being polled forever.
+    #[tokio::test]
+    async fn a_watermark_task_that_panics_frees_its_session() {
+        let (_dir, inner) = test_inner(None);
+        let (panics, cancelled) = (SessionId::new(), SessionId::new());
+        let mut marks = Watermarks::default();
+        let mut ids = HashMap::new();
+        let mut tasks: JoinSet<WatermarkTaskOutput> = JoinSet::new();
+        for id in [panics, cancelled] {
+            marks.sessions.entry(id).or_default().running = true;
+            let task = tasks.spawn(async move {
+                if id == panics {
+                    panic!("watermark task failure injected by the test");
+                }
+                (id, None)
+            });
+            ids.insert(task.id(), id);
+        }
+        while let Some(res) = tasks.join_next_with_id().await {
+            assert!(watermark_task_ended(res, &mut ids, &mut marks, &inner).is_none());
+        }
+        assert!(ids.is_empty());
+        for id in [panics, cancelled] {
+            assert!(!marks.sessions[&id].running, "{id} is still marked running");
+        }
+        // The one that failed is tried again, but not at once.
+        assert!(marks.sessions[&panics].gate.not_before.is_some());
+        assert!(marks.sessions[&cancelled].gate.not_before.is_none());
+    }
+
+    #[test]
+    fn answers_are_only_accepted_for_the_session_and_device_asked_about() {
+        let (a, b) = (SessionId::new(), SessionId::new());
+        let (mine, theirs) = (
+            "0193a1b2-0000-7000-8000-00000000000a",
+            "0193a1b2-0000-7000-8000-00000000000b",
+        );
+        // Device id known from enrollment.
+        let (_dir, inner) = test_inner(Some(mine));
+        assert!(inner.accepts(a, a, mine));
+        assert!(inner.accepts(a, a, &mine.to_uppercase()));
+        assert!(!inner.accepts(a, b, mine), "another session");
+        assert!(!inner.accepts(a, a, theirs), "another device");
+        assert!(!inner.accepts(a, a, ""));
+        // Not known: whatever device the first answer names, all name.
+        let (_dir, inner) = test_inner(None);
+        assert!(!inner.accepts(a, b, theirs), "another session pins nothing");
+        assert!(inner.accepts(a, a, mine));
+        assert!(inner.accepts(b, b, mine));
+        assert!(!inner.accepts(b, b, theirs));
+        assert!(!inner.accepts(b, a, mine));
+    }
+
+    #[test]
+    fn a_remote_row_vouches_only_for_the_same_bytes() {
+        let id = SessionId::new();
+        let mut local = row(id, 4, SegmentState::Verified);
+        let remote = |sha: Option<&str>, size: Option<u64>| RemoteSegment {
+            index: 4,
+            state: "verified".into(),
+            sha256: sha.map(str::to_owned),
+            size_bytes: size,
+            error: None,
+            error_code: None,
+        };
+        // Nothing recorded locally: nothing to compare, so no.
+        assert!(!holds_same_file(&local, &remote(Some("ab"), Some(10))));
+        local.info = Some(segcap_core::model::SegmentInfo {
+            session_id: id,
+            index: 4,
+            start_hns: 0,
+            duration_hns: 1,
+            size_bytes: 10,
+            sha256: "ab".into(),
+            recovered: false,
+        });
+        assert!(holds_same_file(&local, &remote(Some("ab"), Some(10))));
+        assert!(holds_same_file(&local, &remote(Some("AB"), Some(10))));
+        assert!(!holds_same_file(&local, &remote(Some("cd"), Some(10))));
+        assert!(!holds_same_file(&local, &remote(Some("ab"), Some(11))));
+        assert!(!holds_same_file(&local, &remote(None, Some(10))));
+        assert!(!holds_same_file(&local, &remote(Some("ab"), None)));
+        let mut other_index = remote(Some("ab"), Some(10));
+        other_index.index = 5;
+        assert!(!holds_same_file(&local, &other_index));
+    }
+
+    #[test]
+    fn the_pruner_takes_up_where_it_left_off() {
+        let mut ids: Vec<SessionId> = (0..4)
+            .map(|_| {
+                std::thread::sleep(Duration::from_millis(2));
+                SessionId::new()
+            })
+            .collect();
+        ids.sort();
+        let shuffled = vec![ids[2], ids[0], ids[3], ids[1]];
+        assert_eq!(rotated(shuffled.clone(), None), ids);
+        assert_eq!(
+            rotated(shuffled.clone(), Some(ids[1])),
+            vec![ids[2], ids[3], ids[0], ids[1]]
+        );
+        assert_eq!(rotated(shuffled, Some(ids[3])), ids);
+        assert!(rotated(Vec::new(), Some(ids[0])).is_empty());
     }
 
     #[test]

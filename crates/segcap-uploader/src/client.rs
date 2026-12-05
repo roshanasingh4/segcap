@@ -160,10 +160,21 @@ pub struct BlockedOn {
 
 /// `GET /v1/sessions/{id}/watermark`: how far the server has processed a
 /// session. Every index below `final_through` is verified or lost there.
+///
+/// `session_id` and `device_id` are required: an answer that does not
+/// say which session it is about is not trusted with anything (see
+/// [`SessionWatermark::is_for`]).
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct SessionWatermark {
+    /// The session this answer is about.
+    pub session_id: SessionId,
+    /// The device that owns it on the server.
+    pub device_id: String,
     pub final_through: u32,
     pub lost_in_prefix: u32,
+    /// Segments the session produced, once it ended and said so.
+    #[serde(default)]
+    pub segment_count: Option<u32>,
     #[serde(default)]
     pub complete: bool,
     #[serde(default)]
@@ -173,11 +184,87 @@ pub struct SessionWatermark {
     pub etag: Option<String>,
 }
 
+/// Whether an answer naming `session` and `device` is about the session
+/// that was asked for, and about `expected_device` when that is known.
+/// Device ids are UUIDs: compared without regard to case.
+fn answer_is_for(
+    asked: SessionId,
+    expected_device: Option<&str>,
+    session: SessionId,
+    device: &str,
+) -> bool {
+    session == asked
+        && !device.is_empty()
+        && expected_device.is_none_or(|d| d.eq_ignore_ascii_case(device))
+}
+
+impl SessionWatermark {
+    /// Whether this answer is about session `asked`, owned by
+    /// `expected_device` (when the caller knows its device id). Anything
+    /// else (a proxy or cache answering for another URL, a server bug)
+    /// must be discarded, not acted on.
+    pub fn is_for(&self, asked: SessionId, expected_device: Option<&str>) -> bool {
+        answer_is_for(asked, expected_device, self.session_id, &self.device_id)
+    }
+}
+
+/// One row of `GET /v1/sessions/{id}/segments`: what the server holds for
+/// a segment index.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct RemoteSegment {
+    pub index: SegmentIndex,
+    /// `pending`, `uploaded`, `verified`, `failed` or `lost`.
+    pub state: String,
+    /// SHA-256 of the video file the row is about.
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+}
+
+/// `GET /v1/sessions/{id}/segments`: a range of a session's segment rows.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct SegmentPage {
+    pub session_id: SessionId,
+    pub device_id: String,
+    /// Rows with index >= the requested `from`, by index. Indexes the
+    /// server has no row for are simply not in the list.
+    pub segments: Vec<RemoteSegment>,
+    /// Where the next page starts; `None` at the end.
+    #[serde(default)]
+    pub next_from: Option<SegmentIndex>,
+}
+
+impl SegmentPage {
+    /// See [`SessionWatermark::is_for`].
+    pub fn is_for(&self, asked: SessionId, expected_device: Option<&str>) -> bool {
+        answer_is_for(asked, expected_device, self.session_id, &self.device_id)
+    }
+}
+
+/// Most rows one [`ApiClient::session_segments`] call may ask for.
+pub const MAX_SEGMENTS_PAGE: u32 = 1000;
+
 /// A session the uploader has stopped working on until someone fixes
 /// what the server objects to.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ParkedSession {
     pub session_id: SessionId,
+    pub reason: String,
+}
+
+/// A segment the server will not take as it is (too large, over the
+/// session's index limit, invalid). Its file stays on disk and nothing is
+/// marked lost; the rest of its session carries on. Tried again now and
+/// then, in case the server's limits change.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefusedSegment {
+    pub session_id: SessionId,
+    pub index: SegmentIndex,
     pub reason: String,
 }
 
@@ -208,6 +295,9 @@ pub struct Heartbeat {
     /// Sessions the uploader has parked, with the reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parked: Vec<ParkedSession>,
+    /// Segments the server refuses as they are, with the reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<RefusedSegment>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -505,6 +595,23 @@ impl ApiClient {
         Ok(Some(w))
     }
 
+    /// `GET /v1/sessions/{id}/segments`: up to `limit` segment rows from
+    /// index `from` on (`limit` at most [`MAX_SEGMENTS_PAGE`]).
+    pub async fn session_segments(
+        &self,
+        id: SessionId,
+        from: SegmentIndex,
+        limit: u32,
+    ) -> ApiResult<SegmentPage> {
+        let limit = limit.clamp(1, MAX_SEGMENTS_PAGE);
+        let path = format!("/v1/sessions/{id}/segments?from={from}&limit={limit}");
+        Ok(self
+            .send(self.req(reqwest::Method::GET, &path))
+            .await?
+            .json()
+            .await?)
+    }
+
     /// `parts`: (part_number, etag). Returns the server's segment state.
     pub async fn complete_upload(
         &self,
@@ -723,6 +830,48 @@ mod tests {
         assert!(limited.is_transient());
         assert!(s(400).is_permanent());
         assert!(!s(409).is_permanent());
+    }
+
+    #[test]
+    fn answers_about_another_session_or_device_are_not_accepted() {
+        let (asked, other) = (SessionId::new(), SessionId::new());
+        let device = "0193a1b2-0000-7000-8000-00000000000a";
+        let body = |session: SessionId, device: &str| {
+            serde_json::json!({
+                "session_id": session, "device_id": device, "state": "stopped",
+                "segment_count": 3, "final_through": 3, "lost_in_prefix": 0,
+                "watermark_hns": 0, "advanced_at": null, "complete": true,
+                "stale": false, "blocked_on": null,
+            })
+        };
+        let w: SessionWatermark = serde_json::from_value(body(asked, device)).unwrap();
+        assert_eq!((w.session_id, w.segment_count), (asked, Some(3)));
+        assert!(w.is_for(asked, None));
+        assert!(w.is_for(asked, Some(device)));
+        assert!(w.is_for(asked, Some(&device.to_uppercase())));
+        assert!(!w.is_for(other, None), "another session");
+        assert!(!w.is_for(asked, Some("0193a1b2-0000-7000-8000-00000000000b")));
+        let w: SessionWatermark = serde_json::from_value(body(other, device)).unwrap();
+        assert!(!w.is_for(asked, Some(device)));
+        let w: SessionWatermark = serde_json::from_value(body(asked, "")).unwrap();
+        assert!(!w.is_for(asked, None), "no owner named");
+
+        // An answer that does not say what it is about does not parse.
+        let mut anonymous = body(asked, device);
+        anonymous.as_object_mut().unwrap().remove("session_id");
+        assert!(serde_json::from_value::<SessionWatermark>(anonymous).is_err());
+        let mut anonymous = body(asked, device);
+        anonymous.as_object_mut().unwrap().remove("device_id");
+        assert!(serde_json::from_value::<SessionWatermark>(anonymous).is_err());
+
+        let page: SegmentPage = serde_json::from_value(serde_json::json!({
+            "session_id": asked, "device_id": device, "next_from": null,
+            "segments": [{"index": 0, "state": "verified", "sha256": "ab", "size_bytes": 5,
+                          "recovered": false, "error": null, "error_code": null}],
+        }))
+        .unwrap();
+        assert!(page.is_for(asked, Some(device)) && !page.is_for(other, Some(device)));
+        assert_eq!(page.segments[0].sha256.as_deref(), Some("ab"));
     }
 
     #[test]

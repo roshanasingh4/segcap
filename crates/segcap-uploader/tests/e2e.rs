@@ -1346,6 +1346,356 @@ async fn verified_files_are_pruned_below_the_watermark() {
     task.await.unwrap().unwrap();
 }
 
+/// Stop the session and wait until the server holds it complete.
+async fn finish_session(srv: &TestServer, fx: &Fixture, handle: &segcap_uploader::UploaderHandle) {
+    fx.journal
+        .set_session_state(fx.session, SessionState::Stopped)
+        .unwrap();
+    handle.notify();
+    wait_for_async("the session complete on the server", || async {
+        session_detail(srv, fx.session).await["state"] == "stopped"
+    })
+    .await;
+}
+
+fn unpruned(fx: &Fixture) -> Vec<u32> {
+    fx.journal
+        .verified_with_files(Duration::ZERO)
+        .unwrap()
+        .iter()
+        .filter(|r| r.session_id == fx.session)
+        .map(|r| r.index)
+        .collect()
+}
+
+/// The server's database is restored from a backup taken before this
+/// session's segments arrived, while the uploader that saw them verified
+/// keeps running. What that uploader remembers about the watermark must
+/// not delete anything: the local files are the only copy the restored
+/// server can be given again.
+#[tokio::test]
+async fn a_restored_server_database_costs_no_local_files() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    fx.seal(0, 1000);
+    fx.seal(1, 1000);
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        // Long enough for the "restore" below to happen first.
+        cfg.local_retention = Some(Duration::from_secs(3));
+        cfg.prune_interval = Duration::from_millis(100);
+    });
+    wait_for("both verified", || verified_in(&fx) == 2).await;
+    finish_session(&srv, &fx, &handle).await;
+    // The uploader has seen the session complete with a watermark of 2.
+    assert_eq!(session_detail(&srv, fx.session).await["final_through"], 2);
+
+    // The restore: the session is there, its segments and its watermark
+    // are not.
+    assert_eq!(
+        srv.sql("DELETE FROM segments WHERE session_id = $1", fx.session.0)
+            .await,
+        2
+    );
+    srv.sql(
+        "UPDATE sessions SET final_through = 0, lost_in_prefix = 0, watermark_hns = 0,
+                watermark_at = NULL WHERE id = $1",
+        fx.session.0,
+    )
+    .await;
+
+    // Well past the retention time and many prune passes.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    for i in 0..2 {
+        assert!(fx.path(i).exists(), "segment {i} was deleted");
+        assert!(fx.session_dir.join(events_file_name(i)).exists());
+    }
+    assert!(
+        fx.journal.session(fx.session).unwrap().is_some(),
+        "the session was deleted from the journal"
+    );
+    assert_eq!(unpruned(&fx), vec![0, 1], "recorded as pruned");
+    assert_eq!(handle.stats().borrow().pruned_segments, 0);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// The watermark alone is not enough: each segment's files go only if
+/// the server, asked at that moment, holds a verified copy with the
+/// SHA-256 the journal recorded for that index.
+#[tokio::test]
+async fn files_stay_unless_the_server_holds_the_same_verified_bytes() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    for i in 0..4 {
+        fx.seal(i, 1000);
+    }
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.local_retention = Some(Duration::from_secs(3));
+        cfg.prune_interval = Duration::from_millis(100);
+    });
+    wait_for("all verified", || verified_in(&fx) == 4).await;
+    finish_session(&srv, &fx, &handle).await;
+
+    // The watermark still says 4, but the server's rows no longer back
+    // it: another file at index 0, index 1 not verified, index 2 gone.
+    srv.sql(
+        "UPDATE segments SET sha256 = repeat('0', 64) WHERE session_id = $1 AND idx = 0",
+        fx.session.0,
+    )
+    .await;
+    srv.sql(
+        "UPDATE segments SET state = 'uploaded' WHERE session_id = $1 AND idx = 1",
+        fx.session.0,
+    )
+    .await;
+    srv.sql(
+        "DELETE FROM segments WHERE session_id = $1 AND idx = 2",
+        fx.session.0,
+    )
+    .await;
+
+    wait_for("segment 3 pruned", || !fx.path(3).exists()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for i in 0..3 {
+        assert!(fx.path(i).exists(), "segment {i} was deleted");
+    }
+    assert_eq!(unpruned(&fx), vec![0, 1, 2]);
+    assert_eq!(handle.stats().borrow().pruned_segments, 1);
+    assert!(
+        fx.journal.session(fx.session).unwrap().is_some(),
+        "a session with files left stays in the journal"
+    );
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// Recordings on a volume that is detached when the pruner comes by:
+/// nothing is deleted, nothing is recorded as pruned, and the session
+/// stays in the journal. When the volume is back, pruning goes on.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_detached_volume_is_not_taken_for_pruned_files() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let (fx, storage_dir) = Fixture::with_recordings_elsewhere();
+    fx.seal(0, 1000);
+    fx.seal(1, 1000);
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.local_retention = None;
+    });
+    wait_for("both verified", || verified_in(&fx) == 2).await;
+    finish_session(&srv, &fx, &handle).await;
+    stop.cancel();
+    task.await.unwrap().unwrap();
+
+    // The volume goes away; then the pruner runs, with retention over.
+    let away = storage_dir.with_extension("away");
+    std::fs::rename(&storage_dir, &away).unwrap();
+    assert!(
+        !fx.path(0).exists(),
+        "the test needs the files out of sight"
+    );
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.local_retention = Some(Duration::ZERO);
+        cfg.prune_interval = Duration::from_millis(100);
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(unpruned(&fx), vec![0, 1], "recorded as pruned while away");
+    assert!(
+        fx.journal.session(fx.session).unwrap().is_some(),
+        "the session was deleted from the journal while its files were away"
+    );
+    assert_eq!(handle.stats().borrow().pruned_segments, 0);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+
+    // Back, with everything on it.
+    std::fs::rename(&away, &storage_dir).unwrap();
+    assert!(fx.path(0).exists() && fx.path(1).exists());
+    let (stop, task, _handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.local_retention = Some(Duration::ZERO);
+        cfg.prune_interval = Duration::from_millis(100);
+    });
+    wait_for("files pruned once the volume is back", || {
+        !fx.path(0).exists() && !fx.path(1).exists()
+    })
+    .await;
+    wait_for("session pruned from the journal", || {
+        fx.journal.session(fx.session).unwrap().is_none()
+    })
+    .await;
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// Which segments the server lost is taken from its rows, not from a
+/// count. Here both sides have one lost segment below the watermark, but
+/// not the same one: the journal gave up index 0 (which the server has
+/// verified), and the server lost index 1 (which the journal holds as
+/// uploaded). Index 1 must end up lost here, never verified.
+#[tokio::test]
+async fn lost_segments_are_matched_by_index_not_by_count() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    let api = ApiClient::new(&srv.base_url, &token);
+    api.register_session(&meta(fx.session)).await.unwrap();
+    let (_, data0) = fx.seal(0, 1000);
+    fx.seal(1, 1000);
+    upload_directly(&api, fx.session, 0, &data0).await;
+    api.post_event(
+        fx.session,
+        "segment_lost",
+        &serde_json::json!({"index": 1, "reason": "lost on the server side"}),
+        1_000_000,
+    )
+    .await
+    .unwrap();
+    wait_for_async("the server's watermark at 2", || async {
+        let d = session_detail(&srv, fx.session).await;
+        d["final_through"] == 2 && d["lost_in_prefix"] == 1
+    })
+    .await;
+    // The journal's view: 0 given up, 1 uploaded and waiting for a verdict.
+    fx.journal
+        .mark_lost(fx.session, 0, "given up locally")
+        .unwrap();
+    fx.journal.start_upload(fx.session, 1, "upload-1").unwrap();
+    fx.journal.mark_uploaded(fx.session, 1).unwrap();
+
+    let (stop, task, handle) = start_uploader(&srv, &token, &fx.journal, 3);
+    wait_for("segment 1 settled", || {
+        fx.state(1) != SegmentState::Uploaded
+    })
+    .await;
+    assert_eq!(fx.state(1), SegmentState::Lost);
+    let row = fx.journal.segment(fx.session, 1).unwrap().unwrap();
+    assert!(
+        format!("{row:?}").contains("lost on the server side"),
+        "{row:?}"
+    );
+    assert_eq!(handle.stats().borrow().verified_segments, 0);
+    assert!(
+        fx.path(1).exists(),
+        "a lost segment's file is never deleted"
+    );
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// One segment the server will not take (here: over its size limit) is
+/// set aside with its reason; the session is not parked, the segments
+/// around it are uploaded and verified, nothing is marked lost and no
+/// file is touched.
+#[tokio::test]
+async fn a_refused_segment_does_not_hold_up_its_session() {
+    let Some(srv) = TestServer::start_with(TestOptions {
+        limits: segcap_server::config::Limits {
+            max_segment_bytes: 200_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    fx.seal(0, 1000);
+    let (big, _) = fx.seal(1, 3000);
+    assert!(big.size_bytes > 200_000, "{}", big.size_bytes);
+    fx.seal(2, 1000);
+
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.park_retry = Duration::from_secs(2);
+    });
+    let mut rx = handle.stats();
+    let stats = tokio::time::timeout(
+        Duration::from_secs(10),
+        rx.wait_for(|s| !s.refused_segments.is_empty()),
+    )
+    .await
+    .expect("the refusal never showed in the stats")
+    .unwrap()
+    .clone();
+    assert_eq!(stats.refused_segments.len(), 1);
+    let refused = &stats.refused_segments[0];
+    assert_eq!((refused.session_id, refused.index), (fx.session, 1));
+    assert!(refused.reason.contains("413"), "{refused:?}");
+    assert!(refused.reason.contains("limit_exceeded"), "{refused:?}");
+
+    wait_for("the segments around it verified", || {
+        fx.state(0) == SegmentState::Verified && fx.state(2) == SegmentState::Verified
+    })
+    .await;
+    assert!(handle.stats().borrow().parked_sessions.is_empty());
+
+    // It is offered again once per park interval, and refused again,
+    // without a second event and without changing state.
+    wait_for("a second try", || {
+        fx.journal.segment(fx.session, 1).unwrap().unwrap().attempts >= 2
+    })
+    .await;
+    let row = fx.journal.segment(fx.session, 1).unwrap().unwrap();
+    assert_eq!(row.state, SegmentState::Sealed, "not lost, not dropped");
+    assert!(
+        row.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("refused by the server"),
+        "{:?}",
+        row.last_error
+    );
+    assert!(fx.path(1).exists(), "the refused segment's file stays");
+    let events = fx.journal.events(fx.session).unwrap();
+    let refusals: Vec<_> = events.iter().filter(|e| e.1 == "segment_refused").collect();
+    assert_eq!(refusals.len(), 1, "{events:?}");
+    assert_eq!(refusals[0].2["index"], 1);
+    assert!(events.iter().all(|e| e.1 != "segment_lost"), "{events:?}");
+
+    // The server knows: from the event and from the heartbeat.
+    wait_for_async("the refusal on the server", || async {
+        let detail = session_detail(&srv, fx.session).await;
+        let event = detail["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "segment_refused" && e["detail"]["index"] == 1);
+        let devices: serde_json::Value = reqwest::Client::new()
+            .get(srv.url("/v1/devices"))
+            .bearer_auth(VIEWER_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let hb = &devices["devices"][0]["last_heartbeat"];
+        let reported = hb["refused"].as_array().is_some_and(|r| {
+            r.iter()
+                .any(|r| r["session_id"] == fx.session.to_string() && r["index"] == 1)
+        });
+        event && reported
+    })
+    .await;
+    let detail = session_detail(&srv, fx.session).await;
+    assert_eq!(detail["segment_counts"]["verified"], 2);
+    assert_eq!(detail["segment_counts"]["lost"], 0);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
 /// What the recorder knows about the events file travels with the upload
 /// and ends up, checked, on the server.
 #[tokio::test]
