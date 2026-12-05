@@ -8,6 +8,6 @@
 -- the index is built (two passes over the table). If the build is
 -- interrupted Postgres leaves an invalid index behind: drop
 -- `segments_video_retention` by hand and start the server again.
-CREATE INDEX CONCURRENTLY IF NOT EXISTS segments_video_retention
+CREATE INDEX CONCURRENTLY segments_video_retention
     ON segments (verified_at, session_id, idx)
     WHERE state = 'verified' AND video_expired_at IS NULL;
