@@ -17,7 +17,7 @@
 use crate::config::RecorderConfig;
 use crate::stats::RecorderStats;
 use anyhow::Result;
-use segcap_core::model::SessionId;
+use segcap_core::model::{Hns, InputEvent, InputEventKind, SessionId};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -86,6 +86,29 @@ pub(crate) fn join_within<T>(
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     Some(h.join())
+}
+
+/// How input logging begins for a session: whether events are recorded from
+/// the first moment, and the event that opens the stream when they are not.
+/// A paused start says so in the stream, as a later pause would; the default
+/// start writes nothing extra.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn initial_input_logging(
+    input_events: bool,
+    paused: bool,
+    t_hns: Hns,
+) -> (bool, Option<InputEvent>) {
+    if !input_events {
+        return (false, None);
+    }
+    if !paused {
+        return (true, None);
+    }
+    let event = InputEvent {
+        t_hns,
+        kind: InputEventKind::InputLogging { enabled: false },
+    };
+    (false, Some(event))
 }
 
 pub fn default_session_dir(data_dir: &Path, id: SessionId) -> PathBuf {
@@ -198,7 +221,7 @@ mod win {
     use anyhow::{anyhow, bail, Context};
     use crossbeam_channel::{bounded, Sender};
     use segcap_core::journal::Journal;
-    use segcap_core::model::{InputEvent, InputEventKind, SessionMeta, SessionState};
+    use segcap_core::model::{SessionMeta, SessionState};
     use segcap_core::segmenter::{Segmenter, SegmenterConfig};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
@@ -378,15 +401,12 @@ mod win {
         if let Some(g) = audio_go {
             let _ = g.send(clock);
         }
-        let start_paused = cfg.input_events && cfg.input_logging_paused;
-        let input_enabled = Arc::new(AtomicBool::new(cfg.input_events && !start_paused));
+        let (logging, paused_event) =
+            initial_input_logging(cfg.input_events, cfg.input_logging_paused, clock.now());
+        let input_enabled = Arc::new(AtomicBool::new(logging));
         let mut input_thread = None;
-        if start_paused {
-            // Say so in the stream, as a later pause would.
-            let e = InputEvent {
-                t_hns: clock.now(),
-                kind: InputEventKind::InputLogging { enabled: false },
-            };
+        // Before the input thread exists, so nothing can precede it.
+        if let Some(e) = paused_event {
             if tx.try_send(SinkMsg::Event(e)).is_err() {
                 counters
                     .input_events_dropped
@@ -682,6 +702,44 @@ mod tests {
         });
         assert!(join_within(h, Duration::from_millis(20)).is_none());
         drop(tx);
+    }
+
+    #[test]
+    fn a_paused_start_opens_the_stream_with_input_logging_off() {
+        use crate::gate::SinkMsg;
+        use segcap_core::model::Modifiers;
+
+        // Paused: nothing is recorded yet, and the stream says so first.
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let (logging, first) = initial_input_logging(true, true, 42);
+        assert!(!logging);
+        if let Some(e) = first {
+            tx.try_send(SinkMsg::Event(e)).unwrap();
+        }
+        // Whatever the input thread sends once logging is resumed comes after.
+        tx.try_send(SinkMsg::Event(InputEvent {
+            t_hns: 50,
+            kind: InputEventKind::Key {
+                vk: 65,
+                scan: 30,
+                down: true,
+                modifiers: Modifiers::default(),
+            },
+        }))
+        .unwrap();
+        match rx.try_recv().unwrap() {
+            SinkMsg::Event(e) => {
+                assert_eq!(e.t_hns, 42);
+                assert_eq!(e.kind, InputEventKind::InputLogging { enabled: false });
+            }
+            _ => panic!("the first stream message should be the InputLogging event"),
+        }
+
+        // The default start records at once and adds nothing to the stream.
+        assert_eq!(initial_input_logging(true, false, 42), (true, None));
+        // Without input capture there is nothing to pause or announce.
+        assert_eq!(initial_input_logging(false, true, 42), (false, None));
+        assert_eq!(initial_input_logging(false, false, 42), (false, None));
     }
 
     #[test]
