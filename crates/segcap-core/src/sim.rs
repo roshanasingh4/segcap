@@ -45,6 +45,14 @@ impl SimInput {
             bail!("H.264 stream has no PPS");
         };
         let info = h264::parse_sps(&sps)?;
+        // Timestamps are synthesized with pts == dts, and the segmenter
+        // assumes no reordering: B-frames would play out of order.
+        if let Some(n) = units.iter().position(|u| h264::has_b_slice(&u.avcc)) {
+            bail!(
+                "access unit {n} contains B slices: B-frames (pts != dts) are not \
+                 supported; re-encode without them (for x264: -bf 0)"
+            );
+        }
         let (audio, audio_frames) = match aac {
             Some(bytes) => {
                 let s = adts::parse(bytes)?;

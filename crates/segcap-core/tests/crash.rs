@@ -4,7 +4,7 @@
 mod common;
 
 use segcap_core::fmp4;
-use segcap_core::journal::Journal;
+use segcap_core::journal::{Journal, JOURNAL_FILE_NAME};
 use segcap_core::model::{SegmentState, SessionId, SessionState, HNS_PER_SEC};
 use segcap_core::recovery;
 use std::collections::HashSet;
@@ -64,6 +64,14 @@ fn kill_mid_segment_then_recover() {
             }
         }
     }
+    // The live recorder holds the data directory: recovery refuses to run.
+    let busy = Command::new(SIM)
+        .args(["recover", "--data-dir"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("another segcap process"));
     // Segment 2 opened at t = 4 s. 1.5 s later it holds one complete
     // fragment (written at t = 5 s) and a half-collected GOP.
     std::thread::sleep(Duration::from_millis(1500));
@@ -78,15 +86,19 @@ fn kill_mid_segment_then_recover() {
         .map(|v| v["index"].as_u64().unwrap())
         .collect();
 
-    let journal = Journal::open(&data.join("journal.db")).unwrap();
+    let journal = Journal::open(&data.join(JOURNAL_FILE_NAME)).unwrap();
     let before = journal.segments(session_id).unwrap();
     let open: Vec<_> = before
         .iter()
         .filter(|s| s.state == SegmentState::Recording)
         .collect();
-    assert_eq!(open.len(), 1, "exactly one segment was being written");
-    let partial = open[0].index;
-    let partial_len_before = std::fs::metadata(&open[0].path).map(|m| m.len()).ok();
+    // Usually one segment is being written; zero if the kill landed between
+    // sealing one segment and journaling the next.
+    assert!(open.len() <= 1, "at most one segment was being written");
+    let partial = open.first().map(|s| s.index);
+    let partial_len_before = open
+        .first()
+        .and_then(|s| std::fs::metadata(&s.path).map(|m| m.len()).ok());
 
     let report = recovery::recover(&journal).unwrap();
     assert_eq!(report.sessions_interrupted, vec![session_id]);
@@ -94,7 +106,6 @@ fn kill_mid_segment_then_recover() {
     let session = journal.session(session_id).unwrap().unwrap();
     assert_eq!(session.state, SessionState::Interrupted);
     let rows = journal.segments(session_id).unwrap();
-    let use_ffprobe = common::have_tool("ffprobe");
 
     for row in &rows {
         if sealed_before.contains(&u64::from(row.index)) {
@@ -120,6 +131,58 @@ fn kill_mid_segment_then_recover() {
         }
     }
 
+    if let Some(partial) = partial {
+        check_partial(&rows, partial, partial_len_before, &report, session_id);
+    } else {
+        assert!(report.segments_salvaged.is_empty() && report.segments_lost.is_empty());
+    }
+
+    assert_no_orphans(&session.dir, &rows);
+    let events = journal.events(session_id).unwrap();
+    let crash = events
+        .iter()
+        .find(|(_, kind, _)| kind == "crash_recovered")
+        .expect("crash_recovered event");
+    assert!(crash.2["salvaged"].is_array() && crash.2["lost"].is_array());
+
+    // Second run, through the CLI: nothing left to do.
+    drop(journal);
+    let out = Command::new(SIM)
+        .args(["recover", "--data-dir"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let second: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(second["sessions_interrupted"], serde_json::json!([]));
+    assert_eq!(second["segments_salvaged"], serde_json::json!([]));
+    assert_eq!(second["segments_lost"], serde_json::json!([]));
+    assert_eq!(second["orphan_files_removed"], 0);
+    let journal = Journal::open(&data.join(JOURNAL_FILE_NAME)).unwrap();
+    assert_eq!(journal.segments(session_id).unwrap(), rows);
+    assert_eq!(journal.events(session_id).unwrap().len(), events.len());
+}
+
+fn assert_no_orphans(dir: &Path, rows: &[segcap_core::journal::SegmentRow]) {
+    let known: HashSet<_> = rows
+        .iter()
+        .filter(|r| r.state != SegmentState::Lost)
+        .flat_map(|r| [r.path.clone(), r.events_path.clone()])
+        .collect();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let p = entry.unwrap().path();
+        assert!(known.contains(&p), "orphan file {}", p.display());
+    }
+}
+
+fn check_partial(
+    rows: &[segcap_core::journal::SegmentRow],
+    partial: u32,
+    partial_len_before: Option<u64>,
+    report: &recovery::RecoveryReport,
+    session_id: SessionId,
+) {
+    let use_ffprobe = common::have_tool("ffprobe");
     let row = rows.iter().find(|r| r.index == partial).unwrap();
     eprintln!(
         "partial segment {partial}: {:?}, report {report:?}",
@@ -162,42 +225,5 @@ fn kill_mid_segment_then_recover() {
             assert!(!row.path.exists());
         }
         other => panic!("partial segment left in {other:?}"),
-    }
-
-    assert_no_orphans(&session.dir, &rows);
-    let events = journal.events(session_id).unwrap();
-    let crash = events
-        .iter()
-        .find(|(_, kind, _)| kind == "crash_recovered")
-        .expect("crash_recovered event");
-    assert!(crash.2["salvaged"].is_array() && crash.2["lost"].is_array());
-
-    // Second run, through the CLI: nothing left to do.
-    drop(journal);
-    let out = Command::new(SIM)
-        .args(["recover", "--data-dir"])
-        .arg(&data)
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let second: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(second["sessions_interrupted"], serde_json::json!([]));
-    assert_eq!(second["segments_salvaged"], serde_json::json!([]));
-    assert_eq!(second["segments_lost"], serde_json::json!([]));
-    assert_eq!(second["orphan_files_removed"], 0);
-    let journal = Journal::open(&data.join("journal.db")).unwrap();
-    assert_eq!(journal.segments(session_id).unwrap(), rows);
-    assert_eq!(journal.events(session_id).unwrap().len(), events.len());
-}
-
-fn assert_no_orphans(dir: &Path, rows: &[segcap_core::journal::SegmentRow]) {
-    let known: HashSet<_> = rows
-        .iter()
-        .filter(|r| r.state != SegmentState::Lost)
-        .flat_map(|r| [r.path.clone(), r.events_path.clone()])
-        .collect();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let p = entry.unwrap().path();
-        assert!(known.contains(&p), "orphan file {}", p.display());
     }
 }

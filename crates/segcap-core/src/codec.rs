@@ -239,6 +239,38 @@ pub mod h264 {
         pub pps: Option<Vec<u8>>,
     }
 
+    /// `slice_type` of a coded slice NAL unit (types 1 and 5, with the NAL
+    /// header byte), reduced modulo 5: 0 P, 1 B, 2 I, 3 SP, 4 SI. `None` for
+    /// other NAL types or a slice header that does not parse.
+    pub fn slice_type(nal: &[u8]) -> Option<u32> {
+        let t = nal.first()? & 0x1f;
+        if t != 1 && t != 5 {
+            return None;
+        }
+        // first_mb_in_slice and slice_type fit in the first few bytes.
+        let head = &nal[1..nal.len().min(17)];
+        let rbsp = nal_to_rbsp(head);
+        let mut r = BitReader::new(&rbsp);
+        r.ue().ok()?;
+        Some(r.ue().ok()? % 5)
+    }
+
+    /// Whether an AVCC access unit contains a B slice.
+    pub fn has_b_slice(avcc: &[u8]) -> bool {
+        let mut p = 0usize;
+        while let Some(len) = avcc.get(p..p + 4) {
+            let n = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
+            let Some(nal) = avcc.get(p + 4..).and_then(|r| r.get(..n)) else {
+                break;
+            };
+            if slice_type(nal) == Some(1) {
+                return true;
+            }
+            p += 4 + n;
+        }
+        false
+    }
+
     fn is_vcl(nal_type: u8) -> bool {
         (1..=5).contains(&nal_type)
     }
@@ -565,5 +597,21 @@ mod tests {
             b.splice(0..0, [0xff, 0xf1]);
             let _ = adts::parse(&b);
         }
+    }
+
+    #[test]
+    fn slice_types() {
+        // first_mb_in_slice 0 ('1'), slice_type ue: 0 P '1', 1 B '010',
+        // 7 I '0001000', 6 B '00111'.
+        assert_eq!(h264::slice_type(&[0x41, 0b1100_0000]), Some(0));
+        assert_eq!(h264::slice_type(&[0x01, 0b1010_0000]), Some(1));
+        assert_eq!(h264::slice_type(&[0x65, 0b1000_1000]), Some(2));
+        assert_eq!(h264::slice_type(&[0x01, 0b1001_1100]), Some(1));
+        assert_eq!(h264::slice_type(&[0x67, 0xff]), None);
+        let mut avcc = vec![0, 0, 0, 2, 0x41, 0b1100_0000];
+        assert!(!h264::has_b_slice(&avcc));
+        avcc.extend_from_slice(&[0, 0, 0, 2, 0x01, 0b1010_0000]);
+        assert!(h264::has_b_slice(&avcc));
+        assert!(!h264::has_b_slice(&[0, 0, 0, 99, 0x01]));
     }
 }

@@ -9,7 +9,9 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use segcap_core::fmp4::{self, ProbeReport};
-use segcap_core::journal::Journal;
+use segcap_core::fsutil;
+use segcap_core::instance::InstanceLock;
+use segcap_core::journal::{Journal, JOURNAL_FILE_NAME};
 use segcap_core::media::TrackKind;
 use segcap_core::model::{
     InputEvent, InputEventKind, SessionId, SessionMeta, VideoCodec, HNS_PER_SEC,
@@ -33,7 +35,7 @@ struct Cli {
 enum Cmd {
     /// Run crash recovery, then record a session from elementary streams.
     Record {
-        /// Directory holding journal.db and sessions/.
+        /// Directory holding the journal and sessions/.
         #[arg(long)]
         data_dir: PathBuf,
         /// Annex B H.264 stream (with AUDs or one slice per picture).
@@ -90,6 +92,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             loop_secs,
         }),
         Cmd::Recover { data_dir } => {
+            let _lock = InstanceLock::acquire(&data_dir)?;
             let journal = open_journal(&data_dir)?;
             let report = recovery::recover(&journal)?;
             print_line(&report_json(&report))
@@ -113,11 +116,17 @@ fn record(a: RecordArgs) -> anyhow::Result<()> {
         a.segment_secs.is_finite() && a.segment_secs > 0.0,
         "--segment-secs must be positive"
     );
+    // One process per data directory, held until the recording ends.
+    let _lock = InstanceLock::acquire(&a.data_dir)?;
     let journal = open_journal(&a.data_dir)?;
-    // A real recorder always repairs the previous run before starting.
-    let report = recovery::recover(&journal)?;
-    if !report.is_empty() {
-        eprintln!("recovered: {}", report_json(&report));
+    // A real recorder always repairs the previous run before starting, but
+    // a recovery failure must never stop it from recording.
+    match recovery::recover(&journal) {
+        Ok(report) if !report.is_empty() => {
+            eprintln!("recovered: {}", report_json(&report));
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("segcap-sim: crash recovery failed, recording anyway: {e:#}"),
     }
 
     let input = SimInput::load(&a.h264, a.aac.as_deref(), a.fps)?;
@@ -149,7 +158,7 @@ fn record(a: RecordArgs) -> anyhow::Result<()> {
         input_events: true,
         segment_target_hns: segment_target,
     };
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    fsutil::create_dir_all_durable(&dir)?;
     journal.create_session(&meta, &dir)?;
     eprintln!("session {session_id} in {}", dir.display());
 
@@ -199,7 +208,7 @@ fn record(a: RecordArgs) -> anyhow::Result<()> {
 }
 
 fn open_journal(data_dir: &Path) -> anyhow::Result<Journal> {
-    Journal::open(&data_dir.join("journal.db"))
+    Journal::open(&data_dir.join(JOURNAL_FILE_NAME))
 }
 
 fn print_sealed(journal: &Journal, id: SessionId, s: &SealedSegment) -> anyhow::Result<()> {
@@ -233,6 +242,10 @@ fn report_json(r: &RecoveryReport) -> serde_json::Value {
             .map(|(s, i)| json!({"session_id": s, "index": i}))
             .collect::<Vec<_>>(),
         "orphan_files_removed": r.orphan_files_removed,
+        "sessions_skipped": r.sessions_skipped.iter()
+            .map(|(s, why)| json!({"session_id": s, "reason": why}))
+            .collect::<Vec<_>>(),
+        "errors": r.errors,
     })
 }
 
