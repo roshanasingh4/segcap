@@ -97,6 +97,13 @@ pub struct AbsenceRecord {
     pub events_gone_ms: Option<i64>,
     pub events_look_ms: Option<i64>,
     pub events_waited_ms: i64,
+    /// For a segment given up for a missing video whose place holds a
+    /// file again that cannot be told from a copy in progress: when
+    /// that was last looked at, and for how long its `segment_lost`
+    /// event has been held back over it, counted like the waits above
+    /// (see [`Journal::note_returned_undecided`]).
+    pub returned_look_ms: Option<i64>,
+    pub returned_waited_ms: i64,
     /// The sidecar was given up: the segment is uploaded with an empty
     /// events file declared `missing`, and an `events_lost` event says
     /// what the journal had sealed.
@@ -111,6 +118,22 @@ pub struct GoneWait {
     /// How much of the time since then counts as waited, in
     /// milliseconds: only time in which the file was being looked for.
     pub waited_ms: i64,
+}
+
+impl GoneWait {
+    /// How much of a grace period of `grace` is left after this wait.
+    /// `None`: it is over.
+    pub fn left(&self, grace: Duration) -> Option<Duration> {
+        grace_left(grace, self.waited_ms)
+    }
+}
+
+/// How much of a grace period of `grace` is left after `waited_ms`
+/// milliseconds of it, as the journal counts them. `None`: it is over.
+/// A count below zero takes nothing off.
+pub fn grace_left(grace: Duration, waited_ms: i64) -> Option<Duration> {
+    let waited = Duration::from_millis(u64::try_from(waited_ms).unwrap_or(0));
+    grace.checked_sub(waited).filter(|left| !left.is_zero())
 }
 
 /// A segment whose events sidecar was given up, with what it held at seal.
@@ -204,6 +227,7 @@ const MIGRATIONS: &[Migration] = &[
     migrate_v3_events_digest,
     migrate_v4_absence,
     migrate_v5_observed_wait,
+    migrate_v6_returned_hold,
 ];
 
 const SCHEMA_V1: &str = r#"
@@ -334,6 +358,17 @@ fn migrate_v5_observed_wait(tx: &Transaction<'_>, _base: &Path) -> anyhow::Resul
          ALTER TABLE segments ADD COLUMN video_waited_ms INTEGER NOT NULL DEFAULT 0;
          ALTER TABLE segments ADD COLUMN events_look_ms INTEGER;
          ALTER TABLE segments ADD COLUMN events_waited_ms INTEGER NOT NULL DEFAULT 0;",
+    )?;
+    Ok(())
+}
+
+/// v6: for how long a `segment_lost` event has been held back over a
+/// file that is back but not (yet) the sealed one (see
+/// [`Journal::note_returned_undecided`]). Additive.
+fn migrate_v6_returned_hold(tx: &Transaction<'_>, _base: &Path) -> anyhow::Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE segments ADD COLUMN returned_look_ms INTEGER;
+         ALTER TABLE segments ADD COLUMN returned_waited_ms INTEGER NOT NULL DEFAULT 0;",
     )?;
     Ok(())
 }
@@ -907,7 +942,9 @@ impl Journal {
         self.transition(id, index, SegmentState::Lost, |tx, _| {
             tx.execute(
                 "UPDATE segments SET last_error = ?3,
-                        video_gone_ms = COALESCE(video_gone_ms, ?4)
+                        video_gone_ms = COALESCE(video_gone_ms, ?4),
+                        video_look_ms = NULL, video_waited_ms = 0,
+                        returned_look_ms = NULL, returned_waited_ms = 0
                  WHERE session_id = ?1 AND idx = ?2",
                 params![id.to_string(), index, reason, now_ms()],
             )?;
@@ -924,7 +961,8 @@ impl Journal {
         let row = conn
             .query_row(
                 "SELECT video_gone_ms, events_gone_ms, events_lost,
-                        video_look_ms, video_waited_ms, events_look_ms, events_waited_ms
+                        video_look_ms, video_waited_ms, events_look_ms, events_waited_ms,
+                        returned_look_ms, returned_waited_ms
                  FROM segments WHERE session_id = ?1 AND idx = ?2",
                 params![id.to_string(), index],
                 |r| {
@@ -936,6 +974,8 @@ impl Journal {
                         video_waited_ms: r.get(4)?,
                         events_look_ms: r.get(5)?,
                         events_waited_ms: r.get(6)?,
+                        returned_look_ms: r.get(7)?,
+                        returned_waited_ms: r.get(8)?,
                     })
                 },
             )
@@ -1039,6 +1079,60 @@ impl Journal {
         })
     }
 
+    /// Record a look at a segment that was given up for a missing video
+    /// ([`Journal::mark_lost_absent`]) and found a file in its place
+    /// that is not the sealed one and may yet become it (a copy in
+    /// progress): its `segment_lost` event is held back meanwhile.
+    /// Returns for how long that has been so, in milliseconds, counted
+    /// like [`Journal::note_gone`] counts a wait: each look adds the
+    /// time since the look before it, and at most `max_gap`.
+    ///
+    /// The count belongs to the tombstone, not to the file as it is
+    /// now: it goes on across restarts and whatever happens to the
+    /// file (it grows, it is touched, it disappears and comes back),
+    /// so the event cannot be held back for ever. It ends with the
+    /// tombstone ([`Journal::recover_lost`]). Refused for any other row.
+    pub fn note_returned_undecided(
+        &self,
+        id: SessionId,
+        index: SegmentIndex,
+        max_gap: Duration,
+    ) -> anyhow::Result<i64> {
+        self.note_returned_undecided_at(id, index, max_gap, now_ms())
+    }
+
+    fn note_returned_undecided_at(
+        &self,
+        id: SessionId,
+        index: SegmentIndex,
+        max_gap: Duration,
+        now: i64,
+    ) -> anyhow::Result<i64> {
+        let max_gap = i64::try_from(max_gap.as_millis()).unwrap_or(i64::MAX);
+        self.write(|tx| {
+            let row: Option<(Option<i64>, i64)> = tx
+                .query_row(
+                    "SELECT returned_look_ms, returned_waited_ms FROM segments
+                     WHERE session_id = ?1 AND idx = ?2 AND state = 'lost'
+                       AND video_gone_ms IS NOT NULL",
+                    params![id.to_string(), index],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((last, so_far)) = row else {
+                anyhow::bail!("segment {id}/{index} was not given up for a missing file");
+            };
+            let gap = last.map_or(0, |l| now.saturating_sub(l)).clamp(0, max_gap);
+            let waited = so_far.max(0).saturating_add(gap);
+            tx.execute(
+                "UPDATE segments SET returned_look_ms = ?3, returned_waited_ms = ?4
+                 WHERE session_id = ?1 AND idx = ?2",
+                params![id.to_string(), index, now, waited],
+            )?;
+            Ok(waited)
+        })
+    }
+
     /// Give up the events sidecar of a segment that is waiting to be
     /// uploaded: the row is flagged ([`AbsenceRecord::events_lost`]) and,
     /// in the same transaction, one `events_lost` event is logged with
@@ -1065,7 +1159,8 @@ impl Journal {
             );
             let n = tx.execute(
                 "UPDATE segments SET events_lost = 1,
-                        events_gone_ms = COALESCE(events_gone_ms, ?3)
+                        events_gone_ms = COALESCE(events_gone_ms, ?3),
+                        events_look_ms = NULL, events_waited_ms = 0
                  WHERE session_id = ?1 AND idx = ?2 AND events_lost = 0",
                 params![id.to_string(), index, now_ms()],
             )?;
@@ -1193,6 +1288,7 @@ impl Journal {
                 "UPDATE segments
                     SET state = 'sealed', upload_id = NULL, last_error = NULL,
                         video_gone_ms = NULL, video_look_ms = NULL, video_waited_ms = 0,
+                        returned_look_ms = NULL, returned_waited_ms = 0,
                         updated_ms = ?3
                   WHERE session_id = ?1 AND idx = ?2 AND state = 'lost'
                     AND video_gone_ms IS NOT NULL AND sha256 IS NOT NULL",
@@ -2873,6 +2969,131 @@ mod tests {
         assert!(j.note_gone(id, 9, SegmentFile::Video, gap).is_err());
     }
 
+    /// The guarantee that a restart does not start a wait over, without
+    /// a clock: the journal is closed and opened again in the middle of
+    /// a wait, and what is left of the grace period is the grace period
+    /// less what was waited before.
+    #[test]
+    fn a_wait_carries_over_when_the_journal_is_opened_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.db");
+        let m = meta("2026-01-01T00:00:00Z");
+        let id = m.session_id;
+        let gap = Duration::from_secs(180);
+        let grace = Duration::from_secs(3600);
+        let t0 = 1_000_000_000_000;
+        {
+            let j = Journal::open(&path).unwrap();
+            j.create_session(&m, &dir.path().join("s")).unwrap();
+            begin(&j, id, 0);
+            j.seal_segment(&info(id, 0)).unwrap();
+            for (file, minutes) in [(SegmentFile::Video, 10), (SegmentFile::Events, 25)] {
+                for minute in 0..=minutes {
+                    j.note_gone_at(id, 0, file, gap, t0 + minute * 60_000)
+                        .unwrap();
+                }
+            }
+        }
+        let j = Journal::open(&path).unwrap();
+        let record = j.absence(id, 0).unwrap();
+        assert_eq!(
+            (record.video_gone_ms, record.video_waited_ms),
+            (Some(t0), 600_000)
+        );
+        assert_eq!(
+            (record.events_gone_ms, record.events_waited_ms),
+            (Some(t0), 1_500_000)
+        );
+        assert_eq!(
+            grace_left(grace, record.video_waited_ms),
+            Some(Duration::from_secs(3000))
+        );
+        // The first look of the new process, a minute after the last
+        // one of the old: the wait goes on from where it was.
+        let wait = j
+            .note_gone_at(id, 0, SegmentFile::Video, gap, t0 + 11 * 60_000)
+            .unwrap();
+        assert_eq!((wait.since_ms, wait.waited_ms), (t0, 660_000));
+        assert_eq!(wait.left(grace), Some(grace - Duration::from_secs(660)));
+        let wait = j
+            .note_gone_at(id, 0, SegmentFile::Events, gap, t0 + 26 * 60_000)
+            .unwrap();
+        assert_eq!(wait.left(grace), Some(grace - Duration::from_secs(1560)));
+        // And it ends when the looks add up to the grace period, not a
+        // grace period after the restart.
+        let mut left = wait.left(grace);
+        let mut minute = 26;
+        while left.is_some() {
+            minute += 1;
+            left = j
+                .note_gone_at(id, 0, SegmentFile::Events, gap, t0 + minute * 60_000)
+                .unwrap()
+                .left(grace);
+        }
+        assert_eq!(minute, 60);
+        assert_eq!(grace_left(grace, 0), Some(grace));
+        assert_eq!(grace_left(grace, -5), Some(grace));
+        assert_eq!(grace_left(grace, i64::MAX), None);
+        assert_eq!(grace_left(Duration::ZERO, 0), None);
+    }
+
+    #[test]
+    fn a_held_tombstone_is_timed_across_restarts_and_whatever_the_file_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.db");
+        let m = meta("2026-01-01T00:00:00Z");
+        let id = m.session_id;
+        let gap = Duration::from_secs(180);
+        let t0 = 1_000_000_000_000;
+        {
+            let j = Journal::open(&path).unwrap();
+            j.create_session(&m, &dir.path().join("s")).unwrap();
+            for i in 0..2 {
+                begin(&j, id, i);
+                j.seal_segment(&info(id, i)).unwrap();
+            }
+            // Only a tombstone for a missing file is held back.
+            assert!(j.note_returned_undecided_at(id, 0, gap, t0).is_err());
+            j.mark_lost_with_event(id, 1, "rejected").unwrap();
+            assert!(j.note_returned_undecided_at(id, 1, gap, t0).is_err());
+            j.note_gone(id, 0, SegmentFile::Video, gap).unwrap();
+            j.mark_lost_absent(id, 0, "segment file is missing")
+                .unwrap();
+            let record = j.absence(id, 0).unwrap();
+            assert_eq!((record.video_look_ms, record.video_waited_ms), (None, 0));
+            assert_eq!(j.note_returned_undecided_at(id, 0, gap, t0).unwrap(), 0);
+            assert_eq!(
+                j.note_returned_undecided_at(id, 0, gap, t0 + 60_000)
+                    .unwrap(),
+                60_000
+            );
+        }
+        // A restart, and a night: the hold goes on, by one gap.
+        let j = Journal::open(&path).unwrap();
+        let night = 8 * 3_600_000;
+        assert_eq!(
+            j.note_returned_undecided_at(id, 0, gap, t0 + night)
+                .unwrap(),
+            240_000
+        );
+        assert_eq!(
+            j.note_returned_undecided_at(id, 0, gap, t0 + night + 60_000)
+                .unwrap(),
+            300_000
+        );
+        let record = j.absence(id, 0).unwrap();
+        assert_eq!(
+            (record.returned_look_ms, record.returned_waited_ms),
+            (Some(t0 + night + 60_000), 300_000)
+        );
+        // It ends with the tombstone, and a later one starts afresh.
+        assert!(j.recover_lost(id, 0).unwrap());
+        assert_eq!(j.absence(id, 0).unwrap(), AbsenceRecord::default());
+        j.mark_lost_absent(id, 0, "segment file is missing")
+            .unwrap();
+        assert_eq!(j.note_returned_undecided_at(id, 0, gap, t0).unwrap(), 0);
+    }
+
     #[test]
     fn waiting_is_written_once_and_is_not_an_attempt() {
         let (_d, j, id) = setup();
@@ -2927,6 +3148,7 @@ mod tests {
         assert!(!j.mark_events_lost(id, 0).unwrap());
         let record = j.absence(id, 0).unwrap();
         assert!(record.events_lost && record.events_gone_ms.is_some());
+        assert_eq!((record.events_look_ms, record.events_waited_ms), (None, 0));
         assert_eq!(j.events_digest(id, 0).unwrap().unwrap(), sealed);
         let logged: Vec<_> = j
             .events(id)
