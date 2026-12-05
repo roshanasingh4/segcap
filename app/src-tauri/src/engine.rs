@@ -1,9 +1,12 @@
 //! The boundary between the window/tray and the recorder.
 //!
 //! The UI only talks to an [`Engine`]. [`MockEngine`] simulates a recorder so
-//! the app can be built and demoed anywhere; [`RealEngine`] is the place to
-//! wire `segcap-capture` (recording), `segcap-core` (journal, recovery) and
-//! `segcap-uploader` (uploads, heartbeat).
+//! the app can be built and demoed anywhere; it is selected only by the
+//! `mock-engine` cargo feature or `SEGCAP_MOCK=1`, and every status it returns
+//! says `simulated: true` so the window can say so. [`RealEngine`] is the
+//! place to wire `segcap-capture` (recording), `segcap-core` (journal,
+//! recovery) and `segcap-uploader` (uploads, heartbeat). Until then it fails
+//! every action with a clear error instead of panicking.
 //!
 //! Engines push asynchronous facts through an [`EventSink`]; the app layer
 //! turns them into Tauri events. `status` is pulled every 500 ms by the app
@@ -12,7 +15,7 @@
 use segcap_core::model::{Hns, SegmentIndex, SegmentState, SessionState, HNS_PER_SEC};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -64,6 +67,39 @@ pub struct Status {
     pub device_name: String,
     /// Last crash recovery, until the user dismisses it.
     pub recovery: Option<RecoveryReport>,
+    /// True when the simulated engine is running: nothing is captured or
+    /// uploaded.
+    pub simulated: bool,
+    /// Whether the pause shortcut is registered with the OS. Filled in by the
+    /// app layer, which owns the shortcut.
+    pub hotkey_registered: bool,
+}
+
+impl Status {
+    /// An idle status with nothing recorded and nobody enrolled.
+    pub fn idle(settings: &Settings) -> Self {
+        Self {
+            state: RecorderState::Idle,
+            session_id: None,
+            elapsed_hns: 0,
+            fps: settings.fps,
+            current_segment: None,
+            recent_segments: Vec::new(),
+            cpu_percent: 0.0,
+            gpu_percent: 0.0,
+            encoder_name: String::new(),
+            hardware_encoder: false,
+            input_logging: settings.input_logging,
+            backlog_segments: 0,
+            backlog_bytes: 0,
+            upload_rate_bps: 0,
+            enrolled: false,
+            device_name: String::new(),
+            recovery: None,
+            simulated: false,
+            hotkey_registered: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +260,7 @@ pub trait Engine: Send + Sync + 'static {
     fn set_input_logging(&self, enabled: bool) -> EngineResult<()>;
     fn settings(&self) -> Settings;
     /// Validate and persist. Capture settings apply from the next session.
+    /// `server_url` is kept as it is: only `enroll` changes it.
     fn save_settings(&self, settings: Settings) -> EngineResult<Settings>;
     /// `POST /v1/devices` with the enrollment key; stores the device token.
     fn enroll(&self, server_url: &str, enroll_key: &str) -> EngineResult<Enrollment>;
@@ -234,7 +271,10 @@ pub trait Engine: Send + Sync + 'static {
 
 pub fn now_rfc3339() -> String {
     // Minimal UTC formatter so the app does not need a date crate.
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
     rfc3339(secs)
 }
 
@@ -252,7 +292,12 @@ pub fn rfc3339(unix: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem / 60 % 60, rem % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
 }
 
 /* ------------------------------------------------------------------ */
@@ -302,24 +347,47 @@ impl MockState {
     }
 }
 
+/// How the simulated engine starts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MockOptions {
+    /// Start enrolled with two finished sessions (`SEGCAP_MOCK_DEMO=1`).
+    /// Otherwise it starts unenrolled with no history, like a fresh install.
+    pub demo: bool,
+    /// Report a crash recovery on launch (`SEGCAP_MOCK_RECOVERY=1`).
+    pub recovery: bool,
+}
+
+impl MockOptions {
+    pub fn from_env() -> Self {
+        let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+        Self {
+            demo: on("SEGCAP_MOCK_DEMO"),
+            recovery: on("SEGCAP_MOCK_RECOVERY"),
+        }
+    }
+}
+
 /// Simulated recorder: seals a segment every 4 s, uploads at a few MB/s,
-/// verifies a second later. Set `SEGCAP_MOCK_RECOVERY=1` to get a crash
-/// recovery report on launch.
+/// verifies a second later. Nothing is captured and nothing leaves the
+/// machine; enrollment only checks the address and key format.
 pub struct MockEngine {
     state: Arc<Mutex<MockState>>,
 }
 
 impl MockEngine {
-    pub fn new(sink: EventSink, simulate_recovery: bool) -> Self {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
-        let recovery = simulate_recovery.then(|| RecoveryReport {
+    pub fn new(sink: EventSink, opts: MockOptions) -> Self {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0) as i64;
+        let recovery = opts.recovery.then(|| RecoveryReport {
             session_id: "0193a3b0-1f52-7c88-8e21-94d0b6f3a210".into(),
             kept_segments: 6,
             repaired_segments: 1,
             lost_segments: 0,
             recovered_at: now_rfc3339(),
         });
-        let sessions = vec![
+        let mut sessions = vec![
             RecentSession {
                 session_id: "0193a3b0-1f52-7c88-8e21-94d0b6f3a210".into(),
                 started_at: rfc3339(now - 3_600 * 20),
@@ -339,13 +407,27 @@ impl MockEngine {
                 lost_segments: 0,
             },
         ];
-        let state = Arc::new(Mutex::new(MockState {
-            settings: Settings { server_url: "https://capture.example.com".into(), ..Settings::default() },
-            enrollment: Some(Enrollment {
+        let demo_server = "https://capture.example.com";
+        let (settings, enrollment) = if opts.demo {
+            let enrollment = Enrollment {
                 device_id: "5f0c2a9e-3b71-4d6a-b0e4-1a7c9d22e801".into(),
                 device_name: "EDIT-BAY-04".into(),
-                server_url: "https://capture.example.com".into(),
-            }),
+                server_url: demo_server.into(),
+            };
+            (
+                Settings {
+                    server_url: demo_server.into(),
+                    ..Settings::default()
+                },
+                Some(enrollment),
+            )
+        } else {
+            sessions.clear();
+            (Settings::default(), None)
+        };
+        let state = Arc::new(Mutex::new(MockState {
+            settings,
+            enrollment,
             recorder: RecorderState::Idle,
             session_id: None,
             started: None,
@@ -382,7 +464,9 @@ impl MockEngine {
         {
             let mut s = state.lock().unwrap();
             let now = Instant::now();
-            if s.recorder == RecorderState::Recording && now.duration_since(s.last_seal) >= MOCK_SEGMENT {
+            if s.recorder == RecorderState::Recording
+                && now.duration_since(s.last_seal) >= MOCK_SEGMENT
+            {
                 s.last_seal = now;
                 let index = s.next_index;
                 let size = (2_600_000.0 * (0.8 + s.rand() * 0.4)) as u64;
@@ -395,8 +479,19 @@ impl MockEngine {
                 s.queue.push_back((index, size, 0));
                 s.next_index += 1;
                 let next = s.next_index;
-                s.push_tile(SegmentTile { index: next, state: SegmentState::Recording, recovered: false, duration_hns: 0, size_bytes: 0 });
-                events.push(EngineEvent::SegmentSealed(SegmentSealed { index, duration_hns, size_bytes: size, recovered: false }));
+                s.push_tile(SegmentTile {
+                    index: next,
+                    state: SegmentState::Recording,
+                    recovered: false,
+                    duration_hns: 0,
+                    size_bytes: 0,
+                });
+                events.push(EngineEvent::SegmentSealed(SegmentSealed {
+                    index,
+                    duration_hns,
+                    size_bytes: size,
+                    recovered: false,
+                }));
             }
 
             // Upload the oldest sealed segment at 0.4 to 1.0 MB per tick.
@@ -404,7 +499,11 @@ impl MockEngine {
                 let chunk = (400_000.0 + s.rand() * 600_000.0) as u64;
                 let sent = (sent + chunk).min(size);
                 s.rate_bps = chunk * 4;
-                let state_now = if sent >= size { SegmentState::Uploaded } else { SegmentState::Uploading };
+                let state_now = if sent >= size {
+                    SegmentState::Uploaded
+                } else {
+                    SegmentState::Uploading
+                };
                 if let Some(t) = s.tile_mut(index) {
                     t.state = state_now;
                 }
@@ -429,7 +528,12 @@ impl MockEngine {
                 s.rate_bps = 0;
             }
 
-            let due: Vec<SegmentIndex> = s.verify_at.iter().filter(|(_, at)| *at <= now).map(|(i, _)| *i).collect();
+            let due: Vec<SegmentIndex> = s
+                .verify_at
+                .iter()
+                .filter(|(_, at)| *at <= now)
+                .map(|(i, _)| *i)
+                .collect();
             s.verify_at.retain(|(_, at)| *at > now);
             for index in due {
                 if let Some(t) = s.tile_mut(index) {
@@ -446,7 +550,10 @@ impl MockEngine {
 impl Engine for MockEngine {
     fn status(&self) -> Status {
         let mut s = self.state.lock().unwrap();
-        let elapsed_hns = s.started.map(|t| (t.elapsed().as_nanos() / 100) as i64).unwrap_or(0);
+        let elapsed_hns = s
+            .started
+            .map(|t| (t.elapsed().as_nanos() / 100) as i64)
+            .unwrap_or(0);
         let recording = s.recorder == RecorderState::Recording;
         let jitter = s.rand();
         let jitter2 = s.rand();
@@ -458,7 +565,13 @@ impl Engine for MockEngine {
             fps: s.settings.fps,
             current_segment: recording.then_some(s.next_index),
             recent_segments: s.tiles.iter().cloned().collect(),
-            cpu_percent: if recording { 3.4 + jitter * 1.8 } else if uploading { 0.9 } else { 0.2 },
+            cpu_percent: if recording {
+                3.4 + jitter * 1.8
+            } else if uploading {
+                0.9
+            } else {
+                0.2
+            },
             gpu_percent: if recording { 5.9 + jitter2 * 2.2 } else { 0.0 },
             encoder_name: match s.settings.encoder {
                 EncoderPreference::Software => "Microsoft H.264 Video Encoder MFT".into(),
@@ -470,15 +583,23 @@ impl Engine for MockEngine {
             backlog_bytes: s.queue.iter().map(|q| q.1 - q.2).sum(),
             upload_rate_bps: s.rate_bps,
             enrolled: s.enrollment.is_some(),
-            device_name: s.enrollment.as_ref().map(|e| e.device_name.clone()).unwrap_or_default(),
+            device_name: s
+                .enrollment
+                .as_ref()
+                .map(|e| e.device_name.clone())
+                .unwrap_or_default(),
             recovery: s.recovery.clone(),
+            simulated: true,
+            hotkey_registered: false,
         }
     }
 
     fn start_recording(&self) -> EngineResult<()> {
         let mut s = self.state.lock().unwrap();
         if s.enrollment.is_none() {
-            return Err(EngineFailure::Invalid("Enroll this device with a server before recording.".into()));
+            return Err(EngineFailure::Invalid(
+                "Enroll this device with a server before recording.".into(),
+            ));
         }
         if s.recorder != RecorderState::Idle {
             return Err(EngineFailure::Busy("Already recording.".into()));
@@ -490,7 +611,13 @@ impl Engine for MockEngine {
         s.last_seal = Instant::now();
         s.next_index = 0;
         s.tiles.clear();
-        s.push_tile(SegmentTile { index: 0, state: SegmentState::Recording, recovered: false, duration_hns: 0, size_bytes: 0 });
+        s.push_tile(SegmentTile {
+            index: 0,
+            state: SegmentState::Recording,
+            recovered: false,
+            duration_hns: 0,
+            size_bytes: 0,
+        });
         Ok(())
     }
 
@@ -536,9 +663,10 @@ impl Engine for MockEngine {
         self.state.lock().unwrap().settings.clone()
     }
 
-    fn save_settings(&self, settings: Settings) -> EngineResult<Settings> {
-        validate_settings(&settings)?;
+    fn save_settings(&self, mut settings: Settings) -> EngineResult<Settings> {
         let mut s = self.state.lock().unwrap();
+        settings.server_url = s.settings.server_url.clone();
+        validate_settings(&settings)?;
         s.settings = settings;
         Ok(s.settings.clone())
     }
@@ -561,7 +689,14 @@ impl Engine for MockEngine {
     }
 
     fn recent_sessions(&self) -> Vec<RecentSession> {
-        self.state.lock().unwrap().sessions.iter().take(5).cloned().collect()
+        self.state
+            .lock()
+            .unwrap()
+            .sessions
+            .iter()
+            .take(5)
+            .cloned()
+            .collect()
     }
 
     fn dismiss_recovery(&self) {
@@ -569,26 +704,61 @@ impl Engine for MockEngine {
     }
 }
 
+/// Validates a server address and returns its origin (`scheme://host[:port]`).
+/// https is required; plain http is accepted only for a loopback host. User
+/// names, passwords, paths, queries and fragments are refused rather than
+/// silently dropped, so what the user typed is what the device talks to.
 pub fn normalize_server_url(raw: &str) -> EngineResult<String> {
-    let t = raw.trim().trim_end_matches('/');
-    if !(t.starts_with("https://") || t.starts_with("http://")) || t.len() < 10 {
-        return Err(EngineFailure::Invalid("Enter the server address with https://, for example https://capture.example.com.".into()));
+    let invalid = |m: &str| EngineFailure::Invalid(m.to_string());
+    let example =
+        "Enter the server address with https://, for example https://capture.example.com.";
+    let u = url::Url::parse(raw.trim()).map_err(|_| invalid(example))?;
+    let loopback = match u.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => return Err(invalid(example)),
+    };
+    match u.scheme() {
+        "https" => {}
+        "http" if loopback => {}
+        "http" => {
+            return Err(invalid(
+                "Use https:// for the server address. Plain http works only for localhost.",
+            ))
+        }
+        _ => return Err(invalid(example)),
     }
-    Ok(t.to_string())
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(invalid("Remove the user name and password from the server address; the enrollment key goes in its own field."));
+    }
+    if u.query().is_some() || u.fragment().is_some() || u.path() != "/" {
+        return Err(invalid("Enter only the server address, without a path, for example https://capture.example.com."));
+    }
+    Ok(u.origin().ascii_serialization())
 }
 
 pub fn validate_settings(s: &Settings) -> EngineResult<()> {
     if !matches!(s.fps, 15 | 24 | 30 | 60) {
-        return Err(EngineFailure::Invalid("Frame rate must be 15, 24, 30 or 60 fps.".into()));
+        return Err(EngineFailure::Invalid(
+            "Frame rate must be 15, 24, 30 or 60 fps.".into(),
+        ));
     }
     if s.data_dir.trim().is_empty() {
-        return Err(EngineFailure::Invalid("Choose a data folder for segments and the journal.".into()));
+        return Err(EngineFailure::Invalid(
+            "Choose a data folder for segments and the journal.".into(),
+        ));
+    }
+    if !Path::new(s.data_dir.trim()).is_absolute() {
+        return Err(EngineFailure::Invalid("Enter the data folder as a full path, for example C:\\Users\\you\\AppData\\Local\\segcap.".into()));
     }
     if !s.server_url.is_empty() {
         normalize_server_url(&s.server_url)?;
     }
     if s.pause_hotkey.trim().is_empty() {
-        return Err(EngineFailure::Invalid("Set a shortcut for pausing input logging, for example Ctrl+Shift+F9.".into()));
+        return Err(EngineFailure::Invalid(
+            "Set a shortcut for pausing input logging, for example Ctrl+Shift+F9.".into(),
+        ));
     }
     Ok(())
 }
@@ -597,14 +767,18 @@ pub fn validate_settings(s: &Settings) -> EngineResult<()> {
 /* RealEngine                                                          */
 /* ------------------------------------------------------------------ */
 
-/// The production engine. Not wired yet: each method says what to call.
-#[allow(dead_code)]
+/// Message for every action the unwired engine cannot do.
+pub const ENGINE_UNAVAILABLE: &str = "recorder engine not available in this build";
+
+/// The production engine. Not wired yet: every action fails with
+/// [`ENGINE_UNAVAILABLE`] and the comments say what to call. It never panics,
+/// so a build without the recorder still opens, shows its state and quits.
 pub struct RealEngine {
+    #[allow(dead_code)]
     sink: EventSink,
-    settings_path: PathBuf,
+    settings: Mutex<Settings>,
 }
 
-#[allow(dead_code)]
 impl RealEngine {
     /// On construction:
     /// 1. Load settings from `<data_dir>/settings.json` (or defaults) and the
@@ -617,8 +791,15 @@ impl RealEngine {
     ///    `sink(EngineEvent::RecoveryReport(..))` and keep it for `status`.
     /// 4. Start the uploader (`segcap_uploader`) on the journal's backlog, with
     ///    a heartbeat every 15 s, forwarding progress as `UploadProgress`.
-    pub fn new(sink: EventSink, settings_path: PathBuf) -> Self {
-        Self { sink, settings_path }
+    pub fn new(sink: EventSink) -> Self {
+        Self {
+            sink,
+            settings: Mutex::new(Settings::default()),
+        }
+    }
+
+    fn unavailable<T>() -> EngineResult<T> {
+        Err(EngineFailure::Internal(ENGINE_UNAVAILABLE.into()))
     }
 }
 
@@ -629,7 +810,7 @@ impl Engine for RealEngine {
         // journal, backlog and rate from the uploader, and process CPU plus
         // GPU engine utilisation (PDH `\GPU Engine(*)\Utilization Percentage`
         // filtered to this pid) for the overhead meters.
-        todo!("RealEngine::status: read capture, journal and uploader state")
+        Status::idle(&self.settings.lock().unwrap())
     }
 
     fn start_recording(&self) -> EngineResult<()> {
@@ -638,14 +819,14 @@ impl Engine for RealEngine {
         // and `PUT /v1/sessions/{id}` via the uploader (queued if offline),
         // then start `segcap_capture` with a segmenter callback that seals
         // segments into the journal and emits `SegmentSealed`.
-        todo!("RealEngine::start_recording: start segcap_capture with a segmenter")
+        Self::unavailable()
     }
 
     fn stop_recording(&self) -> EngineResult<()> {
         // Stop capture, let the segmenter seal the last segment, set the
         // session `Stopped` in the journal and post the state to the server.
         // The uploader keeps draining the backlog.
-        todo!("RealEngine::stop_recording: stop capture and seal the last segment")
+        Self::unavailable()
     }
 
     fn set_input_logging(&self, _enabled: bool) -> EngineResult<()> {
@@ -653,38 +834,37 @@ impl Engine for RealEngine {
         // `InputEventKind::InputLogging { enabled }` event at the current
         // session time, send a `logging_paused`/`logging_resumed` client event
         // with `t_hns`, and persist `Settings::input_logging`.
-        todo!("RealEngine::set_input_logging: toggle the input hook and log the change")
+        Self::unavailable()
     }
 
     fn settings(&self) -> Settings {
         // Read `settings.json` next to the journal (serde_json).
-        todo!("RealEngine::settings: load settings.json")
+        self.settings.lock().unwrap().clone()
     }
 
-    fn save_settings(&self, settings: Settings) -> EngineResult<Settings> {
-        // validate_settings(), write atomically (temp file + rename), apply
-        // `record_window_titles` and `input_logging` to a running session now;
-        // fps, encoder, capture method and audio apply from the next session.
-        let _ = settings;
-        todo!("RealEngine::save_settings: persist settings.json")
+    fn save_settings(&self, _settings: Settings) -> EngineResult<Settings> {
+        // Keep `server_url`, validate_settings(), write atomically (temp file
+        // + rename), apply `record_window_titles` and `input_logging` to a
+        // running session now; fps, encoder, capture method and audio apply
+        // from the next session.
+        Self::unavailable()
     }
 
-    fn enroll(&self, server_url: &str, enroll_key: &str) -> EngineResult<Enrollment> {
-        // POST {server_url}/v1/devices with `Authorization: Bearer <key>` and
-        // {"name": COMPUTERNAME, "os_version": ...}; store the returned token
-        // in the Windows credential manager, never in settings.json.
-        let _ = (server_url, enroll_key);
-        todo!("RealEngine::enroll: call POST /v1/devices through segcap_uploader")
+    fn enroll(&self, _server_url: &str, _enroll_key: &str) -> EngineResult<Enrollment> {
+        // normalize_server_url(), then POST {origin}/v1/devices with
+        // `Authorization: Bearer <key>` and {"name": COMPUTERNAME,
+        // "os_version": ...}; store the returned token in the Windows
+        // credential manager, never in settings.json.
+        Self::unavailable()
     }
 
     fn recent_sessions(&self) -> Vec<RecentSession> {
         // Last 5 sessions from the journal with per-state segment counts.
-        todo!("RealEngine::recent_sessions: query the journal")
+        Vec::new()
     }
 
     fn dismiss_recovery(&self) {
         // Forget the in-memory recovery report.
-        todo!("RealEngine::dismiss_recovery")
     }
 }
 
@@ -704,14 +884,80 @@ mod tests {
         assert!(validate_settings(&s).is_ok());
         s.fps = 31;
         assert!(validate_settings(&s).is_err());
-        assert!(normalize_server_url("capture.example.com").is_err());
-        assert_eq!(normalize_server_url(" https://a.example.com/ ").unwrap(), "https://a.example.com");
+        s.fps = 30;
+        s.data_dir = "relative\\segcap".into();
+        assert!(validate_settings(&s).is_err());
+    }
+
+    #[test]
+    fn server_url_rules() {
+        let ok = |u: &str| normalize_server_url(u).unwrap();
+        let bad = |u: &str| assert!(normalize_server_url(u).is_err(), "{u} should be refused");
+        assert_eq!(ok(" https://a.example.com/ "), "https://a.example.com");
+        assert_eq!(
+            ok("https://A.Example.com:8443"),
+            "https://a.example.com:8443"
+        );
+        assert_eq!(ok("http://localhost:8080"), "http://localhost:8080");
+        assert_eq!(ok("http://127.0.0.1:8080/"), "http://127.0.0.1:8080");
+        assert_eq!(ok("http://[::1]:8080"), "http://[::1]:8080");
+        bad("capture.example.com");
+        bad("http://capture.example.com");
+        bad("http://localhost.evil.example");
+        bad("ftp://capture.example.com");
+        bad("https://user:pw@capture.example.com");
+        bad("https://capture.example.com/?next=x");
+        bad("https://capture.example.com/#frag");
+        bad("https://capture.example.com/api");
+    }
+
+    #[test]
+    fn save_settings_keeps_server_url() {
+        let e = MockEngine::new(
+            Arc::new(|_| {}),
+            MockOptions {
+                demo: true,
+                recovery: false,
+            },
+        );
+        let mut s = e.settings();
+        s.server_url = "https://elsewhere.example".into();
+        s.fps = 60;
+        let saved = e.save_settings(s).unwrap();
+        assert_eq!(saved.server_url, "https://capture.example.com");
+        assert_eq!(saved.fps, 60);
+    }
+
+    #[test]
+    fn real_engine_fails_softly() {
+        let e = RealEngine::new(Arc::new(|_| {}));
+        assert!(!e.status().simulated);
+        assert!(
+            matches!(e.start_recording(), Err(EngineFailure::Internal(m)) if m == ENGINE_UNAVAILABLE)
+        );
+        assert!(e.enroll("https://a.example.com", "key-key-key").is_err());
+        assert!(e.recent_sessions().is_empty());
+    }
+
+    #[test]
+    fn mock_starts_fresh_without_demo() {
+        let e = MockEngine::new(Arc::new(|_| {}), MockOptions::default());
+        let st = e.status();
+        assert!(st.simulated && !st.enrolled);
+        assert!(e.recent_sessions().is_empty());
+        assert!(e.start_recording().is_err());
     }
 
     #[test]
     fn mock_seals_and_uploads() {
         let sink: EventSink = Arc::new(|_| {});
-        let e = MockEngine::new(sink, true);
+        let e = MockEngine::new(
+            sink,
+            MockOptions {
+                demo: true,
+                recovery: true,
+            },
+        );
         assert!(e.status().recovery.is_some());
         e.start_recording().unwrap();
         assert_eq!(e.status().state, RecorderState::Recording);

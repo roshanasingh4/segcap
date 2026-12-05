@@ -15,6 +15,11 @@ publish = false
 name = "segcap_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Use the simulated recorder by default (also selectable at run time with
+# SEGCAP_MOCK=1). Off by default so a release build never pretends to record.
+mock-engine = []
+
 [build-dependencies]
 tauri-build = { version = "2.8.0", features = [] }
 
@@ -28,6 +33,7 @@ serde_json = "1"
 anyhow = "1"
 thiserror = "2"
 uuid = { version = "1", features = ["v7"] }
+url = "2.5.9"
 segcap-core = { path = "../../crates/segcap-core" }
 segcap-capture = { path = "../../crates/segcap-capture" }
 segcap-uploader = { path = "../../crates/segcap-uploader" }
