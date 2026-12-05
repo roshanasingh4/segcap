@@ -405,6 +405,13 @@ pub struct SegmentView {
     /// deletes that file.
     pub events_sha256: Option<String>,
     pub events_size: Option<i64>,
+    /// When retention deleted the verified segment file: the media route
+    /// answers 410 from then on. `null` while the file is stored.
+    #[serde(default)]
+    pub video_expired_at: Option<DateTime<Utc>>,
+    /// The same for the verified events file.
+    #[serde(default)]
+    pub events_expired_at: Option<DateTime<Utc>>,
 }
 
 /// A segment as the detail view needs it. The fragment list is only
@@ -428,6 +435,8 @@ struct SegmentDbRow {
     events_status: Option<String>,
     events_sha256: Option<String>,
     events_size: Option<i64>,
+    video_expired_at: Option<DateTime<Utc>>,
+    events_expired_at: Option<DateTime<Utc>>,
 }
 
 /// One page of a session's segment rows, by index: `$2` is the first
@@ -437,7 +446,7 @@ const SEGMENTS_SQL: &str = "SELECT idx, state, start_hns, duration_hns, size_byt
         CASE WHEN jsonb_typeof(fragments) = 'array'
              THEN jsonb_array_length(fragments) END AS fragment_count,
         probe, uploaded_at, verified_at, events_count, events_status,
-        events_sha256, events_size
+        events_sha256, events_size, video_expired_at, events_expired_at
    FROM segments WHERE session_id = $1 AND idx >= $2 ORDER BY idx LIMIT $3";
 
 /// Segment rows embedded in the session detail: the first ones.
@@ -511,6 +520,8 @@ impl From<&SegmentDbRow> for SegmentView {
             events_status: r.events_status.clone(),
             events_sha256: r.events_sha256.clone(),
             events_size: r.events_size,
+            video_expired_at: r.video_expired_at,
+            events_expired_at: r.events_expired_at,
         }
     }
 }
@@ -852,7 +863,8 @@ pub async fn playlist(
 
 /// `GET .../segments/{index}/media`: the stable URI the playlist lists.
 /// Redirects to a fresh presigned URL of the verified copy, so the playlist
-/// itself never changes and links never expire.
+/// itself never changes and links never expire. 410 once retention has
+/// deleted the file (see `docs/storage.md`).
 pub async fn segment_media(
     _auth: ViewerAuth,
     State(state): State<AppState>,
@@ -860,14 +872,21 @@ pub async fn segment_media(
 ) -> ApiResult<Response> {
     let id = parse_session_id(&raw_id)?;
     let index = parse_index(raw_index)?;
-    let row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT state, upload_id FROM segments WHERE session_id = $1 AND idx = $2")
-            .bind(id)
-            .bind(index as i32)
-            .fetch_optional(&state.db)
-            .await?;
+    let row: Option<(String, Option<String>, bool)> = sqlx::query_as(
+        "SELECT state, upload_id, video_expired_at IS NOT NULL FROM segments
+          WHERE session_id = $1 AND idx = $2",
+    )
+    .bind(id)
+    .bind(index as i32)
+    .fetch_optional(&state.db)
+    .await?;
     let upload_id = match row {
-        Some((s, Some(upload_id))) if s == "verified" => upload_id,
+        Some((s, Some(_), true)) if s == "verified" => {
+            return Err(ApiError::gone(
+                "the segment file was deleted after its retention window",
+            ))
+        }
+        Some((s, Some(upload_id), false)) if s == "verified" => upload_id,
         _ => return Err(ApiError::not_found("no verified segment with this index")),
     };
     let url = state
@@ -935,15 +954,21 @@ pub async fn segment_events(
 ) -> ApiResult<Response> {
     let id = parse_session_id(&raw_id)?;
     let index = parse_index(raw_index)?;
-    let row: Option<(String, Option<i64>, Option<String>)> = sqlx::query_as(
-        "SELECT state, events_size, upload_id FROM segments WHERE session_id = $1 AND idx = $2",
+    let row: Option<(String, Option<i64>, Option<String>, bool)> = sqlx::query_as(
+        "SELECT state, events_size, upload_id, events_expired_at IS NOT NULL FROM segments
+          WHERE session_id = $1 AND idx = $2",
     )
     .bind(id)
     .bind(index as i32)
     .fetch_optional(&state.db)
     .await?;
     let (size, upload_id) = match row {
-        Some((s, size, Some(upload_id))) if s == "verified" => {
+        Some((s, _, Some(_), true)) if s == "verified" => {
+            return Err(ApiError::gone(
+                "the events file was deleted after its retention window",
+            ))
+        }
+        Some((s, size, Some(upload_id), false)) if s == "verified" => {
             (size.unwrap_or(0).max(0) as u64, upload_id)
         }
         _ => return Err(ApiError::not_found("no verified events for this segment")),

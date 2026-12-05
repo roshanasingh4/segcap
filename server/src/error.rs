@@ -11,6 +11,9 @@ pub enum ErrorCode {
     Forbidden,
     NotFound,
     Conflict,
+    /// The resource existed and was removed for good: a segment's file
+    /// after its retention window (410).
+    Gone,
     Invalid,
     UploadExpired,
     ChecksumMismatch,
@@ -30,6 +33,7 @@ impl ErrorCode {
             Self::Forbidden => "forbidden",
             Self::NotFound => "not_found",
             Self::Conflict => "conflict",
+            Self::Gone => "gone",
             Self::Invalid => "invalid",
             Self::UploadExpired => "upload_expired",
             Self::ChecksumMismatch => "checksum_mismatch",
@@ -46,6 +50,7 @@ impl ErrorCode {
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::NotFound | Self::UploadExpired => StatusCode::NOT_FOUND,
             Self::Conflict | Self::ChecksumMismatch => StatusCode::CONFLICT,
+            Self::Gone => StatusCode::GONE,
             Self::Invalid => StatusCode::BAD_REQUEST,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::LimitExceeded => StatusCode::PAYLOAD_TOO_LARGE,
@@ -94,6 +99,9 @@ impl ApiError {
     }
     pub fn not_found(what: impl Into<String>) -> Self {
         Self::new(ErrorCode::NotFound, what)
+    }
+    pub fn gone(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Gone, msg)
     }
     pub fn conflict(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::Conflict, msg)
