@@ -12,10 +12,23 @@
 //! # Memory
 //!
 //! An action can only be handed back once every action that started
-//! before it is finished, so what is held is bounded by how long an action
-//! may stay open: [`MAX_ACTION_HOLD_HNS`]. A button or key held longer is
-//! cut there and marked `interrupted: "timeout"`. A drag keeps at most
-//! [`MAX_DRAG_PATH_POINTS`] points.
+//! before it is finished, so finished actions wait behind the oldest one
+//! that is still open. Three limits bound what is held, whatever the
+//! events are:
+//!
+//! - an action stays open for at most [`MAX_ACTION_HOLD_HNS`]; a button or
+//!   key held longer is cut there and marked `interrupted: "timeout"`;
+//! - at most [`MAX_HELD_ACTIONS`] finished actions, with at most
+//!   [`MAX_HELD_PATH_POINTS`] drag path points between them, wait at any
+//!   time; when either is exceeded the oldest open action is cut (also
+//!   `"timeout"`) until the rest can be handed back;
+//! - a drag keeps at most [`MAX_DRAG_PATH_POINTS`] points.
+//!
+//! # Arithmetic
+//!
+//! Event times and coordinates come from files nobody vouches for. Every
+//! operation on them here saturates or is widened first, so no stream of
+//! events can make the reducer panic.
 
 use crate::model::{Hns, InputEventKind, MouseButton, HNS_PER_MS, HNS_PER_SEC};
 use serde::Serialize;
@@ -42,8 +55,19 @@ pub const POST_ACTION_SETTLE_HNS: Hns = 500 * HNS_PER_MS;
 pub const MAX_ACTION_HOLD_HNS: Hns = 600 * HNS_PER_SEC;
 /// Points kept for one drag; a longer path is cut short and flagged.
 pub const MAX_DRAG_PATH_POINTS: usize = 50_000;
-/// Non-modifier keys tracked as held at the same time.
+/// Non-modifier keys tracked as held at the same time. One more cuts the
+/// one held longest (`interrupted: "timeout"`).
 pub const MAX_KEYS_DOWN: usize = 16;
+/// A key-down for a key that is already down is an auto-repeat only if it
+/// comes this soon after the previous down of that key. Keyboards repeat
+/// every few tens of milliseconds after an initial delay of at most one
+/// second, so a longer silence means the release was lost: the earlier
+/// press is closed (`interrupted: "missing_release"`) and a new one starts.
+pub const KEY_REPEAT_MAX_GAP_HNS: Hns = 2 * HNS_PER_SEC;
+/// Finished actions that may wait behind one that is still open.
+pub const MAX_HELD_ACTIONS: usize = 4096;
+/// Drag path points those waiting actions may hold between them.
+pub const MAX_HELD_PATH_POINTS: usize = 200_000;
 /// Application names are cut to this many characters in derived files.
 pub const MAX_APP_CHARS: usize = 128;
 
@@ -59,6 +83,10 @@ pub struct ActionThresholds {
     pub post_action_settle_hns: Hns,
     pub max_action_hold_hns: Hns,
     pub max_drag_path_points: u64,
+    pub key_repeat_max_gap_hns: Hns,
+    pub max_keys_down: u64,
+    pub max_held_actions: u64,
+    pub max_held_path_points: u64,
 }
 
 impl ActionThresholds {
@@ -73,6 +101,10 @@ impl ActionThresholds {
             post_action_settle_hns: POST_ACTION_SETTLE_HNS,
             max_action_hold_hns: MAX_ACTION_HOLD_HNS,
             max_drag_path_points: MAX_DRAG_PATH_POINTS as u64,
+            key_repeat_max_gap_hns: KEY_REPEAT_MAX_GAP_HNS,
+            max_keys_down: MAX_KEYS_DOWN as u64,
+            max_held_actions: MAX_HELD_ACTIONS as u64,
+            max_held_path_points: MAX_HELD_PATH_POINTS as u64,
         }
     }
 }
@@ -211,15 +243,20 @@ pub struct Action {
     /// strictly before the action does.
     pub frame_before: Option<u64>,
     /// First frame that starts at least [`POST_ACTION_SETTLE_HNS`] after
-    /// the last event, in that event's clip.
+    /// the last event, in that event's clip (which is `clip` unless the
+    /// action runs across a seamless clip change). `None` if that clip
+    /// ends first or the last event has no frame.
     pub frame_after: Option<u64>,
     /// Focused application when the action started, if known.
     pub app: Option<String>,
     /// Modifiers held when the action started (`ctrl`, `shift`, `alt`,
-    /// `win`); `null` when key events were removed from the export.
+    /// `win`). `null` when they are not known: key events were removed
+    /// from the export, or the action started after a hole in the video
+    /// or a pause of input logging and before the next key event.
     pub modifiers: Option<Vec<&'static str>>,
     /// Why the action has no proper end, if it has none: `gap`,
-    /// `input_paused`, `timeout`, `missing_release` or `end`.
+    /// `input_paused`, `timeout` (cut by one of the reducer's limits),
+    /// `missing_release` or `end`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interrupted: Option<&'static str>,
     #[serde(flatten)]
@@ -404,6 +441,9 @@ struct Span {
     frame_before: Option<u64>,
     app: Option<String>,
     mods: [bool; 4],
+    /// False if `mods` is a guess: nothing has reported the modifiers
+    /// since the last hole in the input.
+    mods_known: bool,
 }
 
 impl Span {
@@ -510,6 +550,10 @@ fn simplify_path(path: &[[i64; 3]], tol: u32) -> Vec<[i64; 3]> {
     if tol == 0 || path.len() < 3 {
         return path.to_vec();
     }
+    // Coordinates are i32, so differences fit in 34 bits and every
+    // product below fits in i128 except the last squares, which saturate:
+    // only for points billions of pixels apart, where it no longer
+    // matters which of them is kept.
     let tol2 = i128::from(tol) * i128::from(tol);
     let mut keep = vec![false; path.len()];
     keep[0] = true;
@@ -531,13 +575,17 @@ fn simplify_path(path: &[[i64; 3]], tol: u32) -> Vec<[i64; 3]> {
                 px * px + py * py
             } else {
                 let cross = dx * py - dy * px;
-                cross * cross
+                cross.saturating_mul(cross)
             };
             if scaled > worst.0 {
                 worst = (scaled, k);
             }
         }
-        let limit = if len2 == 0 { tol2 } else { tol2 * len2 };
+        let limit = if len2 == 0 {
+            tol2
+        } else {
+            tol2.saturating_mul(len2)
+        };
         if worst.0 > limit {
             keep[worst.1] = true;
             stack.push((a, worst.1));
@@ -560,6 +608,9 @@ pub struct Reducer<'a> {
     next_break: usize,
     app: Option<String>,
     mods: [bool; 4],
+    /// False from a hole in the input (lost video, a pause of input
+    /// logging) until a key event reports the modifiers again.
+    mods_known: bool,
     presses: [Option<Press>; 5],
     pending_click: Option<Done>,
     burst: Option<Burst>,
@@ -568,6 +619,8 @@ pub struct Reducer<'a> {
     mod_holds: [Option<ModHold>; 4],
     /// Finished actions by the index of their first event.
     done: BTreeMap<u64, Done>,
+    /// Drag path points held in `done`.
+    held_points: usize,
     emitted: u64,
 }
 
@@ -579,6 +632,11 @@ impl<'a> Reducer<'a> {
             next_break: 0,
             app: None,
             mods: [false; 4],
+            // Nothing is known at the start either, but a recording
+            // starts with the person's hands off the keyboard far more
+            // often than not, and calling every action before the first
+            // key event unknown would cost more than it tells.
+            mods_known: true,
             presses: Default::default(),
             pending_click: None,
             burst: None,
@@ -586,6 +644,7 @@ impl<'a> Reducer<'a> {
             keys: Vec::new(),
             mod_holds: Default::default(),
             done: BTreeMap::new(),
+            held_points: 0,
             emitted: 0,
         }
     }
@@ -601,11 +660,18 @@ impl<'a> Reducer<'a> {
             frame_before: e.frame_before,
             app: self.app.clone(),
             mods: self.mods,
+            mods_known: self.mods_known,
         }
     }
 
     fn finish_done(&mut self, d: Done) {
-        self.done.insert(d.span.first_i, d);
+        self.held_points += d.params.path.as_ref().map_or(0, Vec::len);
+        if let Some(replaced) = self.done.insert(d.span.first_i, d) {
+            // Two actions never start on the same event; if a caller
+            // feeds duplicate indices, the earlier one gives way.
+            let points = replaced.params.path.as_ref().map_or(0, Vec::len);
+            self.held_points = self.held_points.saturating_sub(points);
+        }
     }
 
     // -- closing open actions ------------------------------------------------
@@ -796,7 +862,10 @@ impl<'a> Reducer<'a> {
         }
         // A modifier that was down and did nothing is not an action.
         self.mod_holds = Default::default();
+        // Keys can go down or up while nothing is recorded: until a key
+        // event reports the modifiers again they are not known.
         self.mods = [false; 4];
+        self.mods_known = false;
     }
 
     /// A modifier is doing something: it is not a lone tap any more.
@@ -809,25 +878,23 @@ impl<'a> Reducer<'a> {
         if self
             .pending_click
             .as_ref()
-            .is_some_and(|c| t - c.span.t0 > DOUBLE_CLICK_INTERVAL_HNS)
+            .is_some_and(|c| t.saturating_sub(c.span.t0) > DOUBLE_CLICK_INTERVAL_HNS)
         {
             self.flush_pending_click();
         }
         if self
             .burst
             .as_ref()
-            .is_some_and(|b| t - b.span.t_last > SCROLL_COALESCE_GAP_HNS)
+            .is_some_and(|b| t.saturating_sub(b.span.t_last) > SCROLL_COALESCE_GAP_HNS)
         {
             self.close_burst();
         }
-        if self
-            .run
-            .as_ref()
-            .is_some_and(|r| t - r.span.t_last > TYPING_MAX_GAP_HNS && r.down.is_empty())
-        {
+        if self.run.as_ref().is_some_and(|r| {
+            t.saturating_sub(r.span.t_last) > TYPING_MAX_GAP_HNS && r.down.is_empty()
+        }) {
             self.close_run();
         }
-        let old = |s: &Span| t - s.t0 > MAX_ACTION_HOLD_HNS;
+        let old = |s: &Span| t.saturating_sub(s.t0) > MAX_ACTION_HOLD_HNS;
         for slot in 0..self.presses.len() {
             if self.presses[slot].as_ref().is_some_and(|p| old(&p.span)) {
                 self.close_press(slot, Some("timeout"));
@@ -923,6 +990,14 @@ impl<'a> Reducer<'a> {
             None => {}
         }
         self.release(out);
+        // What is left in `done` waits behind an open action. If that is
+        // too much, the open action is what gives way.
+        while self.done.len() > MAX_HELD_ACTIONS || self.held_points > MAX_HELD_PATH_POINTS {
+            if !self.close_oldest_open() {
+                break;
+            }
+            self.release(out);
+        }
     }
 
     /// The stream has ended: close everything and hand back the rest.
@@ -952,7 +1027,7 @@ impl<'a> Reducer<'a> {
         let first_click = match self.pending_click.take() {
             Some(c)
                 if button == MouseButton::Left
-                    && e.t_hns - c.span.t0 <= DOUBLE_CLICK_INTERVAL_HNS
+                    && e.t_hns.saturating_sub(c.span.t0) <= DOUBLE_CLICK_INTERVAL_HNS
                     && c.params.x.zip(c.params.y).is_some_and(|(cx, cy)| {
                         reach(cx, cy, x, y) <= i64::from(DOUBLE_CLICK_DISTANCE_PX)
                     }) =>
@@ -1002,7 +1077,7 @@ impl<'a> Reducer<'a> {
         }
         if let Some(b) = &mut self.burst {
             b.span.touch(e);
-            b.delta += i64::from(delta);
+            b.delta = b.delta.saturating_add(i64::from(delta));
             b.events += 1;
         }
     }
@@ -1014,6 +1089,7 @@ impl<'a> Reducer<'a> {
             // state; this only has to notice the edges.
             let was_down = self.mods[m];
             self.mods = reported;
+            self.mods_known = true;
             if down && !was_down {
                 // Pressing a second modifier: neither is a lone tap.
                 let alone = self.mods.iter().filter(|&&held| held).count() == 1;
@@ -1046,6 +1122,7 @@ impl<'a> Reducer<'a> {
             return;
         }
         self.mods = reported;
+        self.mods_known = true;
         if !down {
             if let Some(at) = self.keys.iter().position(|k| k.vk == vk) {
                 self.keys[at].span.touch(e);
@@ -1059,11 +1136,17 @@ impl<'a> Reducer<'a> {
             return;
         }
         self.use_modifiers();
-        if let Some(k) = self.keys.iter_mut().find(|k| k.vk == vk) {
-            // Auto-repeat of a held key.
-            k.span.touch(e);
-            k.repeats += 1;
-            return;
+        if let Some(at) = self.keys.iter().position(|k| k.vk == vk) {
+            let k = &mut self.keys[at];
+            if e.t_hns.saturating_sub(k.span.t_last) <= KEY_REPEAT_MAX_GAP_HNS {
+                // Auto-repeat of a held key.
+                k.span.touch(e);
+                k.repeats += 1;
+                return;
+            }
+            // Too long after the last down to be a repeat: the release
+            // was lost, and this is a new press.
+            self.close_key(at, Some("missing_release"));
         }
         let command = self.mods[CTRL] || self.mods[ALT] || self.mods[WIN];
         let legend = us_legend(vk);
@@ -1074,7 +1157,7 @@ impl<'a> Reducer<'a> {
             let continues = self
                 .run
                 .as_ref()
-                .is_some_and(|r| e.t_hns - r.span.t_last <= TYPING_MAX_GAP_HNS);
+                .is_some_and(|r| e.t_hns.saturating_sub(r.span.t_last) <= TYPING_MAX_GAP_HNS);
             if !continues {
                 self.close_run();
                 self.run = Some(Run {
@@ -1110,6 +1193,8 @@ impl<'a> Reducer<'a> {
         self.close_run();
         self.close_burst();
         if self.keys.len() >= MAX_KEYS_DOWN {
+            // More keys than a keyboard reports at once: releases were
+            // lost. The one held longest gives way.
             self.close_key(0, Some("timeout"));
         }
         self.keys.push(KeyHold {
@@ -1139,6 +1224,58 @@ impl<'a> Reducer<'a> {
             .min()
     }
 
+    /// Cut the open action that started first, so that what waits behind
+    /// it can be handed back. False if nothing is open.
+    fn close_oldest_open(&mut self) -> bool {
+        enum Open {
+            Press(usize),
+            PendingClick,
+            Burst,
+            Run,
+            Key(usize),
+            ModHold(usize),
+        }
+        let mut oldest: Option<(u64, Open)> = None;
+        let mut consider = |first_i: u64, open: Open| {
+            if oldest.as_ref().is_none_or(|(i, _)| first_i < *i) {
+                oldest = Some((first_i, open));
+            }
+        };
+        for (slot, p) in self.presses.iter().enumerate() {
+            if let Some(p) = p {
+                let first = p.first_click.as_ref().map_or(&p.span, |c| &c.span);
+                consider(first.first_i, Open::Press(slot));
+            }
+        }
+        if let Some(c) = &self.pending_click {
+            consider(c.span.first_i, Open::PendingClick);
+        }
+        if let Some(b) = &self.burst {
+            consider(b.span.first_i, Open::Burst);
+        }
+        if let Some(r) = &self.run {
+            consider(r.span.first_i, Open::Run);
+        }
+        for (at, k) in self.keys.iter().enumerate() {
+            consider(k.span.first_i, Open::Key(at));
+        }
+        for (m, h) in self.mod_holds.iter().enumerate() {
+            if let Some(h) = h {
+                consider(h.span.first_i, Open::ModHold(m));
+            }
+        }
+        match oldest {
+            Some((_, Open::Press(slot))) => self.close_press(slot, Some("timeout")),
+            Some((_, Open::PendingClick)) => self.flush_pending_click(),
+            Some((_, Open::Burst)) => self.close_burst(),
+            Some((_, Open::Run)) => self.close_run(),
+            Some((_, Open::Key(at))) => self.close_key(at, Some("timeout")),
+            Some((_, Open::ModHold(m))) => self.mod_holds[m] = None,
+            None => return false,
+        }
+        true
+    }
+
     fn release(&mut self, out: &mut Vec<Action>) {
         let limit = self.oldest_open();
         while let Some(entry) = self.done.first_entry() {
@@ -1146,13 +1283,15 @@ impl<'a> Reducer<'a> {
                 break;
             }
             let d = entry.remove();
+            let points = d.params.path.as_ref().map_or(0, Vec::len);
+            self.held_points = self.held_points.saturating_sub(points);
             let settled =
                 (self.video.tick_of)(d.span.t_last.saturating_add(POST_ACTION_SETTLE_HNS));
             let frame_after = d
                 .span
                 .last_clip
                 .and_then(|clip| (self.video.frame_at_or_after)(clip, settled));
-            let modifiers = (!self.opts.keys_removed).then(|| {
+            let modifiers = (!self.opts.keys_removed && d.span.mods_known).then(|| {
                 MOD_NAMES
                     .iter()
                     .zip(d.span.mods)
@@ -1916,9 +2055,11 @@ mod tests {
         assert_eq!(a[0].interrupted, Some("input_paused"));
         assert_eq!(a[0].events, [1, 1]);
         assert_eq!(a[0].modifiers, Some(vec!["ctrl"]));
-        // After the pause the old modifier state is not trusted.
-        assert_eq!(a[1].modifiers, Some(vec![]));
+        // After the pause the old modifier state is not trusted, and
+        // nothing else is known until a key event reports it again.
+        assert_eq!(a[1].modifiers, None);
         assert_eq!(a[1].interrupted, None);
+        assert_eq!(a[2].modifiers, Some(vec![]));
         // A typing run is complete as far as it goes.
         assert_eq!(a[2].interrupted, None);
         assert_eq!(a[2].params.count, Some(2));
@@ -2016,5 +2157,292 @@ mod tests {
         let line = r#"{"i":8,"t_hns":5,"t_s":0.0000005,"frame":null,"frame_before":null,"clip":null,"clip_frame":null,"type":"something_new","x":"y"}"#;
         let e = RawEvent::from_json(&serde_json::from_str(line).unwrap()).unwrap();
         assert_eq!((e.clip, e.frame_before, e.kind), (None, None, None));
+    }
+
+    /// Feed `events` straight to a reducer over one endless clip, with
+    /// the exporter's own (clamping) tick conversion.
+    fn reduce_raw(events: &[(Hns, InputEventKind)]) -> (Vec<Action>, usize) {
+        let after = |_: u32, _: i64| None;
+        let tick = |t: Hns| crate::fmp4::hns_to_ticks(t, 90_000);
+        let mut r = Reducer::new(
+            ReducerOptions {
+                drag_path_tolerance_px: 3,
+                ..Default::default()
+            },
+            VideoContext {
+                frame_at_or_after: &after,
+                breaks: &[0, 1_000_000],
+                tick_of: &tick,
+            },
+        );
+        let mut out = Vec::new();
+        let mut most_waiting = 0;
+        for (i, (t_hns, kind)) in events.iter().enumerate() {
+            let e = RawEvent {
+                i: i as u64,
+                t_hns: *t_hns,
+                clip: Some(0),
+                frame_before: None,
+                kind: Some(kind.clone()),
+            };
+            r.push(&e, &mut out);
+            most_waiting = most_waiting.max(r.done.len());
+        }
+        r.finish(&mut out);
+        (out, most_waiting)
+    }
+
+    #[test]
+    fn extreme_times_and_coordinates_never_panic() {
+        use InputEventKind::{Key, MouseButton as Button, MouseMove, MouseWheel};
+        let button = |down| Button {
+            x: 1,
+            y: 1,
+            button: Left,
+            down,
+        };
+        let wheel = MouseWheel {
+            x: 0,
+            y: 0,
+            delta: i32::MAX,
+            horizontal: false,
+        };
+        let key = |vk, down| Key {
+            vk,
+            scan: 1,
+            down,
+            modifiers: Modifiers::default(),
+        };
+        let (lo, hi) = (i64::MIN, i64::MAX);
+        let cases: Vec<Vec<(Hns, InputEventKind)>> = vec![
+            // A press at one end of the clock, anything at the other.
+            vec![(lo, button(true)), (hi, MouseMove { x: 1, y: 2 })],
+            vec![(lo, wheel.clone()), (hi, wheel.clone())],
+            vec![(lo, key(DELETE, true)), (hi, key(DELETE, true))],
+            vec![(lo, key(0x41, true)), (hi, key(0x42, true))],
+            // A finished click, then a press at the far end.
+            vec![(lo, button(true)), (lo, button(false)), (hi, button(true))],
+            // The same, running backwards.
+            vec![(hi, button(true)), (hi, button(false)), (lo, button(true))],
+            vec![(hi, key(0x41, true)), (lo, key(0x41, true))],
+            vec![(hi, wheel.clone()), (lo, wheel.clone()), (0, wheel)],
+            // A drag across the whole coordinate space, thinned.
+            vec![
+                (0, button(true)),
+                (
+                    1,
+                    MouseMove {
+                        x: i32::MIN,
+                        y: i32::MIN,
+                    },
+                ),
+                (
+                    2,
+                    MouseMove {
+                        x: i32::MAX,
+                        y: i32::MIN,
+                    },
+                ),
+                (
+                    3,
+                    MouseMove {
+                        x: i32::MIN,
+                        y: i32::MAX,
+                    },
+                ),
+                (
+                    4,
+                    MouseMove {
+                        x: i32::MAX,
+                        y: i32::MAX,
+                    },
+                ),
+                (5, button(false)),
+            ],
+        ];
+        for events in cases {
+            let (out, _) = reduce_raw(&events);
+            assert!(!out.is_empty(), "{events:?}");
+        }
+        let far = [
+            [0, i64::from(i32::MIN), i64::from(i32::MIN)],
+            [1, i64::from(i32::MAX), i64::from(i32::MIN)],
+            [2, i64::from(i32::MIN), i64::from(i32::MAX)],
+            [3, i64::from(i32::MAX), i64::from(i32::MAX)],
+        ];
+        for tol in [1, 1000, u32::MAX] {
+            let kept = simplify_path(&far, tol);
+            assert_eq!((kept[0], kept[kept.len() - 1]), (far[0], far[3]));
+        }
+    }
+
+    #[test]
+    fn the_backlog_behind_an_open_action_is_bounded() {
+        use InputEventKind::{Key, MouseButton as Button, MouseMove};
+        let key = |down| Key {
+            vk: DELETE,
+            scan: 1,
+            down,
+            modifiers: Modifiers::default(),
+        };
+        let right = |x, down| Button {
+            x,
+            y: 0,
+            button: Right,
+            down,
+        };
+        // A key goes down and stays down (its release is lost) while
+        // thousands of clicks are made, all inside the ten minutes a key
+        // may be held. Every click is finished at once but has to wait
+        // behind the key.
+        let clicks = 3 * MAX_HELD_ACTIONS;
+        let mut events = vec![(0, key(true))];
+        for n in 0..clicks as i64 {
+            events.push((1000 + n * 20_000, right(0, true)));
+            events.push((1000 + n * 20_000 + 5_000, right(0, false)));
+        }
+        assert!(events[events.len() - 1].0 < MAX_ACTION_HOLD_HNS);
+        let (out, most_waiting) = reduce_raw(&events);
+        assert_eq!(out.len(), clicks + 1);
+        assert!(
+            most_waiting <= MAX_HELD_ACTIONS + 1,
+            "{most_waiting} actions waited"
+        );
+        // The key gave way, and says so; nothing else was touched.
+        assert_eq!(out[0].kind, ActionKind::KeyPress);
+        assert_eq!(out[0].interrupted, Some("timeout"));
+        assert!(out[1..]
+            .iter()
+            .all(|a| a.kind == ActionKind::RightClick && a.interrupted.is_none()));
+        assert!(out.windows(2).all(|w| w[0].events[0] < w[1].events[0]));
+
+        // The same with few actions that are large: drags of 1000 points.
+        let points = 1000;
+        let drags = 2 * MAX_HELD_PATH_POINTS / points;
+        let mut events = vec![(0, key(true))];
+        let mut t = 1000;
+        for _ in 0..drags {
+            events.push((t, right(0, true)));
+            for k in 1..points as i32 - 1 {
+                t += 10;
+                // A zigzag, so that thinning the path keeps every point.
+                let y = if k % 2 == 0 { 0 } else { 100 };
+                events.push((t, MouseMove { x: k * 10, y }));
+            }
+            t += 10;
+            events.push((t, right(points as i32 * 10, false)));
+            t += 10;
+        }
+        assert!(t < MAX_ACTION_HOLD_HNS);
+        let (out, most_waiting) = reduce_raw(&events);
+        assert_eq!(out.len(), drags + 1);
+        assert!(drags < MAX_HELD_ACTIONS);
+        assert!(
+            most_waiting <= MAX_HELD_PATH_POINTS / points + 1,
+            "{most_waiting} drags waited"
+        );
+        assert_eq!(out[0].interrupted, Some("timeout"));
+        assert!(out[1..].iter().all(|a| {
+            a.kind == ActionKind::Drag
+                && a.interrupted.is_none()
+                && a.params.path.as_ref().is_some_and(|p| p.len() == points)
+        }));
+
+        // Below the limits nothing is cut.
+        let mut s = Stream::new();
+        s.key(S, DELETE, true);
+        for n in 0..100 {
+            s.click(2 * S + n * 600 * MS, 5, 5);
+        }
+        s.key(100 * S, DELETE, false);
+        let a = s.reduce();
+        assert_eq!(a.len(), 101);
+        assert!(a.iter().all(|a| a.interrupted.is_none()));
+    }
+
+    #[test]
+    fn a_key_down_long_after_the_last_is_a_new_press() {
+        // Held with auto-repeat: one press.
+        let mut s = Stream::new();
+        s.key(S, DELETE, true);
+        for n in 0..20 {
+            s.key(S + 500 * MS + n * 33 * MS, DELETE, true);
+        }
+        s.key(3 * S, DELETE, false);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["key_press"]);
+        assert_eq!(a[0].params.repeats, Some(20));
+        assert_eq!((a[0].t_hns, a[0].t_end_hns), (S, 3 * S));
+        assert_eq!(a[0].interrupted, None);
+
+        // The release at 1 s is lost. The next press of the key, a minute
+        // later, is not an auto-repeat of the first.
+        let mut s = Stream::new();
+        s.key(S, DELETE, true)
+            .key(61 * S, DELETE, true)
+            .key(61 * S + 80 * MS, DELETE, false);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["key_press", "key_press"]);
+        assert_eq!(a[0].interrupted, Some("missing_release"));
+        assert_eq!((a[0].t_hns, a[0].t_end_hns), (S, S));
+        assert_eq!(a[0].params.repeats, None);
+        assert_eq!(a[1].interrupted, None);
+        assert_eq!((a[1].t_hns, a[1].t_end_hns), (61 * S, 61 * S + 80 * MS));
+        assert_eq!(a[1].params.repeats, None);
+
+        // The limit is on the silence between two downs, not on the hold.
+        let mut s = Stream::new();
+        s.key(S, DELETE, true)
+            .key(S + KEY_REPEAT_MAX_GAP_HNS, DELETE, true)
+            .key(S + 2 * KEY_REPEAT_MAX_GAP_HNS + 1, DELETE, true)
+            .key(10 * S, DELETE, false);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["key_press", "key_press"]);
+        assert_eq!(a[0].params.repeats, Some(1));
+        assert_eq!(a[0].interrupted, Some("missing_release"));
+        assert_eq!(a[1].interrupted, None);
+
+        // A hotkey with a lost release does not swallow the next one.
+        let mut s = Stream::new();
+        s.key(S, LCTRL, true)
+            .key(S + 100 * MS, 0x53, true)
+            .key(30 * S, 0x53, true)
+            .key(30 * S + 50 * MS, 0x53, false)
+            .key(31 * S, LCTRL, false);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["hotkey", "hotkey"]);
+        assert_eq!(a[0].interrupted, Some("missing_release"));
+        assert_eq!(a[0].t_end_hns, S + 100 * MS);
+        assert_eq!(a[1].interrupted, None);
+    }
+
+    #[test]
+    fn modifiers_are_unknown_after_a_hole_until_a_key_event() {
+        // Shift goes down, then the video stops for ten seconds.
+        let mut s = Stream::with_clips(&[(0, 10), (20, 60)]);
+        s.key(S, LSHIFT, true)
+            .click(2 * S, 1, 1)
+            .click(21 * S, 1, 1)
+            .wheel(22 * S, 120, false);
+        // Shift was released during the hole; the next key event says so.
+        s.held.clear();
+        s.tap(23 * S, ENTER).click(24 * S, 1, 1);
+        let a = s.reduce();
+        assert_eq!(
+            kinds(&a),
+            ["click", "click", "scroll", "key_press", "click"]
+        );
+        assert_eq!(a[0].modifiers, Some(vec!["shift"]));
+        assert_eq!(a[1].modifiers, None);
+        assert_eq!(a[2].modifiers, None);
+        assert_eq!(a[3].modifiers, Some(vec![]));
+        assert_eq!(a[4].modifiers, Some(vec![]));
+        assert!(serde_json::to_string(&a[1])
+            .unwrap()
+            .contains("\"modifiers\":null"));
+        // Before the first key event of a session nothing is held.
+        let mut s = Stream::new();
+        s.click(S, 1, 1);
+        assert_eq!(s.reduce()[0].modifiers, Some(vec![]));
     }
 }
