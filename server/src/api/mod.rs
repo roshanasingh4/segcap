@@ -3,6 +3,7 @@
 mod devices;
 pub mod read;
 mod sessions;
+pub mod storage;
 mod uploads;
 pub mod watermark;
 
@@ -157,6 +158,10 @@ pub fn router(state: AppState) -> Router {
             get(watermark::session_watermark),
         )
         .route("/watermarks", get(watermark::feed))
+        .route("/storage", get(storage::summary))
+        .route("/storage/devices", get(storage::devices))
+        .route("/storage/sessions", get(storage::sessions))
+        .route("/storage/audit", get(storage::audit))
         .route(
             "/devices/{device_id}/watermark",
             get(watermark::device_watermark),

@@ -86,6 +86,11 @@ pub struct Metrics {
     long_polls_over_cap: AtomicU64,
     long_polls_pool_timeout: AtomicU64,
     stale_copies_deleted: AtomicU64,
+    /// Reason -> (objects, bytes) removed by the storage job in this
+    /// process. Keys are [`crate::lifecycle::Reason`] labels: a closed set.
+    storage_removed: Mutex<BTreeMap<String, (u64, u64)>>,
+    storage_runs_ok: AtomicU64,
+    storage_runs_failed: AtomicU64,
 }
 
 impl Metrics {
@@ -145,6 +150,25 @@ impl Metrics {
 
     pub fn stale_copies_deleted(&self, n: u64) {
         self.stale_copies_deleted.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// A run of the storage job ended in this process.
+    pub fn storage_run(&self, stats: &crate::lifecycle::RunStats, ok: bool) {
+        let counter = if ok {
+            &self.storage_runs_ok
+        } else {
+            &self.storage_runs_failed
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        let mut m = self
+            .storage_removed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for (reason, t) in &stats.removed {
+            let e = m.entry(reason.clone()).or_default();
+            e.0 += t.objects;
+            e.1 += t.bytes;
+        }
     }
 }
 
@@ -266,6 +290,44 @@ pub async fn render(state: &AppState) -> sqlx::Result<String> {
             "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}"
         );
     }
+    crate::usage::render_metrics(state, &mut out).await?;
+    let removed = m
+        .storage_removed
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    for (name, help, pick) in [
+        (
+            "segcap_storage_removed_objects_total",
+            "Objects deleted and multipart uploads aborted by the storage job in this process, by reason.",
+            0,
+        ),
+        (
+            "segcap_storage_removed_bytes_total",
+            "Bytes freed by the storage job in this process, by reason.",
+            1,
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter");
+        for reason in crate::lifecycle::Reason::ALL {
+            let (objects, bytes) = removed.get(reason.as_str()).copied().unwrap_or((0, 0));
+            let _ = writeln!(
+                out,
+                "{name}{{reason=\"{}\"}} {}",
+                reason.as_str(),
+                if pick == 0 { objects } else { bytes }
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "# HELP segcap_storage_job_runs_total Runs of the storage job in this process, by result.\n\
+         # TYPE segcap_storage_job_runs_total counter\n\
+         segcap_storage_job_runs_total{{result=\"ok\"}} {}\n\
+         segcap_storage_job_runs_total{{result=\"error\"}} {}",
+        m.storage_runs_ok.load(Ordering::Relaxed),
+        m.storage_runs_failed.load(Ordering::Relaxed)
+    );
     let _ = writeln!(
         out,
         "# HELP segcap_http_requests_total API requests answered, by method, route and status.\n\

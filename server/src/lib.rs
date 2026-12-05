@@ -9,6 +9,7 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod jobs;
+pub mod lifecycle;
 pub mod metrics;
 pub mod mp4scan;
 pub mod playlist;
@@ -16,6 +17,7 @@ pub mod ratelimit;
 pub mod storage;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod usage;
 pub mod verify;
 pub mod watermark;
 
@@ -64,6 +66,8 @@ pub struct AppState {
     /// wait (watermark long polls) answer with what they have, so the
     /// drain does not take as long as the longest poll.
     pub closing: CancellationToken,
+    /// The storage totals `/metrics` reports, reused for a short while.
+    pub usage_cache: Arc<usage::UsageCache>,
 }
 
 impl AppState {
@@ -84,6 +88,7 @@ impl AppState {
             long_polls: Arc::new(watermark::LongPolls::default()),
             readiness: Arc::new(api::watermark::ReadinessCache::default()),
             closing: CancellationToken::new(),
+            usage_cache: Arc::new(usage::UsageCache::default()),
         }
     }
 }
@@ -108,8 +113,8 @@ pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long closing the database pool may take at shutdown.
 const POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Serve the API on `listener` and run the verification workers until
-/// `shutdown` is cancelled. Then, in this order: the listener stops
+/// Serve the API on `listener` and run the verification workers and the
+/// storage job until `shutdown` is cancelled. Then, in this order: the listener stops
 /// accepting, waiting long polls answer with what they have, in-flight
 /// requests finish (for at most [`DRAIN_TIMEOUT`]), each worker hands
 /// the job it is on back to the queue, and the watermark listener ends.
@@ -122,6 +127,7 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let workers = jobs::spawn_workers(&state, state.config.verify_workers, shutdown.clone());
     let listener_task = watermark::spawn_listener(&state, shutdown.clone());
+    let storage_job = lifecycle::spawn(&state, shutdown.clone());
     let closing = state.closing.clone();
     let app: Router = api::router(state);
     let addr = listener.local_addr()?;
@@ -158,6 +164,10 @@ pub async fn serve(
         let _ = w.await;
     }
     let _ = listener_task.await;
+    // A run in progress stops at its next page; what it did is recorded.
+    if let Some(job) = storage_job {
+        let _ = job.await;
+    }
     tracing::info!("shut down cleanly");
     result.context("HTTP server")
 }
