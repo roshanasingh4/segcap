@@ -1624,7 +1624,9 @@ async fn verified_files_are_pruned_below_the_watermark() {
         fx.journal.session(fx.session).unwrap().is_none()
     })
     .await;
-    assert!(!fx.session_dir.exists());
+    // The directory goes after the rows, on purpose (a recorder that
+    // resumes the session must never lose it), so a moment later.
+    wait_for("the session directory removed", || !fx.session_dir.exists()).await;
     // The server still has all of it.
     let detail = session_detail(&srv, fx.session).await;
     assert_eq!(detail["segment_counts"]["verified"], 3);
@@ -2809,6 +2811,116 @@ async fn a_file_of_the_sealed_size_with_other_bytes_that_stays_so_is_another_fil
     .await;
     assert_eq!(fx.state(0), SegmentState::Lost);
     assert_eq!(std::fs::read(fx.path(0)).unwrap(), other);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// The looks that decide that a file of the sealed size with other
+/// bytes is another file are a relook apart, however often the
+/// uploader's loop is woken in between (every sealed segment and every
+/// finished task wakes it, and a held tombstone asks for a look on
+/// every pass). Woken every 50 ms with a relook of 500 ms, the
+/// tombstone of an unchanged file must stay held for two relooks, not
+/// for three passes of the loop.
+#[tokio::test]
+async fn waking_the_uploader_does_not_shorten_the_looks_at_a_returned_file() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    let data = given_up_unsent(&srv, &token, &fx).await;
+    let api = ApiClient::new(&srv.base_url, &token);
+    let mut other = data.clone();
+    let last = other.len() - 1;
+    other[last] ^= 1;
+    std::fs::write(fx.path(0), &other).unwrap();
+    let relook = Duration::from_millis(500);
+    let lost_on_server = || async {
+        api.segment_status(fx.session, 0)
+            .await
+            .is_ok_and(|s| s.state == "lost")
+    };
+
+    let started = std::time::Instant::now();
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.absence_grace = Duration::from_secs(3600);
+        cfg.absence_relook = relook;
+    });
+    let waker = tokio::spawn(async move {
+        loop {
+            handle.notify();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    // Well into the second relook, and many passes of the loop later,
+    // the tombstone has not left.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(fx.journal.unsent_events().unwrap().len(), 1);
+    assert!(
+        !lost_on_server().await,
+        "the tombstone left after {:?}",
+        started.elapsed()
+    );
+    // It leaves once the third look, two relooks after the first, has
+    // found the same bytes again.
+    wait_for_async("the tombstone on the server", lost_on_server).await;
+    assert!(
+        started.elapsed() >= 2 * relook,
+        "the tombstone left after {:?}",
+        started.elapsed()
+    );
+    assert_eq!(fx.state(0), SegmentState::Lost);
+    assert_eq!(std::fs::read(fx.path(0)).unwrap(), other);
+    waker.abort();
+    let _ = waker.await;
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// A segment sealed without a record of its events file (the file
+/// could not be read then, or the journal is older than the record),
+/// with no events file on disk now, that the server already holds with
+/// an events file. Nothing here says which events the segment had, so
+/// nothing says the server's are wrong: the segment is `Uploaded`, and
+/// no mismatch, loss or error is reported.
+#[tokio::test]
+async fn a_segment_without_a_seal_record_that_the_server_holds_is_not_called_a_mismatch() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    let api = ApiClient::new(&srv.base_url, &token);
+    api.register_session(&meta(fx.session)).await.unwrap();
+    fx.begin(0);
+    let info = fx.finish_with_events(0, None);
+    assert_eq!(fx.journal.events_digest(fx.session, 0).unwrap(), None);
+    let data = std::fs::read(fx.path(0)).unwrap();
+    let held: &[u8] = b"{\"t_hns\":7,\"type\":\"key_down\"}\n";
+    upload_with_events(&api, &info, &data, held).await;
+    assert_eq!(fx.state(0), SegmentState::Sealed);
+
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |_| {});
+    wait_for("segment verified", || fx.state(0) == SegmentState::Verified).await;
+    let remote = remote_segment(&srv, &token, fx.session, 0).await;
+    assert_eq!(
+        remote.events_sha256.as_deref(),
+        Some(hex::encode(Sha256::digest(held)).as_str())
+    );
+    for kind in [
+        "events_mismatch",
+        "events_lost",
+        "events_found",
+        "segment_lost",
+    ] {
+        assert!(events_of_kind(&fx, kind).is_empty(), "{kind} was logged");
+    }
+    assert!(!fx.journal.absence(fx.session, 0).unwrap().events_lost);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let stats = handle.stats().borrow().clone();
+    assert_eq!(stats.last_error, None, "an error was reported");
+    assert!(stats.events_lost_segments.is_empty());
     stop.cancel();
     task.await.unwrap().unwrap();
 }
