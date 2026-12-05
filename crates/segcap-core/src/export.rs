@@ -384,7 +384,10 @@ pub struct Display {
 
 /// Longest monitor id copied into the manifest.
 const MAX_MONITOR_ID_CHARS: usize = 260;
-const DISPLAY_MAPPING_RULE: &str = "a point (x, y) outside monitor_rect is not in the video;      otherwise x_video = content_rect.left + min(floor((x - monitor_rect.left) *      content_rect.width / monitor_rect.width), content_rect.width - 1), and the same for y      with top and height";
+const DISPLAY_MAPPING_RULE: &str = "a point (x, y) outside monitor_rect is not in the video; \
+     otherwise x_video = content_rect.left + min(floor((x - monitor_rect.left) * \
+     content_rect.width / monitor_rect.width), content_rect.width - 1), and the same for y \
+     with top and height";
 
 impl Display {
     fn new(source_event: u64, g: &DisplayGeometry) -> Self {
@@ -3149,6 +3152,24 @@ mod tests {
         assert_eq!(depth, 0);
         // log2(128) pair levels, plus the parenthesis of `eq(...)`.
         assert!(deepest <= 8, "nesting depth {deepest}");
+    }
+
+    /// The rules are one-line prose written into every manifest. A line
+    /// continuation without its backslash leaves the source indentation
+    /// in the text.
+    #[test]
+    fn manifest_rules_are_single_spaced_prose() {
+        for (name, rule) in [
+            ("segment chain", SEGMENT_CHAIN_RULE),
+            ("display mapping", DISPLAY_MAPPING_RULE),
+        ] {
+            assert!(!rule.contains("  "), "{name}: {rule:?}");
+            assert!(!rule.contains(|c: char| c.is_control()), "{name}: {rule:?}");
+            assert_eq!(rule.trim(), rule, "{name}");
+        }
+        assert!(DISPLAY_MAPPING_RULE.contains("video; otherwise x_video"));
+        assert!(DISPLAY_MAPPING_RULE.contains("monitor_rect.left) * content_rect.width"));
+        assert!(DISPLAY_MAPPING_RULE.contains("for y with top and height"));
     }
 
     #[test]

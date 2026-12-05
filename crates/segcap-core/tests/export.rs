@@ -3003,6 +3003,24 @@ fn a_hole_between_sealed_segments_is_a_clip_boundary() {
     }
 }
 
+/// Every string in a JSON value, with the path to it.
+fn collect_strings(v: &Value, path: &str, out: &mut Vec<(String, String)>) {
+    match v {
+        Value::String(s) => out.push((path.to_string(), s.clone())),
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                collect_strings(item, &format!("{path}[{i}]"), out);
+            }
+        }
+        Value::Object(fields) => {
+            for (key, item) in fields {
+                collect_strings(item, &format!("{path}.{key}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[test]
 fn context_events_reach_the_manifest_the_actions_and_the_episodes() {
     let s = context_session();
@@ -3026,6 +3044,26 @@ fn context_events_reach_the_manifest_the_actions_and_the_episodes() {
     assert!(d.cursor_in_video);
     assert_eq!(d.keyboard_layout.as_deref(), Some("04070407"));
     assert_eq!(d.utc_offset_minutes, Some(60));
+    // The mapping rule and every other text in the manifest is plain
+    // single-spaced prose: no source indentation leaks into it.
+    assert!(d.mapping.starts_with("a point (x, y) outside monitor_rect"));
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(out.join(MANIFEST_FILE)).unwrap()).unwrap();
+    assert_eq!(manifest["display"]["mapping"], d.mapping.as_str());
+    let mut strings = Vec::new();
+    collect_strings(&manifest, "manifest", &mut strings);
+    assert!(strings.len() > 20, "{}", strings.len());
+    for (path, text) in &strings {
+        // The one string that is not prose: a Parquet schema, laid out
+        // on lines as the Parquet tools print it.
+        if path == "manifest.derivation.steps_schema" {
+            continue;
+        }
+        assert!(
+            !text.contains("  ") && !text.contains(['\n', '\t']),
+            "{path} is not single-spaced: {text:?}"
+        );
+    }
     let card = std::fs::read_to_string(out.join(CARD_FILE)).unwrap();
     for needle in [
         "| Recorded monitor | 1920 x 1080 at (0, 0)",
