@@ -56,9 +56,19 @@ Body:
   "info": SegmentInfo,
   "events_size_bytes": 1234,
   "events_sha256": "<lowercase hex>",
-  "part_size": 8388608
+  "part_size": 8388608,
+  "events_count": 212,
+  "events_status": "ok"
 }
 ```
+`events_count` and `events_status` are optional (older clients send
+neither). `events_count` is the number of events (lines that are JSON
+objects) the recorder counted when it sealed the segment. `events_status`
+says what the recorder knows about the file: `ok`, `missing` (input logging
+was on, yet there is no file; an empty one is uploaded in its place),
+`paused` (input logging was off) or `dropped:<n>` (the recorder discarded
+`n` events). Anything else is `400 invalid`. See "Events integrity".
+
 → `200`
 ```json
 {
@@ -93,10 +103,125 @@ not stored: the client must start over.
 
 ### `GET /v1/sessions/{session_id}/segments/{index}`
 → `200 {"index": 3, "state": "pending" | "uploaded" | "verified" | "failed" | "lost", "error": null}`
-The client polls this to move segments to `verified`. On `failed` it
-re-uploads (journal `Uploaded -> Sealed`); after its retry budget it marks the
-segment `Lost` locally and reports `segment_lost`. Device tokens may call this
-for their own sessions.
+On `failed` the client re-uploads (journal `Uploaded -> Sealed`); after its
+retry budget it marks the segment `Lost` locally and reports `segment_lost`.
+Device tokens may call this for their own sessions. A client does not need
+to poll this for every segment: the session's watermark (below) says in one
+request that every index below `final_through` is final. The per-segment
+status remains the way to ask about one index at or after `final_through`.
+
+### `GET /v1/sessions/{session_id}/watermark`
+How far the server has processed a session. Readable with the viewer token
+and by the device that owns the session (another device gets
+`403 forbidden`).
+
+A segment is *final* once it is `verified` or `lost`. `final_through` is
+the number of leading indexes that are all final: every index in
+`0..final_through` is final, and index `final_through` is not. It only ever
+grows. It is stored with the session and advanced in the same database
+transaction as the change that made a segment final, so it is never ahead
+of or behind the segment rows.
+
+→ `200`, with an `ETag` header
+```json
+{
+  "session_id": "uuid", "device_id": "uuid",
+  "state": "recording | stopped | interrupted",
+  "segment_count": null,
+  "final_through": 1256,
+  "lost_in_prefix": 2,
+  "watermark_hns": 50200000000,
+  "advanced_at": "2026-12-05T11:23:41.120394Z",
+  "complete": false,
+  "stale": false,
+  "blocked_on": {"index": 1256, "state": "uploaded",
+                 "since": "2026-12-05T11:23:44Z", "error_code": null}
+}
+```
+- `lost_in_prefix`: how many of the indexes below `final_through` are
+  `lost`.
+- `watermark_hns`: session time at which the last `verified` segment below
+  `final_through` ends (0 if there is none). The playlist is playable up to
+  here.
+- `advanced_at`: when `final_through` last grew; `null` if it never has.
+- `complete`: the session is `stopped` or `interrupted`, has declared its
+  `segment_count`, and `final_through` has reached it. Nothing more will
+  happen to a complete session.
+- `stale`: the session is `recording` but the server has had no heartbeat
+  for it and no change to it for `SEGCAP_STALE_AFTER_SECS` (default 600).
+  Informational only: the server never closes a session on its own.
+- `blocked_on`: the first index that is not final, and why. `null` when
+  `complete`. `state` is `pending`, `uploaded`, `failed` (then `error_code`
+  is set; a `failed` segment is not final, the client is expected to upload
+  it again or give it up with a `segment_lost` event) or `absent` (the
+  server has never heard of the index). `since` is when the segment entered
+  that state, `null` for `absent`.
+
+Long polling: `?after=<final_through>&wait=<seconds>` holds the request
+until `final_through` is greater than `after`, the session is `complete`,
+anything else in the response changes (the blocking segment fails, the
+session ends), or `wait` seconds have passed, whichever is first. The
+answer is always the current view. `wait` is at most 25 (more is
+`400 invalid`) and is cut to two seconds less than the server's request
+deadline; without `after` the request never waits. A waiting request holds
+no database connection, and works across server instances (advances are
+announced with Postgres `NOTIFY`, with a 5 s re-check as a safety net).
+It does count against the concurrent request limit.
+
+`If-None-Match: <etag>` answers `304 Not Modified` with no body when the
+view is still that version. Combined with `after` and `wait`, the request
+is held while the view is the named version and answered as soon as it is
+not, so a change between two requests is never waited out.
+
+### `GET /v1/watermarks` (viewer token)
+A feed of sessions in the order their watermark last advanced, for
+consumers that process recordings as they become final.
+`?advanced_after=<cursor>&limit=<1..1000, default 100>&device_id=<uuid>`,
+all optional.
+
+→ `200`
+```json
+{"watermarks": [ /* as GET /v1/sessions/{id}/watermark */ ],
+ "next_cursor": "1796469821120394.0193f1c2...", "has_more": false}
+```
+Ordered by `(advanced_at, session_id)`, oldest first, keyset-paged: pass
+`next_cursor` as `advanced_after` to get everything that advanced after the
+last element. `next_cursor` is `null` only when the feed is empty and no
+cursor was given; an empty page hands the given cursor back. Cursors are
+opaque. A session appears once, at the position of its latest advance: a
+session that advances again moves to the end of the feed with its new
+values. No two advances share an `advanced_at`, and they are stamped in
+commit order, so a reader that follows the cursor sees every advance (its
+latest state) without gaps or repeats, whatever is being written
+meanwhile. Sessions that never advanced are not in the feed.
+
+### `GET /v1/devices/{device_id}/watermark`
+Where processing stands for one device. Viewer token, or the device itself
+(another device gets `403 forbidden`).
+
+→ `200`
+```json
+{
+  "device_id": "uuid",
+  "oldest_incomplete": { /* as GET /v1/sessions/{id}/watermark */ },
+  "sessions_behind": 1,
+  "recorded_head": {"session_id": "uuid", "last_sealed_index": 1260,
+                    "sealed_hns": 50440000000, "reported_at": "..."},
+  "lag_seconds": 24.0,
+  "blocked_on": {"index": 1256, "state": "uploaded", "since": "...", "error_code": null}
+}
+```
+- `oldest_incomplete`: the watermark of the device's oldest session that is
+  not `complete`; `null` when every session is.
+- `sessions_behind`: how many of the device's sessions are not complete.
+- `recorded_head`: how far the recorder has got, from its last heartbeat
+  (`null` when it reported no session).
+- `lag_seconds`: recorded but not yet processed media of the session being
+  recorded: `(recorded_head.sealed_hns - that session's watermark_hns)` in
+  seconds, never negative. `0` when nothing is being recorded and no
+  session is behind. `null` when it cannot be told: the recorder did not
+  report a head, or only ended sessions are behind.
+- `blocked_on`: `oldest_incomplete.blocked_on`, repeated for convenience.
 
 ### `POST /v1/sessions/{session_id}/events`
 Client-side lifecycle events (crash recovered, encoder fallback, logging paused).
@@ -106,7 +231,10 @@ Idempotent on `(session_id, client_event_id)`.
 Kind `segment_lost` with detail `{"index": 7, "reason": "..."}` is a
 tombstone: the server records segment 7 as `lost` (creating the row if
 needed) so the dashboard and playlist show the gap. The response is always
-`204`; server state is authoritative. The tombstone is ignored
+`204`; server state is authoritative. A tombstone is exempt from the
+per-session events quota: over the quota the segment is still recorded as
+`lost` (only the event itself is not kept in the log), because a refused
+tombstone would leave the session's watermark waiting forever. The tombstone is ignored
 if the server state is `uploaded` or `verified`: the server holds the bytes,
 so its own verification decides. A client only gives up on an uploaded
 segment after the server reported `failed`, never after a poll timeout.
@@ -120,14 +248,28 @@ Body:
 ```json
 {"session_id": "... or null", "backlog_segments": 3, "backlog_bytes": 51200000,
  "cpu_percent": 4.2, "gpu_percent": 7.0, "encoder": "NVIDIA H.264 Encoder MFT",
- "app_version": "0.1.0"}
+ "app_version": "0.1.0",
+ "last_sealed_index": 1260, "sealed_hns": 50440000000,
+ "parked": [{"session_id": "uuid", "reason": "server returned 403: forbidden: ..."}]}
 ```
 → `204`
+
+`last_sealed_index`, `sealed_hns` and `parked` are optional.
+`last_sealed_index` is the highest segment index of `session_id` the
+recorder has sealed and `sealed_hns` the session time that segment ends at;
+together they are the recorded head the device watermark measures lag
+against. `parked` (at most 16 entries, reasons cut to 300 characters) lists
+sessions the uploader has stopped sending because the server refuses them.
+A heartbeat that names a session also keeps that session from being
+flagged `stale`.
 
 ### Read routes (viewer token only)
 - `GET /v1/sessions?limit=50` → `{"sessions": [SessionSummary]}`
 - `GET /v1/sessions/{id}` → `SessionDetail` (meta, state, segments with states,
-  events, last heartbeat)
+  the newest 1000 events, last heartbeat)
+- `GET /v1/sessions/{id}/events?before=<id>&limit=<1..1000, default 200>` →
+  the session's client events, newest first, paged
+- `GET /v1/watermarks` → feed of watermark advances (see above)
 - `GET /v1/sessions/{id}/playlist.m3u8` → HLS media playlist over verified
   segments. Each segment is self-contained fMP4: the playlist uses
   `#EXT-X-MAP:URI="segments/<index>/media",BYTERANGE="<init_len>@0"` per
@@ -148,9 +290,36 @@ Body:
   no-store`). This is the route the playlist's media URIs point to; players
   send `Range` requests, which the redirect and the storage host honour.
 - `GET /v1/sessions/{id}/segments/{index}/events` → JSON array of `InputEvent`
-- `GET /v1/devices` → devices with last heartbeat
+- `GET /v1/devices` → devices with last heartbeat and watermark
 
 ### `GET /healthz` → `200 ok` (no auth)
+Liveness: the process is up.
+
+### `GET /readyz` (no auth)
+Readiness: `200 {"ready": true, "postgres": "ok", "bucket": "ok"}` when the
+database answers a query and the bucket answers a `HeadBucket`, each within
+2 s; otherwise `503` with `"unavailable"` for whichever failed. Use this for
+load balancer health checks.
+
+### `GET /metrics`
+Prometheus text format. `Authorization: Bearer` with the viewer token or,
+if set, `SEGCAP_METRICS_TOKEN` (so a scraper does not need the viewer
+token); anything else is `401`. Counters are per process and restart at
+zero; queue gauges are read from the database on each request.
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `segcap_verify_queue_depth` | gauge | verification jobs waiting or running |
+| `segcap_verify_queue_runnable` | gauge | of those, due now |
+| `segcap_verify_queue_oldest_age_seconds` | gauge | age of the oldest job (0 when empty) |
+| `segcap_verify_jobs_buried` | gauge | jobs buried because they never finished |
+| `segcap_watermark_long_polls` | gauge | watermark long polls waiting right now |
+| `segcap_http_requests_in_flight` | gauge | API requests running right now |
+| `segcap_segments_verified_total` | counter | segments verified |
+| `segcap_segments_failed_total{code}` | counter | segments failed, by `error_code` |
+| `segcap_watermark_advances_total` | counter | watermark advances |
+| `segcap_stale_verified_copies_deleted_total` | counter | copies of replaced uploads deleted |
+| `segcap_http_requests_total{method,route,status}` | counter | requests answered; `route` is the route template, never a path with ids |
 
 ## Server-side segment states
 
@@ -222,7 +391,13 @@ Defaults; each is configurable (see `docs/deploy.md`).
 | `info.start_hns` | 3153600000000000 (10 years, fixed) | `400 invalid` at start |
 | Segments per session | 100000 | `429 limit_exceeded` |
 | New sessions per device per 24 h | 500 | `429 limit_exceeded` (re-registering an existing session is always allowed) |
-| Events per session | 100000 | `429 limit_exceeded` |
+| Events per session | 100000 | `429 limit_exceeded` (`segment_lost` is exempt) |
+| Events in a `SessionDetail` | newest 1000 (fixed) | older ones through the events route |
+| Events per page of the events route | 1000 (fixed, default 200) | `400 invalid` |
+| Fragments per playlist response | 50000 (fixed) | the response stops before a segment and names it in `X-Segcap-Next-From` |
+| Watermark long poll `wait` | 25 s (fixed) | `400 invalid` |
+| Watermark feed `limit` | 1000 (fixed, default 100) | `400 invalid` |
+| Sessions per list | 500 (default 50) | `400 invalid` |
 | Event `detail` | 16 KiB | `413 limit_exceeded` |
 | JSON request body | 256 KiB (fixed) | `413 limit_exceeded` |
 | Concurrent requests per process | 512 | `503 unavailable` |
@@ -254,8 +429,37 @@ segment status then carries an `error_code`:
 
 Transient trouble (storage or database unavailable, a worker restart) never
 fails a segment: it stays `uploaded` and the job is retried with backoff
-(capped at 10 minutes) for as long as it takes. A client must keep polling
-an `uploaded` segment and never give up on it after a timeout.
+(capped at 10 minutes) for as long as it takes. A client must keep waiting
+for an `uploaded` segment and never give up on it after a timeout.
+
+Order of verification: segments uploaded while their session is `recording`
+are verified before the backlog of ended sessions, and within each class
+devices take turns, so one device's burst cannot starve another's.
+
+If the uploaded original is gone but this upload's verified copy exists (a
+worker died after copying and before recording its verdict), the copy is
+verified in its place. Verified copies of uploads that were later replaced
+(a re-upload after `failed`, a tombstone) are deleted when the segment's
+current upload is verified, and by a background sweep.
+
+### Events integrity
+
+The events file is checked like the video: size and SHA-256 must match
+what the upload declared, or the segment is `failed`. Beyond that the
+verifier reads the file (up to 16 MiB of it) as JSON Lines and records two
+facts per segment, shown in `SessionDetail`:
+
+- `events_count`: lines that are JSON objects.
+- `events_status`: the client's declared status (`ok`, `missing`, `paused`,
+  `dropped:<n>`; `ok` if it declared none), unless the bytes say otherwise:
+  `invalid:<n>` when `n` non-empty lines are not JSON objects (a torn or
+  overlong line), or `count_mismatch` when the count differs from the
+  declared `events_count`.
+
+`invalid` and `count_mismatch` do not fail the segment: the bytes are the
+ones the client hashed, so a re-upload could not repair them, and failing
+would throw away good video. They flag the segment for whoever consumes
+the events.
 
 ### `POST /v1/devices` → `201`
 ```json
@@ -276,10 +480,22 @@ an `uploaded` segment and never give up on it after a timeout.
   "created_at": "2026-12-05T10:00:00Z", "last_seen_at": "2026-12-05T10:05:00Z",
   "last_heartbeat": {"session_id": "uuid or null", "backlog_segments": 3,
     "backlog_bytes": 51200000, "cpu_percent": 4.2, "gpu_percent": 7.0,
-    "encoder": "...", "app_version": "0.1.0", "received_at": "2026-12-05T10:05:00Z"}
+    "encoder": "...", "app_version": "0.1.0", "received_at": "2026-12-05T10:05:00Z",
+    "last_sealed_index": 1260, "sealed_hns": 50440000000, "parked": []},
+  "watermark": {
+    "oldest_incomplete": {"session_id": "uuid", "state": "recording",
+      "segment_count": null, "final_through": 1256, "watermark_hns": 50200000000},
+    "sessions_behind": 1,
+    "recorded_head": {"session_id": "uuid", "last_sealed_index": 1260,
+      "sealed_hns": 50440000000, "reported_at": "2026-12-05T10:05:00Z"},
+    "lag_seconds": 24.0
+  }
 }]}
 ```
-Ordered by `last_seen_at`, most recent first.
+Ordered by `last_seen_at`, most recent first. `watermark` has the meaning
+of `GET /v1/devices/{id}/watermark`, with a short form of
+`oldest_incomplete` (ask the device or session watermark route for
+`blocked_on`).
 
 ### `GET /v1/sessions?limit=50&device_id=<uuid>` → `200`
 `limit` is 1 to 500 (default 50); `device_id` is optional. Newest first.
@@ -297,11 +513,16 @@ Ordered by `last_seen_at`, most recent first.
   "segment_count": 12,
   "segment_counts": {"total": 12, "pending": 1, "uploaded": 0, "verified": 10, "failed": 0, "lost": 1},
   "verified_duration_hns": 6000000000,
-  "verified_bytes": 734003200
+  "verified_bytes": 734003200,
+  "final_through": 10, "lost_in_prefix": 1, "watermark_hns": 5400000000,
+  "watermark_at": "2026-12-05T10:04:58.201443Z", "stale": false
 }
 ```
 `segment_count` is what the client declared with its final state (`null`
 until then); `segment_counts` counts the rows the server has.
+`final_through`, `lost_in_prefix`, `watermark_hns`, `watermark_at` (the
+watermark route's `advanced_at`) and `stale` are the session's processed
+watermark.
 
 ### `GET /v1/sessions/{id}` → `200` `SessionDetail`
 All `SessionSummary` fields, plus:
@@ -313,15 +534,33 @@ All `SessionSummary` fields, plus:
     "start_hns": 0, "duration_hns": 600000000, "size_bytes": 73400320,
     "sha256": "...", "recovered": false, "error": null, "error_code": null,
     "fragment_count": 30, "width": 1920, "height": 1080, "has_audio": true,
-    "uploaded_at": "...", "verified_at": "..."
+    "uploaded_at": "...", "verified_at": "...",
+    "events_count": 212, "events_status": "ok"
   }],
-  "events": [{"client_event_id": 42, "kind": "crash_recovered", "detail": {}, "created_at": "..."}],
+  "events": [{"id": 9001, "client_event_id": 42, "kind": "crash_recovered", "detail": {}, "created_at": "..."}],
+  "events_total": 1,
   "last_heartbeat": {"...": "as in GET /v1/devices"},
   "playlist_url": "https://segcap.example.com/v1/sessions/<id>/playlist.m3u8"
 }
 ```
 `duration_hns` is the probed duration once verified, the client's value
 before. `playlist_url` is relative when `SEGCAP_PUBLIC_URL` is unset.
+`events_count` and `events_status` are `null` until the segment is
+verified (see "Events integrity").
+
+The response is bounded in events: `events` holds the newest 1000, oldest
+first, and `events_total` says how many the session has. `segments` has
+one element per segment the server knows, at most the per-session segment
+limit (100000 by default); each element is a fixed-size summary without
+its fragment list.
+
+### `GET /v1/sessions/{id}/events?before=<id>&limit=200` → `200`
+```json
+{"events": [{"id": 9001, "client_event_id": 42, "kind": "...", "detail": {}, "created_at": "..."}],
+ "next_before": 8801}
+```
+Newest first, keyset-paged on the server's event `id`: pass `next_before`
+as `before` for the next (older) page; it is `null` on the last page.
 
 ### `GET /v1/sessions/{id}/segments/{index}/events` → `200`
 A JSON array with one element per line of the events file (`InputEvent`
@@ -341,6 +580,18 @@ copies headers must drop `Authorization` for other origins.
 
 ### `GET /v1/sessions/{id}/playlist.m3u8` → `200`
 `Content-Type: application/vnd.apple.mpegurl`, `Cache-Control: no-store`.
+
+The playlist is rendered from the session's stored final prefix (the
+segments below `final_through`), so its cost does not depend on what is
+still uploading. One response lists at most 50000 fragments: a longer
+session's response stops just before a verified segment, carries no
+`#EXT-X-ENDLIST`, and names that segment's index in the
+`X-Segcap-Next-From` header. `?from=<index>` renders a playlist that starts
+at that segment; `from` must name a verified segment (`400 invalid`
+otherwise). Each page is a complete playlist of its own, and the
+append-only rule below holds for every page. At the default 2 s fragments
+the first page covers more than 27 hours.
+
 Example for a stopped session whose segment 1 was lost:
 ```
 #EXTM3U

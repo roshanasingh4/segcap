@@ -144,6 +144,8 @@ See the "Limits" table in `docs/api.md` for the responses.
 | `SEGCAP_MAX_EVENTS_PER_SESSION` | 100000 | |
 | `SEGCAP_MAX_CONCURRENT_REQUESTS` | 512 | per process; more get `503` at once |
 | `SEGCAP_REQUEST_TIMEOUT_SECS` | 30 | per request; `503` when exceeded |
+| `SEGCAP_STALE_AFTER_SECS` | 600 | a `recording` session with no heartbeat and no change for this long is flagged `stale` (10 to 31536000); nothing is closed automatically |
+| `SEGCAP_METRICS_TOKEN` | unset | a second bearer token accepted by `/metrics` only, so the scraper does not hold the viewer token |
 
 The verifier streams each segment to a temp file while hashing it, so each
 worker needs disk space for one segment of the maximum size. Set

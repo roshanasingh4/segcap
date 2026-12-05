@@ -308,3 +308,20 @@ Pass 3, after the pre-merge review:
 - Errors no longer fade after six seconds; they stay with a Dismiss button.
 - The idle timecode used the faint ink, below text contrast; it uses the
   muted ink.
+
+Pass 4, processed watermark:
+- The session view says how far processing has got in one sentence under
+  Segments ("Processed through 01:23:40, segment 1255 of 1260, waiting on
+  1256 (uploaded 40 s ago)"). It is prose in the facts column, not a new
+  widget: the timecode is monospace like every other timecode, the rest is
+  body text.
+- The timeline marks the same point with a thin ink tick with a foot, and
+  one legend entry. It reuses the ink colour rather than adding a hue, and
+  differs from the playhead by its foot and by not moving with playback.
+- The devices table gained a "Processing lag" column, right aligned with
+  tabular figures, between Backlog and Overhead. The figure is the recorded
+  but unprocessed time of the session being recorded; a muted second line
+  says what it is waiting on and how many sessions are behind. It has no
+  colour of its own: a plain number is not a warning.
+- Sessions the server refuses are noted in the backlog cell in the same
+  muted second line, with the full reasons in its tooltip.
