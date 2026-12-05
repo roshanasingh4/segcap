@@ -3,7 +3,7 @@
 //! thing (settings and enrollment files, token store, recovery, uploader).
 
 use super::*;
-use crate::shell::seal_before_quit;
+use crate::shell::{seal_before_quit, ExitGate};
 use crate::store::{FileTokenStore, SETTINGS_FILE};
 use segcap_core::fsutil::sha256_file;
 use segcap_core::model::{
@@ -267,6 +267,8 @@ struct Harness {
     dir: tempfile::TempDir,
     fake: Arc<FakeState>,
     events: Arc<Mutex<Vec<EngineEvent>>>,
+    /// The app's exit gate, shared with every engine of this harness.
+    gate: Arc<ExitGate>,
 }
 
 impl Harness {
@@ -275,6 +277,7 @@ impl Harness {
             dir: tempfile::tempdir().unwrap(),
             fake: Arc::new(FakeState::default()),
             events: Arc::new(Mutex::new(Vec::new())),
+            gate: Arc::new(ExitGate::default()),
         };
         h.write_settings(|_| {});
         h
@@ -311,6 +314,7 @@ impl Harness {
                 tokens: Box::new(FileTokenStore::new(&self.config_dir())),
                 recorder,
                 restart: RestartPolicy::default(),
+                gate: self.gate.clone(),
             },
         )
     }
@@ -2256,6 +2260,7 @@ fn a_failure_is_reported_before_the_journal_is_read_again() {
             tokens: Box::new(FileTokenStore::new(&h.config_dir())),
             recorder: Box::new(FakeBackend(h.fake.clone())),
             restart: RestartPolicy::default(),
+            gate: h.gate.clone(),
         },
     ));
     *engine.lock().unwrap() = Some(e.clone());
@@ -2553,6 +2558,331 @@ fn a_stop_by_the_user_wins_over_a_restart_that_is_already_starting() {
     thread::sleep(TICK * 3);
     assert_eq!(h.fake.starts(), 2);
     assert_eq!(e.status().state, RecorderState::Idle);
+}
+
+#[test]
+fn a_stop_by_the_user_wins_while_the_monitor_is_sealing_an_interruption() {
+    let h = Harness::new();
+    let (gate, stop) = Gate::new();
+    let e = h.hooked_engine(Hooks {
+        stop,
+        ..Hooks::default()
+    });
+    e.start_recording().unwrap();
+    h.session()
+        .fail_with(StopReason::Suspend, "the system is suspending");
+    // The monitor is inside the recorder's stop, sealing.
+    gate.wait_entered();
+    assert_eq!(e.status().state, RecorderState::Stopping);
+    // The user's stop is accepted, not refused as busy.
+    e.stop_recording().unwrap();
+    gate.open();
+    wait_state(&e, RecorderState::Idle);
+    let st = e.status();
+    assert!(st.resuming.is_none() && st.last_error.is_none(), "{st:?}");
+    assert_eq!(e.recent_sessions()[0].state, SessionState::Stopped);
+    // The machine sleeps and wakes: nothing restarts.
+    h.fake.asleep_for(3600);
+    h.fake.awake_for(60);
+    e.tick_now();
+    assert_eq!(h.fake.starts(), 1);
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert!(h.errors().is_empty());
+
+    // The remembered stop does not leak into the next recording: an
+    // interruption there restarts as usual. The stop hook lets it through.
+    gate.open();
+    e.start_recording().unwrap();
+    h.session()
+        .fail_with(StopReason::DeviceLost, "the graphics device was reset");
+    wait_state(&e, RecorderState::Resuming);
+    h.fake.awake_for(2);
+    wait_state(&e, RecorderState::Recording);
+    gate.open();
+    e.stop_recording().unwrap();
+
+    // A second stop while the user's own stop is sealing is still busy.
+    e.start_recording().unwrap();
+    let stopper = {
+        let e = e.clone();
+        thread::spawn(move || e.stop_recording())
+    };
+    wait_state(&e, RecorderState::Stopping);
+    assert!(matches!(e.stop_recording(), Err(EngineFailure::Busy(_))));
+    gate.open();
+    stopper.join().unwrap().unwrap();
+}
+
+#[test]
+fn sleeping_and_resuming_never_uses_up_the_restart_budget() {
+    let h = Harness::new();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    // The lid is closed and opened eight times in a few minutes.
+    for restart in 1..=8u32 {
+        h.session()
+            .fail_with(StopReason::Suspend, "the system is suspending");
+        wait_state(&e, RecorderState::Resuming);
+        h.fake.asleep_for(20);
+        h.fake.awake_for(1);
+        e.tick_now();
+        h.fake.awake_for(3);
+        wait_state(&e, RecorderState::Recording);
+        assert_eq!(h.fake.starts(), 1 + restart);
+    }
+    assert!(h.errors().is_empty());
+    // The budget is untouched: five failures of another kind still
+    // restart, the sixth does not.
+    for _ in 0..5 {
+        h.session()
+            .fail_with(StopReason::DeviceLost, "the graphics device was reset");
+        wait_state(&e, RecorderState::Resuming);
+        h.fake.awake_for(2);
+        wait_state(&e, RecorderState::Recording);
+    }
+    h.session()
+        .fail_with(StopReason::DeviceLost, "the graphics device was reset");
+    wait_state(&e, RecorderState::Idle);
+    wait_for("the error event", || !h.errors().is_empty());
+    assert_eq!(h.errors()[0].code, "restart_budget_exhausted");
+
+    // A day asleep does not hand the budget back: it counts awake time.
+    e.start_recording().unwrap();
+    h.fake.asleep_for(86_400);
+    h.fake.awake_for(5);
+    h.session()
+        .fail_with(StopReason::DeviceLost, "the graphics device was reset");
+    wait_state(&e, RecorderState::Idle);
+    wait_for("the second error event", || h.errors().len() == 2);
+    // Ten minutes awake do.
+    e.start_recording().unwrap();
+    h.fake.awake_for(600);
+    h.session()
+        .fail_with(StopReason::DeviceLost, "the graphics device was reset");
+    wait_state(&e, RecorderState::Resuming);
+    e.stop_recording().unwrap();
+}
+
+#[test]
+fn a_suspend_notice_without_sleep_counts_against_the_budget() {
+    let h = Harness::new();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    // The system keeps announcing a suspend that never happens.
+    for restart in 1..=5u32 {
+        h.session()
+            .fail_with(StopReason::Suspend, "the system is suspending");
+        wait_state(&e, RecorderState::Resuming);
+        h.fake.awake_for(20);
+        wait_state(&e, RecorderState::Recording);
+        assert_eq!(h.fake.starts(), 1 + restart);
+    }
+    h.session()
+        .fail_with(StopReason::Suspend, "the system is suspending");
+    wait_state(&e, RecorderState::Resuming);
+    h.fake.awake_for(20);
+    wait_state(&e, RecorderState::Idle);
+    wait_for("the error event", || !h.errors().is_empty());
+    assert_eq!(h.fake.starts(), 6);
+    let errors = h.errors();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].code, "restart_budget_exhausted");
+    let st = e.status();
+    assert_eq!(st.last_error.as_deref(), Some(errors[0].message.as_str()));
+    assert!(st.resuming.is_none());
+}
+
+/* ------------------------------------------------------------------ */
+/* Automatic restarts and the exit gate                                */
+/* ------------------------------------------------------------------ */
+
+#[test]
+fn a_pending_restart_does_not_start_once_the_gate_is_closed() {
+    let h = Harness::new();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    h.session()
+        .fail_with(StopReason::Suspend, "the system is suspending");
+    wait_state(&e, RecorderState::Resuming);
+
+    // An update is being installed when the machine comes back: the
+    // restart is held, however long its moment has passed.
+    h.gate.begin_install().unwrap();
+    h.fake.asleep_for(3600);
+    h.fake.awake_for(1);
+    e.tick_now();
+    h.fake.awake_for(60);
+    e.tick_now();
+    thread::sleep(TICK * 3);
+    assert_eq!(h.fake.starts(), 1);
+    let st = e.status();
+    assert_eq!(st.state, RecorderState::Resuming);
+    assert!(st.last_error.is_none() && h.errors().is_empty());
+    // The install is given up: the restart goes ahead.
+    h.gate.end_install();
+    wait_state(&e, RecorderState::Recording);
+    assert_eq!(h.fake.starts(), 2);
+
+    // The app quits while the next restart is pending: it is cancelled
+    // and nothing starts, without an error.
+    h.session()
+        .fail_with(StopReason::DisplayLost, "the monitor is gone");
+    wait_state(&e, RecorderState::Resuming);
+    assert!(h.gate.begin_quit());
+    h.fake.awake_for(60);
+    wait_state(&e, RecorderState::Idle);
+    thread::sleep(TICK * 3);
+    assert_eq!(h.fake.starts(), 2);
+    let st = e.status();
+    assert!(st.resuming.is_none() && st.last_error.is_none(), "{st:?}");
+    assert!(h.errors().is_empty());
+    assert!(lock(&e.inner.rec).pending.is_none());
+    assert!(h.gate.wait_for_starts(Duration::ZERO));
+    assert_eq!(e.recent_sessions()[0].state, SessionState::Stopped);
+}
+
+#[test]
+fn an_interruption_while_quitting_leaves_nothing_pending() {
+    let h = Harness::new();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    assert!(h.gate.begin_quit());
+    h.session()
+        .fail_with(StopReason::Suspend, "the system is suspending");
+    wait_state(&e, RecorderState::Idle);
+    assert!(lock(&e.inner.rec).pending.is_none());
+    h.fake.asleep_for(3600);
+    h.fake.awake_for(60);
+    e.tick_now();
+    assert_eq!(h.fake.starts(), 1);
+    assert!(e.status().last_error.is_none() && h.errors().is_empty());
+    assert_eq!(e.recent_sessions()[0].state, SessionState::Stopped);
+}
+
+#[test]
+fn quitting_during_a_pending_restart_seals_and_exits() {
+    let h = Harness::new();
+    let e = Arc::new(h.engine());
+    e.start_recording().unwrap();
+    h.session().seal();
+    h.session()
+        .fail_with(StopReason::Suspend, "the system is suspending");
+    wait_state(&e, RecorderState::Resuming);
+    // What the app does on Quit.
+    assert!(h.gate.begin_quit());
+    assert!(h.gate.wait_for_starts(Duration::from_secs(20)));
+    assert!(seal_before_quit(&e, Duration::from_secs(20)));
+    assert_eq!(e.status().state, RecorderState::Idle);
+    h.fake.asleep_for(3600);
+    h.fake.awake_for(60);
+    e.tick_now();
+    assert_eq!(h.fake.starts(), 1);
+    let sessions = e.recent_sessions();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].state, SessionState::Stopped);
+    assert_eq!(sessions[0].segments, 2);
+    assert!(h.errors().is_empty());
+}
+
+#[test]
+fn the_gate_closing_while_a_restart_is_starting_seals_what_it_started() {
+    for install in [false, true] {
+        let h = Harness::new();
+        let (gate, start) = Gate::new();
+        let e = h.hooked_engine(Hooks {
+            start,
+            ..Hooks::default()
+        });
+        gate.open();
+        e.start_recording().unwrap();
+        let first = h.session().id;
+        h.session()
+            .fail_with(StopReason::DeviceLost, "the graphics device was reset");
+        wait_state(&e, RecorderState::Resuming);
+        h.fake.awake_for(2);
+        // The monitor is inside the recorder's start now.
+        wait_for("the restart to begin", || {
+            gate.entered.load(Ordering::SeqCst) == 2
+        });
+        // Quit, or "Install and restart": the gate closes, and whoever
+        // closed it waits for the start inside before sealing.
+        if install {
+            h.gate.begin_install().unwrap();
+        } else {
+            assert!(h.gate.begin_quit());
+        }
+        assert!(!h.gate.wait_for_starts(Duration::from_millis(100)));
+        let closer = {
+            let e = e.clone();
+            let exit = h.gate.clone();
+            thread::spawn(move || {
+                exit.wait_for_starts(Duration::from_secs(20))
+                    && seal_before_quit(&e, Duration::from_secs(20))
+            })
+        };
+        thread::sleep(Duration::from_millis(150));
+        assert!(!closer.is_finished());
+        gate.open();
+        assert!(closer.join().unwrap(), "install: {install}");
+
+        // The session the restart started exists, is sealed, and nothing
+        // records.
+        assert_eq!(e.status().state, RecorderState::Idle);
+        assert_eq!(h.fake.starts(), 2);
+        let second = h.session().id;
+        assert_ne!(second, first);
+        let sessions = e.recent_sessions();
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.iter().all(|s| s.state == SessionState::Stopped));
+        assert!(lock(&e.inner.rec).active.is_none());
+        assert!(lock(&e.inner.rec).pending.is_none());
+        let st = e.status();
+        assert!(st.last_error.is_none(), "{:?}", st.last_error);
+        assert!(h.errors().is_empty());
+        // And nothing starts afterwards while the gate stays closed.
+        h.fake.awake_for(600);
+        thread::sleep(TICK * 3);
+        assert_eq!(h.fake.starts(), 2);
+        assert_eq!(e.status().state, RecorderState::Idle);
+    }
+}
+
+#[test]
+fn an_update_is_not_installed_while_a_restart_is_pending_or_starting() {
+    use crate::update::install_blocker;
+    let h = Harness::new();
+    let (gate, start) = Gate::new();
+    let e = h.hooked_engine(Hooks {
+        start,
+        ..Hooks::default()
+    });
+    assert_eq!(install_blocker(e.status().state), None);
+    gate.open();
+    e.start_recording().unwrap();
+    assert!(install_blocker(e.status().state).is_some());
+    h.session()
+        .fail_with(StopReason::Suspend, "the system is suspending");
+    wait_state(&e, RecorderState::Resuming);
+    // Pending: the install is deferred, and says what to do.
+    let why = install_blocker(e.status().state).expect("deferred while resuming");
+    assert!(why.contains("about to restart"), "{why}");
+    assert!(why.contains("Stop recording"), "{why}");
+    // Starting: still deferred.
+    h.fake.asleep_for(600);
+    h.fake.awake_for(1);
+    e.tick_now();
+    h.fake.awake_for(3);
+    wait_for("the restart to begin", || {
+        gate.entered.load(Ordering::SeqCst) == 2
+    });
+    assert_eq!(e.status().state, RecorderState::Resuming);
+    assert!(install_blocker(e.status().state).is_some());
+    gate.open();
+    wait_state(&e, RecorderState::Recording);
+    assert!(install_blocker(e.status().state).is_some());
+    // Only once the user has stopped is the update installable.
+    e.stop_recording().unwrap();
+    assert_eq!(install_blocker(e.status().state), None);
 }
 
 #[test]

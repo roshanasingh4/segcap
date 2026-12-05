@@ -35,6 +35,15 @@ impl Leaving {
 /// start is let in, and whoever closed it waits for the starts already
 /// inside (`wait_for_starts`) before sealing.
 ///
+/// Every start goes through it: the user's (the window and the tray) and
+/// the engine's own restart of an interrupted recording. A restart whose
+/// moment comes while the gate is closed does not begin: it is cancelled
+/// when the app is quitting and held while an update is being installed
+/// (the seal then cancels it; if the install is given up before that, it
+/// goes ahead). A restart already inside the recorder's start holds a
+/// permit like any start, so the closer waits for it and seals the session
+/// it started.
+///
 /// Quitting closes the gate for good. An install closes it until the
 /// installer runs or the attempt is given up (`end_install`); a quit asked
 /// for meanwhile is not lost, it is its own flag.

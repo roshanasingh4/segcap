@@ -39,6 +39,7 @@ use crate::engine::{
     SegmentSealed, SegmentTile, Settings, Status,
 };
 use crate::restart::{self, Clocks, PendingRestart, RestartBudget, RestartPolicy};
+use crate::shell::{ExitGate, Leaving, StartPermit};
 use crate::store::{self, TokenStore};
 use segcap_capture::{Recorder, RecorderConfig, RecorderHandle, RecorderStats, StopReason};
 use segcap_core::instance::{InstanceLock, InstanceLockError};
@@ -142,6 +143,10 @@ pub struct EngineParts {
     pub recorder: Box<dyn RecorderBackend>,
     /// When an interrupted recording starts again, and how often.
     pub restart: RestartPolicy,
+    /// The app's exit gate. An automatic restart asks it like a start by
+    /// the user does: none begins while the app quits or installs an
+    /// update.
+    pub gate: Arc<ExitGate>,
 }
 
 impl EngineParts {
@@ -154,6 +159,15 @@ impl EngineParts {
             config_dir,
             recorder: Box::new(CaptureBackend),
             restart: RestartPolicy::default(),
+            gate: Arc::new(ExitGate::default()),
+        }
+    }
+
+    /// The real thing, behind the app's exit gate.
+    pub fn production_with_gate(gate: Arc<ExitGate>) -> Self {
+        Self {
+            gate,
+            ..Self::production()
         }
     }
 }
@@ -205,6 +219,12 @@ struct Rec {
     /// is how an attempt under way learns it was cancelled.
     pending: Option<PendingRestart>,
     budget: RestartBudget,
+    /// The monitor is sealing a recorder that ended on its own (state
+    /// `Stopping`); what follows is not decided yet.
+    monitor_sealing: bool,
+    /// The user asked to stop while the monitor was sealing: whatever
+    /// ended the recorder, nothing restarts.
+    stop_requested: bool,
 }
 
 struct UploaderRun {
@@ -224,6 +244,7 @@ struct Inner {
     tokens: Box<dyn TokenStore>,
     backend: Box<dyn RecorderBackend>,
     restart_policy: RestartPolicy,
+    gate: Arc<ExitGate>,
     settings: Mutex<Settings>,
     /// Serializes every "change the settings in memory, then write the
     /// file": two saves never interleave and the file always holds the
@@ -336,6 +357,8 @@ impl Drop for TransitionGuard<'_> {
             let mut rec = lock(&self.inner.rec);
             rec.state = RecorderState::Idle;
             rec.pending = None;
+            rec.monitor_sealing = false;
+            rec.stop_requested = false;
             rec.last_error = Some(self.message.to_string());
             if let Some(v) = rec.view.as_mut() {
                 v.live = false;
@@ -711,6 +734,12 @@ impl RealEngine {
         Self::with_parts(sink, EngineParts::production())
     }
 
+    /// The production engine behind the app's exit gate: automatic
+    /// restarts respect it (see [`ExitGate`]).
+    pub fn with_gate(sink: EventSink, gate: Arc<ExitGate>) -> Self {
+        Self::with_parts(sink, EngineParts::production_with_gate(gate))
+    }
+
     pub fn with_parts(sink: EventSink, parts: EngineParts) -> Self {
         let (mut settings, settings_warning) = store::load_settings(&parts.config_dir);
         let mut notices: Vec<String> = settings_warning.into_iter().collect();
@@ -821,6 +850,7 @@ impl RealEngine {
             tokens: parts.tokens,
             backend: parts.recorder,
             restart_policy: parts.restart,
+            gate: parts.gate,
             input_paused: Arc::new(AtomicBool::new(!settings.input_logging)),
             settings: Mutex::new(settings),
             settings_io: Mutex::new(()),
@@ -838,6 +868,8 @@ impl RealEngine {
                 last_error: None,
                 pending: None,
                 budget: RestartBudget::default(),
+                monitor_sealing: false,
+                stop_requested: false,
             }),
             recovery: Mutex::new(recovery.clone()),
             runtime,
@@ -1129,6 +1161,15 @@ impl Inner {
     /// the restart budget allows another one. Then the state is `Resuming`
     /// with the restart pending, and there is no error to show.
     ///
+    /// Nothing is left pending when the user asked to stop while the
+    /// monitor was sealing, or when the app is quitting: the interruption
+    /// then ends the recording quietly, as a stop would have.
+    ///
+    /// A suspend does not use the restart budget here: going to sleep and
+    /// coming back is expected, however often it happens. It is charged
+    /// later, and only if the machine turns out not to have slept (see
+    /// `tick_pass`).
+    ///
     /// Returns the sentence about what ended the recording, if there is
     /// one; it becomes `last_error` in the same step that sets the next
     /// state, so it can never replace what a start made right afterwards
@@ -1163,6 +1204,9 @@ impl Inner {
         {
             let mut rec = lock(&self.rec);
             let mut next = RecorderState::Idle;
+            // A stop the user asked for while the monitor was sealing.
+            let stop_requested = std::mem::take(&mut rec.stop_requested);
+            rec.monitor_sealing = false;
             message = match (by, outcome.error) {
                 // The user stopped it. That the machine was about to sleep
                 // (or the display had just gone) is nothing to report, and
@@ -1172,9 +1216,18 @@ impl Inner {
                 (StoppedBy::User, Some(error)) => Some(format!(
                     "The recording ended with an error: {error}. Everything recorded before it was kept."
                 )),
+                // The user's stop arrived while this was sealing, or the
+                // app is quitting: the recording is over, quietly.
+                (StoppedBy::Monitor, _)
+                    if interrupted && (stop_requested || self.gate.quitting()) =>
+                {
+                    None
+                }
                 (StoppedBy::Monitor, _) if interrupted => {
-                    if rec.budget.try_take(now.wall, policy) {
-                        rec.pending = Some(PendingRestart::new(reason, previous, now, policy));
+                    let free = reason == StopReason::Suspend;
+                    if free || rec.budget.try_take(now.awake, policy) {
+                        rec.pending =
+                            Some(PendingRestart::new(reason, previous, now, policy, !free));
                         next = RecorderState::Resuming;
                         None
                     } else {
@@ -1382,7 +1435,13 @@ impl Inner {
     /// - the user stopped in the meantime (the pending restart is gone and
     ///   the state is `Stopping`): whatever was started is sealed at once,
     ///   and the state is `Idle` without an error.
-    fn restart_attempt(self: &Arc<Self>) {
+    ///
+    /// `_permit` is the exit gate's permit for this start, held until the
+    /// attempt has ended. If the app begins to quit or to install an
+    /// update while the recorder is starting, whoever closed the gate
+    /// waits for the permit and then seals the session this attempt
+    /// started, exactly as it would for a start by the user.
+    fn restart_attempt(self: &Arc<Self>, _permit: StartPermit) {
         let guard = TransitionGuard::arm(self, START_INTERNAL_ERROR);
         // Ends the attempt in `Idle`. `message` is dropped when the user
         // has cancelled: they asked for idle and got it.
@@ -1432,6 +1491,20 @@ impl Inner {
         };
         match self.launch(core, &settings) {
             Ok((active, mut view)) => {
+                // The link between the two sessions, for whoever reads the
+                // recording later: this one continues that one. Written
+                // before the session is shown as recording, so nobody who
+                // sees the new session can miss it; it is just as true of
+                // a session that is sealed at once below.
+                let _ = core.journal.log_event(
+                    view.id,
+                    "session_continues",
+                    &serde_json::json!({
+                        "previous_session_id": previous.to_string(),
+                        "reason": reason.as_str(),
+                        "at": now_rfc3339(),
+                    }),
+                );
                 let mut rec = lock(&self.rec);
                 if rec.pending.take().is_none() {
                     // Stopped by the user while this was starting.
@@ -1440,23 +1513,11 @@ impl Inner {
                     self.finish_stop(active, guard, StoppedBy::User);
                     return;
                 }
-                let id = view.id;
                 view.continued = Some(restart::resumed_notice(reason));
                 rec.last_error = None;
                 self.go_live(&mut rec, active, view);
                 drop(rec);
                 guard.disarm();
-                // The link between the two sessions, for whoever reads the
-                // recording later: this one continues that one.
-                let _ = core.journal.log_event(
-                    id,
-                    "session_continues",
-                    &serde_json::json!({
-                        "previous_session_id": previous.to_string(),
-                        "reason": reason.as_str(),
-                        "at": now_rfc3339(),
-                    }),
-                );
                 self.refresh_tiles();
                 self.notify_uploader();
                 self.emit(EngineEvent::StateChanged);
@@ -1499,6 +1560,8 @@ impl Inner {
                 && rec.active.as_ref().is_some_and(|a| a.is_failed());
             if failed {
                 rec.state = RecorderState::Stopping;
+                rec.monitor_sealing = true;
+                rec.stop_requested = false;
                 rec.active.take()
             } else {
                 None
@@ -1515,21 +1578,75 @@ impl Inner {
         // 1b. A pending restart whose moment has come. Looked at on every
         //     pass: this is also how the machine sleeping and coming back
         //     is noticed.
+        //
+        //     The restart is a start like any other, so it asks the exit
+        //     gate. While an update is being installed it is held: it
+        //     stays pending and is looked at again on the next pass (the
+        //     installer's seal cancels it; if the install is given up
+        //     first, it goes ahead). While the app is quitting it is
+        //     cancelled: nothing starts any more.
+        enum Due {
+            No,
+            Go(StartPermit),
+            Cancelled,
+            Exhausted(String),
+        }
         let due = {
             let now = self.backend.clocks();
+            let policy = &self.restart_policy;
             let mut guard = lock(&self.rec);
             let rec = &mut *guard;
-            match rec.pending.as_mut() {
+            let due = match rec.pending.as_mut() {
                 Some(p) if rec.state == RecorderState::Resuming => {
-                    let ready = p.ready(now, &self.restart_policy);
-                    p.in_flight |= ready;
-                    ready
+                    // Asked on every pass: `ready` also follows the clocks.
+                    if !p.ready(now, policy) {
+                        Due::No
+                    } else {
+                        match self.gate.enter_start() {
+                            Err(Leaving::Installing) => Due::No,
+                            Err(Leaving::Quitting) => Due::Cancelled,
+                            // A suspend notice after which the machine
+                            // never slept is not the expected kind: it
+                            // counts against the budget like any other
+                            // interruption.
+                            Ok(_) if p.owes_budget() && !rec.budget.try_take(now.awake, policy) => {
+                                Due::Exhausted(restart::budget_message(p.reason, policy))
+                            }
+                            Ok(permit) => {
+                                p.charged();
+                                p.in_flight = true;
+                                Due::Go(permit)
+                            }
+                        }
+                    }
                 }
-                _ => false,
+                _ => Due::No,
+            };
+            match &due {
+                Due::Cancelled => {
+                    rec.pending = None;
+                    rec.state = RecorderState::Idle;
+                }
+                Due::Exhausted(message) => {
+                    rec.pending = None;
+                    rec.state = RecorderState::Idle;
+                    rec.last_error = Some(message.clone());
+                }
+                Due::No | Due::Go(_) => {}
             }
+            due
         };
-        if due {
-            self.restart_attempt();
+        match due {
+            Due::No => {}
+            Due::Go(permit) => self.restart_attempt(permit),
+            Due::Cancelled => self.emit(EngineEvent::StateChanged),
+            Due::Exhausted(message) => {
+                self.emit(EngineEvent::Error(EngineError {
+                    code: "restart_budget_exhausted".into(),
+                    message,
+                }));
+                self.emit(EngineEvent::StateChanged);
+            }
         }
 
         // 2. Live counters (this is the only caller of `stats`).
@@ -2180,6 +2297,13 @@ impl Engine for RealEngine {
                     return Err(EngineFailure::Busy(
                         "Recording is still starting. Try again in a moment.".into(),
                     ))
+                }
+                // The recorder ended on its own and the monitor is saving
+                // what it recorded. The stop is remembered: whatever ended
+                // the recorder, nothing restarts after it.
+                RecorderState::Stopping if rec.monitor_sealing => {
+                    rec.stop_requested = true;
+                    return Ok(());
                 }
                 RecorderState::Stopping => {
                     return Err(EngineFailure::Busy(

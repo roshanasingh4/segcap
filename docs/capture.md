@@ -154,13 +154,39 @@ The tray app answers a restartable stop by starting a new session itself:
   time;
 - at most 5 automatic restarts in any 10 minutes. The next interruption
   inside that window stops the recording with a message that says so.
+  The window is counted in awake time, so a night asleep does not clear
+  it. A suspend after which the machine really slept is not counted at
+  all: closing the lid six times in ten minutes is ordinary use and every
+  one of them restarts. A suspend notice that is not followed by sleep
+  (the 20 second case above) is counted like any other interruption.
 
 While a restart is pending the app's state is `resuming` and it says what
 it waits for ("Resuming after sleep", "Waiting for the display to come
 back"). Stop cancels a pending restart; if the new session is being
-started at that moment it is sealed at once. A restart passes the same
-checks as a start by the user: it does not happen when the data folder or
-server was changed and waits for an application restart.
+started at that moment it is sealed at once. A Stop that arrives while
+the interrupted session is still being sealed is accepted and remembered:
+nothing restarts after it. A restart passes the same checks as a start by
+the user: it does not happen when the data folder or server was changed
+and waits for an application restart.
+
+A restart also goes through the app's exit gate, like a start by the
+user. Once the app is quitting, a pending restart is cancelled and an
+interruption leaves nothing pending. While an update is being installed
+a pending restart is held; the installer's seal then cancels it, and if
+the install is given up first the restart goes ahead. A restart that is
+already inside the recorder's start when the gate closes is waited for,
+and the session it started is sealed before the process ends. An update
+is never installed over a pending restart: "Install and restart" is
+refused while the state is `resuming`, with the reason, until the user
+stops the recording.
+
+The app records the primary display. After `display_lost` the new session
+therefore records whichever display is primary at that moment, which is
+not necessarily the one that went away (undocking a laptop makes its own
+panel primary). The restart does not wait for the original display to
+return: the setting is "the primary display", and the new session's
+`display_geometry` event names the monitor it records, so a reader can
+see the change.
 
 The new session's journal gets a `session_continues` session event naming
 the session it continues and the reason, so a reader can put the two

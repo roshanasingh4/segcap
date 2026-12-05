@@ -38,6 +38,10 @@ struct AppState {
     /// the attempt is given up. A quit clicked during an install waits
     /// here and then runs.
     exit: Mutex<()>,
+    /// The status last pushed to the window and the tray, so the same
+    /// status is not pushed twice in a row (a stop is reported by the
+    /// engine and again by the command that asked for it).
+    pushed: Mutex<Option<serde_json::Value>>,
 }
 
 impl AppState {
@@ -155,7 +159,7 @@ async fn set_input_logging(
     let engine = state.engine.clone();
     blocking(move || engine.set_input_logging(enabled)).await?;
     let status = state.status();
-    let _ = app.emit("status", &status);
+    push_status(&app, &status);
     Ok(status)
 }
 
@@ -205,7 +209,7 @@ fn save_settings_blocking(
     match state.engine.save_settings(settings, confirm) {
         Ok(saved) => {
             commit_hotkey(app, swap);
-            let _ = app.emit("status", &state.status());
+            push_status(app, &state.status());
             Ok(saved)
         }
         Err(e) => {
@@ -306,10 +310,28 @@ fn refresh_tray(app: &AppHandle, status: &Status) {
         .set_enabled(!busy && (recording || status.enrolled || !status.simulated));
 }
 
+/// Pushes `status` to the tray and the window, unless it is exactly what
+/// was pushed last. Every push goes through here, so "last" is what the
+/// window has.
+fn push_status(app: &AppHandle, status: &Status) {
+    let Ok(value) = serde_json::to_value(status) else {
+        return;
+    };
+    {
+        let state = app.state::<AppState>();
+        let mut pushed = state.pushed.lock().unwrap_or_else(|e| e.into_inner());
+        if pushed.as_ref() == Some(&value) {
+            return;
+        }
+        *pushed = Some(value);
+    }
+    refresh_tray(app, status);
+    let _ = app.emit("status", status);
+}
+
 fn after_state_change(app: &AppHandle) {
     let status = app.state::<AppState>().status();
-    refresh_tray(app, &status);
-    let _ = app.emit("status", &status);
+    push_status(app, &status);
 }
 
 fn toggle_recording(app: &AppHandle) {
@@ -501,8 +523,7 @@ fn spawn_status_loop(app: AppHandle) {
                 let status = app.state::<AppState>().status();
                 let busy = status.state != RecorderState::Idle || status.backlog_segments > 0;
                 if busy || was_busy {
-                    let _ = app.emit("status", &status);
-                    refresh_tray(&app, &status);
+                    push_status(&app, &status);
                 }
                 was_busy = busy;
             }
@@ -556,18 +577,22 @@ pub fn run() {
             let use_mock = cfg!(feature = "mock-engine")
                 || std::env::var("SEGCAP_MOCK").is_ok_and(|v| v == "1");
             let sink = event_sink(handle.clone());
+            // Shared with the engine: a recording it restarts on its own
+            // goes through the same gate as one the user starts.
+            let gate = Arc::new(ExitGate::default());
             let engine: Arc<dyn Engine> = if use_mock {
                 Arc::new(MockEngine::new(sink, MockOptions::from_env()))
             } else {
-                Arc::new(RealEngine::new(sink))
+                Arc::new(RealEngine::with_gate(sink, gate.clone()))
             };
             let hotkey = engine.settings().pause_hotkey;
             app.manage(AppState {
                 engine,
                 tray: Mutex::new(None),
                 hotkey: Mutex::new(None),
-                gate: Arc::new(ExitGate::default()),
+                gate,
                 exit: Mutex::new(()),
+                pushed: Mutex::new(None),
             });
             app.manage(updater::Updates::new(
                 &app.package_info().version.to_string(),

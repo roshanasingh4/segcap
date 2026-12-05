@@ -13,6 +13,9 @@ const CHANNEL: Record<Channel, string> = {
 function blocker(s: Status): string | null {
   if (s.state === "idle") return null;
   if (s.state === "recording") return "Stop recording to install the update. It is also installed when you quit segcap.";
+  if (s.state === "resuming") {
+    return "The recording is about to restart on its own. Stop recording to install the update. It is also installed when you quit segcap.";
+  }
   return "The recorder is busy. Try again in a moment.";
 }
 

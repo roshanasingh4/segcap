@@ -14,6 +14,12 @@
 //! after `seal_before_quit` and with the app's exit gate closed, so no
 //! recording starts between the seal and the installer.
 //!
+//! A recording that was interrupted and is about to restart on its own
+//! (state `resuming`) is a recording here: "Install and restart" is
+//! refused with the reason until the user stops it, and the engine's
+//! automatic restart goes through the same exit gate as a start by the
+//! user, so none begins once the gate is closed.
+//!
 //! A downloaded bundle is installed only after the channel was asked again,
 //! immediately before, and still offers exactly that version to this
 //! install (`update::install_gate`). If the channel cannot be reached,
@@ -451,7 +457,10 @@ fn install_now(app: &AppHandle) -> CmdResult<()> {
                 break 'attempt (why, false, false);
             }
         }
-        match run_installer(app, true) {
+        // A Quit clicked while this was sealing and asking the channel is
+        // honoured: the update is installed, and segcap is not started
+        // again.
+        match run_installer(app, !state.gate.quitting()) {
             Ok(()) => return Ok(()),
             Err(e) => (e.error, false, e.torn_down),
         }

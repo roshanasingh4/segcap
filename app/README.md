@@ -183,10 +183,14 @@ How releases are built, signed, rolled out and halted is in
   says `requireSignedVersion`; the engine's check has no switch. A bundle
   that fails is dropped and the window says so; the app keeps running.
 - **Installing never interrupts a recording.** "Install and restart" is
-  enabled only while the recorder is idle. It closes the exit gate
+  enabled only while the recorder is idle; a recording that was
+  interrupted and is about to restart on its own (`resuming`) counts as
+  recording. It closes the exit gate
   (`shell::ExitGate`: from then on `start_recording` and the tray's start
-  answer `busy`), runs the quit sequence (`seal_before_quit`), then the
-  installer in passive mode, which starts the new version. If a verified
+  answer `busy`, and the engine's automatic restart does not begin), runs
+  the quit sequence (`seal_before_quit`), then the
+  installer in passive mode, which starts the new version (or does not,
+  if Quit was clicked meanwhile). If a verified
   bundle is waiting when the user quits, it is installed after the
   recording is sealed and the app is not started again. Quit clicked
   while an install is under way is not lost: it runs as soon as the
@@ -251,10 +255,17 @@ The plugin's own webview commands are not granted in
   what is awaited, for example "Resuming after sleep") and the monitor
   thread starts a new session when the moment is right, with the same
   checks as a start by the user. Failed attempts are repeated with a
-  growing pause. At most 5 automatic restarts happen in 10 minutes; after
+  growing pause. At most 5 automatic restarts happen in 10 minutes of
+  awake time, not counting a suspend after which the machine really
+  slept; after
   that the recording stops with `Status.last_error` and an `error` event
   (`restart_budget_exhausted`, or `restart_failed` when attempts kept
-  failing for 10 minutes). Stop cancels a pending restart. The new session
+  failing for 10 minutes). Stop cancels a pending restart, also when it
+  arrives while the interrupted session is still being sealed. A restart
+  is a start: it goes through the exit gate, so none begins while the app
+  quits (the pending one is cancelled) or installs an update (it is
+  held), and one that is already starting is waited for and its session
+  sealed. The new session
   carries a `session_continues` event naming the one it continues, and
   says so in `Status.notices`, next to the recorder's own notices (an
   encoder fallback, an applied size or rate limit). `Status.fps` is the

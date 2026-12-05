@@ -26,8 +26,15 @@ use std::time::{Duration, Instant};
 pub struct RestartPolicy {
     /// At most this many automatic restarts...
     pub max_restarts: usize,
-    /// ...in any window of this length. Beyond that something is wrong
-    /// that restarting does not fix, and the user is told.
+    /// ...in any window of this length, counted in awake time: time the
+    /// machine spends asleep does not clear the count. Beyond that
+    /// something is wrong that restarting does not fix, and the user is
+    /// told.
+    ///
+    /// A suspend after which the machine really slept is not counted:
+    /// closing the lid six times in ten minutes is use, not a fault. A
+    /// suspend notice with no sleep behind it is counted like any other
+    /// interruption.
     pub window: Duration,
     /// Wait before the first attempt, for interruptions other than a
     /// suspend: lets the display stack settle.
@@ -88,14 +95,16 @@ pub fn system_clocks() -> Clocks {
 const SLEEP_EVIDENCE: Duration = Duration::from_secs(1);
 
 /// Automatic restarts as a rate: at most `max_restarts` in any `window`.
+/// The engine feeds it the awake clock, so a night asleep does not hand
+/// back restarts that failures used up just before.
 #[derive(Debug, Default)]
 pub struct RestartBudget {
     taken: VecDeque<Duration>,
 }
 
 impl RestartBudget {
-    /// Take one restart at wall time `now`. False, taking nothing, when
-    /// the budget is used up.
+    /// Take one restart at time `now` (the engine passes awake time).
+    /// False, taking nothing, when the budget is used up.
     pub fn try_take(&mut self, now: Duration, policy: &RestartPolicy) -> bool {
         while self
             .taken
@@ -133,12 +142,22 @@ pub struct PendingRestart {
     /// Awake time of the first failed attempt.
     failing_since: Option<Duration>,
     failures: u32,
+    /// The restart budget was charged for this restart, or need not be.
+    charged: bool,
     /// An attempt is running right now.
     pub in_flight: bool,
 }
 
 impl PendingRestart {
-    pub fn new(reason: StopReason, previous: SessionId, now: Clocks, p: &RestartPolicy) -> Self {
+    /// `charged`: the restart budget was already charged for this
+    /// restart. A suspend is created uncharged; see [`Self::owes_budget`].
+    pub fn new(
+        reason: StopReason,
+        previous: SessionId,
+        now: Clocks,
+        p: &RestartPolicy,
+        charged: bool,
+    ) -> Self {
         let first_delay = match reason {
             // Decided from the clocks in `ready`, not by a fixed delay.
             StopReason::Suspend => Duration::ZERO,
@@ -153,8 +172,22 @@ impl PendingRestart {
             asleep_changed: now.wall,
             failing_since: None,
             failures: 0,
+            charged,
             in_flight: false,
         }
+    }
+
+    /// Whether the budget must be charged before the first attempt: the
+    /// restart was not charged when it was created (a suspend) and the
+    /// machine has not been seen asleep since, so this is not the
+    /// expected sleep and resume. Ask after `ready` returned true.
+    pub fn owes_budget(&self) -> bool {
+        !self.charged && self.asleep < SLEEP_EVIDENCE
+    }
+
+    /// The budget question is settled for this restart.
+    pub fn charged(&mut self) {
+        self.charged = true;
     }
 
     /// Whether to attempt a start now. Call on every tick: it also follows
@@ -297,7 +330,7 @@ mod tests {
         let p = policy();
         let id = SessionId::new();
         // The suspend is announced at wall 100 s, awake 50 s.
-        let mut r = PendingRestart::new(StopReason::Suspend, id, at(100, 50), &p);
+        let mut r = PendingRestart::new(StopReason::Suspend, id, at(100, 50), &p, false);
         // The machine is still on its way to sleep: nothing starts.
         assert!(!r.ready(at(100, 50), &p));
         assert!(!r.ready(at(102, 52), &p));
@@ -313,9 +346,30 @@ mod tests {
     }
 
     #[test]
+    fn only_a_suspend_that_never_slept_owes_the_budget() {
+        let p = policy();
+        // Slept for an hour: expected, free.
+        let mut r = PendingRestart::new(StopReason::Suspend, SessionId::new(), at(0, 0), &p, false);
+        assert!(!r.ready(at(3600, 1), &p));
+        assert!(r.ready(at(3603, 4), &p));
+        assert!(!r.owes_budget());
+        // Announced, never happened: counted when the fallback fires.
+        let mut r = PendingRestart::new(StopReason::Suspend, SessionId::new(), at(0, 0), &p, false);
+        assert!(r.ready(at(20, 20), &p));
+        assert!(r.owes_budget());
+        r.charged();
+        assert!(!r.owes_budget());
+        // Anything else was charged when it was interrupted.
+        let mut r =
+            PendingRestart::new(StopReason::DeviceLost, SessionId::new(), at(0, 0), &p, true);
+        assert!(r.ready(at(2, 2), &p));
+        assert!(!r.owes_budget());
+    }
+
+    #[test]
     fn a_second_sleep_restarts_the_settling_time() {
         let p = policy();
-        let mut r = PendingRestart::new(StopReason::Suspend, SessionId::new(), at(0, 0), &p);
+        let mut r = PendingRestart::new(StopReason::Suspend, SessionId::new(), at(0, 0), &p, false);
         assert!(!r.ready(at(600, 1), &p));
         // Asleep again one second after waking, for another ten minutes.
         assert!(!r.ready(at(1200, 2), &p));
@@ -326,7 +380,8 @@ mod tests {
     #[test]
     fn a_suspend_that_never_happened_does_not_wait_for_ever() {
         let p = policy();
-        let mut r = PendingRestart::new(StopReason::Suspend, SessionId::new(), at(10, 10), &p);
+        let mut r =
+            PendingRestart::new(StopReason::Suspend, SessionId::new(), at(10, 10), &p, false);
         assert!(!r.ready(at(11, 11), &p));
         assert!(!r.ready(at(29, 29), &p));
         // Awake for twenty seconds with no sleep at all.
@@ -342,7 +397,7 @@ mod tests {
             StopReason::EncoderChanged,
             StopReason::ClockJump,
         ] {
-            let mut r = PendingRestart::new(reason, SessionId::new(), at(100, 100), &p);
+            let mut r = PendingRestart::new(reason, SessionId::new(), at(100, 100), &p, true);
             assert!(!r.ready(at(100, 100), &p), "{reason}");
             assert!(!r.ready(at(101, 101), &p), "{reason}");
             assert!(r.ready(at(102, 102), &p), "{reason}");
@@ -352,7 +407,13 @@ mod tests {
     #[test]
     fn failed_attempts_back_off_and_end_after_the_time_limit() {
         let p = policy();
-        let mut r = PendingRestart::new(StopReason::DisplayLost, SessionId::new(), at(0, 0), &p);
+        let mut r = PendingRestart::new(
+            StopReason::DisplayLost,
+            SessionId::new(),
+            at(0, 0),
+            &p,
+            true,
+        );
         assert!(r.ready(at(2, 2), &p));
         // The display is not back: 2, 4, 8, 16, 30, 30 seconds between tries.
         let mut now = 2;
@@ -374,7 +435,7 @@ mod tests {
     #[test]
     fn a_suspend_restart_that_failed_once_retries_on_the_backoff_alone() {
         let p = policy();
-        let mut r = PendingRestart::new(StopReason::Suspend, SessionId::new(), at(0, 0), &p);
+        let mut r = PendingRestart::new(StopReason::Suspend, SessionId::new(), at(0, 0), &p, false);
         assert!(!r.ready(at(100, 1), &p));
         assert!(r.ready(at(103, 4), &p));
         assert!(r.attempt_failed(at(103, 4), &p));
