@@ -16,3 +16,9 @@ The recorder (`app/`) is a small Tauri window and tray icon.
 ![Recorder window while recording, after a crash recovery](docs/screenshots/recorder-dark.png)
 
 Design notes: [`docs/design.md`](docs/design.md).
+
+## Releases
+
+The recorder ships on three channels (canary, dev, stable) with signed
+self-update, staged rollout and a halt switch. How releases are cut,
+verified and rolled back: [`docs/release.md`](docs/release.md).
