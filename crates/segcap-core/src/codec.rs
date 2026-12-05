@@ -107,12 +107,14 @@ pub mod h264 {
     }
 
     fn skip_scaling_list(r: &mut BitReader<'_>, size: usize) -> anyhow::Result<()> {
-        let mut last: i32 = 8;
-        let mut next: i32 = 8;
+        let mut last: i64 = 8;
+        let mut next: i64 = 8;
         for _ in 0..size {
             if next != 0 {
-                let delta = r.se()?;
-                next = (last + delta + 256).rem_euclid(256);
+                // (last + delta + 256) % 256 per 7.3.2.1.1.1, in i64 so a
+                // hostile delta cannot overflow.
+                let delta = i64::from(r.se()?);
+                next = (last + delta).rem_euclid(256);
             }
             if next != 0 {
                 last = next;
@@ -258,9 +260,12 @@ pub mod h264 {
                 continue;
             }
             let t = nal[0] & 0x1f;
+            // 7.4.1.2.3: an AUD, SPS, PPS, SEI or NAL type 14 to 18 after
+            // the VCL NAL units of a picture starts the next access unit.
+            // Parameter sets seen before an AUD (some encoders emit them
+            // that way) stay with the access unit that follows.
             let starts_new = match t {
-                9 => true,
-                6..=8 => cur_has_vcl,
+                6..=9 | 14..=18 => cur_has_vcl,
                 // first_mb_in_slice is ue(v); a value of 0 encodes as a single '1' bit.
                 _ if is_vcl(t) => cur_has_vcl && nal.get(1).is_some_and(|b| b & 0x80 != 0),
                 _ => false,
@@ -293,6 +298,8 @@ pub mod h264 {
                 8 => pps = Some(nal.to_vec()),
                 // AUD, end of sequence/stream, filler: not part of the sample.
                 9..=12 => {}
+                // Subset SPS, depth parameter sets, reserved: not AVC.
+                15..=18 => {}
                 t => {
                     keyframe |= t == 5;
                     has_vcl |= is_vcl(t);
@@ -386,7 +393,12 @@ pub mod adts {
         Ok(AdtsStream {
             config: AudioTrackConfig {
                 sample_rate: SAMPLE_RATES[usize::from(freq_index)],
-                channels: u16::from(channels),
+                // Channel configuration 7 is 7.1: eight channels.
+                channels: if channels == 7 {
+                    8
+                } else {
+                    u16::from(channels)
+                },
                 audio_specific_config: audio_specific_config(profile + 1, freq_index, channels),
             },
             frames,
@@ -486,5 +498,72 @@ mod tests {
         assert_eq!(s.config.channels, 2);
         assert_eq!(s.config.audio_specific_config, vec![0x12, 0x10]);
         assert_eq!(s.frames, vec![vec![1, 1], vec![2, 2]]);
+    }
+
+    #[test]
+    fn parameter_sets_before_an_aud_stay_with_the_next_unit() {
+        let sps = [0x67u8, 0x42, 0xc0, 0x1e];
+        let pps = [0x68u8, 0xce, 0x3c, 0x80];
+        let mut s = Vec::new();
+        for nal in [&sps[..], &pps[..], &[0x09, 0xf0], &[0x65, 0x88, 0x84]] {
+            s.extend_from_slice(&[0, 0, 0, 1]);
+            s.extend_from_slice(nal);
+        }
+        for nal in [&[0x09u8, 0xf0][..], &[0x41, 0x9a, 0x01]] {
+            s.extend_from_slice(&[0, 0, 0, 1]);
+            s.extend_from_slice(nal);
+        }
+        let units = h264::split_access_units(&s).unwrap();
+        assert_eq!(units.len(), 2);
+        assert!(units[0].keyframe);
+        assert_eq!(units[0].sps.as_deref(), Some(&sps[..]));
+        assert_eq!(units[0].pps.as_deref(), Some(&pps[..]));
+        assert!(!units[1].keyframe && units[1].sps.is_none());
+    }
+
+    #[test]
+    fn adts_channel_config_7_is_eight_channels() {
+        // 48 kHz (index 3), AAC LC, channel configuration 7, 1 frame.
+        let len = 7 + 4;
+        let mut f = vec![
+            0xff,
+            0xf1,
+            (1 << 6) | (3 << 2) | (7 >> 2),
+            ((7 & 3) << 6) | ((len >> 11) as u8 & 3),
+            (len >> 3) as u8,
+            ((len & 7) << 5) as u8 | 0x1f,
+            0xfc,
+        ];
+        f.extend_from_slice(&[0x21, 0x10, 0x04, 0x60]);
+        let s = adts::parse(&f).unwrap();
+        assert_eq!(s.config.channels, 8);
+        assert_eq!(s.config.audio_specific_config, vec![0x11, 0xb8]);
+    }
+
+    #[test]
+    fn hostile_bitstreams_never_panic() {
+        // A deterministic xorshift fuzz over SPS, access unit and ADTS
+        // parsing, seeded with valid prefixes so parsing gets deep.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..20_000 {
+            let len = (next() % 64) as usize;
+            let mut b: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let mut sps = vec![0x67u8, 100, 0, 40];
+            sps.extend_from_slice(&b);
+            let _ = h264::parse_sps(&sps);
+            // Exp-Golomb values of all ones: maximal ue/se.
+            let _ = h264::parse_sps(&[0x67, 100, 0, 40, 0, 0, 0, 0, 0, 0xff, 0xff]);
+            let mut annexb = vec![0, 0, 1];
+            annexb.append(&mut b.clone());
+            let _ = h264::split_access_units(&annexb);
+            b.splice(0..0, [0xff, 0xf1]);
+            let _ = adts::parse(&b);
+        }
     }
 }
