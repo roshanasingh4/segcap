@@ -9,14 +9,21 @@ use std::path::Path;
 /// Lowercase hex SHA-256 of a whole file, streamed in 64 KiB chunks.
 pub fn sha256_file(path: &Path) -> anyhow::Result<String> {
     let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    sha256_reader(&mut f).with_context(|| format!("read {}", path.display()))
+}
+
+/// Lowercase hex SHA-256 of everything `r` yields from its current
+/// position to the end, streamed in 64 KiB chunks. For callers that must
+/// hash through a handle they already hold instead of reopening a path.
+pub fn sha256_reader(r: &mut impl Read) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = match f.read(&mut buf) {
+        let n = match r.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+            Err(e) => return Err(e),
         };
         hasher.update(&buf[..n]);
     }

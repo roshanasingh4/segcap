@@ -3,7 +3,7 @@
 `segcap-sim export` turns one recorded session into a directory an AI lab
 can train from without knowing anything about segcap's journal, segments
 or upload protocol. This document specifies that directory (schema
-version 1) and explains why it has this shape. The implementation is
+version 2) and explains why it has this shape. The implementation is
 `crates/segcap-core/src/export.rs`; the app can call
 `segcap_core::export::export_session` directly.
 
@@ -121,30 +121,69 @@ session start.
   seconds, written as an exact decimal with seven digits.
 - Video frame times are in **ticks** of the video timescale, 90,000 per
   second.
-- `tick = round(t_hns * 9 / 1000)`, halves away from zero. This is the
-  same rounding the muxer applied to each frame's time, so an event
-  stamped with exactly a frame's capture time maps to that frame and not
-  its neighbour.
+- `tick = round_half_away(t_hns * 9 / 1000)`: the exact quotient rounded
+  to the nearest integer, a half rounding away from zero (for the
+  non-negative times of a session, `(t_hns * 9 + 500) // 1000` in integer
+  arithmetic). This is the same rounding the muxer applied to each
+  frame's time, so an event stamped with exactly a frame's capture time
+  maps to that frame and not its neighbour.
 
 `session.started_at` is the wall clock at session start. It is for
 display and bookkeeping; nothing is synchronized with it.
 
 ### From time to frame
 
-The frame on screen at a time is the last frame that starts at or before
-it.
+Every frame has a start time `pts_ticks`. An event's `frame` is **the last
+frame with `pts_ticks <= tick`**, where `tick` is the event's time
+converted as above: the frame that is on screen at that moment.
 
 1. Find the clip with `start_ticks <= tick < end_ticks`. If there is
    none, there is no frame (the time is in a gap, in a pause, or past the
    end).
 2. If the clip has `cfr: true`:
-   `clip_frame = floor((tick - start_ticks) / frame_duration_ticks)`.
-   Otherwise `clip_frame` is the index of the last line of the clip's
-   `frames_file` with `pts_ticks <= tick`.
+   `clip_frame = min(floor((tick - start_ticks) / frame_duration_ticks), frame_count - 1)`.
+   The `min` matters only for the last frame, which may be shown for
+   longer than `frame_duration_ticks`. Otherwise `clip_frame` is the
+   index of the last line of the clip's `frames_file` with
+   `pts_ticks <= tick`.
 3. `frame = first_frame + clip_frame`.
 
 `frame` numbers the frames of the whole export consecutively across
 clips; `clip_frame` is the frame's position in its clip file.
+
+### The frame before an action
+
+`frame` is the right answer to "what was on screen when this happened".
+It is the wrong observation to pair with an action when the action is
+stamped on the frame's own tick: that frame may already show the action's
+effect (a button drawn pressed, a menu open). For that, every event also
+carries `frame_before`, **the last frame that starts strictly before the
+event**, never taken from another clip:
+
+```
+pts_ticks    = start_ticks + clip_frame * frame_duration_ticks     (cfr)
+             = pts_ticks of line clip_frame of frames_file         (otherwise)
+prev         = clip_frame       if pts_ticks < tick
+             = clip_frame - 1   otherwise
+frame_before = first_frame + prev, or null if prev < 0
+```
+
+`frame_before` is `null` when `frame` is `null`, and for an event on the
+first tick of a clip: the frame that precedes it in time belongs to
+another clip, on the far side of a gap or a pause, and is not what the
+action was performed on. A consumer that wants it anyway can find it as
+`first_frame - 1`.
+
+**Rounding caveat.** Event times have 100 ns resolution and frame times
+one tick (about 11.1 microseconds), so the comparison above is made
+after rounding the event to the nearest tick. An event within half a
+tick (about 5.6 microseconds) of a frame's start, on either side, lands
+on that frame's tick: its `frame` is that frame and its `frame_before`
+is the previous one. `frame_before` therefore never names a frame that
+started after the event, but `frame` can name one that started up to
+half a tick after it. Frame times were themselves rounded to ticks by
+the muxer, by the same rule. None of this matters at capture frame
+rates; it is stated so that nobody has to guess at the boundary.
 
 ### Constant frame rate is checked, not assumed
 
@@ -173,18 +212,20 @@ formula is exact, never approximately right.
 with equal times keep their recorded order):
 
 ```json
-{"t_hns":1000000,"t_s":0.1000000,"frame":3,"clip":0,"clip_frame":3,"type":"mouse_move","x":21,"y":540}
-{"t_hns":1334333,"t_s":0.1334333,"frame":4,"clip":0,"clip_frame":4,"type":"key","down":true,"modifiers":{"alt":false,"ctrl":false,"shift":true,"win":false},"scan":30,"vk":65}
+{"t_hns":1000000,"t_s":0.1000000,"frame":3,"frame_before":2,"clip":0,"clip_frame":3,"type":"mouse_move","x":21,"y":540}
+{"t_hns":1334333,"t_s":0.1334333,"frame":4,"frame_before":4,"clip":0,"clip_frame":4,"type":"key","down":true,"modifiers":{"alt":false,"ctrl":false,"shift":true,"win":false},"scan":30,"vk":65}
 ```
 
-The first five fields are added by the export and always come first, then
+The first six fields are added by the export and always come first, then
 `type`, then the event's own fields exactly as recorded (see
 `InputEventKind` in `crates/segcap-core/src/model.rs`), in key order.
-Fields the exporter does not know are passed through, so a newer recorder
-does not need a newer exporter.
+When nothing is redacted, event types and fields the exporter does not
+know are passed through, so a newer recorder does not need a newer
+exporter. With a redaction flag only known types and fields are kept (see
+Redaction).
 
-`frame`, `clip` and `clip_frame` are `null` when no frame is on screen at
-that time in the export. Events from a segment that is not exported are
+`frame`, `frame_before`, `clip` and `clip_frame` are `null` when no frame
+is on screen at that time in the export. Events from a segment that is not exported are
 not exported either: their sidecar may be torn, and half a segment's
 actions with none of its video is worse than a clean hole.
 
@@ -238,13 +279,43 @@ because nothing was typed" from "no key events because they were removed".
 | Flag | Manifest | Effect |
 | --- | --- | --- |
 | `--no-keys` | `keys_removed` | Events of type `key` are dropped. |
-| `--no-titles` | `titles_removed` | Every `title` field becomes `""`. `app` (the process name) and `pid` are kept. |
+| `--no-titles` | `titles_removed` | Every `title` becomes `""`. `app` (the process name) and `pid` are kept. |
+
+**Redaction is an allowlist.** With either flag set
+(`redaction.allowlist` is true), the exporter stops passing unknown
+content through and keeps only what it knows to be harmless:
+
+- Event types other than `mouse_move`, `mouse_button`, `mouse_wheel`,
+  `key`, `focus_change` and `input_logging` are dropped and counted in
+  `redaction.events_dropped_unknown`.
+- Within a kept event, only the fields the recorder writes for that type
+  survive, and only with a value of the right kind: integers for `x`,
+  `y`, `delta`, `vk`, `scan` and `pid`, booleans for `down`,
+  `horizontal` and `enabled`, one of five words for `button`, the four
+  boolean flags inside `modifiers`, and strings for `app` and `title`.
+  Everything else is dropped and counted in
+  `redaction.fields_dropped_unknown`.
+- As a second line of defence `--no-titles` also blanks every field whose
+  name contains "title" in any letter case, at any depth.
+
+The reason is that a denylist ("drop `key`, blank `title`") is only as
+good as the sidecar is honest. A sidecar from a newer or modified
+recorder could carry a title as `window_title`, nested inside another
+object, or in an event type this exporter has never heard of, and the
+manifest would still claim it was removed. Both counters are zero for
+sidecars written by the current recorder.
+
+**What redaction does not cover.**
+
+- **Video and audio are untouched.** Clips are copied bit for bit. Window
+  titles, typed text, file names and anything else visible on screen or
+  audible is still in them. The flags apply to the events file only.
+- `app` (the executable name of the focused window) and `pid` are kept.
+- `session.started_at`, `encoder_name` and `os_version` are kept.
 
 Key events carry virtual-key and scan codes, never text, but an ordered
 key stream can be turned back into what was typed. Window titles often
-contain project and client names. Redaction applies to events only: the
-video is copied bit for bit, and anything visible on screen is still in
-it.
+contain project and client names.
 
 The manifest leaves out the recording machine's name (`device_name` in
 the journal) and contains no file system paths.
@@ -253,7 +324,7 @@ the journal) and contains no file system paths.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "format": "segcap-dataset",
   "complete": true,
   "session": {
@@ -272,9 +343,13 @@ the journal) and contains no file system paths.
     "video_timestamps": "session_absolute",
     "hns_to_seconds": "t_s = t_hns / 10000000",
     "hns_to_ticks": "tick = round_half_away_from_zero(t_hns * 9 / 1000)",
-    "time_to_frame": "..."
+    "time_to_frame": "...",
+    "frame_before": "..."
   },
-  "redaction": { "keys_removed": false, "titles_removed": false },
+  "redaction": {
+    "keys_removed": false, "titles_removed": false, "allowlist": false,
+    "events_dropped_unknown": 0, "fields_dropped_unknown": 0
+  },
   "clips": [
     {
       "index": 0,
@@ -327,10 +402,20 @@ should refuse versions they do not know.
 - **Verified input.** Size and SHA-256 of each segment are compared with
   the journal before the segment is used. Then the segment is parsed, and
   it must consist of whole fragments from its first byte to its last.
+- **One handle per segment.** The segment file is opened once. The
+  checksum, the parse and the copy all read through that handle, so
+  replacing the file at its path in between changes nothing. The copy
+  reads the file front to back, hashes every byte (including those it
+  does not copy) and compares the result with the journal again when it
+  is done. A difference means the file was modified in place while it
+  was being exported; by then some of it is already in a clip, so this
+  cannot become a gap and fails the export with "segment changed during
+  export".
 - **Bounded memory.** Media is copied through a 1 MiB buffer. Apart from
   that the exporter holds the sample table of one segment, eight bytes
   per frame of the clip being written (until the clip is closed and
-  found to be CFR), and the events of at most two segments.
+  found to be CFR), and the events that are waiting for a later segment:
+  in practice those of two segments, and never more than 400,000.
 - **Atomic output.** The export is built in a hidden temporary directory
   next to `--out` and renamed into place after everything is written and
   flushed. `--out` must not exist or must be an empty directory; anything
@@ -339,15 +424,33 @@ should refuse versions they do not know.
   iteration-order accidents reach the output.
 - **Hostile input.** Segment parsing goes through the same capped,
   bounds-checked parser the server runs on uploads
-  (`fmp4::probe_detailed`); event sidecars are limited in file size, line
-  length and distinct event types. Bad bytes produce an error or a gap,
-  never a panic.
+  (`fmp4::probe_detailed`); event sidecars are limited in file size
+  (16 MiB), line length (1 MiB) and distinct event types (256). Bad bytes
+  produce an error or a gap, never a panic.
 
-Events are merged with bounded memory by relying on the recorder's
-ordering: an event may arrive up to one whole segment late and is still
-sorted into place. An event older than that cannot be placed without
-rewriting what is already written; the export then fails and says so
-instead of producing an unsorted file.
+### How events are merged
+
+Each segment has its own event file, and the recorder puts an event in
+the segment that covers its time. The exporter merges them into one
+sorted file while holding as little as possible: when a segment is
+appended, every waiting event older than that segment's first frame is
+written out, because no later segment can bring an older one. Two rules
+make that safe against a sidecar that does not play along, and both are
+checked before any of the segment's video is written, so they cost that
+segment and nothing else (`malformed_events`: a gap with
+`--include-lost-gaps`, otherwise the error that stops the export):
+
+- An event may not be stamped more than one segment length after the end
+  of its own segment. Otherwise it would wait in memory for video that
+  may never come, and a sidecar full of such events in every segment
+  would grow the waiting set without limit. The last segment of the
+  session is exempt: the recorder flushes whatever is queued into it when
+  it stops, and nothing can pile up behind it.
+- An event may not be older than events already written from earlier
+  segments. It could only be placed by rewriting the output.
+
+A sidecar that would bring the number of distinct event types above 256,
+or the number of waiting events above 400,000, is refused the same way.
 
 ## Reading an export
 
@@ -368,7 +471,7 @@ For training, the usual loop is per clip: decode frames in order, and for
 frame `k` take the events with `clip_frame == k` as the actions performed
 while that frame was on screen.
 
-## Not in version 1
+## Not in this version
 
 - No per-clip seek index (`sidx` / `mfra`).
 - Audio is carried inside the clips as recorded; there is no separate

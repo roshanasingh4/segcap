@@ -2,7 +2,7 @@
 
 One recorded session of a video editor's screen, packaged for training:
 what was on screen (video) and what the person did (input events), on one
-shared clock. This file describes export schema version 1.
+shared clock. This file describes export schema version 2.
 
 ## Files
 
@@ -37,16 +37,19 @@ of 1/90000 second. They are not reset at the start of each clip: the first
 frame of a clip that begins 80 seconds into the session has timestamp
 80 s, and `clips[i].start_ticks` says so.
 
-To convert: `tick = round(t_hns * 9 / 1000)` (halves round away from
-zero).
+To convert: `tick = round_half_away(t_hns * 9 / 1000)`, that is the
+nearest integer, a half rounding away from zero. In integer arithmetic,
+for times that are not negative: `tick = (t_hns * 9 + 500) // 1000`. The
+recorder rounded each frame's time the same way.
 
 ## From a time to a frame
 
 The frame on screen at a time is the last frame that starts at or before
-it. Find the clip with `start_ticks <= tick < end_ticks`. If the clip has
-`"cfr": true`, its frames are evenly spaced:
+it: the last frame with `pts_ticks <= tick`. Find the clip with
+`start_ticks <= tick < end_ticks`. If the clip has `"cfr": true`, its
+frames are evenly spaced:
 
-    clip_frame = floor((tick - start_ticks) / frame_duration_ticks)
+    clip_frame = min(floor((tick - start_ticks) / frame_duration_ticks), frame_count - 1)
     frame      = first_frame + clip_frame
 
 `clip_frame` counts frames from the start of the clip file; `frame` counts
@@ -57,6 +60,30 @@ with `pts_ticks <= tick`).
 You rarely need to do this yourself: every event already carries the
 answer.
 
+## The frame before an action
+
+If you pair an action with a picture to learn "what did the person see
+when they decided to do this", do not use `frame`. An event stamped on
+the very tick a frame starts gets that frame, and that frame may already
+show the result of the action. Use `frame_before`: the last frame that
+starts strictly before the event. To derive it yourself:
+
+    pts_ticks    = start_ticks + clip_frame * frame_duration_ticks   (cfr clips)
+    prev         = clip_frame if pts_ticks < tick else clip_frame - 1
+    frame_before = first_frame + prev, or none if prev < 0
+
+For a clip that is not `cfr`, `pts_ticks` is in line `clip_frame` of its
+`frames_file`. `frame_before` never crosses into another clip: for an
+event on the first tick of a clip it is `null`, because the frame before
+it in time is on the other side of a gap or a pause.
+
+Events are stamped to 100 ns and frames to one tick (about 11
+microseconds). An event within half a tick of a frame's start is treated
+as being exactly on it, so its `frame` is that frame and its
+`frame_before` the one before. `frame_before` is therefore always a
+frame that had already started; `frame` can be one that started a few
+microseconds after the event.
+
 ## Events
 
 Each line of `events.jsonl` has:
@@ -65,12 +92,13 @@ Each line of `events.jsonl` has:
 | --- | --- |
 | `t_hns`, `t_s` | When it happened, on the session clock. |
 | `frame` | Session-wide index of the frame on screen at that moment. |
-| `clip`, `clip_frame` | Which clip file that frame is in, and its index inside the file. |
+| `frame_before` | Session-wide index of the last frame that started strictly before the event, in the same clip; `null` if there is none. |
+| `clip`, `clip_frame` | Which clip file `frame` is in, and its index inside the file. |
 | `type` | `mouse_move`, `mouse_button`, `mouse_wheel`, `key`, `focus_change` or `input_logging`. |
 | other fields | Exactly as recorded: `x`, `y` (physical pixels on the virtual desktop), `button`, `down`, `delta`, `horizontal`, `vk`, `scan`, `modifiers`, `app`, `title`, `pid`, `enabled`. |
 
-`frame`, `clip` and `clip_frame` are `null` for an event that falls where
-there is no video (in a gap, or after the last frame). Events recorded
+`frame`, `frame_before`, `clip` and `clip_frame` are `null` for an event
+that falls where there is no video (in a gap, or after the last frame). Events recorded
 during a lost segment are not in the export at all.
 
 An `input_logging` event with `"enabled": false` means the person paused
@@ -79,11 +107,25 @@ nothing about what they did.
 
 ## Redaction
 
+**Redaction covers the events file only. The video and audio are never
+changed.** Whatever was on screen is still in the clips: window titles
+in title bars, text as it was typed, file and project names. If those
+must not leave the building, the events flags below are not enough.
+
 `manifest.json` records what was removed at export time under `redaction`:
 
 - `keys_removed`: keyboard events (`type` `key`) were dropped.
-- `titles_removed`: window titles were replaced by empty strings. The
-  application name (`app`) is kept.
+- `titles_removed`: window titles in events were replaced by empty
+  strings.
+- `allowlist`: true if either of the two is. Then only the event types
+  and fields listed under Events were kept, each with a value of the
+  expected kind. Anything else in the recording's event files was
+  dropped; `events_dropped_unknown` and `fields_dropped_unknown` say how
+  much (normally zero).
+
+Kept in every case: `app` (the program's file name, such as
+`Resolve.exe`), `pid`, and the session's `started_at` (the date and time
+the recording began).
 
 Key events hold key codes, not text, but an ordered stream of key codes
 can be turned back into what was typed. Treat an export with keys as

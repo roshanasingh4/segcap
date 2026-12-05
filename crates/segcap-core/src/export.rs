@@ -29,10 +29,13 @@
 //! - Only segments the journal has in `sealed` or a later state are read;
 //!   a segment still `recording` is skipped and reported.
 //! - Every segment's size and SHA-256 are checked against the journal
-//!   before a byte of it is used.
+//!   before a byte of it is used, through the one handle that is then
+//!   parsed and copied from; the copy hashes the file again as it reads
+//!   and a difference fails the export ("segment changed during export").
 //! - Media is streamed through a fixed buffer. What is held in memory is
 //!   one segment's sample table, eight bytes per frame of the clip being
-//!   written, and the events of at most two segments.
+//!   written, and a capped number of events ([`MAX_HELD_EVENTS`]; in
+//!   practice those of two segments).
 //! - The export is built in a temporary directory beside the destination
 //!   and renamed into place, so the destination is either absent or whole.
 //! - The same input gives a byte-identical export: nothing in it depends
@@ -49,13 +52,14 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Version of the export layout and of `manifest.json`. Bumped on any
 /// change a reader could notice.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const EVENTS_FILE: &str = "events.jsonl";
 pub const README_FILE: &str = "README.md";
@@ -64,8 +68,16 @@ pub const VIDEO_DIR: &str = "video";
 /// Init sections (ftyp + moov) are a few hundred bytes; anything above
 /// this is not one of ours.
 const MAX_INIT_BYTES: u64 = 8 * 1024 * 1024;
-/// A sidecar larger than this is refused rather than loaded.
-const MAX_EVENTS_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// A sidecar larger than this is refused rather than loaded. The recorder
+/// queues at most 100,000 events between two flushes and a line is 60 to
+/// 130 bytes unless it carries a long window title, so a real sidecar
+/// stays below this even in that worst case.
+const MAX_EVENTS_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Events that may wait in memory for a later segment before the segment
+/// that would exceed it is refused as `malformed_events`. An event waits
+/// only while a later segment could still bring an older one, which the
+/// per-segment time bound in [`load_events`] limits to about two segments.
+pub const MAX_HELD_EVENTS: usize = 400_000;
 const MAX_EVENT_LINE_BYTES: u64 = 1024 * 1024;
 const MAX_EVENT_TYPE_BYTES: usize = 64;
 /// Distinct event types counted in the manifest.
@@ -74,7 +86,15 @@ const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// Fields the export adds to every event; an input field of the same name
 /// is dropped so the meaning of these is never in doubt.
-const RESERVED_EVENT_FIELDS: [&str; 6] = ["t_hns", "t_s", "frame", "clip", "clip_frame", "type"];
+const RESERVED_EVENT_FIELDS: [&str; 7] = [
+    "t_hns",
+    "t_s",
+    "frame",
+    "frame_before",
+    "clip",
+    "clip_frame",
+    "type",
+];
 
 /// What the caller can choose.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -83,10 +103,19 @@ pub struct ExportOptions {
     /// journal, or failing verification now), recording each run of them
     /// as a gap. Without this, the first such segment fails the export.
     pub include_lost_gaps: bool,
-    /// Drop keyboard events.
+    /// Drop keyboard events. Like `no_titles`, this also switches the
+    /// events to an allowlist: only the event types and fields of
+    /// [`crate::model::InputEventKind`] survive.
     pub no_keys: bool,
     /// Blank window titles (the application name is kept).
     pub no_titles: bool,
+}
+
+/// What an export needed while it ran. Not part of the output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportStats {
+    /// Most events that waited in memory at once for a later segment.
+    pub peak_held_events: usize,
 }
 
 /// Why a segment could not be exported. Serialized in the manifest's gaps.
@@ -205,14 +234,25 @@ pub struct ManifestClock {
     pub hns_to_seconds: String,
     pub hns_to_ticks: String,
     pub time_to_frame: String,
+    /// How an event's `frame_before` is derived.
+    pub frame_before: String,
 }
 
+/// What was removed from the events. Video and audio are never redacted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Redaction {
     /// Keyboard events were removed.
     pub keys_removed: bool,
     /// Window titles were blanked.
     pub titles_removed: bool,
+    /// True if either flag was set: only known event types and fields
+    /// were kept.
+    pub allowlist: bool,
+    /// Events of a type the allowlist does not know, dropped.
+    pub events_dropped_unknown: u64,
+    /// Fields the allowlist does not know (or with a value of the wrong
+    /// kind), dropped from events that were kept.
+    pub fields_dropped_unknown: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +343,16 @@ pub fn export_session(
     out: &Path,
     opts: &ExportOptions,
 ) -> anyhow::Result<Manifest> {
+    export_session_with_stats(journal, session, out, opts).map(|(manifest, _)| manifest)
+}
+
+/// [`export_session`], also reporting what the export needed while it ran.
+pub fn export_session_with_stats(
+    journal: &Journal,
+    session: SessionId,
+    out: &Path,
+    opts: &ExportOptions,
+) -> anyhow::Result<(Manifest, ExportStats)> {
     let row = journal
         .session(session)?
         .ok_or(ExportError::UnknownSession(session))?;
@@ -324,7 +374,7 @@ pub fn export_session(
     remove_dir_all_if_exists(&tmp)?;
 
     let built = build(&tmp, &row.meta, row.state.as_str(), &segments, opts)
-        .and_then(|manifest| publish(&tmp, &out, parent).map(|()| manifest));
+        .and_then(|built| publish(&tmp, &out, parent).map(|()| built));
     if built.is_err() {
         if let Err(e) = remove_dir_all_if_exists(&tmp) {
             tracing::warn!(dir = %tmp.display(), error = %e, "could not remove the partial export");
@@ -468,6 +518,14 @@ impl Timeline {
             FrameTimes::Table(t) => frame_in_table(t, tick),
         }
     }
+
+    /// Start time of frame `k` of the clip.
+    fn pts(&self, k: u64) -> u64 {
+        match &self.times {
+            FrameTimes::Constant { step, .. } => self.start + k * step,
+            FrameTimes::Table(t) => t.get(k as usize).copied().unwrap_or(self.end),
+        }
+    }
 }
 
 /// If every frame starts the same number of ticks after the previous one,
@@ -526,15 +584,23 @@ struct Prepared {
     times: Vec<u64>,
     end: u64,
     source_bytes: u64,
+    /// The journal's SHA-256, which the file matched when it was checked.
+    sha256: String,
     events: Vec<Event>,
+    dropped: Dropped,
 }
 
 /// Check one journal row against the files it names. The outer error is
 /// an I/O failure (always fatal); the inner one says the segment itself is
 /// unusable.
+///
+/// The segment file is opened once: the checksum, the parse and (later)
+/// the copy all go through that handle, so they see the same file even if
+/// the path is replaced meanwhile.
 fn prepare(
     row: &SegmentRow,
     exported_until: u64,
+    is_last: bool,
     opts: &ExportOptions,
 ) -> anyhow::Result<Result<Prepared, Problem>> {
     use GapReason::*;
@@ -562,7 +628,8 @@ fn prepare(
             format!("journal says {} bytes, file has {len}", info.size_bytes),
         );
     }
-    let sha256 = fsutil::sha256_file(path)?;
+    let sha256 =
+        fsutil::sha256_reader(&mut file).with_context(|| format!("read {}", path.display()))?;
     if !sha256.eq_ignore_ascii_case(&info.sha256) {
         return problem(
             Sha256Mismatch,
@@ -570,7 +637,7 @@ fn prepare(
         );
     }
 
-    let probe = match fmp4::probe_detailed(path) {
+    let probe = match fmp4::probe_detailed_file(&file) {
         Ok(p) => p,
         Err(e) if fmp4::is_format_error(&e) => return problem(MalformedVideo, format!("{e:#}")),
         Err(e) => return Err(e),
@@ -596,7 +663,16 @@ fn prepare(
     let mut fragments = Vec::with_capacity(probe.fragments.len());
     let mut times = Vec::with_capacity(probe.report.video_samples as usize);
     let mut end = 0u64;
+    let mut copied_until = probe.report.init_len;
     for f in &probe.fragments {
+        // The copy reads the file front to back, so the fragments must be
+        // in file order, after the init section and inside the file.
+        match f.offset.checked_add(f.len) {
+            Some(frag_end) if f.offset >= copied_until && frag_end <= len => {
+                copied_until = frag_end;
+            }
+            _ => return problem(MalformedVideo, "fragments are not in file order"),
+        }
         if !f.relocatable {
             return problem(
                 MalformedVideo,
@@ -640,7 +716,15 @@ fn prepare(
         .and_then(|_| file.read_exact(&mut init))
         .with_context(|| format!("read {}", path.display()))?;
 
-    let events = match load_events(&row.events_path, opts)? {
+    // An event belongs to the segment that covers its time. One stamped
+    // more than a segment's length past the segment's own end is not the
+    // recorder's, and would have to wait in memory for video that may
+    // never come. The last segment is exempt: whatever was queued when the
+    // recorder stopped is flushed into it, and nothing waits behind it.
+    let latest_tick = (!is_last)
+        .then(|| end.saturating_add(end - start))
+        .map(|t| i64::try_from(t).unwrap_or(i64::MAX));
+    let (events, dropped) = match load_events(&row.events_path, latest_tick, opts)? {
         Ok(e) => e,
         Err(p) => return Ok(Err(p)),
     };
@@ -654,42 +738,86 @@ fn prepare(
         times,
         end,
         source_bytes: len,
+        sha256: info.sha256.to_ascii_lowercase(),
         events,
+        dropped,
     }))
 }
 
-/// Copy `len` bytes at `offset` of `src` to `dst`, overwriting the four
-/// bytes at absolute source offset `patch.0` with `patch.1` on the way.
-fn copy_range(
-    src: &mut File,
-    dst: &mut HashingWriter,
+/// A fragment to copy: where it is in the source, and the four bytes to
+/// write over absolute source offset `patch.0` (the `mfhd` sequence number).
+struct Piece {
     offset: u64,
     len: u64,
     patch: Option<(u64, [u8; 4])>,
+}
+
+/// Why a copy stopped: the source no longer holds the bytes that were
+/// verified.
+const CHANGED: &str = "segment changed during export";
+
+/// Read the first `len` bytes of `src` once, front to back, writing the
+/// `pieces` (ascending, disjoint) to `dst`. Everything read is hashed,
+/// copied or not, and the hex SHA-256 is returned, so the caller can tell
+/// whether the bytes it copied are the ones that were verified. The start
+/// of the file must equal `init`, which was read earlier.
+fn copy_fragments(
+    src: &mut File,
+    dst: &mut HashingWriter,
+    len: u64,
+    init: &[u8],
+    pieces: &[Piece],
     buf: &mut [u8],
-) -> anyhow::Result<()> {
-    src.seek(SeekFrom::Start(offset))?;
-    let mut pos = offset;
-    let mut remaining = len;
-    while remaining > 0 {
-        let n = remaining.min(buf.len() as u64) as usize;
+) -> anyhow::Result<String> {
+    src.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut pos = 0u64;
+    let mut next = 0usize;
+    while pos < len {
+        let n = (len - pos).min(buf.len() as u64) as usize;
         let chunk = &mut buf[..n];
-        src.read_exact(chunk)?;
-        if let Some((at, bytes)) = patch {
-            for (i, b) in bytes.iter().enumerate() {
-                let Some(q) = at.checked_add(i as u64) else {
-                    break;
-                };
-                if q >= pos && q - pos < n as u64 {
-                    chunk[(q - pos) as usize] = *b;
-                }
+        match src.read_exact(chunk) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                anyhow::bail!("{CHANGED}: the file is shorter than the {len} bytes verified")
             }
+            Err(e) => return Err(e.into()),
         }
-        dst.put(chunk)?;
-        pos += n as u64;
-        remaining -= n as u64;
+        hasher.update(&*chunk);
+        let chunk_end = pos + n as u64;
+        if pos < init.len() as u64 {
+            let have = &init[pos as usize..];
+            let m = have.len().min(n);
+            anyhow::ensure!(
+                chunk[..m] == have[..m],
+                "{CHANGED}: the init section differs"
+            );
+        }
+        while let Some(p) = pieces.get(next) {
+            let piece_end = p.offset.saturating_add(p.len);
+            let (lo, hi) = (p.offset.max(pos), piece_end.min(chunk_end));
+            if lo < hi {
+                let part = &mut chunk[(lo - pos) as usize..(hi - pos) as usize];
+                if let Some((at, bytes)) = p.patch {
+                    for (i, b) in bytes.iter().enumerate() {
+                        let Some(q) = at.checked_add(i as u64) else {
+                            break;
+                        };
+                        if q >= lo && q < hi {
+                            part[(q - lo) as usize] = *b;
+                        }
+                    }
+                }
+                dst.put(part)?;
+            }
+            if piece_end > chunk_end {
+                break;
+            }
+            next += 1;
+        }
+        pos = chunk_end;
     }
-    Ok(())
+    Ok(hex::encode(hasher.finalize()))
 }
 
 // ---------------------------------------------------------------------------
@@ -740,8 +868,70 @@ fn write_canonical(out: &mut String, v: &serde_json::Value) {
     }
 }
 
+/// What the allowlist removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Dropped {
+    events: u64,
+    fields: u64,
+}
+
+/// Replace the value of every key whose name contains "title", in any
+/// letter case and at any depth, by an empty string. (serde_json limits
+/// how deep a parsed value nests, so the recursion is bounded.)
+fn blank_titles(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, child) in map.iter_mut() {
+                if k.to_lowercase().contains("title") {
+                    *child = serde_json::Value::String(String::new());
+                } else {
+                    blank_titles(child);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(blank_titles),
+        _ => {}
+    }
+}
+
+const MODIFIER_FIELDS: [&str; 4] = ["alt", "ctrl", "shift", "win"];
+
+/// The allowlist used when anything is redacted: is `field` a field the
+/// recorder writes for events of type `kind`, with a value of the kind
+/// the recorder writes? Numbers, booleans and a closed set of words
+/// cannot smuggle text; `app` and `title` are the only free strings.
+fn field_allowed(kind: &str, field: &str, v: &serde_json::Value) -> bool {
+    let integer = v.is_i64() || v.is_u64();
+    match (kind, field) {
+        ("mouse_move" | "mouse_button" | "mouse_wheel", "x" | "y") => integer,
+        ("mouse_wheel", "delta") | ("key", "vk" | "scan") | ("focus_change", "pid") => integer,
+        ("mouse_button" | "key", "down") => v.is_boolean(),
+        ("mouse_wheel", "horizontal") | ("input_logging", "enabled") => v.is_boolean(),
+        ("mouse_button", "button") => {
+            matches!(v.as_str(), Some("left" | "right" | "middle" | "x1" | "x2"))
+        }
+        ("key", "modifiers") => v.is_object(),
+        ("focus_change", "app" | "title") => v.is_string(),
+        _ => false,
+    }
+}
+
+/// Event types the allowlist keeps (the variants of `InputEventKind`).
+const KNOWN_EVENT_TYPES: [&str; 6] = [
+    "mouse_move",
+    "mouse_button",
+    "mouse_wheel",
+    "key",
+    "focus_change",
+    "input_logging",
+];
+
 /// Parse one sidecar line. `Ok(None)` means the event is redacted away.
-fn parse_event(line: &[u8], opts: &ExportOptions) -> Result<Option<Event>, String> {
+fn parse_event(
+    line: &[u8],
+    opts: &ExportOptions,
+    dropped: &mut Dropped,
+) -> Result<Option<Event>, String> {
     let value: serde_json::Value = serde_json::from_slice(line).map_err(|e| e.to_string())?;
     let serde_json::Value::Object(mut map) = value else {
         return Err("not a JSON object".into());
@@ -757,7 +947,27 @@ fn parse_event(line: &[u8], opts: &ExportOptions) -> Result<Option<Event>, Strin
     if opts.no_keys && kind == "key" {
         return Ok(None);
     }
+    map.retain(|k, _| !RESERVED_EVENT_FIELDS.contains(&k.as_str()));
+    if opts.no_keys || opts.no_titles {
+        // Redaction must not depend on the sidecar being well behaved, so
+        // it keeps what is known instead of removing what is known.
+        if !KNOWN_EVENT_TYPES.contains(&kind.as_str()) {
+            dropped.events += 1;
+            return Ok(None);
+        }
+        let before = map.len();
+        map.retain(|k, v| field_allowed(&kind, k, v));
+        dropped.fields += (before - map.len()) as u64;
+        if let Some(serde_json::Value::Object(mods)) = map.get_mut("modifiers") {
+            let before = mods.len();
+            mods.retain(|k, v| MODIFIER_FIELDS.contains(&k.as_str()) && v.is_boolean());
+            dropped.fields += (before - mods.len()) as u64;
+        }
+    }
     if opts.no_titles {
+        // The allowlist already leaves `title` as the only place a title
+        // can be; this pass does not rely on that.
+        map.values_mut().for_each(blank_titles);
         if let Some(title) = map.get_mut("title") {
             *title = serde_json::Value::String(String::new());
         }
@@ -765,10 +975,7 @@ fn parse_event(line: &[u8], opts: &ExportOptions) -> Result<Option<Event>, Strin
     let mut body = String::with_capacity(line.len());
     body.push_str("\"type\":");
     body.push_str(&serde_json::Value::from(kind.as_str()).to_string());
-    let mut keys: Vec<&String> = map
-        .keys()
-        .filter(|k| !RESERVED_EVENT_FIELDS.contains(&k.as_str()))
-        .collect();
+    let mut keys: Vec<&String> = map.keys().collect();
     keys.sort_unstable();
     for k in keys {
         body.push(',');
@@ -785,8 +992,13 @@ fn parse_event(line: &[u8], opts: &ExportOptions) -> Result<Option<Event>, Strin
 }
 
 /// Read a sidecar, apply redaction and sort by time (stable, so events
-/// with equal times keep their recorded order).
-fn load_events(path: &Path, opts: &ExportOptions) -> anyhow::Result<Result<Vec<Event>, Problem>> {
+/// with equal times keep their recorded order). An event later than
+/// `latest_tick` makes the sidecar malformed.
+fn load_events(
+    path: &Path,
+    latest_tick: Option<i64>,
+    opts: &ExportOptions,
+) -> anyhow::Result<Result<(Vec<Event>, Dropped), Problem>> {
     use GapReason::*;
     let file = match File::open(path) {
         Ok(f) => f,
@@ -802,10 +1014,14 @@ fn load_events(path: &Path, opts: &ExportOptions) -> anyhow::Result<Result<Vec<E
     if len > MAX_EVENTS_FILE_BYTES {
         return problem(MalformedEvents, format!("{len} bytes is too large"));
     }
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    // The size check above is advisory (the file can grow after it); the
+    // limit on what is actually read is this `take`.
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(MAX_EVENTS_FILE_BYTES + 1));
     let mut events = Vec::new();
+    let mut dropped = Dropped::default();
     let mut line = Vec::new();
     let mut number = 0u64;
+    let mut total = 0u64;
     loop {
         line.clear();
         let n = (&mut reader)
@@ -816,20 +1032,61 @@ fn load_events(path: &Path, opts: &ExportOptions) -> anyhow::Result<Result<Vec<E
             break;
         }
         number += 1;
+        total += n as u64;
+        if total > MAX_EVENTS_FILE_BYTES {
+            return problem(MalformedEvents, "the file is too large");
+        }
         if line.len() as u64 > MAX_EVENT_LINE_BYTES {
             return problem(MalformedEvents, format!("line {number} is too long"));
         }
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        match parse_event(&line, opts) {
-            Ok(Some(e)) => events.push(e),
+        match parse_event(&line, opts, &mut dropped) {
+            Ok(Some(e)) => {
+                if latest_tick.is_some_and(|latest| e.tick > latest) {
+                    return problem(
+                        MalformedEvents,
+                        format!(
+                            "line {number}: t_hns {} is more than a segment's length \
+                             after the end of the segment",
+                            e.t_hns
+                        ),
+                    );
+                }
+                events.push(e);
+            }
             Ok(None) => {}
             Err(why) => return problem(MalformedEvents, format!("line {number}: {why}")),
         }
     }
     events.sort_by_key(|e| e.t_hns);
-    Ok(Ok(events))
+    Ok(Ok((events, dropped)))
+}
+
+/// Merge two runs that are each ascending by time into one, `held` first
+/// among equal times. Linear, and free when `new` simply continues `held`.
+fn merge_events(held: &mut Vec<Event>, mut new: Vec<Event>) {
+    let in_order = match (held.last(), new.first()) {
+        (Some(last), Some(first)) => last.t_hns <= first.t_hns,
+        _ => true,
+    };
+    if in_order {
+        held.append(&mut new);
+        return;
+    }
+    let old = std::mem::take(held);
+    held.reserve(old.len() + new.len());
+    let (mut a, mut b) = (old.into_iter().peekable(), new.into_iter().peekable());
+    loop {
+        let take_a = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) => x.t_hns <= y.t_hns,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        held.extend(if take_a { a.next() } else { b.next() });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -881,6 +1138,10 @@ struct Builder<'a> {
     events_out: HashingWriter,
     /// Events not yet written, ascending by time.
     held: Vec<Event>,
+    peak_held: usize,
+    /// Every event type admitted so far, written or held.
+    types: BTreeSet<String>,
+    dropped: Dropped,
     last_written_hns: Option<i64>,
     buf: Vec<u8>,
 }
@@ -1023,6 +1284,47 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// Whether `p`'s events can be merged with what earlier segments
+    /// brought. Decided before any of `p` is written, so a sidecar that
+    /// cannot be merged costs its own segment and nothing else.
+    fn admit(&self, p: &Prepared) -> Result<(), Problem> {
+        let malformed = |detail: String| Problem {
+            reason: GapReason::MalformedEvents,
+            detail,
+        };
+        if let (Some(first), Some(written)) = (p.events.first(), self.last_written_hns) {
+            if first.t_hns < written {
+                return Err(malformed(format!(
+                    "an event at t_hns {} is older than events of earlier segments that                      are already merged (up to t_hns {written})",
+                    first.t_hns
+                )));
+            }
+        }
+        let new_types: BTreeSet<&str> = p
+            .events
+            .iter()
+            .map(|e| e.kind.as_str())
+            .filter(|k| !self.types.contains(*k))
+            .collect();
+        if self.types.len() + new_types.len() > MAX_EVENT_TYPES {
+            return Err(malformed(format!(
+                "more than {MAX_EVENT_TYPES} distinct event types"
+            )));
+        }
+        let start = p
+            .times
+            .first()
+            .map_or(i64::MAX, |&t| i64::try_from(t).unwrap_or(i64::MAX));
+        let waiting = |events: &[Event]| events.len() - events.partition_point(|e| e.tick < start);
+        let held = waiting(&self.held) + waiting(&p.events);
+        if held > MAX_HELD_EVENTS {
+            return Err(malformed(format!(
+                "{held} events would wait for later segments (limit {MAX_HELD_EVENTS})"
+            )));
+        }
+        Ok(())
+    }
+
     fn append(&mut self, row: &SegmentRow, mut p: Prepared) -> anyhow::Result<()> {
         let Some(&start) = p.times.first() else {
             anyhow::bail!("internal error: prepared segment without frames");
@@ -1043,7 +1345,7 @@ impl Builder<'_> {
             self.open = Some(OpenClip {
                 index,
                 writer,
-                init: std::mem::take(&mut p.init),
+                init: p.init.clone(),
                 width: p.width,
                 height: p.height,
                 has_audio: p.has_audio,
@@ -1060,22 +1362,33 @@ impl Builder<'_> {
         let Some(clip) = self.open.as_mut() else {
             anyhow::bail!("internal error: no open clip");
         };
+        let mut pieces = Vec::with_capacity(p.fragments.len());
         for &(offset, len, sequence_at) in &p.fragments {
             clip.fragments = clip
                 .fragments
                 .checked_add(1)
                 .context("too many fragments in one clip")?;
             let patch = sequence_at.map(|at| (at, clip.fragments.to_be_bytes()));
-            copy_range(
-                &mut p.file,
-                &mut clip.writer,
-                offset,
-                len,
-                patch,
-                &mut self.buf,
-            )
-            .with_context(|| format!("copy {}", row.path.display()))?;
+            pieces.push(Piece { offset, len, patch });
         }
+        let copied = copy_fragments(
+            &mut p.file,
+            &mut clip.writer,
+            p.source_bytes,
+            &p.init,
+            &pieces,
+            &mut self.buf,
+        )
+        .with_context(|| format!("copy {}", row.path.display()))?;
+        // The bytes just copied were read after the check in `prepare`.
+        // They went into a clip already, so a difference cannot become a
+        // gap any more: it fails the export.
+        anyhow::ensure!(
+            copied == p.sha256,
+            "{CHANGED}: {} had sha256 {} when checked and {copied} when copied",
+            row.path.display(),
+            p.sha256
+        );
         clip.last_segment = row.index;
         clip.end = p.end;
         self.frames += p.times.len() as u64;
@@ -1089,30 +1402,34 @@ impl Builder<'_> {
         // Merge this segment's events with the ones held back, then write
         // everything before this segment's first frame: nothing a later
         // segment brings can sort before that unless it is more than a
-        // whole segment late, which `write_events` refuses.
-        if let Some(first) = p.events.first() {
-            if self.last_written_hns.is_some_and(|w| first.t_hns < w) {
-                anyhow::bail!(
-                    "segment {}: an event at t_hns {} is older than events of earlier \
-                     segments that are already merged; the event files are out of order",
-                    row.index,
-                    first.t_hns
-                );
+        // whole segment late, which `admit` turns into a gap.
+        self.dropped.events += p.dropped.events;
+        self.dropped.fields += p.dropped.fields;
+        for e in &p.events {
+            if !self.types.contains(&e.kind) {
+                self.types.insert(e.kind.clone());
             }
         }
-        self.held.append(&mut p.events);
-        self.held.sort_by_key(|e| e.t_hns);
+        merge_events(&mut self.held, std::mem::take(&mut p.events));
         let start = i64::try_from(start).unwrap_or(i64::MAX);
         let ready = self.held.partition_point(|e| e.tick < start);
-        self.write_events(ready)
+        self.write_events(ready)?;
+        self.peak_held = self.peak_held.max(self.held.len());
+        Ok(())
     }
 
-    /// Clip index and frame index within it for the frame on screen at `tick`.
-    fn locate(&self, tick: i64) -> Option<(usize, u64)> {
+    /// The frame on screen at `tick`: clip index, frame index within the
+    /// clip, session-wide index of the clip's first frame, and the frame's
+    /// own start time.
+    fn locate(&self, tick: i64) -> Option<(usize, u64, u64, u64)> {
         let tick = u64::try_from(tick).ok()?;
         if let Some(c) = &self.open {
             if c.times.first().is_some_and(|&s| tick >= s) {
-                return (tick < c.end).then(|| (c.index as usize, frame_in_table(&c.times, tick)));
+                if tick >= c.end {
+                    return None;
+                }
+                let k = frame_in_table(&c.times, tick);
+                return Some((c.index as usize, k, c.first_frame, c.times[k as usize]));
             }
         }
         let i = self
@@ -1120,7 +1437,10 @@ impl Builder<'_> {
             .partition_point(|t| t.start <= tick)
             .checked_sub(1)?;
         let t = &self.timelines[i];
-        (tick < t.end).then(|| (i, t.frame_at(tick)))
+        (tick < t.end).then(|| {
+            let k = t.frame_at(tick);
+            (i, k, t.first_frame, t.pts(k))
+        })
     }
 
     /// Write the first `n` held events.
@@ -1137,19 +1457,29 @@ impl Builder<'_> {
                 seconds(e.t_hns)
             );
             match self.locate(e.tick) {
-                Some((clip, clip_frame)) => {
-                    let first = match &self.open {
-                        Some(c) if c.index as usize == clip => c.first_frame,
-                        _ => self.timelines[clip].first_frame,
+                Some((clip, clip_frame, first, pts)) => {
+                    // The last frame that started strictly before the
+                    // event, in the same clip: the frame on screen, or the
+                    // one before it when that frame starts on the event's
+                    // own tick.
+                    let before = if pts < e.tick as u64 {
+                        Some(clip_frame)
+                    } else {
+                        clip_frame.checked_sub(1)
                     };
-                    let _ = write!(
-                        line,
-                        "\"frame\":{},\"clip\":{clip},\"clip_frame\":{clip_frame},",
-                        first + clip_frame
-                    );
+                    let _ = write!(line, "\"frame\":{},\"frame_before\":", first + clip_frame);
+                    match before {
+                        Some(k) => {
+                            let _ = write!(line, "{}", first + k);
+                        }
+                        None => line.push_str("null"),
+                    }
+                    let _ = write!(line, ",\"clip\":{clip},\"clip_frame\":{clip_frame},");
                 }
                 None => {
-                    line.push_str("\"frame\":null,\"clip\":null,\"clip_frame\":null,");
+                    line.push_str(
+                        "\"frame\":null,\"frame_before\":null,\"clip\":null,\"clip_frame\":null,",
+                    );
                     self.totals.events_without_frame += 1;
                 }
             }
@@ -1157,14 +1487,6 @@ impl Builder<'_> {
             line.push_str("}\n");
             self.events_out.put(line.as_bytes())?;
             self.totals.events += 1;
-            if self.totals.events_by_type.len() >= MAX_EVENT_TYPES
-                && !self.totals.events_by_type.contains_key(&e.kind)
-            {
-                anyhow::bail!(
-                    "more than {MAX_EVENT_TYPES} distinct event types; \
-                     the event files are not segcap's"
-                );
-            }
             *self.totals.events_by_type.entry(e.kind).or_insert(0) += 1;
             self.last_written_hns = Some(e.t_hns);
         }
@@ -1178,7 +1500,7 @@ fn build(
     state: &str,
     segments: &[SegmentRow],
     opts: &ExportOptions,
-) -> anyhow::Result<Manifest> {
+) -> anyhow::Result<(Manifest, ExportStats)> {
     std::fs::create_dir(root).with_context(|| format!("create {}", root.display()))?;
     let video_dir = root.join(VIDEO_DIR);
     std::fs::create_dir(&video_dir).with_context(|| format!("create {}", video_dir.display()))?;
@@ -1200,10 +1522,13 @@ fn build(
         totals: Totals::default(),
         events_out: HashingWriter::create(root, EVENTS_FILE)?,
         held: Vec::new(),
+        peak_held: 0,
+        types: BTreeSet::new(),
+        dropped: Dropped::default(),
         last_written_hns: None,
         buf: vec![0u8; COPY_BUFFER_BYTES],
     };
-    for row in segments {
+    for (n, row) in segments.iter().enumerate() {
         if row.state == SegmentState::Recording {
             // Still being written: not data yet, and not a loss either.
             b.close_clip()?;
@@ -1211,8 +1536,12 @@ fn build(
             b.skipped.push(row.index);
             continue;
         }
-        match prepare(row, b.exported_until, opts)? {
-            Ok(p) => b.append(row, p)?,
+        let is_last = n + 1 == segments.len();
+        match prepare(row, b.exported_until, is_last, opts)? {
+            Ok(p) => match b.admit(&p) {
+                Ok(()) => b.append(row, p)?,
+                Err(problem) => b.lose(row, problem)?,
+            },
             Err(p) => b.lose(row, p)?,
         }
     }
@@ -1232,6 +1561,8 @@ fn build(
         frames,
         mut totals,
         events_out,
+        peak_held,
+        dropped,
         ..
     } = b;
     files.push(events_out.finish()?);
@@ -1268,15 +1599,27 @@ fn build(
             video_timestamps: "session_absolute".into(),
             hns_to_seconds: "t_s = t_hns / 10000000".into(),
             hns_to_ticks: "tick = round_half_away_from_zero(t_hns * 9 / 1000)".into(),
-            time_to_frame: "the clip with start_ticks <= tick < end_ticks, if any; in it \
-                            clip_frame = floor((tick - start_ticks) / frame_duration_ticks) \
-                            when cfr, else the last line of frames_file with \
-                            pts_ticks <= tick; frame = first_frame + clip_frame"
+            time_to_frame: "the frame on screen at a time is the last frame with \
+                            pts_ticks <= tick: take the clip with \
+                            start_ticks <= tick < end_ticks, if any; in it clip_frame = \
+                            min(floor((tick - start_ticks) / frame_duration_ticks), \
+                            frame_count - 1) when cfr, else the index of the last line of \
+                            frames_file with pts_ticks <= tick; \
+                            frame = first_frame + clip_frame"
+                .into(),
+            frame_before: "the last frame that starts strictly before the event, in the \
+                           same clip: with pts_ticks = start_ticks + clip_frame * \
+                           frame_duration_ticks (or the frames_file line), it is clip_frame \
+                           if pts_ticks < tick, else clip_frame - 1; null if that is below \
+                           0 or the event has no frame; frame_before = first_frame + that"
                 .into(),
         },
         redaction: Redaction {
             keys_removed: opts.no_keys,
             titles_removed: opts.no_titles,
+            allowlist: opts.no_keys || opts.no_titles,
+            events_dropped_unknown: dropped.events,
+            fields_dropped_unknown: dropped.fields,
         },
         clips,
         gaps,
@@ -1287,7 +1630,10 @@ fn build(
     let mut json = serde_json::to_vec_pretty(&manifest)?;
     json.push(b'\n');
     write_small(root, MANIFEST_FILE, &json)?;
-    Ok(manifest)
+    let stats = ExportStats {
+        peak_held_events: peak_held,
+    };
+    Ok((manifest, stats))
 }
 
 /// The README written into every export.
@@ -1342,7 +1688,8 @@ mod tests {
     #[test]
     fn events_are_canonical_and_redacted() {
         let line = br#"{"type":"key","t_hns":5,"vk":65,"scan":30,"down":true,"modifiers":{"shift":true,"ctrl":false,"alt":false,"win":false},"frame":99}"#;
-        let e = parse_event(line, &ExportOptions::default())
+        let mut dropped = Dropped::default();
+        let e = parse_event(line, &ExportOptions::default(), &mut dropped)
             .unwrap()
             .unwrap();
         assert_eq!((e.t_hns, e.kind.as_str()), (5, "key"));
@@ -1354,7 +1701,7 @@ mod tests {
             no_keys: true,
             ..Default::default()
         };
-        assert!(parse_event(line, &no_keys).unwrap().is_none());
+        assert!(parse_event(line, &no_keys, &mut dropped).unwrap().is_none());
 
         let focus =
             br#"{"t_hns":9,"type":"focus_change","app":"Resolve.exe","title":"secret.drp","pid":4}"#;
@@ -1362,7 +1709,9 @@ mod tests {
             no_titles: true,
             ..Default::default()
         };
-        let e = parse_event(focus, &no_titles).unwrap().unwrap();
+        let e = parse_event(focus, &no_titles, &mut dropped)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             e.body,
             r#""type":"focus_change","app":"Resolve.exe","pid":4,"title":"""#
@@ -1376,29 +1725,199 @@ mod tests {
             b"{\"t_hns\":1,\"type\":\"\"}",
             b"\xff\xfe",
         ] {
-            assert!(parse_event(bad, &ExportOptions::default()).is_err());
+            assert!(parse_event(bad, &ExportOptions::default(), &mut dropped).is_err());
+        }
+        assert_eq!(dropped, Dropped::default());
+    }
+
+    #[test]
+    fn redaction_is_an_allowlist() {
+        let no_titles = ExportOptions {
+            no_titles: true,
+            ..Default::default()
+        };
+        let no_keys = ExportOptions {
+            no_keys: true,
+            ..Default::default()
+        };
+        let parse = |line: &str, opts: &ExportOptions| {
+            let mut dropped = Dropped::default();
+            let e = parse_event(line.as_bytes(), opts, &mut dropped).unwrap();
+            (e.map(|e| e.body), dropped)
+        };
+        // Titles under other names, nested, or in another letter case.
+        let crafted = r#"{"t_hns":1,"type":"focus_change","app":"a.exe","pid":4,"title":"T1","Title":"T2","window_title":"T3","extra":{"title":"T4","deep":[{"TITLE":"T5"}]},"note":"T6"}"#;
+        for opts in [&no_titles, &no_keys] {
+            let (body, dropped) = parse(crafted, opts);
+            let body = body.unwrap();
+            for secret in ["T2", "T3", "T4", "T5", "T6"] {
+                assert!(!body.contains(secret), "{body}");
+            }
+            assert_eq!(body.contains("T1"), !opts.no_titles);
+            assert_eq!(
+                dropped,
+                Dropped {
+                    events: 0,
+                    fields: 4
+                }
+            );
+        }
+        assert_eq!(
+            parse(crafted, &no_titles).0.unwrap(),
+            r#""type":"focus_change","app":"a.exe","pid":4,"title":"""#
+        );
+        // Unknown event types are dropped whole, and counted.
+        let unknown = r#"{"t_hns":2,"type":"clipboard","text":"typed secret"}"#;
+        for opts in [&no_titles, &no_keys] {
+            assert_eq!(
+                parse(unknown, opts),
+                (
+                    None,
+                    Dropped {
+                        events: 1,
+                        fields: 0
+                    }
+                )
+            );
+        }
+        // A key event hidden under another type name does not survive
+        // --no-keys, and text cannot ride in a field that should be a number.
+        let disguised = r#"{"t_hns":3,"type":"mouse_move","x":"secret","y":2,"vk":65,"scan":30}"#;
+        let (body, dropped) = parse(disguised, &no_keys);
+        assert_eq!(body.unwrap(), r#""type":"mouse_move","y":2"#);
+        assert_eq!(
+            dropped,
+            Dropped {
+                events: 0,
+                fields: 3
+            }
+        );
+        // Modifiers keep only their four flags.
+        let key = r#"{"t_hns":4,"type":"key","vk":65,"scan":30,"down":true,"modifiers":{"ctrl":true,"shift":false,"alt":false,"win":false,"title":"T7","text":"T8"}}"#;
+        let (body, dropped) = parse(key, &no_titles);
+        assert_eq!(
+            body.unwrap(),
+            r#""type":"key","down":true,"modifiers":{"alt":false,"ctrl":true,"shift":false,"win":false},"scan":30,"vk":65"#
+        );
+        assert_eq!(
+            dropped,
+            Dropped {
+                events: 0,
+                fields: 2
+            }
+        );
+        // Without a redaction flag everything passes through untouched.
+        let (body, dropped) = parse(unknown, &ExportOptions::default());
+        assert!(body.unwrap().contains("typed secret"));
+        assert_eq!(dropped, Dropped::default());
+        // The defence in depth pass on its own.
+        let mut v: serde_json::Value = serde_json::from_str(
+            r#"{"a":{"Window_Title":"x","b":[{"tItLe":{"c":1}}]},"title":7,"keep":"y"}"#,
+        )
+        .unwrap();
+        blank_titles(&mut v);
+        assert_eq!(
+            v.to_string(),
+            r#"{"a":{"Window_Title":"","b":[{"tItLe":""}]},"keep":"y","title":""}"#
+        );
+    }
+
+    fn event(t_hns: i64, body: &str) -> Event {
+        Event {
+            t_hns,
+            tick: fmp4::hns_to_ticks(t_hns, VIDEO_TIMESCALE),
+            kind: "k".into(),
+            body: body.into(),
         }
     }
 
     #[test]
-    fn copy_range_patches_across_chunk_boundaries() {
+    fn merge_is_stable_and_ordered() {
+        let order = |held: &[Event]| -> Vec<(i64, String)> {
+            held.iter().map(|e| (e.t_hns, e.body.clone())).collect()
+        };
+        let mut held = vec![event(1, "a"), event(5, "b"), event(5, "c"), event(9, "d")];
+        merge_events(
+            &mut held,
+            vec![event(0, "e"), event(5, "f"), event(7, "g"), event(12, "h")],
+        );
+        let want = [
+            (0, "e"),
+            (1, "a"),
+            (5, "b"),
+            (5, "c"),
+            (5, "f"),
+            (7, "g"),
+            (9, "d"),
+            (12, "h"),
+        ];
+        assert_eq!(order(&held), want.map(|(t, b)| (t, b.to_string())).to_vec());
+        // The common case appends.
+        let mut held = vec![event(1, "a")];
+        merge_events(&mut held, vec![event(1, "b"), event(2, "c")]);
+        assert_eq!(held.len(), 3);
+        assert_eq!(held[1].body, "b");
+        let mut held = Vec::new();
+        merge_events(&mut held, vec![event(3, "x")]);
+        merge_events(&mut held, Vec::new());
+        assert_eq!(held.len(), 1);
+    }
+
+    #[test]
+    fn copy_reads_everything_and_writes_only_the_pieces() {
         let dir = tempfile::tempdir().unwrap();
         let src_path = dir.path().join("src");
         let data: Vec<u8> = (0..=99).collect();
         std::fs::write(&src_path, &data).unwrap();
-        let mut src = File::open(&src_path).unwrap();
-        let mut w = HashingWriter::create(dir.path(), "dst").unwrap();
-        let mut buf = [0u8; 7];
-        // The patch at 26..30 straddles the chunks [20, 27) and [27, 34).
-        copy_range(&mut src, &mut w, 20, 30, Some((26, [1, 2, 3, 4])), &mut buf).unwrap();
-        // A patch outside the range changes nothing.
-        copy_range(&mut src, &mut w, 60, 5, Some((90, [9; 4])), &mut buf).unwrap();
-        let entry = w.finish().unwrap();
+        let init = &data[..10];
+        let pieces = || {
+            vec![
+                // The patch at 26..30 straddles the chunks [21, 28) and [28, 35).
+                Piece {
+                    offset: 20,
+                    len: 30,
+                    patch: Some((26, [1, 2, 3, 4])),
+                },
+                // A patch outside the piece changes nothing.
+                Piece {
+                    offset: 60,
+                    len: 5,
+                    patch: Some((90, [9; 4])),
+                },
+                Piece {
+                    offset: 65,
+                    len: 35,
+                    patch: None,
+                },
+            ]
+        };
         let mut want: Vec<u8> = (20..50).collect();
         want[6..10].copy_from_slice(&[1, 2, 3, 4]);
-        want.extend(60..65);
-        assert_eq!(std::fs::read(dir.path().join("dst")).unwrap(), want);
-        assert_eq!(entry.bytes, want.len() as u64);
-        assert_eq!(entry.sha256, hex::encode(Sha256::digest(&want)));
+        want.extend(60..100);
+        for (n, buf_len) in [1usize, 7, 64, 1024].into_iter().enumerate() {
+            let mut src = File::open(&src_path).unwrap();
+            let name = format!("dst{n}");
+            let mut w = HashingWriter::create(dir.path(), &name).unwrap();
+            let mut buf = vec![0u8; buf_len];
+            let sha = copy_fragments(&mut src, &mut w, 100, init, &pieces(), &mut buf).unwrap();
+            // The hash is of the source as read, not of what was written.
+            assert_eq!(sha, hex::encode(Sha256::digest(&data)));
+            let entry = w.finish().unwrap();
+            assert_eq!(std::fs::read(dir.path().join(&name)).unwrap(), want);
+            assert_eq!(entry.bytes, want.len() as u64);
+            assert_eq!(entry.sha256, hex::encode(Sha256::digest(&want)));
+        }
+        // A source that lost bytes, or whose init section is not the one
+        // read earlier, stops the copy.
+        let mut buf = [0u8; 16];
+        let mut src = File::open(&src_path).unwrap();
+        let mut w = HashingWriter::create(dir.path(), "short").unwrap();
+        let err = copy_fragments(&mut src, &mut w, 101, init, &pieces(), &mut buf).unwrap_err();
+        assert!(err.to_string().contains(CHANGED), "{err}");
+        let mut src = File::open(&src_path).unwrap();
+        let mut w = HashingWriter::create(dir.path(), "init").unwrap();
+        let err =
+            copy_fragments(&mut src, &mut w, 100, &[0, 1, 2, 9], &pieces(), &mut buf).unwrap_err();
+        assert!(err.to_string().contains(CHANGED), "{err}");
     }
 }

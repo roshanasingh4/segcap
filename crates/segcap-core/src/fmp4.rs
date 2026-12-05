@@ -1343,7 +1343,13 @@ impl Scanner {
     /// Open and parse the init segment. Errors are `std::io::Error` or
     /// [`FormatError`] (inside `anyhow`).
     fn open(path: &Path) -> anyhow::Result<Self> {
-        let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        Self::from_file(f)
+    }
+
+    /// [`Scanner::open`] on a file that is already open. Every read seeks
+    /// first, so the handle's position does not matter.
+    fn from_file(mut f: File) -> anyhow::Result<Self> {
         let file_len = f.metadata()?.len();
         // ftyp then moov (free/skip/uuid allowed in between).
         let mut pos = 0u64;
@@ -1705,7 +1711,18 @@ pub const MAX_DETAILED_VIDEO_SAMPLES: u32 = 1_000_000;
 /// copy fragments into another file. Unlike `probe`, a file with more than
 /// [`MAX_DETAILED_VIDEO_SAMPLES`] video samples is a [`FormatError`].
 pub fn probe_detailed(path: &Path) -> anyhow::Result<DetailedProbe> {
-    let mut scanner = Scanner::open(path)?;
+    detailed(Scanner::open(path)?)
+}
+
+/// [`probe_detailed`] through a handle the caller already holds, so the
+/// bytes parsed are those of the same open file the caller hashes and
+/// copies, whatever happens to the path in the meantime. The handle's
+/// position is shared with `file` and is left unspecified.
+pub fn probe_detailed_file(file: &File) -> anyhow::Result<DetailedProbe> {
+    detailed(Scanner::from_file(file.try_clone()?)?)
+}
+
+fn detailed(mut scanner: Scanner) -> anyhow::Result<DetailedProbe> {
     let mut fragments = Vec::new();
     let report = scanner.scan_with(u64::MAX, Some(&mut fragments))?;
     if report.video_samples > MAX_DETAILED_VIDEO_SAMPLES {

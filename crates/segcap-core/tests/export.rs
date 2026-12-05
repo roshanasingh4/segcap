@@ -5,7 +5,8 @@
 mod common;
 
 use segcap_core::export::{
-    export_session, ExportError, ExportOptions, GapReason, Manifest, EVENTS_FILE, MANIFEST_FILE,
+    export_session, export_session_with_stats, ExportError, ExportOptions, GapReason, Manifest,
+    EVENTS_FILE, MANIFEST_FILE, SCHEMA_VERSION,
 };
 use segcap_core::fmp4;
 use segcap_core::fsutil::sha256_file;
@@ -176,6 +177,18 @@ impl Session {
     fn segment_path(&self, index: u32) -> PathBuf {
         self.cfg.dir.join(segment_file_name(index))
     }
+
+    /// Replace the event sidecar of segment `index` (the journal does not
+    /// checksum sidecars, so this is what a tampered one looks like).
+    fn write_sidecar(&self, index: u32, lines: &[String]) {
+        let mut text = lines.join("\n");
+        text.push('\n');
+        std::fs::write(self.cfg.dir.join(events_file_name(index)), text).unwrap();
+    }
+}
+
+fn move_at(t_hns: Hns) -> String {
+    format!("{{\"t_hns\":{t_hns},\"type\":\"mouse_move\",\"x\":1,\"y\":2}}")
 }
 
 fn gaps_allowed() -> ExportOptions {
@@ -235,7 +248,8 @@ fn check_export(out: &Path, m: &Manifest) -> Vec<Value> {
     let files = tree(out);
     let on_disk: Manifest = serde_json::from_slice(&files[MANIFEST_FILE]).unwrap();
     assert_eq!(&on_disk, m);
-    assert_eq!(m.schema_version, 1);
+    assert_eq!(m.schema_version, SCHEMA_VERSION);
+    assert_eq!(m.schema_version, 2);
 
     // `files` lists everything but the manifest, with true sizes and hashes.
     let listed: Vec<&str> = m.files.iter().map(|f| f.path.as_str()).collect();
@@ -346,26 +360,40 @@ fn check_export(out: &Path, m: &Manifest) -> Vec<Value> {
             .iter()
             .find(|c| c.start_ticks <= tick && tick < c.end_ticks)
             .map(|c| {
+                let table = frame_tables[c.index as usize].as_ref();
                 let clip_frame = match c.frame_duration_ticks {
-                    Some(d) => (tick - c.start_ticks) / d,
-                    None => {
-                        let table = frame_tables[c.index as usize].as_ref().unwrap();
-                        table.partition_point(|&p| p <= tick) as u64 - 1
-                    }
+                    Some(d) => ((tick - c.start_ticks) / d).min(c.frame_count - 1),
+                    None => table.unwrap().partition_point(|&p| p <= tick) as u64 - 1,
                 };
                 assert!(clip_frame < c.frame_count);
-                (c.index, clip_frame, c.first_frame + clip_frame)
+                // The documented derivation of the strictly-before frame.
+                let pts = match c.frame_duration_ticks {
+                    Some(d) => c.start_ticks + clip_frame * d,
+                    None => table.unwrap()[clip_frame as usize],
+                };
+                let before = if pts < tick {
+                    Some(clip_frame)
+                } else {
+                    clip_frame.checked_sub(1)
+                };
+                (c, clip_frame, before)
             });
         match expected {
-            Some((clip, clip_frame, frame)) => {
-                assert_eq!(e["clip"], clip, "{e}");
+            Some((c, clip_frame, before)) => {
+                assert_eq!(e["clip"], c.index, "{e}");
                 assert_eq!(e["clip_frame"], clip_frame, "{e}");
-                assert_eq!(e["frame"], frame, "{e}");
-                assert!(frame < m.totals.frames);
+                assert_eq!(e["frame"], c.first_frame + clip_frame, "{e}");
+                match before {
+                    Some(k) => assert_eq!(e["frame_before"], c.first_frame + k, "{e}"),
+                    None => assert!(e["frame_before"].is_null(), "{e}"),
+                }
+                assert!(c.first_frame + clip_frame < m.totals.frames);
             }
             None => {
                 without_frame += 1;
-                assert!(e["clip"].is_null() && e["clip_frame"].is_null() && e["frame"].is_null());
+                for field in ["clip", "clip_frame", "frame", "frame_before"] {
+                    assert!(e[field].is_null(), "{e}");
+                }
             }
         }
     }
@@ -769,13 +797,303 @@ fn a_pause_in_the_recording_splits_clips_without_a_gap() {
     assert_eq!(m.totals.events_without_frame, 1);
 
     // An event older than what earlier segments already merged cannot be
-    // placed in order: the export fails instead of writing unsorted events.
+    // placed in order. Its segment is refused before any of it is written.
     let mut text = std::fs::read_to_string(&sidecar).unwrap();
     text.push_str("{\"t_hns\":10,\"type\":\"input_logging\",\"enabled\":true}\n");
     std::fs::write(&sidecar, text).unwrap();
-    let err = s.export("unsorted", gaps_allowed()).unwrap_err();
-    assert!(format!("{err:#}").contains("out of order"), "{err:#}");
+    assert_eq!(
+        segment_error(s.export("unsorted", ExportOptions::default())),
+        (2, GapReason::MalformedEvents)
+    );
     assert!(!s.out("unsorted").exists());
+}
+
+/// (t_hns, frame, frame_before, clip) of an event.
+type Placement = (i64, Option<u64>, Option<u64>, Option<u64>);
+
+fn placements(events: &[Value]) -> Vec<Placement> {
+    events
+        .iter()
+        .map(|e| {
+            (
+                e["t_hns"].as_i64().unwrap(),
+                e["frame"].as_u64(),
+                e["frame_before"].as_u64(),
+                e["clip"].as_u64(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn frame_before_is_strictly_before_and_stays_in_its_clip() {
+    let mut s = Session::new(false);
+    // Segments 0..=2, then a stop and a resume two seconds later.
+    s.record(0, 360, nominal);
+    let resumed = |n: u64| nominal(n) + 2 * HNS_PER_SEC;
+    s.record(360, 120, resumed);
+    s.journal.mark_lost(s.id, 1, "test").unwrap();
+    // One video tick is 1000/9 HNS.
+    const TICK: Hns = 112;
+    s.write_sidecar(
+        0,
+        &[
+            move_at(0),                 // on the very first frame
+            move_at(nominal(5)),        // exactly on frame 5
+            move_at(nominal(5) + TICK), // one tick into frame 5
+            move_at(nominal(6) - TICK), // the last tick of frame 5
+            move_at(5 * HNS_PER_SEC),   // inside the lost segment
+        ],
+    );
+    s.write_sidecar(
+        2,
+        &[
+            move_at(nominal(240)),        // first frame after the gap
+            move_at(nominal(240) + TICK), // one tick later
+            move_at(nominal(241)),
+            move_at(nominal(360)), // where the stopped recording ended
+        ],
+    );
+    s.write_sidecar(
+        3,
+        &[
+            move_at(resumed(360)), // first frame of the resumed clip
+            move_at(resumed(360) + TICK),
+            move_at(resumed(479) + TICK), // the last frame of the session
+        ],
+    );
+    let m = s.export("before", gaps_allowed()).unwrap();
+    let events = check_export(&s.out("before"), &m);
+    let starts: Vec<_> = m.clips.iter().map(|c| c.starts_after.as_str()).collect();
+    assert_eq!(starts, ["session_start", "gap", "time_discontinuity"]);
+    let first: Vec<_> = m.clips.iter().map(|c| c.first_frame).collect();
+    assert_eq!(first, [0, 120, 240]);
+    assert_eq!(
+        placements(&events),
+        [
+            // (t_hns, frame, frame_before, clip)
+            (0, Some(0), None, Some(0)),
+            (nominal(5), Some(5), Some(4), Some(0)),
+            (nominal(5) + TICK, Some(5), Some(5), Some(0)),
+            (nominal(6) - TICK, Some(5), Some(5), Some(0)),
+            // In the gap there is no frame, and the last frame before the
+            // gap is not offered: it is not what the action was done on.
+            (5 * HNS_PER_SEC, None, None, None),
+            // The first frame of a clip has nothing before it in the clip,
+            // whether the clip follows a gap ...
+            (nominal(240), Some(120), None, Some(1)),
+            (nominal(240) + TICK, Some(120), Some(120), Some(1)),
+            (nominal(241), Some(121), Some(120), Some(1)),
+            (nominal(360), None, None, None),
+            // ... or a stop and resume.
+            (resumed(360), Some(240), None, Some(2)),
+            (resumed(360) + TICK, Some(240), Some(240), Some(2)),
+            (resumed(479) + TICK, Some(359), Some(359), Some(2)),
+        ]
+    );
+    // Where there is one, the frame before is the frame itself or the one
+    // preceding it, and it started strictly before the event.
+    for (e, c) in events
+        .iter()
+        .filter_map(|e| Some((e, &m.clips[e["clip"].as_u64()? as usize])))
+    {
+        let Some(before) = e["frame_before"].as_u64() else {
+            continue;
+        };
+        let frame = e["frame"].as_u64().unwrap();
+        assert!(before == frame || before + 1 == frame);
+        assert!(before >= c.first_frame);
+        let pts = c.start_ticks + (before - c.first_frame) * c.frame_duration_ticks.unwrap();
+        assert!((pts as i64) < tick_of(e["t_hns"].as_i64().unwrap()));
+    }
+}
+
+#[test]
+fn events_stamped_far_ahead_cannot_pile_up_in_memory() {
+    const PER_SEGMENT: usize = 2000;
+    let mut s = Session::new(false);
+    s.record(0, 960, nominal);
+    let segments = s.journal.segments(s.id).unwrap();
+    assert_eq!(segments.len(), 8);
+    let end_of = |index: u32| {
+        let info = segments[index as usize].info.as_ref().unwrap();
+        info.start_hns + info.duration_hns
+    };
+
+    // Allowed lateness: every event is stamped just under one segment
+    // after its own segment ends. All are exported, in order, and at no
+    // point do more than two segments' events wait.
+    for index in 0..8 {
+        let t = end_of(index) + 39 * HNS_PER_SEC / 10;
+        s.write_sidecar(index, &vec![move_at(t); PER_SEGMENT]);
+    }
+    let (m, stats) =
+        export_session_with_stats(&s.journal, s.id, &s.out("late"), &ExportOptions::default())
+            .unwrap();
+    check_export(&s.out("late"), &m);
+    assert!(m.complete);
+    assert_eq!(m.totals.events, 8 * PER_SEGMENT as u64);
+    assert!(
+        stats.peak_held_events <= 2 * PER_SEGMENT,
+        "{} events were held at once",
+        stats.peak_held_events
+    );
+
+    // Beyond that: every sidecar stamps its events an hour ahead, which
+    // used to keep all of them in memory until the end. Now each such
+    // segment is refused when it is read; only the last one may carry
+    // events past its end.
+    for index in 0..8 {
+        s.write_sidecar(index, &vec![move_at(3600 * HNS_PER_SEC); PER_SEGMENT]);
+    }
+    assert_eq!(
+        segment_error(s.export("strict", ExportOptions::default())),
+        (0, GapReason::MalformedEvents)
+    );
+    let (m, stats) =
+        export_session_with_stats(&s.journal, s.id, &s.out("ahead"), &gaps_allowed()).unwrap();
+    check_export(&s.out("ahead"), &m);
+    assert_eq!((m.clips.len(), m.gaps.len()), (1, 1));
+    assert_eq!(m.clips[0].first_segment, 7);
+    assert_eq!(m.gaps[0].segments.len(), 7);
+    assert!(m.gaps[0]
+        .segments
+        .iter()
+        .all(|g| g.reason == GapReason::MalformedEvents));
+    assert_eq!(m.totals.events, PER_SEGMENT as u64);
+    assert!(
+        stats.peak_held_events <= PER_SEGMENT,
+        "{} events were held at once",
+        stats.peak_held_events
+    );
+}
+
+#[test]
+fn a_crafted_sidecar_costs_only_its_own_segment() {
+    // Too many event types in one sidecar.
+    let mut s = Session::new(false);
+    s.record(0, 360, nominal);
+    let good = read_events(&{
+        s.export("good", ExportOptions::default()).unwrap();
+        s.out("good")
+    })
+    .len() as u64;
+    let many: Vec<String> = (0..300)
+        .map(|k| {
+            format!(
+                "{{\"t_hns\":{},\"type\":\"t{k}\",\"text\":\"smuggled\"}}",
+                4 * HNS_PER_SEC + k
+            )
+        })
+        .collect();
+    s.write_sidecar(1, &many);
+    assert_eq!(
+        segment_error(s.export("strict", ExportOptions::default())),
+        (1, GapReason::MalformedEvents)
+    );
+    assert!(!s.out("strict").exists());
+    let m = s.export("types", gaps_allowed()).unwrap();
+    check_export(&s.out("types"), &m);
+    assert_eq!((m.clips.len(), m.gaps.len()), (2, 1));
+    assert_eq!(m.gaps[0].segments[0].reason, GapReason::MalformedEvents);
+    assert!(m.totals.events > 0 && m.totals.events < good);
+    assert!(m.totals.events_by_type.len() < 10);
+    // Up to the limit, unknown types pass through when nothing is redacted ...
+    s.write_sidecar(1, &many[..200]);
+    let m = s.export("passed", ExportOptions::default()).unwrap();
+    check_export(&s.out("passed"), &m);
+    assert!(m.complete);
+    assert_eq!(m.totals.events_by_type["t7"], 1);
+    assert!(!m.redaction.allowlist);
+    // ... and are dropped and counted when anything is.
+    for (name, no_keys, no_titles) in [("k", true, false), ("t", false, true)] {
+        let opts = ExportOptions {
+            no_keys,
+            no_titles,
+            ..Default::default()
+        };
+        let m = s.export(name, opts).unwrap();
+        check_export(&s.out(name), &m);
+        assert!(m.complete && m.redaction.allowlist);
+        assert_eq!(m.redaction.events_dropped_unknown, 200);
+        assert_eq!(m.redaction.fields_dropped_unknown, 0);
+        assert!(!m.totals.events_by_type.contains_key("t7"));
+        for (path, bytes) in tree(&s.out(name)) {
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("smuggled"),
+                "{path} still holds text from an unknown event type"
+            );
+        }
+    }
+
+    // An event older than what is already merged.
+    let mut s = Session::new(false);
+    s.record(0, 360, nominal);
+    s.write_sidecar(2, &[move_at(10), move_at(9 * HNS_PER_SEC)]);
+    assert_eq!(
+        segment_error(s.export("strict", ExportOptions::default())),
+        (2, GapReason::MalformedEvents)
+    );
+    let m = s.export("late", gaps_allowed()).unwrap();
+    let events = check_export(&s.out("late"), &m);
+    assert_eq!((m.clips.len(), m.gaps.len()), (1, 1));
+    assert_eq!(m.clips[0].last_segment, 1);
+    assert_eq!(m.gaps[0].segments[0].reason, GapReason::MalformedEvents);
+    // Nothing of the refused segment was written, video or events.
+    assert_eq!(m.totals.frames, 240);
+    assert!(events
+        .iter()
+        .all(|e| e["t_hns"].as_i64().unwrap() < 8 * HNS_PER_SEC));
+}
+
+#[test]
+fn redaction_survives_a_crafted_sidecar() {
+    let mut s = Session::new(false);
+    s.record(0, 240, nominal);
+    let t = 4 * HNS_PER_SEC + 1000;
+    s.write_sidecar(
+        1,
+        &[
+            format!(
+                "{{\"t_hns\":{t},\"type\":\"focus_change\",\"app\":\"Resolve.exe\",\"pid\":4,\
+                 \"title\":\"{TITLE}\",\"Title\":\"{TITLE}\",\"window_title\":\"{TITLE}\",\
+                 \"extra\":{{\"title\":\"{TITLE}\",\"deep\":[{{\"TITLE\":\"{TITLE}\"}}]}}}}"
+            ),
+            format!("{{\"t_hns\":{t},\"type\":\"window\",\"caption\":\"{TITLE}\"}}"),
+            format!(
+                "{{\"t_hns\":{t},\"type\":\"mouse_move\",\"x\":\"{TITLE}\",\"y\":3,\
+                 \"vk\":65,\"scan\":30}}"
+            ),
+        ],
+    );
+    let m = s
+        .export(
+            "crafted",
+            ExportOptions {
+                no_keys: true,
+                no_titles: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let events = check_export(&s.out("crafted"), &m);
+    assert!(m.redaction.keys_removed && m.redaction.titles_removed && m.redaction.allowlist);
+    assert_eq!(m.redaction.events_dropped_unknown, 1);
+    // Title, window_title and extra; then x, vk and scan.
+    assert_eq!(m.redaction.fields_dropped_unknown, 6);
+    for (path, bytes) in tree(&s.out("crafted")) {
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(TITLE), "{path} still holds a window title");
+        if path == EVENTS_FILE {
+            assert!(!text.contains("\"vk\"") && !text.contains("\"scan\""));
+        }
+    }
+    let crafted: Vec<_> = events.iter().filter(|e| e["t_hns"] == t).collect();
+    assert_eq!(crafted.len(), 2);
+    assert_eq!(crafted[0]["title"], "");
+    assert_eq!(crafted[0]["app"], "Resolve.exe");
+    assert_eq!(crafted[1].as_object().unwrap().len(), 8);
+    assert_eq!(crafted[1]["y"], 3);
 }
 
 #[test]
