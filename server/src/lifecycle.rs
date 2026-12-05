@@ -72,6 +72,11 @@ use uuid::Uuid;
 /// locks are per database.
 pub const LOCK_KEY: i64 = 0x7365_6763_6170_0001;
 
+/// Longest one guarded delete or abort may hold its row locks. Past it
+/// the run ends with an error (the locks are released) and a later run
+/// starts over: requests for that session must not wait on storage.
+const GUARD_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// How often an instance looks whether a run is due.
 const POLL: Duration = Duration::from_secs(60);
 
@@ -860,10 +865,12 @@ impl<'a> Cx<'a> {
                         self.audit(&self.state.db, "abort", reason, &subject, true)
                             .await?;
                     }
-                    Mode::Enforce => {
-                        self.abort_guarded(&subject, &u.upload_id, u.initiated, reason)
-                            .await?
-                    }
+                    Mode::Enforce => tokio::time::timeout(
+                        GUARD_TIMEOUT,
+                        self.abort_guarded(&subject, &u.upload_id, u.initiated, reason),
+                    )
+                    .await
+                    .context("a guarded abort took too long")??,
                 }
             }
             match next {
@@ -1020,7 +1027,12 @@ impl<'a> Cx<'a> {
                     self.audit(&self.state.db, "delete", reason, &subject, true)
                         .await?;
                 }
-                Mode::Enforce => self.delete_guarded(&subject, parsed, reason).await?,
+                Mode::Enforce => tokio::time::timeout(
+                    GUARD_TIMEOUT,
+                    self.delete_guarded(&subject, parsed, reason),
+                )
+                .await
+                .context("a guarded delete took too long")??,
             }
         }
         if verified && view.exists {
