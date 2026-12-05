@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SegmentRow, SegmentState } from "../src/api/types";
-import { CELL_STYLES, countSegments, eventLabel, markers, segmentLabel } from "../src/lib/segments";
+import { CELL_STYLES, countSegments, eventLabel, eventSegment, markers, segmentLabel } from "../src/lib/segments";
 
 const S = 10_000_000;
 const seg = (index: number, state: SegmentState, recovered = false): SegmentRow => ({
@@ -12,7 +12,14 @@ const seg = (index: number, state: SegmentState, recovered = false): SegmentRow 
   sha256: "",
   recovered,
   error: null,
+  fragment_count: null,
+  width: null,
+  height: null,
+  has_audio: null,
+  uploaded_at: null,
+  verified_at: null,
 });
+const ev = (kind: string, detail: Record<string, unknown>) => ({ client_event_id: 1, kind, detail, created_at: "2026-12-05T10:00:00Z" });
 
 describe("segment states", () => {
   it("has a style for every server state, each distinguishable without color", () => {
@@ -30,21 +37,40 @@ describe("segment states", () => {
     expect(segmentLabel({ state: "pending", recovered: false })).toBe("Uploading");
   });
 
-  it("counts pending as uploading and recovered on top of state", () => {
+  it("counts in the server's segment_counts shape, with recovered on top", () => {
     const c = countSegments([seg(0, "verified"), seg(1, "verified", true), seg(2, "pending"), seg(3, "uploaded"), seg(4, "lost"), seg(5, "failed")]);
-    expect(c).toEqual({ verified: 2, uploaded: 1, uploading: 1, failed: 1, lost: 1, recovered: 1 });
+    expect(c).toEqual({ total: 6, verified: 2, uploaded: 1, pending: 1, failed: 1, lost: 1, recovered: 1 });
+  });
+});
+
+describe("markers", () => {
+  it("marks a crash at the end of a recovered segment and ignores the matching crash_recovered event", () => {
+    const m = markers([seg(0, "verified"), seg(1, "verified", true)], [ev("crash_recovered", { salvaged: [1], lost: [], bytes_dropped: 10 })]);
+    expect(m.map((x) => [x.kind, x.t])).toEqual([["crash", 20 * S]]);
   });
 
-  it("puts a crash marker at the end of a recovered segment and event markers at t_hns", () => {
-    const m = markers([seg(0, "verified"), seg(1, "verified", true)], [
-      { client_event_id: 1, kind: "logging_paused", received_at: "", detail: { t_hns: 5 * S } },
-      { client_event_id: 2, kind: "crash_recovered", received_at: "", detail: {} },
-    ]);
-    expect(m.map((x) => [x.kind, x.t])).toEqual([
-      ["event", 5 * S],
-      ["crash", 20 * S],
-    ]);
-    expect(eventLabel({ kind: "logging_paused" })).toBe("Input logging paused");
+  it("places crash_recovered by its last salvaged segment when no segment is marked recovered", () => {
+    const m = markers([seg(0, "verified"), seg(1, "verified"), seg(2, "verified")], [ev("crash_recovered", { salvaged: [0, 1], lost: [2] })]);
+    expect(m.map((x) => [x.kind, x.t])).toEqual([["crash", 20 * S]]);
+  });
+
+  it("places events that name a segment at its start, and leaves others to the side panel", () => {
+    const m = markers(
+      [seg(0, "verified"), seg(1, "verified"), seg(2, "lost")],
+      [ev("recorder_error", { index: 1, message: "x" }), ev("gpu_converter_fallback", {}), ev("segment_lost", { index: 2, reason: "r" })],
+    );
+    expect(m.map((x) => [x.kind, x.t])).toEqual([["event", 10 * S]]);
+  });
+
+  it("finds the segment an event is about", () => {
+    expect(eventSegment(ev("segment_lost", { index: 7 }))).toBe(7);
+    expect(eventSegment(ev("crash_recovered", { salvaged: [3, 9], lost: [10] }))).toBe(9);
+    expect(eventSegment(ev("crash_recovered", { salvaged: [], lost: [4, 5] }))).toBe(4);
+    expect(eventSegment(ev("recorder_error", {}))).toBeNull();
+  });
+
+  it("labels known and unknown kinds", () => {
+    expect(eventLabel({ kind: "crash_recovered" })).toBe("Recovered after crash");
     expect(eventLabel({ kind: "something_new" })).toBe("Something new");
   });
 });

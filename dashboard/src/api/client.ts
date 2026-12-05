@@ -1,13 +1,18 @@
-import type { ApiError, Device, InputEvent, SessionDetail, SessionSummary } from "./types";
+import type { ApiError, Device, Heartbeat, InputEvent, SegmentRow, SessionDetail, SessionSummary } from "./types";
 
 export interface Api {
   readonly demo: boolean;
   listSessions(): Promise<SessionSummary[]>;
   getSession(id: string): Promise<SessionDetail>;
+  /**
+   * Input events of one segment. The server serves them only for verified
+   * segments and answers 404/409 otherwise; callers treat a failure as
+   * "no events yet" and try again later.
+   */
   segmentEvents(id: string, index: number): Promise<InputEvent[]>;
   listDevices(): Promise<Device[]>;
   /** Absolute playlist URL, or null when there is no real video (demo mode). */
-  playlistUrl(id: string): string | null;
+  playlistUrl(d: SessionDetail): string | null;
   /** Bearer token for media requests made by hls.js. */
   token(): string | null;
 }
@@ -30,6 +35,15 @@ export class ApiFailure extends Error {
 
 const AUTH_KEY = "segcap.auth";
 
+// Earlier builds kept the token and API base under separate keys. Remove
+// them so a stale token never lingers in local storage.
+try {
+  localStorage.removeItem("segcap.viewer_token");
+  localStorage.removeItem("segcap.api_base");
+} catch {
+  /* storage disabled */
+}
+
 /** The viewer token and the server it belongs to, stored as one record. */
 export interface AuthRecord {
   /** Origin of the API server, or "" for the same origin as the dashboard. */
@@ -42,9 +56,11 @@ export const DEFAULT_BASE: string = normalizeBase(import.meta.env.VITE_API_BASE 
 
 /**
  * Validates a server address and returns its origin. https is required,
- * except plain http on the local machine. "" means same origin. Returns null
- * when invalid. The base is never read from the page URL, so a crafted link
- * cannot send the token to another host.
+ * except plain http on localhost or 127.0.0.1 (IPv6 literals are refused:
+ * CSP source lists cannot name them). "" means same origin. User info,
+ * paths, queries and fragments are refused, as in the recorder app. Returns
+ * null when invalid. The base is never read from the page URL, so a crafted
+ * link cannot send the token to another host.
  */
 export function normalizeBase(raw: string): string | null {
   const t = raw.trim();
@@ -55,10 +71,91 @@ export function normalizeBase(raw: string): string | null {
   } catch {
     return null;
   }
-  const loopback = u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]";
+  const loopback = u.hostname === "localhost" || u.hostname === "127.0.0.1";
   if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) return null;
   if (u.username || u.password) return null;
+  if (u.pathname !== "/" || u.search || u.hash || t.includes("#") || t.includes("?")) return null;
   return u.origin;
+}
+
+/* ------------------------------------------------------------------ */
+/* Wire to view: defaults for missing or null fields                   */
+/* ------------------------------------------------------------------ */
+
+const num = (v: unknown, d = 0): number => (typeof v === "number" && Number.isFinite(v) ? v : d);
+const str = (v: unknown, d = ""): string => (typeof v === "string" ? v : d);
+type Loose = Record<string, unknown>;
+
+export function toSummary(w: Loose): SessionSummary {
+  const c = (w.segment_counts ?? {}) as Loose;
+  return {
+    ...(w as unknown as SessionSummary),
+    segment_counts: {
+      total: num(c.total),
+      pending: num(c.pending),
+      uploaded: num(c.uploaded),
+      verified: num(c.verified),
+      failed: num(c.failed),
+      lost: num(c.lost),
+    },
+    verified_duration_hns: num(w.verified_duration_hns),
+    verified_bytes: num(w.verified_bytes),
+  };
+}
+
+function toSegment(w: Loose): SegmentRow {
+  return {
+    ...(w as unknown as SegmentRow),
+    start_hns: num(w.start_hns),
+    duration_hns: num(w.duration_hns),
+    size_bytes: num(w.size_bytes),
+    recovered: w.recovered === true,
+    error: typeof w.error === "string" ? w.error : null,
+  };
+}
+
+function toHeartbeat(w: unknown): Heartbeat | null {
+  if (!w || typeof w !== "object") return null;
+  const h = w as Loose;
+  return {
+    session_id: typeof h.session_id === "string" ? h.session_id : null,
+    backlog_segments: num(h.backlog_segments),
+    backlog_bytes: num(h.backlog_bytes),
+    cpu_percent: num(h.cpu_percent),
+    gpu_percent: num(h.gpu_percent),
+    encoder: str(h.encoder),
+    app_version: str(h.app_version),
+    received_at: str(h.received_at),
+  };
+}
+
+export function toDetail(w: Loose): SessionDetail {
+  const segments = (Array.isArray(w.segments) ? (w.segments as Loose[]) : []).map(toSegment).sort((a, b) => a.index - b.index);
+  const events = (Array.isArray(w.events) ? (w.events as Loose[]) : []).map((e) => ({
+    client_event_id: num(e.client_event_id),
+    kind: str(e.kind, "unknown"),
+    detail: e.detail && typeof e.detail === "object" ? (e.detail as Loose) : {},
+    created_at: str(e.created_at),
+  }));
+  return {
+    ...toSummary(w),
+    meta: w.meta as SessionDetail["meta"],
+    segments,
+    events,
+    last_heartbeat: toHeartbeat(w.last_heartbeat),
+    playlist_url: str(w.playlist_url),
+  };
+}
+
+export function toDevice(w: Loose): Device {
+  return {
+    device_id: str(w.device_id),
+    name: str(w.name),
+    os_version: str(w.os_version),
+    created_at: str(w.created_at),
+    last_seen_at: typeof w.last_seen_at === "string" ? w.last_seen_at : null,
+    last_heartbeat: toHeartbeat(w.last_heartbeat),
+  };
 }
 
 /**
@@ -124,25 +221,31 @@ export class HttpApi implements Api {
   }
 
   async listSessions(): Promise<SessionSummary[]> {
-    const r = await this.get<{ sessions: SessionSummary[] }>("/v1/sessions?limit=50");
-    return r.sessions;
+    const r = await this.get<{ sessions?: Loose[] }>("/v1/sessions?limit=50");
+    return (r.sessions ?? []).map(toSummary);
   }
 
-  getSession(id: string): Promise<SessionDetail> {
-    return this.get<SessionDetail>(`/v1/sessions/${encodeURIComponent(id)}`);
+  async getSession(id: string): Promise<SessionDetail> {
+    return toDetail(await this.get<Loose>(`/v1/sessions/${encodeURIComponent(id)}`));
   }
 
-  segmentEvents(id: string, index: number): Promise<InputEvent[]> {
-    return this.get<InputEvent[]>(`/v1/sessions/${encodeURIComponent(id)}/segments/${index}/events`);
+  async segmentEvents(id: string, index: number): Promise<InputEvent[]> {
+    const r = await this.get<unknown>(`/v1/sessions/${encodeURIComponent(id)}/segments/${index}/events`);
+    return Array.isArray(r) ? (r as InputEvent[]) : [];
   }
 
   async listDevices(): Promise<Device[]> {
-    const r = await this.get<{ devices: Device[] } | Device[]>("/v1/devices");
-    return Array.isArray(r) ? r : r.devices;
+    const r = await this.get<{ devices?: Loose[] }>("/v1/devices");
+    return (r.devices ?? []).map(toDevice);
   }
 
-  playlistUrl(id: string): string {
+  /**
+   * Always built on the API base the token belongs to. The server's
+   * `playlist_url` may name a public URL on another origin; following it
+   * would send the viewer token there, so it is not used.
+   */
+  playlistUrl(d: SessionDetail): string {
     const base = this.base || location.origin;
-    return `${base}/v1/sessions/${encodeURIComponent(id)}/playlist.m3u8`;
+    return `${base}/v1/sessions/${encodeURIComponent(d.session_id)}/playlist.m3u8`;
   }
 }

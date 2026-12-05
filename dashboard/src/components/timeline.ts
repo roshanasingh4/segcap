@@ -36,8 +36,6 @@ export interface TimelineData {
   liveTailFrom: Hns | null;
   /** End of the playable prefix (the HLS playlist). */
   playableEnd: Hns;
-  /** Spans where input logging was paused. */
-  paused: { start: Hns; end: Hns }[];
   fps: number;
   segmentTarget: Hns;
 }
@@ -119,6 +117,9 @@ export class Timeline {
   private covered = new Uint8Array(0);
   private runs: FocusRun[] = [];
   private runsDirty = false;
+  /** `input_logging` switches per loaded segment, and the derived paused spans. */
+  private switches = new Map<number, { t: Hns; enabled: boolean }[]>();
+  private paused: { start: Hns; end: Hns }[] = [];
 
   private ro: ResizeObserver;
   private mq = matchMedia("(prefers-color-scheme: dark)");
@@ -372,7 +373,7 @@ export class Timeline {
     c.clip();
     this.drawRuler(c, L, P);
     this.drawSegments(c, L, P, d);
-    this.drawInput(c, L, P, d);
+    this.drawInput(c, L, P);
     this.drawApps(c, L, P);
     this.drawMarkers(c, L, P, d);
     this.drawPlayhead(c, L, P);
@@ -544,14 +545,15 @@ export class Timeline {
     c.restore();
   }
 
-  private drawInput(c: CanvasRenderingContext2D, L: Layout, P: Palette, d: TimelineData) {
+  private drawInput(c: CanvasRenderingContext2D, L: Layout, P: Palette) {
     const [y0, y1] = L.input;
     const mid = Math.round((y0 + y1) / 2);
     const half = mid - y0 - 1;
     c.fillStyle = P.rule;
     c.fillRect(L.plotX, mid, L.plotW, 1);
 
-    for (const p of d.paused) {
+    if (this.runsDirty) this.rebuildRuns();
+    for (const p of this.paused) {
       const xa = this.x(p.start);
       const xb = this.x(p.end);
       if (xb < L.plotX || xa > L.plotX + L.plotW) continue;
@@ -676,6 +678,8 @@ export class Timeline {
    * playhead. Recomputed only when that range (in whole seconds) changes.
    */
   private requestVisibleEvents(d: TimelineData) {
+    // While scrubbing the window moves every frame; load once on release.
+    if (this.scrubbing) return;
     const span = this.viewSpan();
     const [a, b] = this.zoom === "all" ? [this.playhead - LOAD_AROUND, this.playhead + LOAD_AROUND] : [this.viewStart, this.viewStart + span];
     const key = `${Math.floor(a / SEC)}:${Math.floor(b / SEC)}:${this.dataVersion}`;
@@ -686,14 +690,18 @@ export class Timeline {
     for (let i = firstEndingAfter(d.segments, a); i < d.segments.length; i++) {
       const s = d.segments[i];
       if (s.start_hns > b) break;
-      if (s.state !== "verified" && s.state !== "uploaded") continue;
-      if (this.loaded.has(s.index) || this.inflight.has(s.index) || this.queue.has(s.index)) continue;
+      // The events route serves verified segments only.
+      if (s.state !== "verified") continue;
+      if (this.loaded.has(s.index) || this.inflight.has(s.index)) continue;
       const failed = this.failedAt.get(s.index);
       if (failed && now - failed < 30_000) continue;
       wanted.push(s);
     }
     // Nearest to the playhead first; sorted once here, not per frame.
     wanted.sort((x, y) => Math.abs(x.start_hns - this.playhead) - Math.abs(y.start_hns - this.playhead));
+    // Only the current window is wanted; segments queued for an earlier
+    // window that are no longer visible are dropped.
+    this.queue.clear();
     for (const s of wanted) this.queue.add(s.index);
     this.pump();
   }
@@ -710,7 +718,13 @@ export class Timeline {
         .then((events) => {
           if (!this.destroyed) this.ingest(seg, events);
         })
-        .catch(() => this.failedAt.set(index, Date.now()))
+        // A 404/409 (not verified yet) or network error is "no events yet":
+        // nothing is shown, and the next window computation retries it once
+        // the 30 s back-off has passed.
+        .catch(() => {
+          this.failedAt.set(index, Date.now());
+          this.windowKey = "";
+        })
         .finally(() => {
           this.inflight.delete(index);
           if (!this.destroyed) this.pump();
@@ -732,6 +746,9 @@ export class Timeline {
       this.covered[s] = 1;
     }
     this.loaded.set(seg.index, focusRuns(events, end));
+    const sw: { t: Hns; enabled: boolean }[] = [];
+    for (const e of events) if (e.type === "input_logging") sw.push({ t: e.t_hns, enabled: e.enabled });
+    if (sw.length) this.switches.set(seg.index, sw);
     this.runsDirty = true;
     this.draw();
     this.opts.onEventsLoaded?.();
@@ -749,6 +766,31 @@ export class Timeline {
       }
     }
     this.runs = runs;
+
+    // Paused spans from `input_logging` events in loaded segments. State
+    // carries across consecutive loaded segments; across an unloaded gap it
+    // is unknown, so an open pause is closed at the last loaded segment.
+    const paused: { start: Hns; end: Hns }[] = [];
+    let open: Hns | null = null;
+    let prev: SegmentRow | undefined;
+    for (const i of indices) {
+      const seg = this.byIndex.get(i);
+      if (!seg) continue;
+      if (open !== null && prev && i !== prev.index + 1) {
+        paused.push({ start: open, end: prev.start_hns + prev.duration_hns });
+        open = null;
+      }
+      for (const s of this.switches.get(i) ?? []) {
+        if (!s.enabled && open === null) open = s.t;
+        if (s.enabled && open !== null) {
+          paused.push({ start: open, end: s.t });
+          open = null;
+        }
+      }
+      prev = seg;
+    }
+    if (open !== null && prev) paused.push({ start: open, end: prev.start_hns + prev.duration_hns });
+    this.paused = paused;
   }
 
   appAt(t: Hns): FocusRun | null {
@@ -805,6 +847,8 @@ export class Timeline {
     if (!this.scrubbing) return;
     this.scrubbing = false;
     this.wrap.releasePointerCapture(e.pointerId);
+    // Loading was held back while scrubbing; request the final window now.
+    this.draw();
   };
 
   private onWheel = (e: WheelEvent) => {

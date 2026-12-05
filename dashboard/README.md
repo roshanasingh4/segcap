@@ -25,7 +25,8 @@ whole-session view. Only per-second counts and focus runs are kept.
   dashboard). A build can point elsewhere with `VITE_API_BASE`, and the token
   form has an optional server address. The address is never read from the
   page URL, so a crafted link cannot send the token to another host. It must
-  be https, or plain http on localhost or 127.0.0.1.
+  be https, or plain http on localhost or 127.0.0.1, with no path, query or
+  fragment (IPv6 literals are refused because CSP cannot name them).
 - **Token.** The read routes need the viewer token (`SEGCAP_VIEWER_TOKEN`);
   device tokens are write-only. The token and its server address are stored
   together as one record, in session storage by default, or in local storage
@@ -47,25 +48,52 @@ and underlined with a dashed bracket, and seeking there explains which
 segment is holding the playlist back. Lost tombstones carry no timing; their
 span is derived from the neighbouring segments (`normalizeSegments`).
 
-## Expired presigned URLs
+## Media URLs and retries
 
-Segment URLs in the playlist are presigned and expire after about 15
-minutes. While a session records, hls.js reloads the EVENT playlist every
-target duration, so URLs stay fresh. A stopped session is a VOD playlist that
-hls.js loads once, so a fragment request after expiry fails with `403`.
-`HlsPlayer.onHlsError` (`src/components/player.ts`) catches fragment errors
-with status 400, 401 or 403, stops loading, reloads the playlist (which
-re-signs every URL) and restarts loading at the current position, keeping
-play or pause state. Network errors and expired URLs share a budget of five
-retries with exponential backoff (1, 2, 4, 8, 16 s), reset whenever a
-fragment loads; media errors get two recoveries. Past that, loading stops and
-the page says "Playback stopped. Reload to try again." with a Reload button.
-Safari's native HLS cannot attach the token or reload a playlist, so it plays
-finished sessions only and says so for live ones. The bearer token is attached only to API-origin
-`/v1/` requests, never to presigned object-store URLs.
+The playlist lists stable API URLs, `/v1/sessions/{id}/segments/{index}/media`,
+which answer `302` to a freshly presigned storage URL. hls.js sends the bearer
+token only to API-origin `/v1/` URLs (playlist and media); browsers drop the
+`Authorization` header on the cross-origin redirect, so storage never sees it.
+Storage must allow CORS (including `Range`) from the dashboard's origin.
+
+`HlsPlayer.onHlsError` (`src/components/player.ts`):
+
+- Playlist failures (load error, timeout, parse error, or no levels yet)
+  reload the source; other network errors restart loading at the current
+  position.
+- A fragment that fails with 400, 401 or 403 also reloads the playlist. With
+  stable media URLs this is a fallback that should rarely fire (an older
+  server with presigned URLs in the playlist).
+- hls.js retries a fragment at most twice itself; the dashboard's budget of
+  five retries with exponential backoff (1, 2, 4, 8, 16 s) decides, and
+  each retry shows "Trouble loading video. Retrying (n of 5)." A loaded
+  fragment resets the count. Media errors get two recoveries, earned back
+  after a minute of clean loading. Past that, loading stops and the page says
+  "Playback stopped. Reload to try again." with a Reload button.
+- Safari's native HLS cannot attach the token or reload a playlist, so it
+  plays finished sessions only and says so for live ones.
+
+When playback reaches the end of a finished session the page says "That is
+the end of the recording."
 
 ## Response shapes
 
-`src/api/types.ts` holds the dashboard's reading of the read routes
-(`SessionSummary`, `SessionDetail`, `Device`). If the server's shapes
-differ, adapt them in `src/api/client.ts`; nothing else talks to the network.
+`src/api/types.ts` matches the server's "Response shapes" in `docs/api.md`
+(`SessionSummary`, `SessionDetail`, `Device`). `src/api/client.ts` maps the
+JSON with defaults for missing or null fields (`toSummary`, `toDetail`,
+`toDevice`); the demo dataset goes through the same functions. Nothing else
+talks to the network.
+
+- **Client events** carry the server's receive time (`created_at`), not a
+  session time. They are listed in the side panel by that time and placed on
+  the timeline by the segment they name: `crash_recovered` at the end of its
+  last salvaged segment (unless a recovered segment already marks the
+  crash), events with `index` or `segment_index` at that segment's start.
+  `segment_lost` needs no marker; the lost segment is drawn as a gap.
+- **Input logging pauses** come from `input_logging` input events in loaded
+  segments and are hatched on the input lane.
+- **Segment events** are served for verified segments only. Others are not
+  requested; a 404 or 409 counts as "no events yet" and is retried later,
+  without an error.
+- Old storage keys from earlier builds (`segcap.viewer_token`,
+  `segcap.api_base`) are removed on load.

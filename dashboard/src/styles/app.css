@@ -972,6 +972,10 @@ th.c-duration {
   .facts {
     contain: size;
     overflow-y: auto;
+    /* The fade says there is more below; the padding lets the last row
+       scroll fully clear of it. */
+    padding-bottom: 32px;
+    mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent);
   }
 }
 

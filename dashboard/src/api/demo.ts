@@ -5,8 +5,11 @@
  * Contents: one live session on EDIT-BAY-04, one session on COLOR-SUITE-02
  * that was interrupted by a crash (one segment recovered, one lost), three
  * older clean sessions, and two devices.
+ *
+ * Responses use the server's exact wire shapes (docs/api.md, "Response
+ * shapes") and go through the same `to*` mapping as real responses.
  */
-import type { Api } from "./client";
+import { toDetail, toDevice, toSummary, type Api } from "./client";
 import {
   HNS_PER_SEC,
   type ClientEvent,
@@ -15,6 +18,7 @@ import {
   type InputEvent,
   type SegmentRow,
   type SegmentState,
+  type Heartbeat,
   type SessionDetail,
   type SessionMeta,
   type SessionState,
@@ -57,11 +61,17 @@ interface DemoSession {
   state: SessionState;
   /** Crash at the end of `recoveredIndex`; `lostIndex` was rejected after the retry budget. */
   crash?: { recoveredIndex: number; recoveredDuration: Hns; lostIndex: number };
+  /** Lifecycle events as the server stores them (receive time, no session time). */
   events: (startMs: number) => ClientEvent[];
+  /** Input logging paused over this session-clock span (written as input events). */
+  paused?: { start: Hns; end: Hns };
+  deviceId: string;
   bytesPerSec: number;
 }
 
 const DAY_MS = 86_400_000;
+const DEVICE_EDIT = "5f0c2a9e-3b71-4d6a-b0e4-1a7c9d22e801";
+const DEVICE_COLOR = "a81d77c4-0e2f-4b19-9c5a-6f3e2b8d4c10";
 
 function meta(id: string, startMs: number, device: string, p: Partial<SessionMeta>): SessionMeta {
   return {
@@ -93,11 +103,9 @@ function buildSessions(now: number): DemoSession[] {
       lengthHns: null,
       state: "recording",
       bytesPerSec: 1_020_000,
-      events: (s) => [
-        { client_event_id: 1, kind: "recording_started", received_at: new Date(s + 400).toISOString(), detail: { t_hns: 0 } },
-        { client_event_id: 2, kind: "logging_paused", received_at: new Date(s + 6 * 60_000 + 12_000).toISOString(), detail: { t_hns: 6 * MIN + 12 * SEC } },
-        { client_event_id: 3, kind: "logging_resumed", received_at: new Date(s + 7 * 60_000 + 40_000).toISOString(), detail: { t_hns: 7 * MIN + 40 * SEC } },
-      ],
+      deviceId: DEVICE_EDIT,
+      paused: { start: 6 * MIN + 12 * SEC, end: 7 * MIN + 40 * SEC },
+      events: () => [],
     },
     {
       meta: meta("0193a3b0-1f52-7c88-8e21-94d0b6f3a210", crashStart, "COLOR-SUITE-02", {
@@ -113,20 +121,25 @@ function buildSessions(now: number): DemoSession[] {
       state: "interrupted",
       bytesPerSec: 640_000,
       crash: { recoveredIndex: 86, recoveredDuration: 8 * SEC, lostIndex: 41 },
+      deviceId: DEVICE_COLOR,
       events: (s) => [
-        { client_event_id: 1, kind: "recording_started", received_at: new Date(s + 300).toISOString(), detail: { t_hns: 0 } },
-        { client_event_id: 2, kind: "encoder_fallback", received_at: new Date(s + 900).toISOString(), detail: { from: "Intel Quick Sync H.264 Encoder MFT", reason: "device_removed" } },
         {
-          client_event_id: 3,
+          client_event_id: 1,
+          kind: "gpu_converter_fallback",
+          created_at: new Date(s + 900).toISOString(),
+          detail: { index: 0, message: "The GPU color converter did not start; converting on the CPU." },
+        },
+        {
+          client_event_id: 2,
           kind: "segment_lost",
-          received_at: new Date(s + 9 * 60_000 + 2_000).toISOString(),
+          created_at: new Date(s + 9 * 60_000 + 2_000).toISOString(),
           detail: { index: 41, reason: "Server rejected the file 5 times: checksum mismatch" },
         },
         {
-          client_event_id: 4,
+          client_event_id: 3,
           kind: "crash_recovered",
-          received_at: new Date(s + 14 * 60_000 + 28_000 + 41 * 60_000).toISOString(),
-          detail: { segment_index: 86, kept_segments: 86, repaired_segments: 1 },
+          created_at: new Date(s + 14 * 60_000 + 28_000 + 41 * 60_000).toISOString(),
+          detail: { salvaged: [86], lost: [], bytes_dropped: 184_320 },
         },
       ],
     },
@@ -142,7 +155,8 @@ function buildSessions(now: number): DemoSession[] {
         lengthHns: mins * MIN + 4 * SEC,
         state: "stopped" as SessionState,
         bytesPerSec: 980_000,
-        events: (st: number) => [{ client_event_id: 1, kind: "recording_started", received_at: new Date(st + 350).toISOString(), detail: { t_hns: 0 } }],
+        deviceId: i === 1 ? DEVICE_COLOR : DEVICE_EDIT,
+        events: () => [],
       };
     }),
   ];
@@ -173,6 +187,8 @@ function segmentsFor(s: DemoSession, now: number): SegmentRow[] {
       } else if (i > s.crash.recoveredIndex) break;
     }
     const size = state === "lost" ? 0 : Math.round((s.bytesPerSec * duration) / SEC * (0.8 + r() * 0.4));
+    const at = new Date(s.startMs + (start + duration) / 10_000 + 4000).toISOString();
+    const done = state === "verified" || state === "uploaded";
     // Tombstones carry no timing; the dashboard derives the span from neighbours.
     rows.push({
       index: i,
@@ -180,9 +196,15 @@ function segmentsFor(s: DemoSession, now: number): SegmentRow[] {
       start_hns: state === "lost" ? 0 : start,
       duration_hns: state === "lost" ? 0 : duration,
       size_bytes: size,
-      sha256: state === "lost" ? "" : hex(r, 64),
+      sha256: state === "lost" ? null : hex(r, 64),
       recovered,
       error: null,
+      fragment_count: state === "verified" ? Math.max(1, Math.round(duration / (2 * SEC))) : null,
+      width: state === "verified" ? s.meta.width : null,
+      height: state === "verified" ? s.meta.height : null,
+      has_audio: state === "verified" ? s.meta.audio : null,
+      uploaded_at: done ? at : null,
+      verified_at: state === "verified" ? at : null,
     });
   }
   return rows;
@@ -239,8 +261,11 @@ function eventsFor(s: DemoSession, seg: SegmentRow, schedule: FocusSpan[]): Inpu
   for (const sp of schedule) if (sp.start <= start) current = sp;
   out.push({ t_hns: start, type: "focus_change", app: current.app.app, title: current.app.title, pid: 4000 + APPS.indexOf(current.app) * 112 });
 
-  // Pause window from the live session's client events.
-  const paused = (t: Hns) => s.lengthHns === null && t >= 6 * MIN + 12 * SEC && t < 7 * MIN + 40 * SEC;
+  // Input logging pause, written into the stream as the recorder does.
+  const p = s.paused;
+  const paused = (t: Hns) => !!p && t >= p.start && t < p.end;
+  if (p && p.start >= start && p.start < end) out.push({ t_hns: p.start, type: "input_logging", enabled: false });
+  if (p && p.end >= start && p.end < end) out.push({ t_hns: p.end, type: "input_logging", enabled: true });
 
   for (let sec = start; sec < end; sec += SEC) {
     for (const sp of schedule) {
@@ -287,7 +312,7 @@ export class DemoApi implements Api {
     return "demo";
   }
 
-  playlistUrl(): null {
+  playlistUrl(_d: SessionDetail): null {
     return null;
   }
 
@@ -301,39 +326,63 @@ export class DemoApi implements Api {
     return s;
   }
 
+  private summary(s: DemoSession, now: number): Record<string, unknown> {
+    const segs = segmentsFor(s, now);
+    const c = countSegments(segs);
+    const verified = segs.filter((x) => x.state === "verified");
+    const last = segs[segs.length - 1];
+    return {
+      session_id: s.meta.session_id,
+      device_id: s.deviceId,
+      device_name: s.meta.device_name,
+      state: s.state,
+      started_at: s.meta.started_at,
+      created_at: s.meta.started_at,
+      updated_at: last?.uploaded_at ?? s.meta.started_at,
+      width: s.meta.width,
+      height: s.meta.height,
+      fps: s.meta.fps,
+      video_codec: s.meta.video_codec,
+      encoder_name: s.meta.encoder_name,
+      hardware_encoder: s.meta.hardware_encoder,
+      segment_counts: { total: c.total, pending: c.pending, uploaded: c.uploaded, verified: c.verified, failed: c.failed, lost: c.lost },
+      verified_duration_hns: verified.reduce((a, x) => a + x.duration_hns, 0),
+      verified_bytes: verified.reduce((a, x) => a + x.size_bytes, 0),
+    };
+  }
+
+  private heartbeat(now: number, sessionId: string | null): Heartbeat {
+    return {
+      session_id: sessionId,
+      backlog_segments: 3,
+      backlog_bytes: 31_400_000,
+      cpu_percent: 4.2,
+      gpu_percent: 6.8,
+      encoder: "NVIDIA H.264 Encoder MFT",
+      app_version: "0.1.0",
+      received_at: new Date(now - 1800).toISOString(),
+    };
+  }
+
   async listSessions(): Promise<SessionSummary[]> {
     await delay(120);
     const now = Date.now();
-    return this.sessions().map((s) => {
-      const segs = segmentsFor(s, now);
-      return {
-        session_id: s.meta.session_id,
-        device_name: s.meta.device_name,
-        started_at: s.meta.started_at,
-        state: s.state,
-        duration_hns: s.lengthHns ?? (now - s.startMs) * 10_000,
-        segment_count: segs.length,
-        counts: countSegments(segs),
-        size_bytes: segs.reduce((a, x) => a + x.size_bytes, 0),
-      };
-    });
+    return this.sessions().map((s) => toSummary(this.summary(s, now)));
   }
 
   async getSession(id: string): Promise<SessionDetail> {
     await delay(140);
     const now = Date.now();
     const s = this.find(id);
-    const segs = segmentsFor(s, now);
     const live = s.state === "recording";
-    return {
+    return toDetail({
+      ...this.summary(s, now),
       meta: s.meta,
-      state: s.state,
-      segments: segs,
+      segments: segmentsFor(s, now),
       events: s.events(s.startMs),
-      last_heartbeat: live
-        ? { at: new Date(now - 1800).toISOString(), backlog_segments: 3, backlog_bytes: 31_400_000, cpu_percent: 4.2, gpu_percent: 6.8, encoder: s.meta.encoder_name, app_version: "0.1.0" }
-        : null,
-    };
+      last_heartbeat: live ? this.heartbeat(now, s.meta.session_id) : null,
+      playlist_url: `/v1/sessions/${s.meta.session_id}/playlist.m3u8`,
+    });
   }
 
   async segmentEvents(id: string, index: number): Promise<InputEvent[]> {
@@ -354,28 +403,23 @@ export class DemoApi implements Api {
     await delay(100);
     const now = Date.now();
     const live = this.sessions()[0];
+    const colorSeen = new Date(now - 2 * 3600_000 - 17 * 60_000).toISOString();
     return [
       {
-        device_id: "5f0c2a9e-3b71-4d6a-b0e4-1a7c9d22e801",
+        device_id: DEVICE_EDIT,
         name: "EDIT-BAY-04",
         os_version: "Windows 11 Pro 26100",
-        last_heartbeat: {
-          at: new Date(now - 1800).toISOString(),
-          session_id: live.meta.session_id,
-          backlog_segments: 3,
-          backlog_bytes: 31_400_000,
-          cpu_percent: 4.2,
-          gpu_percent: 6.8,
-          encoder: "NVIDIA H.264 Encoder MFT",
-          app_version: "0.1.0",
-        },
+        created_at: new Date(now - 40 * DAY_MS).toISOString(),
+        last_seen_at: new Date(now - 1800).toISOString(),
+        last_heartbeat: this.heartbeat(now, live.meta.session_id),
       },
       {
-        device_id: "a81d77c4-0e2f-4b19-9c5a-6f3e2b8d4c10",
+        device_id: DEVICE_COLOR,
         name: "COLOR-SUITE-02",
         os_version: "Windows 10 Pro 19045",
+        created_at: new Date(now - 32 * DAY_MS).toISOString(),
+        last_seen_at: colorSeen,
         last_heartbeat: {
-          at: new Date(now - 2 * 3600_000 - 17 * 60_000).toISOString(),
           session_id: null,
           backlog_segments: 0,
           backlog_bytes: 0,
@@ -383,8 +427,9 @@ export class DemoApi implements Api {
           gpu_percent: 0,
           encoder: "Microsoft H.264 Video Encoder MFT",
           app_version: "0.1.0",
+          received_at: colorSeen,
         },
       },
-    ];
+    ].map((d) => toDevice(d));
   }
 }

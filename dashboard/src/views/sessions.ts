@@ -12,7 +12,7 @@ interface Row {
   sig: string;
 }
 
-const rowSig = (s: SessionSummary) => JSON.stringify([s.device_name, s.state, s.duration_hns, s.segment_count, s.counts, s.size_bytes]);
+const rowSig = (s: SessionSummary) => JSON.stringify([s.device_name, s.state, s.started_at, s.verified_duration_hns, s.segment_counts, s.verified_bytes]);
 
 export function mountSessions(root: HTMLElement, ctx: Ctx): Cleanup {
   const summary = h("p", { class: "page-sub" });
@@ -51,10 +51,11 @@ export function mountSessions(root: HTMLElement, ctx: Ctx): Cleanup {
     row.link.textContent = s.device_name;
     const [, started, dur, state, health, size] = row.cells;
     replace(started, formatDateTime(s.started_at));
-    replace(dur, formatDuration(s.duration_hns));
+    // Verified time and bytes: what can be watched now.
+    replace(dur, formatDuration(s.verified_duration_hns));
     replace(state, stateTag(s.state));
-    replace(health, healthBar(s.counts, s.segment_count), h("span", { class: "health-text" }, healthText(s.counts)));
-    replace(size, formatBytes(s.size_bytes));
+    replace(health, healthBar(s.segment_counts), h("span", { class: "health-text" }, healthText(s.segment_counts)));
+    replace(size, formatBytes(s.verified_bytes));
     row.sig = rowSig(s);
   };
 
@@ -88,6 +89,7 @@ export function mountSessions(root: HTMLElement, ctx: Ctx): Cleanup {
       : "";
     if (!sessions.length) {
       rows.clear();
+      tbody.replaceChildren();
       replace(
         body,
         notice(

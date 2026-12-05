@@ -8,7 +8,8 @@ import { failure, lamp, loading, notice, poll } from "./common";
 export const OFFLINE_AFTER_MS = 45_000;
 
 export function isOnline(d: Device, now = Date.now()): boolean {
-  return !!d.last_heartbeat && now - new Date(d.last_heartbeat.at).getTime() <= OFFLINE_AFTER_MS;
+  const seen = d.last_heartbeat?.received_at ?? null;
+  return !!seen && now - new Date(seen).getTime() <= OFFLINE_AFTER_MS;
 }
 
 /**
@@ -52,7 +53,7 @@ export function mountDevices(root: HTMLElement, ctx: Ctx): Cleanup {
         { class: on ? "row" : "row row-offline" },
         h("td", { class: "c-device" }, h("span", { class: "device-name" }, d.name), h("span", { class: "muted small" }, d.os_version)),
         h("td", { class: "c-status" }, h("span", { class: on && hb?.session_id ? "state state-recording" : "state" }, lamp(on ? (hb?.session_id ? "rec" : "online") : "offline"), on ? (hb?.session_id ? "Recording" : "Online") : "Offline")),
-        h("td", { class: "c-hb num" }, hb ? formatAgo(hb.at, now) : "Never"),
+        h("td", { class: "c-hb num" }, hb?.received_at ? formatAgo(hb.received_at, now) : d.last_seen_at ? formatAgo(d.last_seen_at, now) : "Never"),
         h("td", { class: "c-backlog num" }, hb ? (hb.backlog_segments ? `${hb.backlog_segments} segments, ${formatBytes(hb.backlog_bytes)}` : "Empty") : "Unknown"),
         h("td", { class: "c-overhead" }, hb ? [meter("CPU", hb.cpu_percent), meter("GPU", hb.gpu_percent), on ? null : h("span", { class: "muted small" }, "Last reported")] : "Unknown"),
         h("td", { class: "c-encoder" }, hb?.encoder ?? "Unknown"),

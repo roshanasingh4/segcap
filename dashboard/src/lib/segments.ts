@@ -29,12 +29,12 @@ export function segmentLabel(seg: Pick<SegmentRow, "state" | "recovered">): stri
   return seg.recovered ? `${base}, recovered after crash` : base;
 }
 
-/** Health counts as shown in the sessions list. `pending` counts as uploading. */
-export function countSegments(segments: readonly SegmentRow[]): SegmentCounts {
-  const c: SegmentCounts = { verified: 0, uploaded: 0, uploading: 0, failed: 0, lost: 0, recovered: 0 };
+/** Per-state counts in the server's `segment_counts` shape, plus recovered segments. */
+export function countSegments(segments: readonly SegmentRow[]): SegmentCounts & { recovered: number } {
+  const c = { total: 0, pending: 0, uploaded: 0, verified: 0, failed: 0, lost: 0, recovered: 0 };
   for (const s of segments) {
-    if (s.state === "pending") c.uploading++;
-    else c[s.state]++;
+    c.total++;
+    c[s.state]++;
     if (s.recovered) c.recovered++;
   }
   return c;
@@ -62,18 +62,34 @@ export interface Marker {
 /**
  * Where to draw markers. A crash shows up as the end of a recovered segment
  * (crash recovery cut the file at its last complete fragment). Lost segments
- * need no marker: they are drawn as a gap. Client events that carry `t_hns`
- * are added as event markers.
+ * need no marker: they are drawn as a gap. Client events carry no session
+ * time, so they are placed by the segment they name, if any:
+ * `crash_recovered` at the end of the last salvaged segment (unless a
+ * recovered segment already marks the crash), others with `index` or
+ * `segment_index` at the start of that segment. The rest appear only in the
+ * side panel.
  */
 export function markers(segments: readonly SegmentRow[], events: readonly ClientEvent[]): Marker[] {
   const out: Marker[] = [];
   const sorted = [...segments].sort((a, b) => a.index - b.index);
+  const byIndex = new Map(sorted.map((s) => [s.index, s]));
+  let anyRecovered = false;
   for (const s of sorted) {
-    if (s.recovered) out.push({ t: s.start_hns + s.duration_hns, kind: "crash", label: `Crash. Segment ${s.index} was cut to its last complete fragment` });
+    if (!s.recovered) continue;
+    anyRecovered = true;
+    out.push({ t: s.start_hns + s.duration_hns, kind: "crash", label: `Crash. Segment ${s.index} was cut to its last complete fragment` });
   }
   for (const e of events) {
-    const t = e.detail["t_hns"];
-    if (typeof t === "number") out.push({ t, kind: "event", label: eventLabel(e) });
+    const at = eventSegment(e);
+    if (at === null || e.kind === "segment_lost") continue;
+    if (e.kind === "crash_recovered") {
+      if (anyRecovered) continue;
+      const s = byIndex.get(at);
+      if (s) out.push({ t: s.start_hns + s.duration_hns, kind: "crash", label: `Crash. Recovered up to segment ${s.index}` });
+      continue;
+    }
+    const s = byIndex.get(at);
+    if (s) out.push({ t: s.start_hns, kind: "event", label: `${eventLabel(e)} (segment ${s.index})` });
   }
   out.sort((a, b) => a.t - b.t);
   // Collapse crash markers closer than three seconds.
@@ -86,14 +102,28 @@ export function markers(segments: readonly SegmentRow[], events: readonly Client
   return merged;
 }
 
+const indices = (v: unknown): number[] => (Array.isArray(v) ? v.filter((x): x is number => typeof x === "number") : []);
+
+/** The segment an event is about, or null when it names none. */
+export function eventSegment(e: Pick<ClientEvent, "kind" | "detail">): number | null {
+  const d = e.detail;
+  if (e.kind === "crash_recovered") {
+    const salvaged = indices(d["salvaged"]);
+    if (salvaged.length) return Math.max(...salvaged);
+    const lost = indices(d["lost"]);
+    return lost.length ? Math.min(...lost) : null;
+  }
+  for (const k of ["index", "segment_index"]) {
+    if (typeof d[k] === "number") return d[k] as number;
+  }
+  return null;
+}
+
 const EVENT_LABELS: Record<string, string> = {
   crash_recovered: "Recovered after crash",
-  encoder_fallback: "Switched to software encoder",
   segment_lost: "Segment lost",
-  logging_paused: "Input logging paused",
-  logging_resumed: "Input logging resumed",
-  recording_started: "Recording started",
-  recording_stopped: "Recording stopped",
+  recorder_error: "Recorder error",
+  gpu_converter_fallback: "Fell back from GPU color conversion",
 };
 
 export function eventLabel(e: Pick<ClientEvent, "kind">): string {

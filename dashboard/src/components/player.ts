@@ -41,7 +41,7 @@ export interface HlsPlayerOptions {
   audio: boolean;
   /** Whether the session is still recording (live playlist). */
   live: () => boolean;
-  /** Recoverable problem worth telling the user about. */
+  /** Recoverable problem worth telling the user about; "" clears it. */
   onError(message: string): void;
   /** Playback gave up; the view offers a reload. */
   onFatal(message: string): void;
@@ -61,6 +61,7 @@ export class HlsPlayer implements Player {
   private tick: (() => void) | null = null;
   private retries = 0;
   private mediaRecoveries = 0;
+  private lastMediaRecovery = 0;
   private retryTimer = 0;
   private gaveUp = false;
   private destroyed = false;
@@ -85,9 +86,12 @@ export class HlsPlayer implements Player {
     const origin = this.apiOrigin();
     if (HlsCtor.isSupported()) {
       const hls = new HlsCtor({
-        // The playlist needs the bearer token. Segment URLs are presigned
-        // object-store URLs and must NOT carry it (the store rejects requests
-        // with two auth mechanisms), so only API-origin /v1 URLs get it.
+        // The playlist and the media URLs it lists
+        // (/v1/sessions/{id}/segments/{index}/media) are API-origin /v1 URLs
+        // and need the bearer token. They redirect to presigned storage
+        // URLs, which must NOT carry it (the store rejects two auth
+        // mechanisms); browsers drop Authorization on a cross-origin
+        // redirect, and any other URL never gets it here.
         xhrSetup: (xhr, url) => {
           const u = new URL(url, location.href);
           if (u.origin === origin && u.pathname.startsWith("/v1/")) {
@@ -96,10 +100,27 @@ export class HlsPlayer implements Player {
         },
         liveDurationInfinity: false,
         backBufferLength: 60,
+        // Keep hls.js's own fragment retries short so the outer budget
+        // (MAX_RETRIES with backoff) decides, and a fragment that keeps
+        // failing reaches the give-up message in about half a minute.
+        fragLoadPolicy: {
+          default: {
+            maxTimeToFirstByteMs: 10_000,
+            maxLoadTimeMs: 120_000,
+            timeoutRetry: { maxNumRetry: 2, retryDelayMs: 0, maxRetryDelayMs: 0 },
+            errorRetry: { maxNumRetry: 2, retryDelayMs: 1000, maxRetryDelayMs: 4000 },
+          },
+        },
       });
       this.hls = hls;
       hls.on(HlsCtor.Events.ERROR, (_e, data) => this.onHlsError(HlsCtor, data));
-      hls.on(HlsCtor.Events.FRAG_LOADED, () => (this.retries = 0));
+      hls.on(HlsCtor.Events.FRAG_LOADED, () => {
+        // Clear the "Retrying" note once loading works again.
+        if (this.retries) this.opts.onError("");
+        this.retries = 0;
+        // A minute of clean loading earns the media recoveries back.
+        if (this.mediaRecoveries && performance.now() - this.lastMediaRecovery > 60_000) this.mediaRecoveries = 0;
+      });
       hls.loadSource(this.opts.url);
       hls.attachMedia(this.video);
     } else if (this.video.canPlayType("application/vnd.apple.mpegurl")) {
@@ -124,49 +145,57 @@ export class HlsPlayer implements Player {
   }
 
   /**
-   * Presigned URLs in the playlist expire after about 15 minutes. A live
-   * (EVENT) playlist is reloaded by hls.js every target duration, so its URLs
-   * stay fresh. A finished (VOD) playlist is loaded once, so a fragment
-   * request after expiry fails with 403. On that error we reload the
-   * playlist, which re-signs every URL, and resume from the same position.
+   * Media URLs in the playlist are stable API URLs
+   * (`/v1/sessions/{id}/segments/{index}/media`) that answer with a redirect
+   * to a freshly presigned storage URL, so they do not expire. If a fragment
+   * still fails with 400/401/403 (an older server that put presigned URLs in
+   * the playlist, or a token change), the playlist is reloaded as a fallback.
    *
-   * Every retry (expired URL or network error) counts against MAX_RETRIES
-   * with exponential backoff; a successfully loaded fragment resets the
-   * count. Media errors get MAX_MEDIA_RECOVERIES attempts. Past either limit
-   * loading stops and the view offers a reload.
+   * Playlist failures (load error, timeout, parse error, or no levels) reload
+   * the source; other network failures restart loading. Every retry counts
+   * against MAX_RETRIES with exponential backoff and is reported to the
+   * view; a loaded fragment resets the count. Media errors get
+   * MAX_MEDIA_RECOVERIES attempts, earned back after a minute of clean
+   * loading. Past either limit loading stops and the view offers a reload.
    */
   private onHlsError(HlsCtor: typeof Hls, data: ErrorData) {
     const hls = this.hls;
     if (!hls || this.gaveUp) return;
+    const D = HlsCtor.ErrorDetails;
     const status = (data.response as { code?: number } | undefined)?.code;
-    if (data.details === HlsCtor.ErrorDetails.MANIFEST_LOAD_ERROR && status === 401) {
+    const manifest = data.details === D.MANIFEST_LOAD_ERROR || data.details === D.MANIFEST_LOAD_TIMEOUT || data.details === D.MANIFEST_PARSING_ERROR;
+    if (manifest && status === 401) {
       this.giveUp("The server rejected the viewer token for the playlist. Change the token, then reload.");
       return;
     }
-    const fragLike =
-      data.details === HlsCtor.ErrorDetails.FRAG_LOAD_ERROR ||
-      data.details === HlsCtor.ErrorDetails.FRAG_LOAD_TIMEOUT ||
-      data.details === HlsCtor.ErrorDetails.KEY_LOAD_ERROR;
+    const fragLike = data.details === D.FRAG_LOAD_ERROR || data.details === D.FRAG_LOAD_TIMEOUT || data.details === D.KEY_LOAD_ERROR;
     const expired = fragLike && (status === 403 || status === 401 || status === 400);
-    if (expired || (data.fatal && data.type === HlsCtor.ErrorTypes.NETWORK_ERROR)) {
+    const noPlaylist = manifest || hls.levels.length === 0;
+    if (expired || (data.fatal && (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR || noPlaylist))) {
       if (this.retries >= MAX_RETRIES) {
         this.giveUp("Playback stopped. Reload to try again.");
         return;
       }
       const delay = 1000 * 2 ** this.retries;
       this.retries++;
+      this.opts.onError(`Trouble loading video. Retrying (${this.retries} of ${MAX_RETRIES}).`);
       const at = this.video.currentTime;
       const wasPlaying = !this.video.paused;
       hls.stopLoad();
       window.clearTimeout(this.retryTimer);
       this.retryTimer = window.setTimeout(() => {
         if (this.destroyed) return;
-        if (expired) {
-          hls.once(HlsCtor.Events.LEVEL_LOADED, () => {
-            this.video.currentTime = at;
-            if (wasPlaying) void this.video.play().catch(() => {});
-          });
+        if (noPlaylist || expired) {
+          // A new source loads the playlist again; startLoad alone would
+          // not, and would leave a black player.
+          if (at > 0) {
+            hls.once(HlsCtor.Events.LEVEL_LOADED, () => {
+              this.video.currentTime = at;
+              if (wasPlaying) void this.video.play().catch(() => {});
+            });
+          }
           hls.loadSource(this.opts.url);
+          return;
         }
         hls.startLoad(at);
       }, delay);
@@ -175,6 +204,7 @@ export class HlsPlayer implements Player {
     if (!data.fatal) return;
     if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR && this.mediaRecoveries < MAX_MEDIA_RECOVERIES) {
       this.mediaRecoveries++;
+      this.lastMediaRecovery = performance.now();
       hls.recoverMediaError();
       return;
     }

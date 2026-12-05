@@ -5,7 +5,7 @@ import { buildMediaMap, formatClock, formatDuration, formatTimecode, mediaToSess
 const S = 10_000_000;
 
 function seg(index: number, state: SegmentState, start = index * 10 * S, duration = 10 * S, recovered = false): SegmentRow {
-  return { index, state, start_hns: start, duration_hns: duration, size_bytes: 1, sha256: "", recovered, error: null };
+  return { index, state, start_hns: start, duration_hns: duration, size_bytes: 1, sha256: "", recovered, error: null, fragment_count: null, width: null, height: null, has_audio: null, uploaded_at: null, verified_at: null };
 }
 
 describe("timecode", () => {

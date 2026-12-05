@@ -44,13 +44,13 @@ export function failure(ctx: Ctx, err: unknown, what: string): HTMLElement | nul
 }
 
 /** Proportional health bar in the timeline's state language. */
-export function healthBar(c: SegmentCounts, total: number): HTMLElement {
+export function healthBar(c: SegmentCounts): HTMLElement {
   const bar = h("span", { class: "health", "aria-hidden": "true" });
-  if (total <= 0) return bar;
+  if (c.total <= 0) return bar;
   const parts: [string, number][] = [
     ["verified", c.verified],
     ["uploaded", c.uploaded],
-    ["pending", c.uploading],
+    ["pending", c.pending],
     ["failed", c.failed],
     ["lost", c.lost],
   ];
@@ -60,14 +60,13 @@ export function healthBar(c: SegmentCounts, total: number): HTMLElement {
   return bar;
 }
 
-/** "142 verified, 3 uploading, 1 lost, 1 recovered". Zeros are left out, except verified. */
+/** "142 verified, 3 uploading, 1 lost". Zeros are left out, except verified. */
 export function healthText(c: SegmentCounts): string {
   const parts = [`${c.verified} verified`];
   if (c.uploaded) parts.push(`${c.uploaded} verifying`);
-  if (c.uploading) parts.push(`${c.uploading} uploading`);
+  if (c.pending) parts.push(`${c.pending} uploading`);
   if (c.failed) parts.push(`${c.failed} failed`);
   if (c.lost) parts.push(`${c.lost} lost`);
-  if (c.recovered) parts.push(`${c.recovered} recovered`);
   return parts.join(", ");
 }
 

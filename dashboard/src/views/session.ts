@@ -3,48 +3,34 @@ import { DemoPlayer, HlsPlayer, type Player } from "../components/player";
 import { Timeline } from "../components/timeline";
 import { h, replace } from "../dom";
 import { formatAgo, formatBytes, formatDateTime, formatEventTime, formatPercent } from "../lib/format";
-import { CELL_STYLES, countSegments, eventLabel, markers, segmentsEnd } from "../lib/segments";
+import { CELL_STYLES, countSegments, eventLabel, eventSegment, markers, segmentsEnd } from "../lib/segments";
 import { buildMediaMap, formatClock, formatDuration, formatTimecode, normalizeSegments, resolveSeek, type MediaMap } from "../lib/time";
 import type { Cleanup, Ctx } from "../main";
 import { failure, loading, poll, stateTag } from "./common";
 
 const SEC = HNS_PER_SEC;
 
-export function pausedSpans(events: readonly ClientEvent[], end: Hns): { start: Hns; end: Hns }[] {
-  const out: { start: Hns; end: Hns }[] = [];
-  let open: Hns | null = null;
-  const timed = events
-    .map((e) => ({ kind: e.kind, t: e.detail["t_hns"] }))
-    .filter((e): e is { kind: string; t: number } => typeof e.t === "number")
-    .sort((a, b) => a.t - b.t);
-  for (const e of timed) {
-    if (e.kind === "logging_paused" && open === null) open = e.t;
-    if (e.kind === "logging_resumed" && open !== null) {
-      out.push({ start: open, end: e.t });
-      open = null;
-    }
-  }
-  if (open !== null) out.push({ start: open, end });
-  return out;
-}
+const list = (v: unknown): number[] => (Array.isArray(v) ? v.filter((x): x is number => typeof x === "number") : []);
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 function eventDetail(e: ClientEvent): string | null {
   const d = e.detail;
+  const text = (k: string) => (typeof d[k] === "string" && d[k] ? (d[k] as string) : null);
   switch (e.kind) {
     case "crash_recovered": {
-      const kept = d["kept_segments"];
-      const rep = d["repaired_segments"];
+      const salvaged = list(d["salvaged"]);
+      const lost = list(d["lost"]);
+      const dropped = d["bytes_dropped"];
       const parts: string[] = [];
-      if (typeof kept === "number") parts.push(`kept ${kept} segments`);
-      if (typeof rep === "number" && rep > 0) parts.push(`repaired ${rep} partial ${rep === 1 ? "segment" : "segments"}`);
-      return parts.length ? parts.join(", ").replace(/^./, (c) => c.toUpperCase()) + "." : null;
+      if (salvaged.length) parts.push(`${plural(salvaged.length, "partial segment")} cut to the last complete fragment (${salvaged.join(", ")})`);
+      if (lost.length) parts.push(`${plural(lost.length, "segment")} with nothing playable (${lost.join(", ")})`);
+      if (typeof dropped === "number" && dropped > 0) parts.push(`${formatBytes(dropped)} of torn data dropped`);
+      return parts.length ? parts.join("; ").replace(/^./, (c) => c.toUpperCase()) + "." : null;
     }
     case "segment_lost":
-      return [typeof d["index"] === "number" ? `Segment ${d["index"]}.` : null, typeof d["reason"] === "string" ? d["reason"] : null].filter(Boolean).join(" ") || null;
-    case "encoder_fallback":
-      return typeof d["from"] === "string" ? `From ${d["from"]}.` : null;
+      return [typeof d["index"] === "number" ? `Segment ${d["index"]}.` : null, text("reason")].filter(Boolean).join(" ") || null;
     default:
-      return null;
+      return text("message") ?? text("reason") ?? text("error");
   }
 }
 
@@ -56,7 +42,7 @@ function fact(label: string, value: string | Node, cls = ""): HTMLElement[] {
 function sessionSignature(d: SessionDetail): string {
   const counts: Record<string, number> = {};
   for (const s of d.segments) counts[s.state] = (counts[s.state] ?? 0) + 1;
-  return [d.state, d.segments.length, d.events.length, JSON.stringify(counts), d.last_heartbeat?.at ?? ""].join("|");
+  return [d.state, d.segments.length, d.events.length, JSON.stringify(counts), d.last_heartbeat?.received_at ?? ""].join("|");
 }
 
 export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: URLSearchParams): Cleanup {
@@ -134,7 +120,7 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
       onSeek: seek,
       onEventsLoaded: () => (player instanceof DemoPlayer ? player.paint() : undefined),
     });
-    const url = ctx.api.playlistUrl(id);
+    const url = ctx.api.playlistUrl(d);
     player = url
       ? new HlsPlayer({
           url,
@@ -147,9 +133,20 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
           onFatal: fatal,
         })
       : new DemoPlayer(fps, (t) => timeline!.appAt(t));
+    let atEnd = false;
     player.onTick(() => {
-      timeline?.setPlayhead(player!.time());
+      const t = player!.time();
+      timeline?.setPlayhead(t);
       syncButtons();
+      // Say so when playback runs out, instead of silently stopping.
+      const end = !player!.playing() && map.playableEnd > 0 && t >= map.playableEnd - SEC / 4;
+      if (end && !atEnd && !fatalShown) {
+        status.textContent =
+          detail?.state === "recording"
+            ? "That is the newest verified moment. More becomes playable as segments are verified."
+            : "That is the end of the recording.";
+      }
+      atEnd = end;
     });
     muteBtn.hidden = !player.hasAudio;
 
@@ -222,7 +219,6 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
       end: elapsed,
       liveTailFrom: live ? known : null,
       playableEnd: map.playableEnd,
-      paused: pausedSpans(d.events, elapsed),
       fps: d.meta.fps,
       segmentTarget: d.meta.segment_target_hns,
     });
@@ -269,7 +265,7 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
           null,
           countRow("verified", CELL_STYLES.verified.label, c.verified),
           countRow("uploaded", "Verifying", c.uploaded),
-          countRow("pending", "Uploading", c.uploading),
+          countRow("pending", "Uploading", c.pending),
           countRow("failed", "Failed, re-uploading", c.failed),
           countRow("lost", "Lost", c.lost),
           countRow("recovered", "Recovered", c.recovered),
@@ -285,7 +281,7 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
             h(
               "dl",
               null,
-              fact("Heartbeat", formatAgo(hb.at)),
+              fact("Heartbeat", hb.received_at ? formatAgo(hb.received_at) : "Unknown"),
               fact("Backlog", hb.backlog_segments ? `${hb.backlog_segments} segments, ${formatBytes(hb.backlog_bytes)}` : "Empty"),
               fact("Overhead", `CPU ${formatPercent(hb.cpu_percent)}, GPU ${formatPercent(hb.gpu_percent)}`, "num"),
             ),
@@ -300,19 +296,19 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
               "ol",
               { class: "events" },
               evs.map((e) => {
-                const t = e.detail["t_hns"];
                 const detailText = eventDetail(e);
+                const seg = eventSegment(e);
                 return h(
                   "li",
                   { class: `event event-${e.kind}` },
-                  // One clock for every row: local wall-clock time. Events with a
-                  // session time are placed on the session's clock; the others use
-                  // the time the server received them.
-                  typeof t === "number"
-                    ? h("span", { class: "event-time num", title: `Session time ${formatTimecode(t, m.fps)}` }, formatEventTime(started + t / 10_000, started))
-                    : h("span", { class: "event-time num", title: "Time the server received it" }, formatEventTime(Date.parse(e.received_at), started)),
+                  // Local time the server received the event; events carry no
+                  // session time.
+                  h("span", { class: "event-time num", title: "Time the server received it" }, e.created_at ? formatEventTime(Date.parse(e.created_at), started) : "Unknown"),
                   h("span", { class: "event-label" }, eventLabel(e)),
                   detailText ? h("span", { class: "event-detail" }, detailText) : null,
+                  seg !== null && !detailText
+                    ? h("span", { class: "event-detail" }, `Segment ${seg}.`)
+                    : null,
                 );
               }),
             )

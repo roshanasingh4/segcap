@@ -1,8 +1,8 @@
 /**
- * Wire types for the read routes in docs/api.md. Field names follow
- * crates/segcap-core/src/model.rs. The read-route response shapes
- * (SessionSummary, SessionDetail, Device) are this dashboard's reading of
- * the API doc; if the server differs, adapt it in `client.ts` only.
+ * Wire types for the read routes, matching the server's "Response shapes"
+ * in docs/api.md. Unknown fields are ignored; `null` means "not known yet".
+ * `client.ts` (`toSummary`, `toDetail`, `toDevice`) fills defaults for
+ * missing or null fields, so views can rely on these types.
  */
 
 /** 100-nanosecond units on the session clock. */
@@ -20,6 +20,7 @@ export type SegmentState = "pending" | "uploaded" | "verified" | "failed" | "los
 
 export type VideoCodec = "h264" | "hevc" | "av1";
 
+/** crates/segcap-core/src/model.rs `SessionMeta`. */
 export interface SessionMeta {
   session_id: string;
   started_at: string;
@@ -37,68 +38,97 @@ export interface SessionMeta {
 }
 
 export interface SegmentCounts {
-  verified: number;
+  total: number;
+  pending: number;
   uploaded: number;
-  uploading: number;
+  verified: number;
   failed: number;
   lost: number;
-  recovered: number;
 }
 
+/** `GET /v1/sessions` element. */
 export interface SessionSummary {
   session_id: string;
+  device_id: string;
   device_name: string;
-  started_at: string;
   state: SessionState;
-  duration_hns: Hns;
-  segment_count: number;
-  counts: SegmentCounts;
-  size_bytes: number;
+  started_at: string;
+  created_at: string;
+  updated_at: string;
+  width: number;
+  height: number;
+  fps: number;
+  video_codec: VideoCodec;
+  encoder_name: string;
+  hardware_encoder: boolean;
+  segment_counts: SegmentCounts;
+  verified_duration_hns: Hns;
+  verified_bytes: number;
 }
 
 export interface SegmentRow {
   index: number;
   state: SegmentState;
+  /** 0 for lost tombstones: the dashboard derives their span from neighbours. */
   start_hns: Hns;
   duration_hns: Hns;
   size_bytes: number;
-  sha256: string;
+  sha256: string | null;
   recovered: boolean;
+  /** Verification failure text, e.g. "checksum_mismatch: ...". */
   error: string | null;
+  error_code?: string | null;
+  fragment_count: number | null;
+  width: number | null;
+  height: number | null;
+  has_audio: boolean | null;
+  uploaded_at: string | null;
+  verified_at: string | null;
 }
 
+/**
+ * Recorder lifecycle event. Kinds the recorder emits: `crash_recovered`
+ * ({salvaged: [index], lost: [index], bytes_dropped}), `segment_lost`
+ * ({index, reason}), `recorder_error`, `gpu_converter_fallback`. Events carry
+ * the server's receive time, not a session time, so the timeline places them
+ * by segment index when they name one.
+ */
 export interface ClientEvent {
   client_event_id: number;
   kind: string;
-  /** Wall-clock time the server received it. */
-  received_at: string;
-  /** Free-form. `t_hns` (session clock) and `segment_index` are used when present. */
   detail: Record<string, unknown>;
+  created_at: string;
 }
 
 export interface Heartbeat {
-  at: string;
+  session_id: string | null;
   backlog_segments: number;
   backlog_bytes: number;
   cpu_percent: number;
   gpu_percent: number;
   encoder: string;
   app_version: string;
+  received_at: string;
 }
 
-export interface SessionDetail {
+/** `GET /v1/sessions/{id}`: summary fields plus detail. */
+export interface SessionDetail extends SessionSummary {
   meta: SessionMeta;
-  state: SessionState;
   segments: SegmentRow[];
   events: ClientEvent[];
   last_heartbeat: Heartbeat | null;
+  /** Absolute, or relative to the API server. */
+  playlist_url: string;
 }
 
+/** `GET /v1/devices` element. */
 export interface Device {
   device_id: string;
   name: string;
   os_version: string;
-  last_heartbeat: (Heartbeat & { session_id: string | null }) | null;
+  created_at: string;
+  last_seen_at: string | null;
+  last_heartbeat: Heartbeat | null;
 }
 
 export type MouseButton = "left" | "right" | "middle" | "x1" | "x2";

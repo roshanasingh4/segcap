@@ -35,7 +35,7 @@ export function mountAuth(root: HTMLElement, error: string | null, lastBase: str
         e.preventDefault();
         const b = normalizeBase(base.value);
         if (b === null) {
-          err.textContent = "Enter the server address with https://, for example https://capture.example.com. Plain http works only for localhost.";
+          err.textContent = "Enter only the server address with https://, for example https://capture.example.com, without a path. Plain http works only for localhost and 127.0.0.1.";
           err.hidden = false;
           base.setAttribute("aria-invalid", "true");
           base.focus();
