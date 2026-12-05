@@ -79,6 +79,39 @@ impl ApiError {
         }
     }
 
+    /// The server does not know the session (never registered there, or
+    /// its database was restored from before it was): register it again.
+    /// A 404 for anything else (a segment, an unknown route) is not this.
+    pub fn is_session_missing(&self) -> bool {
+        matches!(self, Self::Server { status: 404, code, message }
+            if code == "not_found" && message.contains("session not found"))
+    }
+
+    /// The server has no such route: it is older than this client.
+    pub fn is_route_missing(&self) -> bool {
+        match self {
+            Self::Server {
+                status: 404,
+                code,
+                message,
+            } => code != "not_found" || message.contains("no such route"),
+            Self::Server { status: 405, .. } => true,
+            _ => false,
+        }
+    }
+
+    /// The server refuses this device for the session (or altogether):
+    /// 401 or 403. Retrying soon is pointless; someone has to fix it.
+    pub fn is_refused(&self) -> bool {
+        matches!(
+            self,
+            Self::Server {
+                status: 401 | 403,
+                ..
+            }
+        )
+    }
+
     /// A presigned URL that storage refuses (403) has most likely expired:
     /// ask the server for fresh ones.
     pub fn is_expired_url(&self) -> bool {
@@ -115,6 +148,48 @@ pub struct SegmentStatus {
     pub error_code: Option<String>,
 }
 
+/// What blocks a session's processed watermark.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct BlockedOn {
+    pub index: SegmentIndex,
+    /// `pending`, `uploaded`, `failed` or `absent`.
+    pub state: String,
+    #[serde(default)]
+    pub error_code: Option<String>,
+}
+
+/// `GET /v1/sessions/{id}/watermark`: how far the server has processed a
+/// session. Every index below `final_through` is verified or lost there.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct SessionWatermark {
+    pub final_through: u32,
+    pub lost_in_prefix: u32,
+    #[serde(default)]
+    pub complete: bool,
+    #[serde(default)]
+    pub blocked_on: Option<BlockedOn>,
+    /// The response's `ETag`: names this version of the view.
+    #[serde(skip)]
+    pub etag: Option<String>,
+}
+
+/// A session the uploader has stopped working on until someone fixes
+/// what the server objects to.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ParkedSession {
+    pub session_id: SessionId,
+    pub reason: String,
+}
+
+/// What the uploader knows about a segment's events file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventsDecl {
+    /// Events in the file as counted when the segment was sealed.
+    pub count: Option<u64>,
+    /// `ok`, `missing`, `paused` or `dropped:<n>`.
+    pub status: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Heartbeat {
     pub session_id: Option<SessionId>,
@@ -124,6 +199,15 @@ pub struct Heartbeat {
     pub gpu_percent: Option<f64>,
     pub encoder: Option<String>,
     pub app_version: Option<String>,
+    /// The recorded head of `session_id`: its highest sealed index and
+    /// the session time that segment ends at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sealed_index: Option<SegmentIndex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_hns: Option<i64>,
+    /// Sessions the uploader has parked, with the reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parked: Vec<ParkedSession>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -339,23 +423,86 @@ impl ApiClient {
         events_sha256: &str,
         part_size: u64,
     ) -> ApiResult<StartUpload> {
+        self.start_upload_with(
+            info,
+            events_size_bytes,
+            events_sha256,
+            part_size,
+            &EventsDecl::default(),
+        )
+        .await
+    }
+
+    /// [`ApiClient::start_upload`], also declaring what the recorder knows
+    /// about the events file, for the server's verifier to check.
+    pub async fn start_upload_with(
+        &self,
+        info: &SegmentInfo,
+        events_size_bytes: u64,
+        events_sha256: &str,
+        part_size: u64,
+        events: &EventsDecl,
+    ) -> ApiResult<StartUpload> {
+        let mut body = serde_json::json!({
+            "info": info,
+            "events_size_bytes": events_size_bytes,
+            "events_sha256": events_sha256,
+            "part_size": part_size,
+        });
+        if let Some(n) = events.count {
+            body["events_count"] = n.into();
+        }
+        if let Some(s) = &events.status {
+            body["events_status"] = s.as_str().into();
+        }
         let path = format!(
             "/v1/sessions/{}/segments/{}/uploads",
             info.session_id, info.index
         );
         Ok(self
-            .send(
-                self.req(reqwest::Method::POST, &path)
-                    .json(&serde_json::json!({
-                        "info": info,
-                        "events_size_bytes": events_size_bytes,
-                        "events_sha256": events_sha256,
-                        "part_size": part_size,
-                    })),
-            )
+            .send(self.req(reqwest::Method::POST, &path).json(&body))
             .await?
             .json()
             .await?)
+    }
+
+    /// The session's processed watermark. With `after` and `wait`, the
+    /// server holds the request until the watermark passes `after`,
+    /// something else about it changes, or `wait` runs out (long poll).
+    /// `known` is the `etag` of the view the caller already has: the
+    /// answer is `None` if that is still the current one.
+    pub async fn session_watermark(
+        &self,
+        id: SessionId,
+        after: Option<u32>,
+        wait: Option<Duration>,
+        known: Option<&str>,
+    ) -> ApiResult<Option<SessionWatermark>> {
+        let mut path = format!("/v1/sessions/{id}/watermark");
+        let mut timeout = API_TIMEOUT;
+        if let (Some(after), Some(wait)) = (after, wait) {
+            path.push_str(&format!("?after={after}&wait={}", wait.as_secs()));
+            timeout += wait;
+        }
+        let mut rb = self.req(reqwest::Method::GET, &path).timeout(timeout);
+        if let Some(etag) = known {
+            rb = rb.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        let resp = rb.send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(server_error(resp).await);
+        }
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let mut w: SessionWatermark = resp.json().await?;
+        w.etag = etag;
+        Ok(Some(w))
     }
 
     /// `parts`: (part_number, etag). Returns the server's segment state.

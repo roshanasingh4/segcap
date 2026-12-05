@@ -25,9 +25,10 @@ pub mod client;
 pub mod throttle;
 mod uploader;
 
-pub use client::{enroll, ApiClient, ApiError, Enrollment};
+pub use client::{enroll, ApiClient, ApiError, Enrollment, ParkedSession};
 pub use tokio_util::sync::CancellationToken;
 pub use uploader::{
     completed_parts, HostMetrics, Uploader, UploaderConfig, UploaderHandle, UploaderStats,
-    DEFAULT_PART_SIZE, MIN_PART_SIZE,
+    DEFAULT_LOCAL_RETENTION, DEFAULT_PARK_RETRY, DEFAULT_PART_SIZE, DEFAULT_PRUNE_INTERVAL,
+    MIN_PART_SIZE,
 };

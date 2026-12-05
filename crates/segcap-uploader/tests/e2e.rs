@@ -44,7 +44,7 @@ fn meta(id: SessionId) -> SessionMeta {
 }
 
 struct Fixture {
-    _dir: tempfile::TempDir,
+    _dirs: Vec<Arc<tempfile::TempDir>>,
     journal: Journal,
     session: SessionId,
     session_dir: std::path::PathBuf,
@@ -52,16 +52,58 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = Arc::new(tempfile::tempdir().unwrap());
+        let journal = Journal::open(&dir.path().join("journal.db")).unwrap();
+        Self::session_in(journal, dir.path().to_owned(), vec![dir])
+    }
+
+    /// The session directory is a link to storage elsewhere, as when
+    /// recordings are kept on another (removable, network) volume: when
+    /// that storage cannot be seen, the directory may only be away.
+    /// `storage_dir` is where the files really are.
+    #[cfg(unix)]
+    fn with_recordings_elsewhere() -> (Self, std::path::PathBuf) {
+        let dir = Arc::new(tempfile::tempdir().unwrap());
+        let elsewhere = Arc::new(tempfile::tempdir().unwrap());
         let journal = Journal::open(&dir.path().join("journal.db")).unwrap();
         let session = SessionId::new();
+        let storage_dir = elsewhere.path().join(session.to_string());
+        std::fs::create_dir_all(&storage_dir).unwrap();
         let session_dir = dir.path().join(session.to_string());
+        std::os::unix::fs::symlink(&storage_dir, &session_dir).unwrap();
+        journal
+            .create_session(&meta(session), &session_dir)
+            .unwrap();
+        let fx = Self {
+            _dirs: vec![dir, elsewhere],
+            journal,
+            session,
+            session_dir,
+        };
+        (fx, storage_dir)
+    }
+
+    /// One more session in the same journal, started after this one.
+    fn another_session(&self) -> Self {
+        // UUIDv7 ids order by creation time, to the millisecond.
+        std::thread::sleep(Duration::from_millis(2));
+        let root = self.session_dir.parent().unwrap().to_owned();
+        Self::session_in(self.journal.clone(), root, self._dirs.clone())
+    }
+
+    fn session_in(
+        journal: Journal,
+        root: std::path::PathBuf,
+        dirs: Vec<Arc<tempfile::TempDir>>,
+    ) -> Self {
+        let session = SessionId::new();
+        let session_dir = root.join(session.to_string());
         std::fs::create_dir_all(&session_dir).unwrap();
         journal
             .create_session(&meta(session), &session_dir)
             .unwrap();
         Self {
-            _dir: dir,
+            _dirs: dirs,
             journal,
             session,
             session_dir,
@@ -111,6 +153,29 @@ impl Fixture {
         (info, data)
     }
 
+    /// Like [`Fixture::finish`], with the given events file (or none).
+    fn finish_with_events(&self, index: u32, events: Option<&str>) -> SegmentInfo {
+        let path = self.session_dir.join(segment_file_name(index));
+        let events_path = self.session_dir.join(events_file_name(index));
+        let data = synth::simple_segment(2, 60, 1000, index as u64 * 360_000);
+        std::fs::write(&path, &data).unwrap();
+        if let Some(e) = events {
+            std::fs::write(&events_path, e).unwrap();
+        }
+        let r = scan(&mut Cursor::new(&data)).unwrap();
+        let info = SegmentInfo {
+            session_id: self.session,
+            index,
+            start_hns: r.fragments[0].start_hns,
+            duration_hns: r.duration_hns(),
+            size_bytes: data.len() as u64,
+            sha256: hex::encode(Sha256::digest(&data)),
+            recovered: false,
+        };
+        self.journal.seal_segment(&info).unwrap();
+        info
+    }
+
     fn state(&self, index: u32) -> SegmentState {
         self.journal
             .segment(self.session, index)
@@ -141,9 +206,23 @@ fn start_uploader(
     tokio::task::JoinHandle<anyhow::Result<()>>,
     segcap_uploader::UploaderHandle,
 ) {
+    start_uploader_with(srv, token, journal, |cfg| cfg.max_retries = max_retries)
+}
+
+fn start_uploader_with(
+    srv: &TestServer,
+    token: &str,
+    journal: &Journal,
+    tweak: impl FnOnce(&mut UploaderConfig),
+) -> (
+    CancellationToken,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+    segcap_uploader::UploaderHandle,
+) {
     let mut cfg = UploaderConfig::new(&srv.base_url, token, journal.clone());
     cfg.part_size = 5 * MIB;
-    cfg.max_retries = max_retries;
+    cfg.max_retries = 3;
+    tweak(&mut cfg);
     let up = Uploader::new(cfg).unwrap();
     let handle = up.handle();
     let stop = CancellationToken::new();
@@ -450,16 +529,17 @@ async fn segment_count_follows_a_final_state_sent_without_it() {
 /// The session directory itself is unreachable (an unplugged volume): that
 /// says nothing about the file, so the segment is retried, not tombstoned,
 /// and uploads once the directory is back.
+#[cfg(unix)]
 #[tokio::test]
 async fn unreachable_session_directory_is_retried_not_lost() {
     let Some(srv) = TestServer::start().await else {
         return;
     };
     let token = token(&srv).await;
-    let fx = Fixture::new();
+    let (fx, storage_dir) = Fixture::with_recordings_elsewhere();
     fx.seal(0, 1000);
-    let away = fx.session_dir.with_extension("away");
-    std::fs::rename(&fx.session_dir, &away).unwrap();
+    let away = storage_dir.with_extension("away");
+    std::fs::rename(&storage_dir, &away).unwrap();
 
     let (stop, task, _handle) = start_uploader(&srv, &token, &fx.journal, 3);
     // Several tries, each recorded, none of them a verdict.
@@ -487,7 +567,7 @@ async fn unreachable_session_directory_is_retried_not_lost() {
         .count();
     assert_eq!(lost_events, 0);
 
-    std::fs::rename(&away, &fx.session_dir).unwrap();
+    std::fs::rename(&away, &storage_dir).unwrap();
     wait_for("segment verified", || fx.state(0) == SegmentState::Verified).await;
     stop.cancel();
     task.await.unwrap().unwrap();
@@ -548,17 +628,18 @@ async fn file_missing_while_uploading_is_lost() {
 
 /// The same, but the whole directory is away: reset, retried, and uploaded
 /// from scratch when it returns.
+#[cfg(unix)]
 #[tokio::test]
 async fn directory_missing_while_uploading_recovers() {
     let Some(srv) = TestServer::start().await else {
         return;
     };
     let token = token(&srv).await;
-    let fx = Fixture::new();
+    let (fx, storage_dir) = Fixture::with_recordings_elsewhere();
     let (info, _) = fx.seal(0, 1000);
     begin_upload(&srv, &token, &fx, &info).await;
-    let away = fx.session_dir.with_extension("away");
-    std::fs::rename(&fx.session_dir, &away).unwrap();
+    let away = storage_dir.with_extension("away");
+    std::fs::rename(&storage_dir, &away).unwrap();
 
     let (stop, task, _handle) = start_uploader(&srv, &token, &fx.journal, 3);
     wait_for("upload reset, then retried as sealed", || {
@@ -573,7 +654,7 @@ async fn directory_missing_while_uploading_recovers() {
     })
     .await;
 
-    std::fs::rename(&away, &fx.session_dir).unwrap();
+    std::fs::rename(&away, &storage_dir).unwrap();
     wait_for("segment verified", || fx.state(0) == SegmentState::Verified).await;
     stop.cancel();
     task.await.unwrap().unwrap();
@@ -847,4 +928,488 @@ async fn segment_lost_on_the_server_is_lost_locally() {
     );
     stop.cancel();
     task.await.unwrap().unwrap();
+}
+
+/// A session directory deleted from under a recordings root that is still
+/// there is not "away": its segments are lost, and the server is told.
+#[tokio::test]
+async fn deleted_session_directory_is_lost() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    fx.seal(0, 1000);
+    fx.seal(1, 1000);
+    std::fs::remove_dir_all(&fx.session_dir).unwrap();
+
+    let (stop, task, _handle) = start_uploader(&srv, &token, &fx.journal, 3);
+    wait_for("both segments lost", || {
+        fx.state(0) == SegmentState::Lost && fx.state(1) == SegmentState::Lost
+    })
+    .await;
+    let api = ApiClient::new(&srv.base_url, &token);
+    wait_for_async("tombstones on the server", || async {
+        api.session_watermark(fx.session, None, None, None)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|w| w.final_through == 2 && w.lost_in_prefix == 2)
+    })
+    .await;
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+async fn wait_for_async<F, Fut>(what: &str, mut cond: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..600 {
+        if cond().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn verified_in(fx: &Fixture) -> usize {
+    fx.journal
+        .segments(fx.session)
+        .unwrap()
+        .iter()
+        .filter(|r| r.state == SegmentState::Verified)
+        .count()
+}
+
+/// A backlog from an earlier session must not delay the recording in
+/// progress: one slot is kept for the live session, which is served
+/// newest segment first.
+#[tokio::test]
+async fn backlog_does_not_delay_the_live_session() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    // An earlier session with a backlog of eight segments (about 180 kB
+    // each), then the session being recorded.
+    let old = Fixture::new();
+    for i in 0..8 {
+        old.seal(i, 1500);
+    }
+    old.journal
+        .set_session_state(old.session, SessionState::Stopped)
+        .unwrap();
+    let live = old.another_session();
+    assert!(live.session > old.session);
+    for i in 0..3 {
+        live.seal(i, 1500);
+    }
+
+    // Two slots, and a link slow enough that the backlog takes a while.
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &old.journal, |cfg| {
+        cfg.max_concurrent_segments = 2;
+        cfg.bandwidth_limit_bytes_per_sec = Some(200_000);
+    });
+
+    // The live session's newest segment goes first: the server has
+    // verified it while the oldest has not even left.
+    let api = ApiClient::new(&srv.base_url, &token);
+    wait_for_async("newest live segment verified on the server", || async {
+        api.segment_status(live.session, 2)
+            .await
+            .is_ok_and(|s| s.state == "verified")
+    })
+    .await;
+    assert!(
+        matches!(
+            live.state(0),
+            SegmentState::Sealed | SegmentState::Uploading
+        ),
+        "the live lane is newest first, yet segment 0 is {:?}",
+        live.state(0)
+    );
+    wait_for("live session caught up", || verified_in(&live) == 3).await;
+    let behind = 8 - verified_in(&old);
+    assert!(
+        behind >= 3,
+        "the live session waited for the backlog: only {behind} backlog segments left"
+    );
+
+    // A segment sealed now does not queue behind the backlog either.
+    live.seal(3, 1500);
+    handle.notify();
+    wait_for("fresh live segment verified", || {
+        live.state(3) == SegmentState::Verified
+    })
+    .await;
+    assert!(
+        verified_in(&old) < 8,
+        "the fresh segment was only verified after the whole backlog"
+    );
+
+    // And the backlog still gets done, oldest first.
+    wait_for("backlog verified", || verified_in(&old) == 8).await;
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// 404 "session not found" (the server's database was restored from
+/// before the session existed): the session is registered again and the
+/// upload goes on.
+#[tokio::test]
+async fn session_unknown_to_the_server_is_registered_again() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    fx.seal(0, 1000);
+    let (stop, task, handle) = start_uploader(&srv, &token, &fx.journal, 3);
+    wait_for("segment 0 verified", || {
+        fx.state(0) == SegmentState::Verified
+    })
+    .await;
+
+    // The server forgets the session.
+    assert_eq!(
+        srv.sql("DELETE FROM sessions WHERE id = $1", fx.session.0)
+            .await,
+        1
+    );
+    fx.seal(1, 1000);
+    handle.notify();
+    wait_for("segment 1 verified after registering again", || {
+        fx.state(1) == SegmentState::Verified
+    })
+    .await;
+    assert!(fx.journal.session(fx.session).unwrap().unwrap().registered);
+    let detail = session_detail(&srv, fx.session).await;
+    assert_eq!(detail["state"], "recording");
+    assert_eq!(detail["segment_counts"]["verified"], 1);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// 403: the session is parked with a reason that shows in the stats and
+/// in the heartbeat, nothing is retried in a loop, and work resumes once
+/// the park runs out and the server no longer objects.
+#[tokio::test]
+async fn refused_session_is_parked_with_a_reason() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let other = enroll(&srv.base_url, ENROLL_KEY, "DESKTOP-OTHER", "Windows 11")
+        .await
+        .unwrap();
+    let refused = Fixture::new();
+    refused.seal(0, 1000);
+    // Another device already holds this session id on the server.
+    ApiClient::new(&srv.base_url, &other.token)
+        .register_session(&meta(refused.session))
+        .await
+        .unwrap();
+    // A second session of ours is unaffected.
+    let fine = refused.another_session();
+    fine.seal(0, 1000);
+
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &refused.journal, |cfg| {
+        cfg.park_retry = Duration::from_secs(2);
+    });
+    let mut rx = handle.stats();
+    let stats = tokio::time::timeout(
+        Duration::from_secs(10),
+        rx.wait_for(|s| !s.parked_sessions.is_empty()),
+    )
+    .await
+    .expect("the session was never parked")
+    .unwrap()
+    .clone();
+    assert_eq!(stats.parked_sessions.len(), 1);
+    assert_eq!(stats.parked_sessions[0].session_id, refused.session);
+    assert!(
+        stats.parked_sessions[0].reason.contains("403"),
+        "{:?}",
+        stats.parked_sessions
+    );
+    wait_for("the other session verified", || {
+        fine.state(0) == SegmentState::Verified
+    })
+    .await;
+    assert_eq!(refused.state(0), SegmentState::Sealed);
+    assert_eq!(
+        refused
+            .journal
+            .segment(refused.session, 0)
+            .unwrap()
+            .unwrap()
+            .attempts,
+        0,
+        "a parked session's segments are not retried"
+    );
+
+    // The server stops objecting; when the park runs out, work resumes.
+    srv.sql(
+        "UPDATE sessions SET device_id = (SELECT id FROM devices WHERE name = 'DESKTOP-E2E')
+          WHERE id = $1",
+        refused.session.0,
+    )
+    .await;
+    wait_for("the parked session verified", || {
+        refused.state(0) == SegmentState::Verified
+    })
+    .await;
+    let stats = tokio::time::timeout(
+        Duration::from_secs(5),
+        rx.wait_for(|s| s.parked_sessions.is_empty()),
+    )
+    .await
+    .expect("the park was never lifted")
+    .unwrap()
+    .clone();
+    assert!(stats.parked_sessions.is_empty());
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// The heartbeat carries the recorded head and the parked sessions.
+#[tokio::test]
+async fn heartbeat_reports_the_recorded_head_and_parked_sessions() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let other = enroll(&srv.base_url, ENROLL_KEY, "DESKTOP-OTHER", "Windows 11")
+        .await
+        .unwrap();
+    let fx = Fixture::new();
+    let (info, _) = fx.seal(0, 1000);
+    let (info1, _) = fx.seal(1, 1000);
+    let parked = fx.another_session();
+    parked
+        .journal
+        .set_session_state(parked.session, SessionState::Stopped)
+        .unwrap();
+    ApiClient::new(&srv.base_url, &other.token)
+        .register_session(&meta(parked.session))
+        .await
+        .unwrap();
+
+    let (stop, task, _handle) = start_uploader(&srv, &token, &fx.journal, 3);
+    wait_for("verified", || verified_in(&fx) == 2).await;
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    // The first heartbeat may predate the park; a second run sends one
+    // with everything in it.
+    let (stop, task, handle) = start_uploader(&srv, &token, &fx.journal, 3);
+    let mut rx = handle.stats();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        rx.wait_for(|s| !s.parked_sessions.is_empty()),
+    )
+    .await
+    .expect("never parked")
+    .unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    let (stop, task, _handle) = start_uploader_with(&srv, &token, &fx.journal, |_| {});
+    let viewer = reqwest::Client::new();
+    let mut hb = serde_json::Value::Null;
+    for _ in 0..200 {
+        let devices: serde_json::Value = viewer
+            .get(srv.url("/v1/devices"))
+            .bearer_auth(VIEWER_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let row = devices["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == "DESKTOP-E2E")
+            .unwrap()
+            .clone();
+        hb = row["last_heartbeat"].clone();
+        if hb["parked"].as_array().is_some_and(|p| !p.is_empty()) {
+            assert_eq!(row["watermark"]["lag_seconds"], 0.0);
+            assert_eq!(
+                row["watermark"]["recorded_head"]["last_sealed_index"], 1,
+                "{row}"
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(hb["session_id"], fx.session.to_string(), "{hb}");
+    assert_eq!(hb["last_sealed_index"], 1);
+    assert_eq!(
+        hb["sealed_hns"],
+        info1.start_hns + info1.duration_hns,
+        "{hb}"
+    );
+    assert!(info.duration_hns > 0);
+    assert_eq!(hb["parked"][0]["session_id"], parked.session.to_string());
+    assert!(hb["parked"][0]["reason"].as_str().unwrap().contains("403"));
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// Local files are deleted only below the server's watermark and after
+/// the retention time; a finished session with nothing left on disk
+/// leaves the journal once the server holds it complete.
+#[tokio::test]
+async fn verified_files_are_pruned_below_the_watermark() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    let (info0, _) = fx.seal(0, 1000);
+    // Segment 1 is still being recorded: the watermark stops before it.
+    fx.begin(1);
+    fx.seal(2, 1000);
+    let events0 = std::fs::metadata(fx.session_dir.join(events_file_name(0)))
+        .unwrap()
+        .len();
+
+    // Retention off: nothing is ever deleted.
+    let (stop, task, _handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.local_retention = None;
+        cfg.prune_interval = Duration::from_millis(100);
+    });
+    wait_for("0 and 2 verified", || verified_in(&fx) == 2).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(fx.path(0).exists() && fx.path(2).exists());
+    stop.cancel();
+    task.await.unwrap().unwrap();
+
+    // Retention not yet over: nothing is deleted either.
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.local_retention = Some(Duration::from_secs(3600));
+        cfg.prune_interval = Duration::from_millis(100);
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(fx.path(0).exists() && fx.path(2).exists());
+    assert_eq!(handle.stats().borrow().pruned_bytes, 0);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+
+    // Retention over: segment 0 goes, segment 2 stays although verified,
+    // because the server's watermark has not passed it.
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.local_retention = Some(Duration::ZERO);
+        cfg.prune_interval = Duration::from_millis(100);
+    });
+    wait_for("segment 0 pruned", || !fx.path(0).exists()).await;
+    assert!(!fx.session_dir.join(events_file_name(0)).exists());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(fx.path(2).exists(), "above the watermark");
+    assert_eq!(fx.state(0), SegmentState::Verified, "the row stays");
+    let mut rx = handle.stats();
+    let stats = tokio::time::timeout(
+        Duration::from_secs(5),
+        rx.wait_for(|s| s.pruned_segments == 1),
+    )
+    .await
+    .expect("stats never showed the pruned segment")
+    .unwrap()
+    .clone();
+    assert_eq!(stats.pruned_bytes, info0.size_bytes + events0);
+
+    // Segment 1 arrives, the watermark passes everything, the session
+    // ends: all files go, and then the session's rows.
+    fx.finish(1, 1000);
+    fx.journal
+        .set_session_state(fx.session, SessionState::Stopped)
+        .unwrap();
+    handle.notify();
+    wait_for("all files pruned", || {
+        !fx.path(1).exists() && !fx.path(2).exists()
+    })
+    .await;
+    wait_for("session pruned from the journal", || {
+        fx.journal.session(fx.session).unwrap().is_none()
+    })
+    .await;
+    assert!(!fx.session_dir.exists());
+    // The server still has all of it.
+    let detail = session_detail(&srv, fx.session).await;
+    assert_eq!(detail["segment_counts"]["verified"], 3);
+    assert_eq!(detail["final_through"], 3);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// What the recorder knows about the events file travels with the upload
+/// and ends up, checked, on the server.
+#[tokio::test]
+async fn events_integrity_reaches_the_server() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    // 0: as sealed. 1: no events file at all. 2: a line lost after sealing.
+    // 3: input logging was switched off. 4: the recorder discarded events.
+    for i in 0..5 {
+        fx.begin(i);
+    }
+    let events = |i: u32| fx.session_dir.join(events_file_name(i));
+    fx.finish(0, 1000);
+    fx.finish_with_events(1, None);
+    fx.finish_with_events(
+        2,
+        Some("{\"t_hns\":1,\"type\":\"key\"}\n{\"t_hns\":2,\"type\":\"key\"}\n"),
+    );
+    std::fs::write(events(2), "{\"t_hns\":1,\"type\":\"key\"}\n").unwrap();
+    fx.finish_with_events(
+        3,
+        Some("{\"t_hns\":1,\"type\":\"input_logging\",\"enabled\":false}\n"),
+    );
+    fx.finish_with_events(
+        4,
+        Some("{\"t_hns\":1,\"type\":\"key\"}\n{\"t_hns\":2,\"type\":\"events_dropped\",\"count\":12}\n"),
+    );
+    assert_eq!(
+        fx.journal
+            .events_digest(fx.session, 0)
+            .unwrap()
+            .unwrap()
+            .count,
+        1
+    );
+    assert!(fx.journal.events_digest(fx.session, 1).unwrap().is_none());
+
+    let (stop, task, _handle) = start_uploader(&srv, &token, &fx.journal, 3);
+    wait_for("all verified", || verified_in(&fx) == 5).await;
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    let detail = session_detail(&srv, fx.session).await;
+    let got: Vec<(i64, String)> = detail["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["events_count"].as_i64().unwrap(),
+                s["events_status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (1, "ok".to_owned()),
+            (0, "missing".to_owned()),
+            (1, "count_mismatch".to_owned()),
+            (1, "paused".to_owned()),
+            (2, "dropped:12".to_owned()),
+        ]
+    );
 }
