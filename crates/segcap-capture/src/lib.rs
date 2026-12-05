@@ -1,1 +1,59 @@
-//! Native Windows capture pipeline. Not yet implemented.
+//! segcap-capture: the native Windows recording pipeline.
+//!
+//! ```text
+//!  Windows.Graphics.Capture ─┐            ┌─ D3D11 video processor ─┐
+//!  (or DXGI duplication)     ├─ BGRA tex ─┤  BGRA -> NV12 + scale   ├─ MF H.264 MFT ─┐
+//!                            ┘            └─ (CPU fallback)         ┘  (HW or SW)    │
+//!  WASAPI loopback ─ PCM f32 -> s16 stereo 48k ─ silence fill ─ MF AAC MFT ──────────┤
+//!  Low-level hooks + WinEvents ─ InputEvent (coalesced) ─────────────────────────────┤
+//!                                                                                    v
+//!                                                  segmenter thread (segcap_core::segmenter)
+//! ```
+//!
+//! Everything that touches Windows APIs is behind `#[cfg(windows)]`. The
+//! platform-neutral pieces (clock math, frame pacing, PCM conversion, audio
+//! timeline, mouse coalescing, CPU colour conversion, the sample gate) are
+//! plain Rust and unit tested on every platform. On non-Windows targets the
+//! public API still exists and returns [`UnsupportedPlatform`] errors, so the
+//! workspace builds and tests on Linux CI.
+
+pub mod aac;
+pub mod clock;
+pub mod coalesce;
+pub mod config;
+pub mod cpu_convert;
+pub mod gate;
+pub mod geometry;
+pub mod instance;
+pub mod pacing;
+pub mod pcm;
+pub mod stats;
+pub mod timeline;
+
+
+pub use config::{CaptureMethod, CodecChoice, EncoderPreference, MonitorSelector, RecorderConfig};
+pub use stats::RecorderStats;
+
+/// Returned by every entry point on platforms other than Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsupportedPlatform;
+
+impl std::fmt::Display for UnsupportedPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "segcap-capture: unsupported platform: screen, audio and input capture require \
+             Windows 10 version 1903 or later",
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedPlatform {}
+
+/// Information about the video encoder that was actually selected.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EncoderInfo {
+    /// MFT friendly name, e.g. "NVIDIA H.264 Encoder MFT" or "H264 Encoder MFT".
+    pub name: String,
+    /// True for a hardware (GPU) MFT.
+    pub hardware: bool,
+}

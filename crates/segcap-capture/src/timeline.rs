@@ -1,0 +1,177 @@
+//! Keeps the audio track continuous and aligned with the session clock.
+//!
+//! WASAPI loopback delivers nothing while nothing is playing, and may report
+//! discontinuities when the audio engine glitches. The muxer and players want
+//! one gapless audio track starting at session time 0, so this tracks how
+//! many output frames have been written and, for every packet (stamped with
+//! its QPC capture time), decides how much silence to insert before it or how
+//! much of it overlaps already-written audio and must be skipped. Timestamps
+//! of the encoded audio are then derived purely from the written-frame count,
+//! so they can never drift.
+
+use segcap_core::model::{Hns, HNS_PER_MS, HNS_PER_SEC};
+
+#[derive(Debug, Clone)]
+pub struct AudioTimeline {
+    rate: u32,
+    written: u64,
+    /// Jitter below this is absorbed rather than corrected.
+    tolerance_frames: u64,
+}
+
+/// How to place a packet of `frames` frames on the timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    /// Silence frames to write before the packet.
+    pub silence_before: u64,
+    /// Frames to drop from the start of the packet (already covered).
+    pub skip: u64,
+}
+
+impl AudioTimeline {
+    /// Default jitter tolerance: 30 ms.
+    pub const DEFAULT_TOLERANCE: Hns = 30 * HNS_PER_MS;
+
+    pub fn new(rate: u32, tolerance: Hns) -> Self {
+        assert!(rate > 0);
+        Self {
+            rate,
+            written: 0,
+            tolerance_frames: hns_to_frames(tolerance.max(0), rate),
+        }
+    }
+
+    pub fn frames_written(&self) -> u64 {
+        self.written
+    }
+
+    /// Session time of the next frame to be written.
+    pub fn position(&self) -> Hns {
+        frames_to_hns(self.written, self.rate)
+    }
+
+    /// Place a packet that was captured at session time `start` (`None` when
+    /// the device flagged its timestamp as unreliable: then it is appended
+    /// as is). Updates the written-frame count.
+    pub fn place(&mut self, start: Option<Hns>, frames: u64) -> Placement {
+        let mut p = Placement {
+            silence_before: 0,
+            skip: 0,
+        };
+        if let Some(start) = start {
+            let start_frame = hns_to_frames(start.max(0), self.rate);
+            if start_frame > self.written + self.tolerance_frames {
+                p.silence_before = start_frame - self.written;
+            } else if start_frame + self.tolerance_frames < self.written {
+                p.skip = (self.written - start_frame).min(frames);
+            }
+        }
+        self.written += p.silence_before + (frames - p.skip);
+        p
+    }
+
+    /// Silence frames needed so the timeline reaches session time `t`
+    /// (zero if it is already there). Updates the written-frame count.
+    pub fn fill_to(&mut self, t: Hns) -> u64 {
+        let target = hns_to_frames(t.max(0), self.rate);
+        if target <= self.written {
+            return 0;
+        }
+        let n = target - self.written;
+        self.written = target;
+        n
+    }
+}
+
+pub fn hns_to_frames(t: Hns, rate: u32) -> u64 {
+    ((t.max(0) as i128 * rate as i128) / HNS_PER_SEC as i128) as u64
+}
+
+pub fn frames_to_hns(frames: u64, rate: u32) -> Hns {
+    ((frames as i128 * HNS_PER_SEC as i128) / rate as i128) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const R: u32 = 48_000;
+
+    #[test]
+    fn late_start_is_filled_with_silence() {
+        let mut t = AudioTimeline::new(R, AudioTimeline::DEFAULT_TOLERANCE);
+        // First packet captured 500 ms into the session.
+        let p = t.place(Some(500 * HNS_PER_MS), 480);
+        assert_eq!(p.silence_before, 24_000);
+        assert_eq!(p.skip, 0);
+        assert_eq!(t.frames_written(), 24_480);
+    }
+
+    #[test]
+    fn jitter_is_absorbed() {
+        let mut t = AudioTimeline::new(R, AudioTimeline::DEFAULT_TOLERANCE);
+        t.place(Some(0), 480);
+        // 10 ms later +/- 5 ms jitter: written as is.
+        let p = t.place(Some(15 * HNS_PER_MS), 480);
+        assert_eq!(
+            p,
+            Placement {
+                silence_before: 0,
+                skip: 0
+            }
+        );
+        let p = t.place(Some(15 * HNS_PER_MS), 480);
+        assert_eq!(
+            p,
+            Placement {
+                silence_before: 0,
+                skip: 0
+            }
+        );
+        assert_eq!(t.frames_written(), 1440);
+    }
+
+    #[test]
+    fn overlap_is_skipped() {
+        let mut t = AudioTimeline::new(R, AudioTimeline::DEFAULT_TOLERANCE);
+        assert_eq!(t.fill_to(HNS_PER_SEC), 48_000);
+        // A packet stamped 900 ms with 200 ms of audio: first 100 ms overlap.
+        let p = t.place(Some(900 * HNS_PER_MS), 9_600);
+        assert_eq!(p.skip, 4_800);
+        assert_eq!(t.frames_written(), 48_000 + 4_800);
+        // Fully covered packet is skipped entirely.
+        let p = t.place(Some(0), 480);
+        assert_eq!(p.skip, 480);
+        assert_eq!(t.frames_written(), 52_800);
+    }
+
+    #[test]
+    fn untimed_packets_append() {
+        let mut t = AudioTimeline::new(R, AudioTimeline::DEFAULT_TOLERANCE);
+        let p = t.place(None, 100);
+        assert_eq!(
+            p,
+            Placement {
+                silence_before: 0,
+                skip: 0
+            }
+        );
+        assert_eq!(t.frames_written(), 100);
+    }
+
+    #[test]
+    fn fill_to_is_idempotent_and_never_rewinds() {
+        let mut t = AudioTimeline::new(R, AudioTimeline::DEFAULT_TOLERANCE);
+        assert_eq!(t.fill_to(10 * HNS_PER_MS), 480);
+        assert_eq!(t.fill_to(10 * HNS_PER_MS), 0);
+        assert_eq!(t.fill_to(5 * HNS_PER_MS), 0);
+        assert_eq!(t.position(), 10 * HNS_PER_MS);
+    }
+
+    #[test]
+    fn frame_time_roundtrip() {
+        assert_eq!(frames_to_hns(48_000, R), HNS_PER_SEC);
+        assert_eq!(hns_to_frames(HNS_PER_SEC, R), 48_000);
+        assert_eq!(frames_to_hns(1024, R), 213_333);
+    }
+}
