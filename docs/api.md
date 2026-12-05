@@ -985,6 +985,98 @@ Only for `verified` segments (`404 not_found` otherwise): bytes that have
 not been checked are never served. Lines that are not JSON objects (a line
 torn by a crash) and lines over 1 MiB are skipped.
 
+#### Input event kinds
+
+Every line is `{"t_hns": <session time, 100 ns>, "type": "<kind>", ...}`.
+Readers must skip kinds they do not know and tolerate absent optional
+fields: the capture client adds kinds and fields without a version bump.
+The server stores and serves the lines as they are.
+
+Input (recorded only while input logging is on):
+
+| `type` | Fields |
+|---|---|
+| `mouse_move` | `x`, `y` (virtual-desktop physical pixels) |
+| `mouse_button` | `x`, `y`, `button` (`left`, `right`, `middle`, `x1`, `x2`), `down`, optional `injected` |
+| `mouse_wheel` | `x`, `y`, `delta`, `horizontal`, optional `injected` |
+| `key` | `vk`, `scan`, `down`, `modifiers` `{ctrl, shift, alt, win}`, optional `injected` |
+| `focus_change` | `app`, `title`, `pid`, optional `rect` `{left, top, width, height}`, optional `monitor_id` |
+| `pointer_monitor` | `on_captured`, `x`, `y` |
+| `input_logging` | `enabled` |
+
+- `injected` is present (and `true`) only when the event was synthesised
+  by software (`SendInput`, remote control, automation, some assistive
+  tools) rather than produced by a physical device. Absent means `false`.
+- `focus_change` is also emitted when the foreground window was moved or
+  resized (once it has settled). `rect` is the window rectangle in
+  virtual-desktop physical pixels; `monitor_id` is the stable id of the
+  monitor showing most of the window, when it is part of the topology in
+  the latest `display_geometry`. A window can therefore be told to be on a
+  monitor other than the recorded one.
+- `pointer_monitor` is emitted when the pointer enters or leaves the
+  recorded monitor (and once at the start). While `on_captured` is `false`
+  the pointer, and whatever is clicked, is not visible in the video.
+
+Context (recorded regardless of input logging; they carry no user input):
+
+| `type` | Fields |
+|---|---|
+| `display_geometry` | see below |
+| `session_locked`, `session_unlocked` | none |
+| `input_blind` | optional `foreground_elevated` |
+| `input_restored` | none |
+| `audio_endpoint` | `state` (`opened`, `lost`, `restored`, `unavailable`), optional `device`, optional `format` |
+| `video_gap` | `start_hns`, `duration_hns`, `dropped_frames` |
+
+- `display_geometry` is emitted at `t_hns` 0 and again whenever anything
+  in it changes (resolution, monitor layout, cursor compositing). Fields:
+  `monitor_id` (stable id of the recorded monitor), `monitor_rect`
+  (`{left, top, width, height}` in virtual-desktop physical pixels),
+  `output_width`, `output_height` (encoded size), `content_rect` (where
+  the monitor image sits inside the video frame; the rest is black),
+  `native_width`, `native_height`, `monitor_name`, `dpi_scale`,
+  `rotation_degrees`, `refresh_hz`, `hdr_active`, `capture_method`
+  (`wgc` or `dxgi_duplication`), `cursor_in_video`, `keyboard_layout`
+  (KLID), `utc_offset_minutes`, and `topology`: every attached monitor as
+  `{id, name, rect, primary}`. To map an event at `(x, y)` to a video
+  pixel: if the point is outside `monitor_rect` it is not in the video;
+  otherwise `px = content_rect.left + (x - monitor_rect.left) *
+  content_rect.width / monitor_rect.width` (and the same for `y`).
+- `session_locked` / `session_unlocked`: the workstation was locked or
+  unlocked. Recording continues; the lock screen is what the video shows.
+- `input_blind`: the OS reports user input that the recorder's hooks do
+  not receive, typically because a window of an elevated process is in
+  the foreground. Input events are missing from here until
+  `input_restored`.
+- `audio_endpoint`: the system audio device feeding the audio track.
+  `unavailable` at the start means no output device existed; the track
+  then holds silence until `restored`. Between `lost` and `restored` the
+  track holds silence.
+- `video_gap`: the disk could not keep up and whole GOPs were dropped.
+  Video is missing from `start_hns` for `duration_hns`; it resumes with a
+  keyframe at the event's `t_hns`.
+
+#### Session event kinds written by the capture client
+
+Sent through `POST /v1/sessions/{id}/events` like every other session
+event (`kind` plus a `detail` object):
+
+| `kind` | `detail` |
+|---|---|
+| `recorder_stopped` | `reason`, `restartable`, `message`, `segments`. Written once per session, when it ends. |
+| `recorder_error` | `source`, `error`, `reason`. Only for non-restartable failures. |
+| `display_geometry` | the same object as the `display_geometry` input event |
+| `video_gap` | `start_hns`, `duration_hns`, `dropped_frames` |
+| `gpu_converter_fallback` | `error`, `encoder`, `encoder_rebuilt` |
+| `input_hooks_failed` | `error` |
+
+`reason` is one of `requested`, `suspend`, `clock_jump`, `display_lost`,
+`device_lost`, `encoder_changed`, `segmenter_stall`, `write_error`,
+`error`. `restartable` is true for `suspend`, `clock_jump`,
+`display_lost`, `device_lost` and `encoder_changed`: the recording was
+interrupted by something a new session recovers from, and the client is
+expected to start one. See [capture.md](capture.md).
+
 ### `GET /v1/sessions/{id}/segments/{index}/media` → `302`
 The stable media URI the playlist lists. Answers `302 Found` with
 `Location: <presigned GET of the verified copy>` and
