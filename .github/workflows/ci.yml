@@ -41,12 +41,37 @@ jobs:
         # Tests fall back to checked-in fixtures if this download fails.
         continue-on-error: true
         run: choco install ffmpeg -y --no-progress
+      # Server and uploader tests need a real Postgres. Both runner images
+      # ship one; this is a throwaway local database, not a secret.
+      - name: Start Postgres (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo systemctl start postgresql
+          sudo -u postgres psql -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE segcap LOGIN SUPERUSER PASSWORD 'segcap'" \
+            -c "CREATE DATABASE segcap OWNER segcap"
+      - name: Start Postgres (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PGPASSWORD: root
+        run: |
+          $svc = Get-Service 'postgresql*' | Select-Object -First 1
+          Set-Service -Name $svc.Name -StartupType Manual
+          Start-Service -Name $svc.Name
+          $psql = Join-Path $env:PGBIN 'psql.exe'
+          & $psql -U postgres -h localhost -v ON_ERROR_STOP=1 -c "CREATE ROLE segcap LOGIN SUPERUSER PASSWORD 'segcap'"
+          if ($LASTEXITCODE -ne 0) { throw 'create role failed' }
+          & $psql -U postgres -h localhost -v ON_ERROR_STOP=1 -c "CREATE DATABASE segcap OWNER segcap"
+          if ($LASTEXITCODE -ne 0) { throw 'create database failed' }
       - name: fmt
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: test
+        env:
+          TEST_DATABASE_URL: postgres://segcap:segcap@localhost:5432/segcap
         run: cargo test --workspace
 
   # The real capture pipeline on a real Windows desktop session: Windows
