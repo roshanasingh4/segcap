@@ -1,11 +1,18 @@
 //! Windows.Graphics.Capture monitor source.
 //!
-//! The frame pool is free-threaded and polled from the capture thread at
-//! every frame slot (`TryGetNextFrame` until empty), so the pacing loop
-//! stays in control of timing. The `FrameArrived` handler only counts
-//! arrivals; it never touches frames and cannot panic across the FFI
-//! boundary. The item's `Closed` event (monitor unplugged) is forwarded as a
-//! flag that turns the next `poll` into an error.
+//! The frame pool is free-threaded. Its `FrameArrived` handler (on a WGC
+//! worker thread) takes every new frame with `TryGetNextFrame` and keeps
+//! only the newest in a shared slot, closing the one it replaces, so the
+//! pool never runs dry while the capture thread is busy encoding. The
+//! capture thread takes the slot at each frame slot, so the pacing loop
+//! stays in control of timing. The handler body runs under `catch_unwind`
+//! and always returns `Ok`, so nothing unwinds across the FFI boundary.
+//! The item's `Closed` event (monitor unplugged) is forwarded as a flag that
+//! turns the next `poll` into an error.
+//!
+//! Buffers: one frame can sit in the slot, one is held by the capture loop
+//! until its conversion has executed on the GPU (see `video.rs`), and WGC
+//! needs one to render into, hence a pool of three.
 
 use crate::clock::SessionClock;
 use crate::d3d::{Monitor, D3D};
@@ -13,7 +20,7 @@ use crate::source::{CapturedFrame, FrameSource, WgcFrameHold};
 use crate::winerr::HrExt;
 use anyhow::{bail, Result};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use windows::core::{IInspectable, Interface, HSTRING};
 use windows::Foundation::Metadata::ApiInformation;
 use windows::Foundation::TypedEventHandler;
@@ -31,7 +38,10 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
 const SESSION_TYPE: &str = "Windows.Graphics.Capture.GraphicsCaptureSession";
-const POOL_BUFFERS: i32 = 2;
+const POOL_BUFFERS: i32 = 3;
+
+/// Newest frame delivered by the `FrameArrived` handler, not yet taken.
+type FrameSlot = Arc<Mutex<Option<Direct3D11CaptureFrame>>>;
 
 pub fn is_supported() -> bool {
     GraphicsCaptureSession::IsSupported().unwrap_or(false)
@@ -50,6 +60,7 @@ pub struct WgcSource {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     pool_size: SizeInt32,
+    slot: FrameSlot,
     arrived: Arc<AtomicU64>,
     arrived_seen: u64,
     closed: Arc<AtomicBool>,
@@ -96,13 +107,32 @@ impl WgcSource {
         })?;
 
         let arrived = Arc::new(AtomicU64::new(0));
-        let a = arrived.clone();
+        let slot: FrameSlot = Arc::default();
+        let (a, sl) = (arrived.clone(), slot.clone());
         let frame_token = pool
             .FrameArrived(
-                &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
-                    a.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
-                }),
+                &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
+                    move |sender, _| {
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let Some(pool) = sender.as_ref() else { return };
+                            // TryGetNextFrame yields null (an Err in windows-rs)
+                            // once the pool is empty.
+                            while let Ok(f) = pool.TryGetNextFrame() {
+                                a.fetch_add(1, Ordering::Relaxed);
+                                let old = sl.lock().unwrap_or_else(|p| p.into_inner()).replace(f);
+                                if let Some(old) = old {
+                                    let _ = old.Close();
+                                }
+                            }
+                        }));
+                        if r.is_err() {
+                            tracing::error!(
+                                "panic in the WGC FrameArrived handler (frame skipped)"
+                            );
+                        }
+                        Ok(())
+                    },
+                ),
             )
             .ctx("Direct3D11CaptureFramePool::FrameArrived(add)")?;
         let closed = Arc::new(AtomicBool::new(false));
@@ -149,6 +179,7 @@ impl WgcSource {
             pool,
             session,
             pool_size: size,
+            slot,
             arrived,
             arrived_seen: 0,
             closed,
@@ -177,24 +208,16 @@ impl FrameSource for WgcSource {
         if self.closed.load(Ordering::Acquire) {
             bail!("the captured monitor went away (GraphicsCaptureItem::Closed fired)");
         }
-        let mut latest: Option<Direct3D11CaptureFrame> = None;
-        let mut count = 0u32;
-        // TryGetNextFrame yields null (an Err in windows-rs) when empty.
-        while let Ok(f) = self.pool.TryGetNextFrame() {
-            count += 1;
-            if let Some(old) = latest.replace(f) {
-                let _ = old.Close();
-            }
-        }
-        // FrameArrived can count frames that were superseded before we
-        // drained the pool; take the larger of the two for drop stats.
+        let latest = self.slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+        // Frames the handler took since the last poll; all but the newest
+        // were superseded in the slot and count as dropped.
         let total = self.arrived.load(Ordering::Relaxed);
         let arrived = (total - self.arrived_seen).min(u32::MAX as u64) as u32;
         self.arrived_seen = total;
         let Some(frame) = latest else {
             return Ok((None, 0));
         };
-        let count = count.max(arrived);
+        let count = arrived.max(1);
         let content = frame
             .ContentSize()
             .ctx("Direct3D11CaptureFrame::ContentSize")?;
@@ -246,6 +269,9 @@ impl Drop for WgcSource {
         let _ = self.pool.RemoveFrameArrived(self.frame_token);
         let _ = self._item.RemoveClosed(self.closed_token);
         let _ = self.session.Close();
+        if let Some(f) = self.slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = f.Close();
+        }
         let _ = self.pool.Close();
     }
 }

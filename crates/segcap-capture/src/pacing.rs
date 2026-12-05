@@ -111,9 +111,42 @@ pub fn decide(new_frames: u32, have_previous: bool) -> SlotAction {
     }
 }
 
+/// Keyframe cadence: an IDR is due when the slot about to be encoded lies in
+/// a later whole second of session time than the previously encoded slot
+/// (or nothing was encoded yet, or the encoder was just rebuilt:
+/// `prev_slot` is `None`). Time based rather than frame-count based, so
+/// skipped slots cannot stretch a GOP past one second.
+pub fn keyframe_due(prev_slot: Option<u64>, slot: u64, fps: u32) -> bool {
+    match prev_slot {
+        None => true,
+        Some(prev) => slot / fps as u64 != prev / fps as u64,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyframe_cadence_is_time_based() {
+        assert!(keyframe_due(None, 0, 30));
+        assert!(keyframe_due(None, 17, 30));
+        assert!(!keyframe_due(Some(0), 1, 30));
+        assert!(!keyframe_due(Some(28), 29, 30));
+        assert!(keyframe_due(Some(29), 30, 30));
+        // Skipped slots across a second boundary still produce an IDR.
+        assert!(keyframe_due(Some(27), 33, 30));
+        // Exactly one IDR per second at constant rate.
+        let mut prev = None;
+        let idrs = (0..300u64)
+            .filter(|&n| {
+                let due = keyframe_due(prev, n, 30);
+                prev = Some(n);
+                due
+            })
+            .count();
+        assert_eq!(idrs, 10);
+    }
 
     #[test]
     fn slot_times_do_not_drift() {

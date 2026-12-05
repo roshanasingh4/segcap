@@ -1,9 +1,17 @@
 //! The capture + convert + encode thread.
 //!
 //! Owns the D3D11 device, the frame source, the converter and the encoder.
-//! Driven by the session clock at a constant frame rate (see `pacing`); every
-//! `fps`-th submitted frame is a forced IDR, so a static screen still yields
-//! one keyframe per second, as the segmenter requires.
+//! Driven by the session clock at a constant frame rate (see `pacing`); an
+//! IDR is forced whenever the slot crosses into a new second of session time
+//! (`pacing::keyframe_due`), so a static screen still yields one keyframe
+//! per second, as the segmenter requires.
+//!
+//! GPU conversion falls back to the CPU path at runtime: if the D3D11 video
+//! processor fails for a reason other than device loss, the converter is
+//! replaced by the CPU one (and a hardware encoder, which needs D3D11
+//! frames, by a software one), the event is logged to the journal, and the
+//! session continues. If that changes the SPS/PPS after they were already
+//! sent, the session stops cleanly (see below).
 //!
 //! Device loss (`DXGI_ERROR_DEVICE_REMOVED/RESET`: driver update, TDR, GPU
 //! unplugged) rebuilds device, source, converter and encoder with identical
@@ -16,10 +24,10 @@ use crate::config::{CaptureMethod, EncoderPreference, MonitorSelector};
 use crate::convert::{Converter, VideoFrame};
 use crate::d3d::{self, MonitorInfo, D3D};
 use crate::encoder::{EncodedFrame, EncoderSettings, VideoEncoder};
-use crate::gate::SinkMsg;
+use crate::gate::{self, SinkMsg};
 use crate::geometry::{default_bitrate, default_output_size};
-use crate::pacing::{decide, FramePacer, SlotAction};
-use crate::source::{self, FrameSource};
+use crate::pacing::{decide, keyframe_due, FramePacer, SlotAction, Tick};
+use crate::source::{self, CapturedFrame, FrameSource};
 use crate::stats::Counters;
 use crate::winerr::is_device_lost;
 use crate::EncoderInfo;
@@ -56,11 +64,20 @@ pub struct VideoReady {
 }
 
 struct Stack {
-    _d3d: D3D,
+    d3d: D3D,
     source: Box<dyn FrameSource>,
     converter: Converter,
     encoder: VideoEncoder,
+    enc_settings: EncoderSettings,
+    /// The most recently converted capture frame, kept alive for one more
+    /// slot. The conversion only queues GPU work; holding the frame until
+    /// the next slot keeps WGC from reusing its buffer before that work has
+    /// executed.
+    held: Option<CapturedFrame>,
 }
+
+/// Microsoft Basic Render Driver / WARP: the "GPU" is the CPU.
+const VENDOR_MICROSOFT_BASIC_RENDER: u32 = 0x1414;
 
 fn build(s: &VideoSettings, fixed: Option<(u32, u32)>) -> Result<(Stack, VideoReady)> {
     let monitor = d3d::select_monitor(s.monitor)?;
@@ -69,7 +86,15 @@ fn build(s: &VideoSettings, fixed: Option<(u32, u32)>) -> Result<(Stack, VideoRe
         .or(s.output_size)
         .unwrap_or_else(|| default_output_size(monitor.info.width, monitor.info.height));
     let source = source::open(s.method, &monitor, &dev)?;
-    let converter = Converter::new(&dev, w, h, s.fps, true)?;
+    // On the Basic Render Driver the video processor is emulated on the CPU
+    // and only ends up feeding a software encoder through a readback; the
+    // CPU converter is cheaper there.
+    let allow_gpu = !(monitor.adapter_info.vendor_id == VENDOR_MICROSOFT_BASIC_RENDER
+        && s.pref != EncoderPreference::Hardware);
+    if !allow_gpu {
+        tracing::info!("Microsoft Basic Render Driver adapter; using the CPU converter");
+    }
+    let converter = Converter::new(&dev, w, h, s.fps, allow_gpu)?;
     let enc_settings = EncoderSettings {
         width: w,
         height: h,
@@ -99,10 +124,12 @@ fn build(s: &VideoSettings, fixed: Option<(u32, u32)>) -> Result<(Stack, VideoRe
     );
     Ok((
         Stack {
-            _d3d: dev,
+            d3d: dev,
             source,
             converter,
             encoder,
+            enc_settings,
+            held: None,
         },
         ready,
     ))
@@ -121,8 +148,9 @@ struct Session {
     height: u32,
     fps: u32,
     params: Option<(Vec<u8>, Vec<u8>)>,
-    /// Frames submitted since the last (re)build; IDR when `% fps == 0`.
-    submitted: u64,
+    /// Slot of the last frame submitted to the current encoder; `None`
+    /// after a (re)build, which forces the next frame to be an IDR.
+    last_slot: Option<u64>,
     last_pts: Option<i64>,
 }
 
@@ -152,17 +180,14 @@ impl VideoThread {
             height: h,
             fps: self.settings.fps,
             params: None,
-            submitted: 0,
+            last_slot: None,
             last_pts: None,
         };
         if let Err(e) = self.capture_loop(stack, clock, &mut session) {
             let msg = format!("{e:#}");
             tracing::error!(error = %msg, "video pipeline failed; stopping the session");
             self.counters.set_error(msg.clone());
-            let _ = self.tx.send(SinkMsg::Fatal {
-                source: "video",
-                error: msg,
-            });
+            gate::send_fatal(&self.tx, "video", msg);
         }
     }
 
@@ -191,14 +216,7 @@ impl VideoThread {
                     behind_logged = true;
                 }
             }
-            let step = self.step(
-                &mut stack,
-                &clock,
-                &mut last,
-                tick.pts,
-                tick.duration,
-                session,
-            );
+            let step = self.step(&mut stack, &clock, &mut last, tick, session);
             match step {
                 Ok(()) => {}
                 Err(e) if is_device_lost(&e) && recoveries < MAX_DEVICE_RECOVERIES => {
@@ -217,19 +235,85 @@ impl VideoThread {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner()) = Some(info.encoder);
                     stack = s;
-                    session.submitted = 0; // next frame is a forced IDR
+                    session.last_slot = None; // next frame is a forced IDR
                 }
                 Err(e) => return Err(e),
             }
         }
-        let outs = stack
-            .encoder
-            .drain()
-            .context("draining the video encoder")?;
-        for o in outs {
-            self.deliver(o, &stack.encoder, session)?;
+        // A failed drain loses at most the last few frames; everything
+        // before them is already with the segmenter, so finish normally.
+        match stack.encoder.drain() {
+            Ok(outs) => {
+                for o in outs {
+                    self.deliver(o, &stack.encoder, session)?;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), encoder = %stack.encoder.info().name, "draining the video encoder failed; the last frames may be missing");
+            }
         }
         Ok(())
+    }
+
+    /// Replace the GPU converter with the CPU one after a non-device-loss
+    /// failure, rebuilding a hardware encoder as a software one (hardware
+    /// MFTs take D3D11 frames only).
+    fn fall_back_to_cpu(
+        &self,
+        stack: &mut Stack,
+        session: &mut Session,
+        cause: anyhow::Error,
+    ) -> Result<()> {
+        let cause = format!("{cause:#}");
+        tracing::warn!(error = %cause, "D3D11 video processor failed; switching to CPU conversion");
+        stack.converter = Converter::new(
+            &stack.d3d,
+            session.width,
+            session.height,
+            session.fps,
+            false,
+        )?;
+        let mut new_encoder = None;
+        if stack.encoder.info().hardware {
+            let outs = match stack.encoder.drain() {
+                Ok(o) => o,
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "draining the hardware encoder before the switch failed");
+                    Vec::new()
+                }
+            };
+            for o in outs {
+                self.deliver(o, &stack.encoder, session)?;
+            }
+            let mut settings = stack.enc_settings.clone();
+            if settings.pref == EncoderPreference::Hardware {
+                bail!("D3D11 video processor failed ({cause}) and --encoder hardware rules out the CPU path");
+            }
+            settings.pref = EncoderPreference::Software;
+            let enc = VideoEncoder::create(&stack.d3d, &settings, false)
+                .context("creating a software encoder after the GPU converter failed")?;
+            tracing::info!(encoder = %enc.info().name, "encoder rebuilt for system-memory frames");
+            *self
+                .counters
+                .encoder
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(enc.info().clone());
+            new_encoder = Some(enc.info().name.clone());
+            stack.encoder = enc;
+            stack.enc_settings = settings;
+            session.last_slot = None;
+        }
+        gate::send(
+            &self.tx,
+            SinkMsg::Notice {
+                kind: "gpu_converter_fallback",
+                detail: serde_json::json!({
+                    "error": cause,
+                    "encoder": stack.encoder.info().name,
+                    "encoder_rebuilt": new_encoder.is_some(),
+                }),
+            },
+        )
     }
 
     fn step(
@@ -237,8 +321,7 @@ impl VideoThread {
         stack: &mut Stack,
         clock: &SessionClock,
         last: &mut Option<VideoFrame>,
-        pts: i64,
-        duration: i64,
+        tick: Tick,
         session: &mut Session,
     ) -> Result<()> {
         let (frame, arrived) = stack.source.poll(clock)?;
@@ -256,8 +339,17 @@ impl VideoThread {
                     capture_age_hns = clock.now() - frame.timestamp,
                     "frame selected for slot"
                 );
-                let vf = stack.converter.convert(&frame)?;
-                drop(frame); // return the capture buffer promptly
+                let vf = match stack.converter.convert(&frame) {
+                    Ok(v) => v,
+                    Err(e) if stack.converter.is_gpu() && !is_device_lost(&e) => {
+                        self.fall_back_to_cpu(stack, session, e)?;
+                        stack.converter.convert(&frame)?
+                    }
+                    Err(e) => return Err(e),
+                };
+                // Releases the previous capture frame, whose conversion was
+                // queued a slot ago.
+                stack.held = Some(frame);
                 *last = Some(vf.clone());
                 vf
             }
@@ -266,9 +358,9 @@ impl VideoThread {
                 last.clone().context("duplicate without a previous frame")?
             }
         };
-        let force = session.submitted.is_multiple_of(session.fps as u64);
-        let outs = stack.encoder.encode(&vf, pts, duration, force)?;
-        session.submitted += 1;
+        let force = keyframe_due(session.last_slot, tick.slot, session.fps);
+        let outs = stack.encoder.encode(&vf, tick.pts, tick.duration, force)?;
+        session.last_slot = Some(tick.slot);
         for o in outs {
             self.deliver(o, &stack.encoder, session)?;
         }
@@ -328,15 +420,16 @@ impl VideoThread {
                     "H.264 parameter sets"
                 );
                 session.params = Some((sps.clone(), pps.clone()));
-                self.tx
-                    .send(SinkMsg::VideoConfig(VideoTrackConfig {
+                gate::send(
+                    &self.tx,
+                    SinkMsg::VideoConfig(VideoTrackConfig {
                         width: session.width,
                         height: session.height,
                         fps: session.fps,
                         sps,
                         pps,
-                    }))
-                    .map_err(|_| anyhow::anyhow!("segmenter thread is gone"))?;
+                    }),
+                )?;
             }
             Some((sps, pps)) => {
                 let changed = au.sps.as_ref().is_some_and(|s| s != sps)
@@ -366,9 +459,7 @@ impl VideoThread {
             keyframe: out.keyframe,
             data: au.data,
         };
-        self.tx
-            .send(SinkMsg::Sample(sample))
-            .map_err(|_| anyhow::anyhow!("segmenter thread is gone"))
+        gate::send(&self.tx, SinkMsg::Sample(sample))
     }
 }
 
