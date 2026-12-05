@@ -146,6 +146,16 @@ lost (the session event also names the cause). In the files it appears like this
   falls into the hole stays with the earlier segment up to its end and is
   not carried into the next one, so audio and video start together again.
 
+If the session ends inside a hole of more than 2 seconds after the
+segment before it was sealed (video came back, but not yet with a
+keyframe), the input events since then, the `video_gap` declaration
+among them, have no segment to go to. A sealed events file is not
+reopened: its digest is in the journal and it may already be uploading. They are written to the
+journal as `trailing_input_events` session events instead and reach the
+server that way (see [api.md](api.md)); nothing is dropped without a
+trace. The `video_gap` session event with the cause is written in any
+case.
+
 No fragment (a segment file is written as a sequence of them) therefore
 spans more than 12 seconds, however long the hole was: a fragment is cut
 once it holds 10 seconds of video, and no frame in it is held for more

@@ -56,6 +56,15 @@
 //!   journal transaction that picks the next segment index, so a session
 //!   being resumed cannot be pruned underneath the recorder.
 //! - `finish` seals the last segment and marks the session `Stopped`.
+//! - Events that are still queued at `finish` when no segment is open (the
+//!   session ended between a gap and the keyframe after it, or before any
+//!   keyframe) have no sidecar to go to. A sealed sidecar is never
+//!   reopened: the journal records its size, digest and event count at the
+//!   seal (`Journal::seal_segment`), the uploader sends the file only if
+//!   it still matches, and it may be reading it from that moment on. Such
+//!   events are written to the journal
+//!   instead, as session events of kind [`TRAILING_EVENTS_KIND`], and
+//!   reach the server like every other session event.
 //!
 //! # Blocking
 //!
@@ -170,6 +179,29 @@ pub const PRE_KEYFRAME_AUDIO: Hns = 2 * HNS_PER_SEC;
 /// Input events waiting for their fragment are held up to this many, then
 /// the oldest are dropped.
 const MAX_PENDING_EVENTS: usize = 100_000;
+
+/// Kind of the session event that carries input events left over at the
+/// end of a session with no open segment. Its detail:
+///
+/// - `after_segment`: index of the last segment of the session, `null`
+///   when it has none. The events are later than that segment's end.
+/// - `part`, `parts`: this event's place among those written for the
+///   session, counted from 1.
+/// - `events`: the input events, in the form of a sidecar line each.
+/// - `omitted`: on the last part only, how many further events were not
+///   kept because the limit below was reached. Absent when none.
+pub const TRAILING_EVENTS_KIND: &str = "trailing_input_events";
+
+/// Largest `events` array of one such session event, serialized. Servers
+/// accept a session event detail of 16 KiB; this leaves room for the other
+/// fields.
+pub const MAX_TRAILING_EVENTS_BYTES: usize = 12 * 1024;
+
+/// Most session events written for one session's trailing input events.
+/// The usual case is a handful of events in one part; this bounds the
+/// journal when an encoder never produced a keyframe and the whole queue
+/// is left.
+pub const MAX_TRAILING_EVENTS_PARTS: usize = 64;
 
 struct OpenSegment {
     index: SegmentIndex,
@@ -427,10 +459,7 @@ impl Segmenter {
         self.ensure_usable()?;
         self.flush_gop(Cut::End)?;
         if self.current.is_none() && !self.pending_events.is_empty() {
-            tracing::warn!(
-                count = self.pending_events.len(),
-                "no segment was recorded; dropping queued input events"
-            );
+            self.keep_trailing_events();
         }
         let sealed = match self.current {
             Some(_) => Some(self.seal_current()?),
@@ -442,6 +471,79 @@ impl Segmenter {
             tracing::warn!(dropped = self.events_dropped, "input events were dropped");
         }
         Ok(sealed)
+    }
+
+    /// Input events left in the queue with no open segment to take them:
+    /// written to the journal as session events (see
+    /// [`TRAILING_EVENTS_KIND`]), in order, in parts a server accepts.
+    /// The sidecar of the last sealed segment is not touched.
+    ///
+    /// Best effort like every session event: a journal that refuses the
+    /// write is logged and does not keep the session from ending.
+    fn keep_trailing_events(&mut self) {
+        let after_segment = self.next_index.checked_sub(1);
+        let total = self.pending_events.len();
+        let mut parts: Vec<Vec<serde_json::Value>> = Vec::new();
+        let mut bytes = 0usize;
+        let mut kept = 0usize;
+        for event in self.pending_events.drain(..) {
+            let Ok(value) = serde_json::to_value(&event) else {
+                continue;
+            };
+            // The value's own length plus a separating comma.
+            let len = value.to_string().len() + 1;
+            if parts.is_empty() || bytes + len > MAX_TRAILING_EVENTS_BYTES {
+                if parts.len() == MAX_TRAILING_EVENTS_PARTS {
+                    break;
+                }
+                parts.push(Vec::new());
+                bytes = 0;
+            }
+            bytes += len;
+            kept += 1;
+            if let Some(part) = parts.last_mut() {
+                part.push(value);
+            }
+        }
+        self.pending_events.clear();
+        let omitted = total - kept;
+        let count = parts.len();
+        let mut written = 0usize;
+        for (i, events) in parts.into_iter().enumerate() {
+            let n = events.len();
+            let mut detail = serde_json::json!({
+                "after_segment": after_segment,
+                "part": i + 1,
+                "parts": count,
+                "events": events,
+            });
+            if omitted > 0 && i + 1 == count {
+                detail["omitted"] = omitted.into();
+            }
+            match self
+                .journal
+                .log_event(self.cfg.session_id, TRAILING_EVENTS_KIND, &detail)
+            {
+                Ok(_) => written += n,
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), part = i + 1, events = n, "could not keep trailing input events in the journal");
+                }
+            }
+        }
+        if omitted > 0 || written < kept {
+            tracing::warn!(
+                total,
+                written,
+                omitted,
+                "the session ended with no open segment; not all queued input events could be kept"
+            );
+        } else {
+            tracing::info!(
+                events = written,
+                ?after_segment,
+                "the session ended with no open segment; queued input events were kept as session events"
+            );
+        }
     }
 
     /// Start segment `next_index` at `start_hns`: journal row first, then
@@ -1148,6 +1250,150 @@ mod tests {
         };
         assert_eq!(times(a), vec![2 * HNS_PER_SEC]);
         assert_eq!(times(b), vec![10 * HNS_PER_SEC, resume * FRAME]);
+    }
+
+    fn trailing(j: &Journal, id: SessionId) -> Vec<serde_json::Value> {
+        j.events(id)
+            .unwrap()
+            .into_iter()
+            .filter(|(_, kind, _)| kind == TRAILING_EVENTS_KIND)
+            .map(|(_, _, detail)| detail)
+            .collect()
+    }
+
+    #[test]
+    fn events_after_the_last_segment_are_kept_as_session_events() {
+        let (_d, j, mut seg) = setup(20, false);
+        let id = seg.cfg.session_id;
+        let before = 75;
+        let resume = 30 * 42 + 15;
+        for n in 0..before {
+            seg.push(video(n)).unwrap();
+        }
+        seg.push_event(InputEvent {
+            t_hns: 2 * HNS_PER_SEC,
+            kind: InputEventKind::MouseMove { x: 1, y: 1 },
+        })
+        .unwrap();
+        // The capture loop was held up for 40 s. It declares the gap and
+        // delivers a frame that is not a keyframe; then the session ends,
+        // before any keyframe.
+        let gap = InputEvent {
+            t_hns: resume * FRAME,
+            kind: InputEventKind::VideoGap {
+                start_hns: before * FRAME,
+                duration_hns: (resume - before) * FRAME,
+                dropped_frames: (resume - before) as u32,
+            },
+        };
+        let click = InputEvent {
+            t_hns: resume * FRAME + 5,
+            kind: InputEventKind::MouseMove { x: 7, y: 9 },
+        };
+        seg.push_event(gap.clone()).unwrap();
+        let mut v = video(resume);
+        v.keyframe = false;
+        let sealed = seg.push(v).unwrap().expect("the gap seals the segment");
+        assert_eq!(sealed.index, 0);
+        let sidecar = std::fs::read(&sealed.events_path).unwrap();
+        seg.push_event(click.clone()).unwrap();
+        // Nothing is open, so nothing is sealed by the end.
+        assert!(seg.finish().unwrap().is_none());
+
+        // The sealed sidecar is exactly what it was: one event, and still
+        // the file whose digest the journal took at the seal.
+        assert_eq!(std::fs::read(&sealed.events_path).unwrap(), sidecar);
+        let recorded = j.events_digest(id, 0).unwrap().expect("digest at seal");
+        assert_eq!(recorded.count, 1);
+        assert_eq!(recorded.size_bytes, sidecar.len() as u64);
+        assert_eq!(
+            recorded.sha256,
+            crate::fsutil::sha256_file(&sealed.events_path).unwrap()
+        );
+        assert_eq!(String::from_utf8(sidecar).unwrap().lines().count(), 1);
+        // Both later events are in the journal, in order, as they would
+        // read in a sidecar.
+        let kept = trailing(&j, id);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let d = &kept[0];
+        assert_eq!(d["after_segment"], 0);
+        assert_eq!(
+            (d["part"].as_u64(), d["parts"].as_u64()),
+            (Some(1), Some(1))
+        );
+        assert!(d.get("omitted").is_none());
+        let events: Vec<InputEvent> = serde_json::from_value(d["events"].clone()).unwrap();
+        assert_eq!(events, vec![gap, click]);
+        assert_eq!(j.session(id).unwrap().unwrap().state, SessionState::Stopped);
+        // They wait to be sent like any session event.
+        assert!(j
+            .unsent_events()
+            .unwrap()
+            .iter()
+            .any(|(_, s, kind, _)| *s == id && kind == TRAILING_EVENTS_KIND));
+    }
+
+    #[test]
+    fn a_session_without_any_segment_keeps_its_events_in_bounded_parts() {
+        let (_d, j, mut seg) = setup(20, false);
+        let id = seg.cfg.session_id;
+        // The encoder never produced a keyframe; input kept arriving.
+        let n = 40_000;
+        for i in 0..n {
+            seg.push_event(InputEvent {
+                t_hns: i,
+                kind: InputEventKind::MouseMove {
+                    x: i as i32,
+                    y: -(i as i32),
+                },
+            })
+            .unwrap();
+        }
+        assert!(seg.finish().unwrap().is_none());
+        assert!(j.segments(id).unwrap().is_empty());
+        let parts = trailing(&j, id);
+        assert_eq!(parts.len(), MAX_TRAILING_EVENTS_PARTS);
+        let mut next = 0i64;
+        for (i, d) in parts.iter().enumerate() {
+            assert!(d["after_segment"].is_null());
+            assert_eq!(d["part"].as_u64(), Some(i as u64 + 1));
+            assert_eq!(d["parts"].as_u64(), Some(parts.len() as u64));
+            // Every part is one a server takes (16 KiB of detail).
+            assert!(d.to_string().len() <= 16 * 1024, "{}", d.to_string().len());
+            assert!(d["events"].to_string().len() <= MAX_TRAILING_EVENTS_BYTES + 2);
+            for e in d["events"].as_array().unwrap() {
+                assert_eq!(e["t_hns"].as_i64(), Some(next));
+                next += 1;
+            }
+            // What did not fit is counted, on the last part only.
+            let last = i + 1 == parts.len();
+            assert_eq!(d.get("omitted").is_some(), last);
+        }
+        assert!(next > 1000 && next < n);
+        assert_eq!(parts.last().unwrap()["omitted"].as_i64(), Some(n - next));
+    }
+
+    #[test]
+    fn a_session_that_ends_with_an_open_segment_writes_no_trailing_events() {
+        let (_d, j, mut seg) = setup(20, false);
+        let id = seg.cfg.session_id;
+        for n in 0..10 {
+            seg.push(video(n)).unwrap();
+        }
+        seg.push_event(InputEvent {
+            t_hns: 5 * HNS_PER_SEC,
+            kind: InputEventKind::MouseMove { x: 1, y: 1 },
+        })
+        .unwrap();
+        let sealed = seg.finish().unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&sealed.events_path)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert!(trailing(&j, id).is_empty());
     }
 
     #[test]
