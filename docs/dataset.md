@@ -3,7 +3,7 @@
 `segcap-sim export` turns one recorded session into a directory an AI lab
 can train from without knowing anything about segcap's journal, segments
 or upload protocol. This document specifies that directory (schema
-version 3) and explains why it has this shape. The implementation is
+version 4) and explains why it has this shape. The implementation is
 `crates/segcap-core/src/export.rs`; the app can call
 `segcap_core::export::export_session` directly.
 
@@ -28,7 +28,9 @@ needs two streams and a trustworthy alignment between them:
   and no change in what a frame looks like) and only repackages it into
   fewer, longer files.
 - **Actions** are the input events: mouse movement, buttons, wheel, key
-  codes, and the focused application. They are merged into one
+  codes, and the focused application, together with what the recorder
+  says about the circumstances (display geometry, a locked workstation,
+  input it could not see, dropped video). They are merged into one
   time-ordered file.
 - **Alignment** is the part training code usually gets wrong, so the
   export does it once and writes the answer down: every event carries the
@@ -112,8 +114,28 @@ A new clip starts when:
 | --- | --- |
 | `session_start` | First clip. |
 | `gap` | One or more segments before this one are missing from the export. |
-| `time_discontinuity` | The next segment does not start on the tick where the previous one ended (recording was stopped and resumed on the same session). Nothing is lost, so this is not a gap. |
-| `init_change` | The init section changed (resolution or encoder parameters), so the fragments cannot share one `moov`. |
+| `video_gap` | The next segment does not start on the tick where the previous one ended, and a `video_gap` event of the recorder covers the hole: frames were dropped (the disk could not keep up, or the capture loop was blocked) while the recorder kept running. No segment is missing, so this is not a gap in the sense of `gaps`, and input from the hole is in the events. |
+| `time_discontinuity` | The same hole in time without such an event: the recording was stopped and resumed on the same session. No segment is missing here either. |
+| `init_change` | The init section changed (resolution or encoder parameters), so the fragments cannot share one `moov`. The clips touch: there is no hole between them. |
+
+**A clip never contains a hole in time.** Two segments are joined only
+if the second starts on the very tick the first ends. That is checked
+on the frame times in the files, before anything else about the two
+segments, so it holds whether or not the recorder declared the hole and
+whatever the journal says. It is what keeps `clip_frame` and the frame
+formulas honest: inside a clip, frame times never skip. (A segment that
+both follows a hole and changes the init section starts its clip after
+the hole, `video_gap` or `time_discontinuity`; `init_change` always
+means clips that touch.)
+
+The recorder ends a segment at a hole in the video of more than two
+seconds, so such a hole always lies between two segments and becomes a
+clip boundary here. A shorter one stays inside its segment: the last
+frame before it is shown for that long (up to two seconds), the clip is
+then not constant frame rate and gets a frame table, and events from the
+hole map to that held frame, which is what the clip shows at that time.
+The `video_gap` event is in `events.jsonl` either way, stamped where the
+video resumes, with `start_hns`, `duration_hns` and `dropped_frames`.
 
 Joined clips were chosen over "one file per segment plus an ordered list"
 because a decoder then sees one stream with one set of parameters: no
@@ -165,8 +187,8 @@ frame with `pts_ticks <= tick`**, where `tick` is the event's time
 converted as above: the frame that is on screen at that moment.
 
 1. Find the clip with `start_ticks <= tick < end_ticks`. If there is
-   none, there is no frame (the time is in a gap, in a pause, or past the
-   end).
+   none, there is no frame (the time is in a gap, in a hole in the
+   video, in a pause of the recording, or past the end).
 2. If the clip has `cfr: true`:
    `clip_frame = min(floor((tick - start_ticks) / frame_duration_ticks), frame_count - 1)`.
    The `min` matters only for the last frame, which may be shown for
@@ -248,11 +270,29 @@ export and is how `actions.jsonl` points back at the raw events.
 
 The first seven fields are added by the export and always come first, then
 `type`, then the event's own fields exactly as recorded (see
-`InputEventKind` in `crates/segcap-core/src/model.rs`), in key order.
-When nothing is redacted, event types and fields the exporter does not
-know are passed through, so a newer recorder does not need a newer
-exporter. With a redaction flag only known types and fields are kept (see
-Redaction).
+`InputEventKind` in `crates/segcap-core/src/model.rs` and the table in
+`docs/api.md`), in key order.
+
+**Unknown event types pass through.** When nothing is redacted, event
+types and fields the exporter does not know are written exactly as they
+were recorded (only the key order is made canonical), so a newer
+recorder does not need a newer exporter. They take no part in actions
+or episodes. With a redaction flag only known types and fields are kept,
+and what is dropped is counted (see Redaction).
+
+The types the exporter knows fall in two groups:
+
+| `type` | What the exporter does with it beyond copying it |
+| --- | --- |
+| `mouse_move`, `mouse_button`, `mouse_wheel`, `key` | Input. Reduced to actions; activity for the episodes. `mouse_button`, `mouse_wheel` and `key` carry `"injected": true` when the input was synthesised by software and not by a device (absent otherwise); see "Injected input". |
+| `focus_change` | Names the focused application for actions and episodes. `rect` (the window in virtual-desktop pixels) and `monitor_id` are copied when present. |
+| `input_logging` | A pause of input logging the person chose: interrupts open actions, starts and ends an `input_paused` episode. |
+| `display_geometry` | The recorded monitor and how it maps onto the video. The first one fills `display` in the manifest; each one, from its time on, maps pointer positions of actions to video pixels. See "Display geometry and coordinates". |
+| `pointer_monitor` | The pointer entered or left the recorded monitor. Says whether an action is on screen when no geometry does. |
+| `session_locked`, `session_unlocked` | The workstation was locked. Interrupts open actions; the stretch between them is a `locked` episode. |
+| `input_blind`, `input_restored` | The recorder's hooks received no input although the system reported some (typically an elevated window had the focus). Interrupts open actions; the stretch between them is an `input_blind` episode. |
+| `video_gap` | Frames were dropped. Labels the clip boundary it explains (see Clips); otherwise only copied. |
+| `audio_endpoint` | The audio device behind the audio track changed state. Only copied. |
 
 **Event times are bounded.** `t_hns` must lie within 2^53 HNS of the
 session start on either side (about 28 years; also the integers a JSON
@@ -292,8 +332,8 @@ action names the events it was made from, so anything the reduction got
 wrong for your purpose can be redone from the source.
 
 ```json
-{"a":0,"type":"click","t_hns":10000000,"t_end_hns":10800000,"events":[1,2],"clip":0,"frame_before":29,"frame_after":48,"app":"Resolve.exe","modifiers":[],"x":100,"y":100,"button":"left"}
-{"a":4,"type":"drag","t_hns":38000000,"t_end_hns":43000000,"events":[21,25],"clip":0,"frame_before":113,"frame_after":144,"app":"Resolve.exe","modifiers":["shift"],"x":300,"y":300,"button":"left","x_end":500,"y_end":300,"path":[[38000000,300,300],[39000000,350,300],[43000000,500,300]],"path_points_recorded":3}
+{"a":0,"type":"click","t_hns":10000000,"t_end_hns":10800000,"events":[1,2],"clip":0,"frame_before":29,"frame_after":48,"app":"Resolve.exe","modifiers":[],"injected":"none","x":100,"y":100,"button":"left","on_screen":true,"x_video":75,"y_video":75}
+{"a":4,"type":"drag","t_hns":38000000,"t_end_hns":43000000,"events":[21,25],"clip":0,"frame_before":113,"frame_after":144,"app":"Resolve.exe","modifiers":["shift"],"injected":"none","x":300,"y":300,"button":"left","x_end":500,"y_end":300,"path":[[38000000,300,300],[39000000,350,300],[43000000,500,300]],"path_points_recorded":3}
 ```
 
 Fields of every action, in this order:
@@ -308,10 +348,14 @@ Fields of every action, in this order:
 | `frame_before` | The **pre-action frame**: `frame_before` of the first event, that is the last frame that starts strictly before the action begins. `null` if the clip has no earlier frame. |
 | `frame_after` | The **post-action frame**: the first frame that starts at least 500 ms (`post_action_settle_hns`) after the last event, in that event's clip. `null` if that clip ends first or the last event has no frame. The last event's clip is `clip` except for an action that runs across a clip change without a hole (`init_change`); `frame_after` is a session-wide index either way. |
 | `app` | Focused application when the action began, from the last `focus_change`. `null` when unknown: before the first one, and after a hole in the video until the next one. |
-| `modifiers` | Modifiers held when the action began, in the order `ctrl`, `shift`, `alt`, `win`; `[]` for none. `null` when not known: key events were removed (`--no-keys`), or the action began after a hole in the video or a pause of input logging and before the next key event. See "Interrupted actions". |
+| `modifiers` | Modifiers held when the action began, in the order `ctrl`, `shift`, `alt`, `win`; `[]` for none. `null` when not known: key events were removed (`--no-keys`), or the action began after a hole in the video or in the input (a pause of input logging, blind hooks, a locked workstation) and before the next key event. See "Interrupted actions". |
+| `injected` | `"none"`, `"some"` or `"all"`: how many of the action's button, wheel and key events the recorder flagged as injected. See "Injected input". |
 | `interrupted` | Only present when the action has no proper end. See below. |
 
-Then the fields of its type:
+Then the fields of its type. Actions with a pointer position (the
+clicks, `drag` and `scroll`) can also have `on_screen`, `x_video`,
+`y_video` and, for a drag, `x_end_video`, `y_end_video`; see "Display
+geometry and coordinates".
 
 | `type` | Made from | Fields |
 | --- | --- | --- |
@@ -395,8 +439,10 @@ seen of it, and marked:
 
 | `interrupted` | Meaning |
 | --- | --- |
-| `gap` | The video stopped (lost segment, or the recording was stopped) while the button or key was down. |
+| `gap` | The video stopped (a lost segment, dropped frames, or the recording was stopped) while the button or key was down. |
 | `input_paused` | Input logging was paused or resumed while it was down. |
+| `input_blind` | The recorder's hooks stopped receiving input, or started again, while it was down (`input_blind`, `input_restored`). |
+| `session_locked` | The workstation was locked or unlocked while it was down. Win+L itself ends this way: the lock screen takes the releases. |
 | `missing_release` | The same button went down again without a release in between, or the same key did more than 2 s after its last down (too late to be an auto-repeat). |
 | `timeout` | Cut by a limit of the reducer: still down after 10 minutes (`max_action_hold_hns`); a 17th non-modifier key went down while 16 were held (`max_keys_down`), which cuts the one held longest; or more finished actions were waiting behind this one than are kept (`max_held_actions`, `max_held_path_points`, see below). |
 | `end` | Still down at the end of the session. |
@@ -408,10 +454,14 @@ nothing and are ignored.
 
 After a hole in the video, modifier state and focused application are
 reset to unknown, because both can change while nothing is recorded; a
-pause of input logging does the same to the modifier state. `app` is
-`null` until the next `focus_change`, and `modifiers` is `null` until
-the next key event of any kind, each of which reports all four
-modifiers. A click, drag or scroll in between is written with
+pause of input logging, blind hooks and a locked workstation do the same
+to the modifier state. `app` is `null` until the next `focus_change`,
+and `modifiers` is `null` until the next key event of any kind, each of
+which reports all four modifiers. One hole is different: across a
+`video_gap` clip boundary the recorder kept running and its events are
+all there, so the focused application (and the display geometry) stay
+known; actions that were open are still cut there, since they have no
+frames to end on, and with them the modifier state. A click, drag or scroll in between is written with
 `modifiers: null`: the export does not claim to know that no modifier
 was held. The one place where the reducer assumes instead
 of knowing is the very start of a session: before the first key event,
@@ -440,8 +490,99 @@ written to `derivation.action_thresholds` in the manifest:
 | `max_held_actions` | 4,096 | Finished actions that may wait behind one still open. |
 | `max_held_path_points` | 200,000 | Drag path points those waiting actions may hold between them. |
 
-Distances are in the pixels of the raw events (see the limitations on
-coordinates below) and are not scaled for display density.
+Distances are in the pixels of the raw events (virtual-desktop physical
+pixels, not video pixels) and are not scaled for display density.
+
+### Injected input
+
+Windows marks input that software synthesised (`SendInput`, remote
+control, automation, some assistive tools), and the recorder copies
+that mark onto `mouse_button`, `mouse_wheel` and `key` events as
+`"injected": true`. For a dataset of what a person did this is a
+quality and fraud signal, so the export carries it everywhere and
+filters on it nowhere:
+
+- **Events** keep the field, also under redaction (it says how an event
+  was produced, not what was typed).
+- **Actions** have `injected`, always present, one of three words. The
+  rule: count the button, wheel and key events the action was made
+  from; `"none"` if none of them is flagged, `"all"` if every one is,
+  `"some"` otherwise. What counts as made from: both presses and both
+  releases of a click or double click (only the press if it was
+  interrupted), the press and release of a drag, every wheel event of a
+  scroll, the down, auto-repeats and up of the key of a `hotkey` or
+  `key_press` (for a modifier tapped alone, its own down and up), and
+  every key down and key up of a typing run. Not counted: pointer
+  movement, which carries no flag (so a drag is judged by its press and
+  release, not its path), and the modifier keys held during a hotkey.
+- **Steps** have the same value as the `injected` column.
+- **Episodes** have `injected_actions`: how many of their actions are
+  `"some"` or `"all"`.
+
+The quality score does not look at any of this; see "Quality score".
+Recordings made before the recorder wrote the flag have no injected
+events, which is indistinguishable here from none having been injected.
+
+### Display geometry and coordinates
+
+`x` and `y` of events and actions are what the input hook reported:
+physical pixels on the virtual desktop, which spans every monitor. The
+video shows one monitor, possibly scaled and letterboxed. A
+`display_geometry` event says how the two relate: `monitor_rect` is the
+recorded monitor on the virtual desktop, `content_rect` is where its
+image sits inside the video frame of `output_width` x `output_height`.
+The recorder writes one at session start and another whenever anything
+in it changes.
+
+```
+on the recorded monitor  <=>  monitor_rect.left <= x < monitor_rect.left + monitor_rect.width
+                              (and the same for y with top and height)
+x_video = content_rect.left
+          + min(floor((x - monitor_rect.left) * content_rect.width / monitor_rect.width),
+                content_rect.width - 1)
+y_video = the same with top and height
+```
+
+This is `DisplayGeometry::map_point` in `crates/segcap-core/src/model.rs`,
+and it is what the action reducer applies, with the latest
+`display_geometry` at or before the action:
+
+| Field | On | Meaning |
+| --- | --- | --- |
+| `on_screen` | clicks, `drag`, `scroll` | Whether `x`, `y` is on the recorded monitor and so in the video. From the geometry in force; without one, from the last `pointer_monitor` event. Absent when neither says. For a double click it is that of the first click. |
+| `x_video`, `y_video` | the same | `x`, `y` as a pixel of the video frame. Present when `on_screen` is true and the geometry has a `content_rect`. |
+| `x_end_video`, `y_end_video` | `drag` | The same for `x_end`, `y_end`, under the geometry in force at the release. Absent if the drag ended off the monitor. |
+
+The raw `x`, `y`, `x_end`, `y_end` and `path` are always there and are
+never changed. `path` is not mapped; apply the formula with the
+geometry from the manifest (or, if `display.geometry_events` is more
+than 1, with the `display_geometry` events).
+
+An action with `on_screen: false` happened on a monitor that is not in
+the video: its `frame_before` shows the recorded monitor at that time,
+not what was clicked. Episodes count such actions in
+`off_screen_actions`.
+
+What is known is not carried across a hole in which it could have
+changed unseen: after a clip boundary of kind `gap` or
+`time_discontinuity` the geometry and the pointer's monitor are unknown
+until the next `display_geometry` or `pointer_monitor`, and
+after a pause of input logging, blind hooks or a lock the pointer's
+monitor is. Across a `video_gap` boundary both stay known.
+
+`display` in the manifest is the first `display_geometry` of the
+export, for readers who want the facts without parsing events: the
+rectangles above, `native_width`/`native_height`, `dpi_scale`,
+`rotation_degrees`, `refresh_hz`, `hdr_active`, `capture_method`,
+`cursor_in_video` (whether the pointer is drawn into the frames),
+`keyboard_layout` (the input locale when the event was written, eight
+hex digits, layout in the high half and language in the low half; a
+snapshot, since the layout can be switched at any time),
+`utc_offset_minutes`, the mapping rule as a sentence, `source_event`
+(the `i` of the event) and `geometry_events` (how many there are; more
+than one means the geometry changed and the manifest holds only the
+first state). `display` is `null` for a session recorded without the
+event; then none of this is known, as before.
 
 The reduction is deterministic and streaming: actions are written in the
 order of their first event, so a finished action waits until every
@@ -474,7 +615,9 @@ to keep.
 | `away` | Input is arriving and another application has focus. |
 | `idle` | No input for at least the idle threshold (`--idle-gap-secs`, default 30 s). |
 | `input_paused` | The user had paused input logging. What they did is not recorded. |
-| `gap` | No video: between two clips, because segments were lost (`reason: "gap"`) or the recording was stopped and resumed (`reason: "time_discontinuity"`). |
+| `input_blind` | The recorder's hooks received no input although the system reported some, between `input_blind` and `input_restored`: typically a window of an elevated process had the focus. What the person did is not recorded. |
+| `locked` | The workstation was locked, between `session_locked` and `session_unlocked`. The video shows the lock screen. |
+| `gap` | No video: between two clips, because segments were lost (`reason: "gap"`), frames were dropped (`reason: "video_gap"`) or the recording was stopped and resumed (`reason: "time_discontinuity"`). |
 
 **What `idle` cannot tell you.** An idle span is a stretch without
 input. Without looking at pixels the exporter cannot distinguish "the
@@ -499,11 +642,20 @@ A new span starts at:
   and title changes, do not split.
 - **A pause of input logging**, at `input_logging` with
   `"enabled": false`, and its end.
+- **Blind hooks and a locked workstation**, at the events named above,
+  and their ends. When several of these states hold at once, the span
+  is named after one of them and is not cut where another begins or
+  ends inside it: `locked` before `input_paused` before `input_blind`.
+  In all three kinds, input that arrives anyway is not activity and
+  there is no idle time: nothing can be said about either. A state that
+  was on when segments went missing or the recording was stopped is not
+  assumed to hold afterwards (the event that ended it may be among what
+  is missing); across a `video_gap` it is.
 - **A clip boundary.** An episode never spans two clips, so its frames
   are one contiguous range of one file.
 
 ```json
-{"episode":0,"kind":"active","t_start_hns":0,"t_end_hns":20800000,"duration_hns":20800000,"clip":0,"first_frame":0,"last_frame":62,"actions":3,"actions_by_type":{"click":3},"actions_per_minute":86.5385,"app_share":{"(unknown)":0.0962,"Resolve.exe":0.9038},"touches_gap":false,"touches_input_paused":false,"quality":0.204}
+{"episode":0,"kind":"active","t_start_hns":0,"t_end_hns":20800000,"duration_hns":20800000,"clip":0,"first_frame":0,"last_frame":62,"actions":3,"actions_by_type":{"click":3},"injected_actions":0,"off_screen_actions":0,"actions_per_minute":86.5385,"app_share":{"(unknown)":0.0962,"Resolve.exe":0.9038},"touches_gap":false,"touches_input_paused":false,"touches_input_blind":false,"quality":0.204}
 ```
 
 | Field | Meaning |
@@ -513,10 +665,13 @@ A new span starts at:
 | `clip` | The clip it lies in; `null` for a `gap`. |
 | `first_frame`, `last_frame` | Session-wide frame indices: the frame on screen when the span starts, and the last frame that starts before it ends. Subtract the clip's `first_frame` for indices in the clip file. Two neighbouring spans share a frame when the cut falls inside it. `null` for a `gap`. |
 | `actions`, `actions_by_type` | Actions of `actions.jsonl` whose first event lies in the span. |
+| `injected_actions` | Of those, the ones whose `injected` is `"some"` or `"all"`. |
+| `off_screen_actions` | Of those, the ones with `on_screen: false`. |
 | `actions_per_minute` | `actions` divided by the duration in minutes; 0 for a span of no duration. |
 | `app_share` | Share of the span's time per focused application (names cut to 128 characters, at most 16, the rest under `(other)`; `(unknown)` while focus has not been reported, which includes the time after a hole in the video until the next `focus_change`). Empty for a `gap`. |
 | `touches_gap` | The span begins right after lost video or ends right before it. Whatever was being done there is cut off. |
 | `touches_input_paused` | The span begins where input logging resumed or ends where it was paused. |
+| `touches_input_blind` | The span begins where the hooks received input again or ends where they stopped receiving it. |
 | `quality` | See below. |
 
 A span can have no duration: a single click in the middle of idle time is
@@ -532,7 +687,8 @@ span, and a `focus_change` there is what the next clip starts with.
 `quality` is a number from 0 to 1 that puts the episodes most likely to
 be useful first. It is deliberately simple, it is built only from the
 fields above, and it is not a judgement of the work. It is 0 for `idle`,
-`input_paused` and `gap`. For `active` and `away`:
+`input_paused`, `input_blind`, `locked` and `gap`. For `active` and
+`away`:
 
 ```
 length       = min(1, duration / 10 s)
@@ -550,6 +706,13 @@ scales down in proportion. The constants are in
 `crates/segcap-core/src/episodes.rs` and in the manifest under
 `derivation.episode_thresholds`. Shares and scores are rounded to four
 decimals.
+
+The formula is the one of schema version 3. `injected_actions`,
+`off_screen_actions` and `touches_input_blind` are reported beside the
+score and are not part of it: an episode made entirely of injected
+input scores like the same episode made by hand. Whoever sorts by
+`quality` to pick training data should filter on those fields first
+(for example `injected_actions == 0`).
 
 ## The steps table
 
@@ -569,12 +732,13 @@ clicks = steps[(steps.type == "click") & steps.frame_before.notna()]
 | `episode` | INT64 | Line of `episodes.jsonl` the action starts in. |
 | `action` | INT64 | Line of `actions.jsonl` (`a`). |
 | `type` | UTF8 string | The action type. |
-| `params` | UTF8 string | A JSON object with the action's own fields (`x`, `y`, `path`, `keys`, ...), plus `modifiers` and, if present, `interrupted`. Keys are sorted. |
+| `params` | UTF8 string | A JSON object with the action's own fields (`x`, `y`, `path`, `keys`, `on_screen`, `x_video`, ...), plus `modifiers` and, if present, `interrupted`. Keys are sorted. |
 | `t_hns`, `t_end_hns` | INT64 | Start and end on the session clock. |
 | `clip` | INT32, nullable | Clip of `frame_before`. |
 | `frame_before` | INT64, nullable | The pre-action frame, session-wide index. |
 | `frame_after` | INT64, nullable | The post-action frame. |
 | `app` | UTF8 string, nullable | Focused application. |
+| `injected` | UTF8 string | `none`, `some` or `all`, as in the action. |
 
 The schema in Parquet's own notation is in the manifest
 (`derivation.steps_schema`). `params` is JSON in a string column, not a
@@ -623,6 +787,11 @@ needing the flag and listed in `skipped_recording_segments`, so a session
 can be exported while it is still being recorded.
 
 `complete` is true only if there are no gaps and no skipped segments.
+It speaks of the export against the recording, not of the recording
+against reality: frames the recorder dropped (`video_gap`) were never
+in a segment, are not listed under `gaps`, and leave `complete` true.
+They show as clips with `starts_after: "video_gap"`, as `gap` episodes
+with that reason, and in `totals.events_by_type.video_gap`.
 
 ## Redaction
 
@@ -639,16 +808,33 @@ because nothing was typed" from "no key events because they were removed".
 (`redaction.allowlist` is true), the exporter stops passing unknown
 content through and keeps only what it knows to be harmless:
 
-- Event types other than `mouse_move`, `mouse_button`, `mouse_wheel`,
-  `key`, `focus_change` and `input_logging` are dropped and counted in
+- Event types other than the ones in the table under Events
+  (`mouse_move`, `mouse_button`, `mouse_wheel`, `key`, `focus_change`,
+  `input_logging`, `display_geometry`, `pointer_monitor`,
+  `session_locked`, `session_unlocked`, `input_blind`, `input_restored`,
+  `audio_endpoint`, `video_gap`) are dropped and counted in
   `redaction.events_dropped_unknown`.
 - Within a kept event, only the fields the recorder writes for that type
   survive, and only with a value of the right kind: integers for `x`,
   `y`, `delta`, `vk`, `scan` and `pid`, booleans for `down`,
-  `horizontal` and `enabled`, one of five words for `button`, the four
-  boolean flags inside `modifiers`, and strings for `app` and `title`.
-  Everything else is dropped and counted in
+  `horizontal`, `enabled` and `injected`, one of five words for
+  `button`, the four boolean flags inside `modifiers`, and strings for
+  `app` and `title`. Everything else is dropped and counted in
   `redaction.fields_dropped_unknown`.
+- The context events carry no text the person wrote, and the allowlist
+  holds them to that. Numbers and booleans must be numbers and
+  booleans; a rectangle is an object of four integers; `state` and
+  `cause` are closed sets of words; `keyboard_layout` is eight hex
+  digits; an audio `format` has the recorder's shape
+  (`48000 Hz 2 ch F32`). The strings that name a device (`monitor_id`,
+  `monitor_name`, the `id` and `name` of a `topology` entry, the audio
+  `device` tag, `capture_method`) are kept only if they look like an
+  identifier: printable ASCII without a space, at most 260 bytes (32
+  for the last two). A window title or a sentence does not pass that;
+  like `app`, these are strings the system supplied, and a sidecar
+  written to deceive could still put one word there. The same rules
+  apply inside rectangles and `topology` entries, and what is removed
+  there is counted as well.
 - As a second line of defence `--no-titles` also blanks every field whose
   name contains "title" in any letter case, at any depth.
 
@@ -659,13 +845,21 @@ object, or in an event type this exporter has never heard of, and the
 manifest would still claim it was removed. Both counters are zero for
 sidecars written by the current recorder.
 
+`injected` is kept under both flags: it is a fact about how an event
+was produced. With `--no-keys` the key events are gone and their flags
+with them; `injected` of the remaining actions then speaks of buttons
+and the wheel only.
+
 **What redaction does not cover.**
 
 - **Video and audio are untouched.** Clips are copied bit for bit. Window
   titles, typed text, file names and anything else visible on screen or
   audible is still in them. The flags apply to the events file only.
-- `app` (the executable name of the focused window) and `pid` are kept.
-- `session.started_at`, `encoder_name` and `os_version` are kept.
+- `app` (the executable name of the focused window) and `pid` are kept,
+  and so are a window's `rect` and `monitor_id`.
+- `session.started_at`, `encoder_name` and `os_version` are kept, and
+  the display facts (monitor ids and names as the system reports them,
+  the keyboard layout code, the offset from UTC).
 
 Key events carry virtual-key and scan codes, never text, but an ordered
 key stream can be turned back into what was typed. Window titles often
@@ -747,30 +941,49 @@ therefore never invents: `contributor_id`, `consent_version` and
 
 `DATASET_CARD.md` is generated from the manifest and describes the one
 export it sits in: schema version, hours, frames, clips and gaps, events,
-actions and episodes by type, the alignment rule and what its tolerance
-does and does not cover, which redaction flags were applied, the known
-limitations below, and the provenance fields. It contains nothing that
+actions and episodes by type, the display facts (or that there are
+none), the alignment rule and what its tolerance does and does not
+cover, which redaction flags were applied, the known limitations below
+as far as they apply to this export, and the provenance fields. It contains nothing that
 is not in the manifest or in this document.
 
 ## Known limitations
 
 These are properties of the recordings as they are today. The card of
-every export repeats them.
+every export repeats those that apply to it.
 
 - **One monitor.** The video is one monitor. Input on other monitors is
-  in the events, with coordinates outside the picture.
-- **The cursor may or may not be in the pixels.** Whether the pointer is
-  drawn into the frames depends on the capture method, and
-  `SessionMeta` does not record which was used.
-- **Coordinates are virtual-desktop physical pixels.** `x` and `y` are
-  what the input hook reported. Monitor origin, size and scaling are not
-  in the session metadata yet, so a coordinate maps exactly onto a video
-  pixel only for a single monitor at the origin captured without
-  scaling. Pixel thresholds in the action reduction are in the same
-  unscaled pixels.
-- **The keyboard layout is not recorded.** `vk` and `scan` are what the
-  system reported and mean different characters on different layouts.
-  Key names and `--reconstruct-text` assume a US layout.
+  in the events, with coordinates outside the picture; actions there
+  have `on_screen: false` (see "Display geometry and coordinates").
+- **Sessions recorded without `display_geometry`.** Recordings made
+  before the recorder wrote that event have `display: null` in the
+  manifest. For those, nothing says whether the cursor is drawn into
+  the frames, which monitor was recorded, how it was scaled or which
+  keyboard layout was in use; a coordinate then maps exactly onto a
+  video pixel only for a single monitor at the origin captured without
+  scaling, and no action has `on_screen` or `x_video`.
+- **Key names assume a US layout.** `vk` and `scan` are what the system
+  reported and mean different characters on different layouts. The
+  manifest's `keyboard_layout` says which layout was active when the
+  geometry was written, but key names and `--reconstruct-text` do not
+  use it, and the layout can be switched mid-session unseen.
+- **Pixel thresholds are in desktop pixels.** The drag and double-click
+  distances of the action reduction are measured in the pixels of the
+  raw events and are not scaled for display density or for the video.
+- **Injected input is flagged, not judged.** The flag is the operating
+  system's. Software that drives input below that level is not flagged,
+  and some assistive tools are. Nothing is removed because of it.
+- **Input is not always observable.** While the workstation is locked
+  or an elevated window has the focus, the recorder receives no input
+  although the video continues; those stretches are `locked` and
+  `input_blind` episodes. The recorder notices blind hooks only after
+  the system has reported input it did not see, so an `input_blind`
+  span begins a little after the input was first missed.
+- **A short hole in the video is a held frame.** Where frames were
+  dropped for up to two seconds, the clip shows the last frame before
+  the hole for that long, and an action from that stretch has it as its
+  `frame_before` although the screen may have moved on. The `video_gap`
+  events say where.
 - **Idle means no input**, not no activity on screen.
 - **Recorder latency is not measured.** The time-to-frame mapping is
   exact up to half a tick, but how long after an input the frame showing
@@ -781,7 +994,7 @@ every export repeats them.
 
 ```json
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "format": "segcap-dataset",
   "complete": true,
   "session": {
@@ -791,6 +1004,18 @@ every export repeats them.
     "width": 1920, "height": 1080, "fps": 30,
     "video_codec": "h264", "audio": true, "input_events": true,
     "encoder_name": "...", "hardware_encoder": true, "os_version": "..."
+  },
+  "display": {
+    "source_event": 0, "geometry_events": 1,
+    "monitor_id": "...",
+    "monitor_rect": { "left": 0, "top": 0, "width": 2560, "height": 1440 },
+    "output_width": 1920, "output_height": 1080,
+    "content_rect": { "left": 0, "top": 0, "width": 1920, "height": 1080 },
+    "native_width": 2560, "native_height": 1440,
+    "dpi_scale": 1.25, "rotation_degrees": 0, "refresh_hz": 60.0,
+    "hdr_active": false, "capture_method": "wgc", "cursor_in_video": true,
+    "keyboard_layout": "04090409", "utc_offset_minutes": 60,
+    "mapping": "..."
   },
   "clock": {
     "unit": "hns",
@@ -872,6 +1097,11 @@ every export repeats them.
 }
 ```
 
+- `display` is `null` when the export holds no `display_geometry` event.
+  Its fields are explained under "Display geometry and coordinates";
+  `content_rect`, `native_width`, `native_height`, `dpi_scale`,
+  `refresh_hz`, `hdr_active`, `capture_method`, `keyboard_layout` and
+  `utc_offset_minutes` are `null` where the event did not say.
 - `session.fps` is what the recorder was configured for. The frame rate a
   clip actually has is `video_timescale / frame_duration_ticks`.
 - `totals.duration_hns` is the sum of the clip durations (video actually
@@ -883,6 +1113,18 @@ every export repeats them.
 
 `schema_version` increases on any change a reader could notice. Readers
 should refuse versions they do not know.
+
+Version 4 differs from version 3 in this: the manifest has `display`;
+actions have `injected` and, where known, `on_screen`, `x_video`,
+`y_video`, `x_end_video`, `y_end_video`, and can be interrupted by
+`input_blind` and `session_locked`; `steps.parquet` has an `injected`
+column; episodes have the kinds `input_blind` and `locked`, the fields
+`injected_actions`, `off_screen_actions` and `touches_input_blind`, and
+the gap reason `video_gap`; clips can start after `video_gap`, and a
+clip that follows a hole in time is never labelled `init_change`; the
+focused application survives a `video_gap` boundary; redaction keeps
+the context event types and the `injected`, `rect` and `monitor_id`
+fields. The quality formula and every threshold are unchanged.
 
 ## What the exporter guarantees
 
@@ -908,7 +1150,9 @@ should refuse versions they do not know.
   in practice those of two segments, and never more than 400,000. The
   action reduction holds the actions that wait behind one still open:
   never more than 4,096 of them or 200,000 drag path points, and never
-  for longer than ten minutes of session time (see Thresholds).
+  for longer than ten minutes of session time (see Thresholds). Of the
+  display geometry it keeps two rectangles and the frame size, not the
+  event.
 - **Atomic output.** The export is built in a hidden temporary directory
   next to `--out` (`.<name>.tmp-<process>-<n>-<clock>`, a name no other
   export uses, in the same process or another) and renamed into place
@@ -926,7 +1170,10 @@ should refuse versions they do not know.
   bounds-checked parser the server runs on uploads
   (`fmp4::probe_detailed`); event sidecars are limited in file size
   (16 MiB), line length (1 MiB) and distinct event types (256), and
-  event times in range (2^53 HNS either side of zero). Every calculation
+  event times in range (2^53 HNS either side of zero). A display
+  geometry is used only through checked arithmetic (a monitor of zero
+  size or a content rectangle outside the frame maps nothing), and what
+  the manifest copies from it is capped in length. Every calculation
   on a value read from a segment, a sidecar or the journal is checked or
   saturating, in the exporter, the action reducer and the episode
   segmenter alike (release builds keep overflow checks on, so an
@@ -1001,8 +1248,9 @@ This decodes from the start of the clip, which is what makes it exact;
 do not replace it by a time seek with `-ss` (see Clips for why that can
 miss by a frame).
 
-For training on actions, the usual loop is per episode of kind `active`:
-for each action, the model sees the frame `frame_before` (and whatever
+For training on actions, the usual loop is per episode of kind `active`,
+leaving out actions with `injected` other than `"none"` or with
+`on_screen: false` if they are not wanted: for each action, the model sees the frame `frame_before` (and whatever
 history you give it) and predicts the action's type and fields;
 `frame_after` shows the result. For training on raw input, the loop is
 per clip: decode frames in order, and for frame `k` take the events with
