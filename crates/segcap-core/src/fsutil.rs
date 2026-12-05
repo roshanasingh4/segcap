@@ -104,6 +104,80 @@ pub fn remove_file_if_exists(path: &Path) -> anyhow::Result<bool> {
     }
 }
 
+/// What a "not found" on a recorded file means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Absence {
+    /// The file is gone for good: its directory is there without it, or
+    /// the directory itself was deleted from a recordings root that is
+    /// there.
+    Gone,
+    /// The storage may only be away for now, or the file is back.
+    Unsure,
+}
+
+/// `Some(true)`: there. `Some(false)`: certainly not. `None`: cannot tell.
+fn present(path: &Path) -> Option<bool> {
+    path.try_exists().ok()
+}
+
+/// Decide what a missing recorded file means. `root` is the recordings
+/// root (every recorded path is below it) and `marker` a file known to
+/// live in it (the journal): while the marker can be seen, the root's
+/// volume is there.
+///
+/// The order matters, because a volume can go away or come back between
+/// two looks: the file is looked at first and the directory last, and
+/// each is looked at again after the other, so no single change in
+/// between can produce [`Absence::Gone`].
+pub fn classify_absence(path: &Path, root: &Path, marker: &Path) -> Absence {
+    if present(path) != Some(false) {
+        return Absence::Unsure; // back, or cannot tell
+    }
+    let Some(dir) = path.parent() else {
+        return Absence::Unsure;
+    };
+    match present(dir) {
+        Some(true) => {
+            if present(path) == Some(false) && present(dir) == Some(true) {
+                Absence::Gone
+            } else {
+                Absence::Unsure
+            }
+        }
+        // The session directory is not there. That is a verdict only if
+        // it was deleted from a recordings root that is there, as
+        // opposed to being on storage that is away.
+        Some(false) => {
+            if dir == root || !dir.starts_with(root) || present(marker) != Some(true) {
+                return Absence::Unsure;
+            }
+            // Walk up to the nearest path that still has a directory
+            // entry. If that entry resolves, everything below it was
+            // deleted. If it does not (a link, junction or mount point
+            // whose target cannot be reached), the storage is away.
+            let mut at = dir;
+            loop {
+                match std::fs::symlink_metadata(at) {
+                    Ok(_) if present(at) == Some(true) => break,
+                    Ok(_) => return Absence::Unsure,
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(_) => return Absence::Unsure,
+                }
+                match at.parent() {
+                    Some(up) if at != root && up.starts_with(root) => at = up,
+                    _ => return Absence::Unsure,
+                }
+            }
+            if present(dir) == Some(false) && present(marker) == Some(true) {
+                Absence::Gone
+            } else {
+                Absence::Unsure
+            }
+        }
+        None => Absence::Unsure,
+    }
+}
+
 /// Truncate a JSON Lines file after its last newline, dropping a partial
 /// final line left by a crash, and fsync it (always, even if nothing
 /// was cut). Returns the bytes dropped.

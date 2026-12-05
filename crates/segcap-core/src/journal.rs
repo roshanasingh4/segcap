@@ -28,6 +28,7 @@
 //!   every write transaction here is a handful of statements.
 
 use crate::events::EventsDigest;
+use crate::fsutil::Absence;
 use crate::model::{
     Hns, SegmentIndex, SegmentInfo, SegmentState, SessionId, SessionMeta, SessionState,
 };
@@ -98,6 +99,13 @@ pub enum JournalError {
     SchemaTooNew { found: i64, supported: i64 },
     #[error("path {path} is outside the journal directory {base}")]
     PathOutsideJournal { path: PathBuf, base: PathBuf },
+    #[error(
+        "the files of segment {session}/{index} cannot be reached right now; nothing was changed"
+    )]
+    FilesUnreachable {
+        session: SessionId,
+        index: SegmentIndex,
+    },
     #[error("segment {session}/{index} is {state:?}, a final state")]
     TerminalState {
         session: SessionId,
@@ -990,10 +998,22 @@ impl Journal {
         rows.map(|r| Ok(self.resolve_segment(r?))).collect()
     }
 
+    /// What it means that `path` (a recorded file of this journal) is not
+    /// there: see [`crate::fsutil::classify_absence`].
+    pub fn classify_absence(&self, path: &Path) -> Absence {
+        crate::fsutil::classify_absence(path, self.base_dir(), self.path())
+    }
+
     /// Delete the local files of one `verified` segment and remember that
     /// they are gone. Returns the bytes freed. The row stays: the journal
     /// still knows the segment was recorded and verified. Any other state
     /// is refused: only the server's verdict makes local bytes disposable.
+    ///
+    /// A file that is not there counts as gone only when that is certain
+    /// ([`Absence::Gone`]). While the storage it is on cannot be seen (an
+    /// unplugged or not yet mounted volume, a share that is down), nothing
+    /// is deleted and nothing is recorded: the call fails with
+    /// [`JournalError::FilesUnreachable`] and can be repeated later.
     pub fn prune_segment_files(&self, id: SessionId, index: SegmentIndex) -> anyhow::Result<u64> {
         let row = self
             .segment(id, index)?
@@ -1003,12 +1023,26 @@ impl Journal {
             "segment {id}/{index} is {:?}; only verified segments are pruned",
             row.state
         );
-        let mut freed = 0;
-        for p in [&row.path, &row.events_path] {
-            if let Ok(m) = std::fs::metadata(p) {
-                freed += m.len();
+        // Look at both files before touching either.
+        let mut sizes = [None, None];
+        for (size, p) in sizes.iter_mut().zip([&row.path, &row.events_path]) {
+            match std::fs::metadata(p) {
+                Ok(m) => *size = Some(m.len()),
+                Err(_) if self.classify_absence(p) == Absence::Gone => {}
+                Err(_) => {
+                    return Err(JournalError::FilesUnreachable { session: id, index }.into());
+                }
             }
-            crate::fsutil::remove_file_if_exists(p)?;
+        }
+        let mut freed = 0;
+        for (size, p) in sizes.into_iter().zip([&row.path, &row.events_path]) {
+            let Some(size) = size else { continue };
+            if crate::fsutil::remove_file_if_exists(p)? {
+                freed += size;
+            } else if self.classify_absence(p) != Absence::Gone {
+                // It was there a moment ago: the storage went away.
+                return Err(JournalError::FilesUnreachable { session: id, index }.into());
+            }
         }
         self.write(|tx| {
             tx.execute(
@@ -1019,6 +1053,28 @@ impl Journal {
             Ok(())
         })?;
         Ok(freed)
+    }
+
+    /// Whether none of a session's `verified` segments has local files
+    /// left: each was pruned ([`Journal::prune_segment_files`]) or its
+    /// files are certainly gone ([`Absence::Gone`]). `false` on any doubt,
+    /// in particular while the storage holding them cannot be seen.
+    pub fn verified_files_all_gone(&self, id: SessionId) -> anyhow::Result<bool> {
+        let rows: Vec<SegmentRow> = {
+            let conn = self.lock();
+            let mut st = conn.prepare(&format!(
+                "SELECT {SEGMENT_COLS} FROM segments g
+                 WHERE g.session_id = ?1 AND g.state = 'verified' AND g.files_pruned = 0
+                 ORDER BY g.idx"
+            ))?;
+            let rows = st.query_map(params![id.to_string()], segment_from_row)?;
+            rows.map(|r| Ok(self.resolve_segment(r?)))
+                .collect::<anyhow::Result<_>>()?
+        };
+        Ok(rows.iter().all(|r| {
+            self.classify_absence(&r.path) == Absence::Gone
+                && self.classify_absence(&r.events_path) == Absence::Gone
+        }))
     }
 
     /// Segments in `sealed`, `uploading` or `uploaded`, oldest first, across all sessions.
@@ -1924,6 +1980,74 @@ mod tests {
             SegmentState::Verified
         );
         // Pruning again is harmless.
+        assert_eq!(j.prune_segment_files(id, 0).unwrap(), 0);
+    }
+
+    /// A verified segment whose storage is away (here: the session
+    /// directory is a link to a volume that cannot be seen) is neither
+    /// deleted nor recorded as pruned, and its session does not count as
+    /// emptied. When the storage is back, pruning works as usual.
+    #[cfg(unix)]
+    #[test]
+    fn unreachable_files_are_not_recorded_as_pruned() {
+        let (_d, j, id) = setup();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let volume = elsewhere.path().join("volume");
+        std::fs::create_dir(&volume).unwrap();
+        let dir = j.base_dir().join("linked");
+        std::os::unix::fs::symlink(&volume, &dir).unwrap();
+        let (video, events) = (dir.join("seg0.mp4"), dir.join("seg0.jsonl"));
+        j.begin_segment(id, 0, &video, &events).unwrap();
+        std::fs::write(&video, b"video").unwrap();
+        std::fs::write(&events, b"{}\n").unwrap();
+        j.seal_segment(&info(id, 0)).unwrap();
+        j.start_upload(id, 0, "u").unwrap();
+        j.mark_uploaded(id, 0).unwrap();
+        j.mark_verified(id, 0).unwrap();
+        assert!(!j.verified_files_all_gone(id).unwrap(), "files are there");
+
+        // The volume goes away.
+        let parked = elsewhere.path().join("detached");
+        std::fs::rename(&volume, &parked).unwrap();
+        assert!(!video.exists(), "the test needs the file out of sight");
+        let err = j.prune_segment_files(id, 0).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<JournalError>(),
+                Some(JournalError::FilesUnreachable { .. })
+            ),
+            "{err:#}"
+        );
+        assert_eq!(
+            j.verified_with_files(Duration::ZERO).unwrap().len(),
+            1,
+            "not recorded as pruned"
+        );
+        assert!(!j.verified_files_all_gone(id).unwrap(), "only out of sight");
+
+        // It comes back with everything on it.
+        std::fs::rename(&parked, &volume).unwrap();
+        assert!(video.exists() && events.exists());
+        assert_eq!(j.prune_segment_files(id, 0).unwrap(), 8);
+        assert!(!video.exists() && !events.exists());
+        assert!(j.verified_with_files(Duration::ZERO).unwrap().is_empty());
+        assert!(j.verified_files_all_gone(id).unwrap());
+    }
+
+    /// Files deleted by hand from a directory that is there are gone, not
+    /// unreachable.
+    #[test]
+    fn files_deleted_by_hand_count_as_gone() {
+        let (_d, j, id) = setup();
+        begin(&j, id, 0);
+        std::fs::write(j.base_dir().join("seg0.mp4"), b"video").unwrap();
+        j.seal_segment(&info(id, 0)).unwrap();
+        j.start_upload(id, 0, "u").unwrap();
+        j.mark_uploaded(id, 0).unwrap();
+        j.mark_verified(id, 0).unwrap();
+        assert!(!j.verified_files_all_gone(id).unwrap());
+        std::fs::remove_file(j.base_dir().join("seg0.mp4")).unwrap();
+        assert!(j.verified_files_all_gone(id).unwrap());
         assert_eq!(j.prune_segment_files(id, 0).unwrap(), 0);
     }
 
