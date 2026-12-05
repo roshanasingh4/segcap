@@ -18,6 +18,7 @@ import {
   type InputEvent,
   type SegmentRow,
   type SegmentState,
+  type Watermark,
   type Heartbeat,
   type SessionDetail,
   type SessionMeta,
@@ -25,6 +26,7 @@ import {
   type SessionSummary,
 } from "./types";
 import { countSegments, segmentsEnd } from "../lib/segments";
+import { watermarkFromSegments } from "../lib/watermark";
 
 const SEC = HNS_PER_SEC;
 const MIN = 60 * SEC;
@@ -331,6 +333,7 @@ export class DemoApi implements Api {
     const c = countSegments(segs);
     const verified = segs.filter((x) => x.state === "verified");
     const last = segs[segs.length - 1];
+    const mark = this.watermarkOf(s, segs);
     return {
       session_id: s.meta.session_id,
       device_id: s.deviceId,
@@ -348,7 +351,24 @@ export class DemoApi implements Api {
       segment_counts: { total: c.total, pending: c.pending, uploaded: c.uploaded, verified: c.verified, failed: c.failed, lost: c.lost },
       verified_duration_hns: verified.reduce((a, x) => a + x.duration_hns, 0),
       verified_bytes: verified.reduce((a, x) => a + x.size_bytes, 0),
+      final_through: mark.final_through,
+      lost_in_prefix: mark.lost_in_prefix,
+      watermark_hns: mark.watermark_hns,
+      watermark_at: null,
+      stale: false,
+      segment_count: mark.segment_count,
     };
+  }
+
+  private watermarkOf(s: DemoSession, segs: SegmentRow[]): Watermark {
+    const ended = s.state !== "recording";
+    return watermarkFromSegments({ session_id: s.meta.session_id, state: s.state }, segs, ended ? segs.length : null);
+  }
+
+  async getWatermark(id: string): Promise<Watermark | null> {
+    await delay(60);
+    const s = this.find(id);
+    return this.watermarkOf(s, segmentsFor(s, Date.now()));
   }
 
   private heartbeat(now: number, sessionId: string | null): Heartbeat {
@@ -361,6 +381,7 @@ export class DemoApi implements Api {
       encoder: "NVIDIA H.264 Encoder MFT",
       app_version: "0.1.0",
       received_at: new Date(now - 1800).toISOString(),
+      parked: [],
     };
   }
 
@@ -380,6 +401,7 @@ export class DemoApi implements Api {
       meta: s.meta,
       segments: segmentsFor(s, now),
       events: s.events(s.startMs),
+      events_total: s.events(s.startMs).length,
       last_heartbeat: live ? this.heartbeat(now, s.meta.session_id) : null,
       playlist_url: `/v1/sessions/${s.meta.session_id}/playlist.m3u8`,
     });
@@ -403,6 +425,9 @@ export class DemoApi implements Api {
     await delay(100);
     const now = Date.now();
     const live = this.sessions()[0];
+    const liveSegs = segmentsFor(live, now);
+    const liveMark = this.watermarkOf(live, liveSegs);
+    const sealed = segmentsEnd(liveSegs);
     const colorSeen = new Date(now - 2 * 3600_000 - 17 * 60_000).toISOString();
     return [
       {
@@ -412,6 +437,12 @@ export class DemoApi implements Api {
         created_at: new Date(now - 40 * DAY_MS).toISOString(),
         last_seen_at: new Date(now - 1800).toISOString(),
         last_heartbeat: this.heartbeat(now, live.meta.session_id),
+        watermark: {
+          sessions_behind: 1,
+          lag_seconds: Math.max(0, (sealed - liveMark.watermark_hns) / 10_000_000),
+          recorded_head: { session_id: live.meta.session_id, last_sealed_index: liveSegs.length - 1, sealed_hns: sealed, reported_at: new Date(now - 1800).toISOString() },
+          blocked_on: liveMark.blocked_on,
+        },
       },
       {
         device_id: DEVICE_COLOR,
@@ -428,7 +459,9 @@ export class DemoApi implements Api {
           encoder: "Microsoft H.264 Video Encoder MFT",
           app_version: "0.1.0",
           received_at: colorSeen,
+          parked: [],
         },
+        watermark: { sessions_behind: 0, lag_seconds: 0, recorded_head: null, blocked_on: null },
       },
     ].map((d) => toDevice(d));
   }

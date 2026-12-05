@@ -1,6 +1,7 @@
 import type { Device } from "../api/types";
 import { h, replace } from "../dom";
 import { formatAgo, formatBytes, formatPercent } from "../lib/format";
+import { lagDetail, lagText } from "../lib/watermark";
 import type { Cleanup, Ctx } from "../main";
 import { failure, lamp, loading, notice, poll } from "./common";
 
@@ -48,13 +49,23 @@ export function mountDevices(root: HTMLElement, ctx: Ctx): Cleanup {
     const rows = devices.map((d) => {
       const hb = d.last_heartbeat;
       const on = isOnline(d, now);
+      const behind = lagDetail(d.watermark, now);
+      const parked = hb?.parked ?? [];
       return h(
         "tr",
         { class: on ? "row" : "row row-offline" },
         h("td", { class: "c-device" }, h("span", { class: "device-name" }, d.name), h("span", { class: "muted small" }, d.os_version)),
         h("td", { class: "c-status" }, h("span", { class: on && hb?.session_id ? "state state-recording" : "state" }, lamp(on ? (hb?.session_id ? "rec" : "online") : "offline"), on ? (hb?.session_id ? "Recording" : "Online") : "Offline")),
         h("td", { class: "c-hb num" }, hb?.received_at ? formatAgo(hb.received_at, now) : d.last_seen_at ? formatAgo(d.last_seen_at, now) : "Never"),
-        h("td", { class: "c-backlog num" }, hb ? (hb.backlog_segments ? `${hb.backlog_segments} segments, ${formatBytes(hb.backlog_bytes)}` : "Empty") : "Unknown"),
+        h(
+          "td",
+          { class: "c-backlog num" },
+          hb ? (hb.backlog_segments ? `${hb.backlog_segments} segments, ${formatBytes(hb.backlog_bytes)}` : "Empty") : "Unknown",
+          parked.length
+            ? h("span", { class: "muted small", title: parked.map((p) => `${p.session_id}: ${p.reason}`).join("\n") }, `${parked.length} ${parked.length === 1 ? "session" : "sessions"} parked: ${parked[0].reason}`)
+            : null,
+        ),
+        h("td", { class: "c-lag num" }, lagText(d.watermark), behind ? h("span", { class: "muted small" }, behind) : null),
         h("td", { class: "c-overhead" }, hb ? [meter("CPU", hb.cpu_percent), meter("GPU", hb.gpu_percent), on ? null : h("span", { class: "muted small" }, "Last reported")] : "Unknown"),
         h("td", { class: "c-encoder" }, hb?.encoder ?? "Unknown"),
         h("td", { class: "c-version num" }, hb?.app_version ?? "Unknown"),
@@ -72,8 +83,8 @@ export function mountDevices(root: HTMLElement, ctx: Ctx): Cleanup {
           h(
             "tr",
             null,
-            ...["Device", "Status", "Last heartbeat", "Upload backlog", "Overhead", "Encoder", "App version"].map((t, i) =>
-              h("th", { scope: "col", class: ["c-device", "c-status", "c-hb", "c-backlog", "c-overhead", "c-encoder", "c-version"][i] }, t),
+            ...["Device", "Status", "Last heartbeat", "Upload backlog", "Processing lag", "Overhead", "Encoder", "App version"].map((t, i) =>
+              h("th", { scope: "col", class: ["c-device", "c-status", "c-hb", "c-backlog", "c-lag", "c-overhead", "c-encoder", "c-version"][i] }, t),
             ),
           ),
         ),

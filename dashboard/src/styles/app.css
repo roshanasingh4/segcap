@@ -806,6 +806,22 @@ th.c-duration {
   background: var(--tally-soft);
   box-shadow: inset -2px 0 0 var(--tally);
 }
+.sw-processed {
+  /* The tick the timeline draws at the processed watermark. */
+  background:
+    linear-gradient(var(--ink), var(--ink)) center top / 1px 100% no-repeat,
+    linear-gradient(var(--ink), var(--ink)) center bottom / 5px 2px no-repeat;
+}
+
+.facts .processed {
+  max-width: 72ch;
+  margin-bottom: var(--space-2);
+}
+.devices .c-lag .small,
+.devices .c-backlog .small {
+  display: block;
+  font-variant-numeric: normal;
+}
 
 /* ---------- responsive ---------- */
 
@@ -926,6 +942,13 @@ th.c-duration {
   }
   .devices .c-backlog::before {
     content: "Backlog ";
+    color: var(--ink-muted);
+  }
+  .devices .c-lag {
+    grid-column: 1 / -1;
+  }
+  .devices .c-lag::before {
+    content: "Processing lag ";
     color: var(--ink-muted);
   }
   .devices .c-hb::before {

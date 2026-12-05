@@ -36,6 +36,11 @@ export interface TimelineData {
   liveTailFrom: Hns | null;
   /** End of the playable prefix (the HLS playlist). */
   playableEnd: Hns;
+  /**
+   * The server's processed watermark: every segment before `t` is verified
+   * or lost. `label` is the sentence that says so. null when not known.
+   */
+  processed: { t: Hns; label: string } | null;
   fps: number;
   segmentTarget: Hns;
 }
@@ -234,6 +239,7 @@ export class Timeline {
       item("lost", "Lost"),
       item("unknown", "Unknown"),
       item("recovered", "Recovered after crash"),
+      item("processed", "Processed through here"),
       item("rec", "Recording"),
     );
   }
@@ -247,6 +253,8 @@ export class Timeline {
     if (d.segments.some((s) => s.recovered)) present.add("recovered");
     if (d.segments.some((s) => s.state === "verified" && s.start_hns >= d.playableEnd)) present.add("waiting");
     if (d.liveTailFrom !== null) present.add("rec");
+    // The mark is only worth a legend entry while something is still behind it.
+    if (d.processed && d.processed.t < known) present.add("processed");
     present.add("verified");
     for (const li of this.el.querySelectorAll<HTMLElement>(".tl-legend li")) li.hidden = !present.has(li.dataset.k ?? "");
     const lost = d.segments.filter((s) => s.state === "lost");
@@ -257,7 +265,8 @@ export class Timeline {
     if (rec) parts.push(`${rec} recovered after a crash`);
     if (d.playableEnd < known) parts.push(`playable to ${formatClock(d.playableEnd)}; later segments are still being verified`);
     else if (d.segments.length) parts.push(`playable to ${formatClock(d.playableEnd)}`);
-    const summary = parts.length ? parts.join(", ").replace(/^./, (c) => c.toUpperCase()) + ". " : "";
+    let summary = parts.length ? parts.join(", ").replace(/^./, (c) => c.toUpperCase()) + ". " : "";
+    if (d.processed) summary += `${d.processed.label}. `;
     const lanes = this.zoom === "all" ? "Input and app lanes fill in two minutes either side of the playhead; zoom in to load a range." : "";
     this.legendNote.textContent = summary + lanes;
   }
@@ -517,6 +526,16 @@ export class Timeline {
       c.lineTo(xb, y1 + 6.5);
       c.stroke();
       c.setLineDash([]);
+    }
+    // The processed watermark: an ink tick through the lane with its foot
+    // on the bracket line, the same mark the ruler uses for events.
+    if (d.processed && d.processed.t < known) {
+      const x = Math.round(this.x(d.processed.t));
+      if (x >= L.plotX - 2 && x <= L.plotX + L.plotW + 2) {
+        c.fillStyle = P.ink;
+        c.fillRect(x, y0 - 3, 1, hgt + 10);
+        c.fillRect(x - 2, y1 + 6, 5, 2);
+      }
     }
     if (d.liveTailFrom !== null && d.end > d.liveTailFrom) {
       const xa = Math.round(this.x(d.liveTailFrom));
@@ -936,6 +955,7 @@ export class Timeline {
     if (app) lines.push(h("div", { class: "muted" }, appLabel(app.app)));
     const near = d.markers.find((m) => Math.abs(this.x(m.t) - px) <= 5);
     if (near) lines.push(h("div", { class: near.kind === "crash" ? "tip-crash" : "" }, near.label));
+    if (d.processed && Math.abs(this.x(d.processed.t) - px) <= 5) lines.push(h("div", null, d.processed.label));
     this.tip.replaceChildren(...lines);
     this.tip.hidden = false;
     const tw = this.tip.offsetWidth;

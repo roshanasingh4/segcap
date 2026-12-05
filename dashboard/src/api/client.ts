@@ -1,9 +1,14 @@
-import type { ApiError, Device, Heartbeat, InputEvent, SegmentRow, SegmentState, SessionDetail, SessionState, SessionSummary } from "./types";
+import type { ApiError, BlockedOn, Device, DeviceWatermark, Heartbeat, InputEvent, SegmentRow, SegmentState, SessionDetail, SessionState, SessionSummary, Watermark } from "./types";
 
 export interface Api {
   readonly demo: boolean;
   listSessions(): Promise<SessionSummary[]>;
   getSession(id: string): Promise<SessionDetail>;
+  /**
+   * How far the server has processed the session, and what it waits on.
+   * null when the server does not have the route (an older server).
+   */
+  getWatermark(id: string): Promise<Watermark | null>;
   /**
    * Input events of one segment. The server serves them only for verified
    * segments and answers 404/409 otherwise; callers treat a failure as
@@ -112,6 +117,58 @@ export function toSummary(w: Loose): SessionSummary {
     },
     verified_duration_hns: num(w.verified_duration_hns),
     verified_bytes: num(w.verified_bytes),
+    final_through: num(w.final_through),
+    lost_in_prefix: num(w.lost_in_prefix),
+    watermark_hns: num(w.watermark_hns),
+    watermark_at: typeof w.watermark_at === "string" ? w.watermark_at : null,
+    stale: w.stale === true,
+  };
+}
+
+function toBlockedOn(w: unknown): BlockedOn | null {
+  if (!isObj(w) || typeof w.index !== "number") return null;
+  return {
+    index: w.index,
+    state: str(w.state, "absent"),
+    since: typeof w.since === "string" ? w.since : null,
+    error_code: typeof w.error_code === "string" ? w.error_code : null,
+  };
+}
+
+export function toWatermark(w: Loose): Watermark {
+  return {
+    session_id: str(w.session_id),
+    state: SESSION_STATES.includes(w.state as SessionState) ? (w.state as SessionState) : "stopped",
+    segment_count: typeof w.segment_count === "number" ? w.segment_count : null,
+    final_through: num(w.final_through),
+    lost_in_prefix: num(w.lost_in_prefix),
+    watermark_hns: num(w.watermark_hns),
+    advanced_at: typeof w.advanced_at === "string" ? w.advanced_at : null,
+    complete: w.complete === true,
+    stale: w.stale === true,
+    blocked_on: toBlockedOn(w.blocked_on),
+  };
+}
+
+function toDeviceWatermark(w: unknown): DeviceWatermark | null {
+  if (!isObj(w)) return null;
+  const head = w.recorded_head;
+  // The device list carries the oldest incomplete session's view; the
+  // device route puts `blocked_on` at the top level as well.
+  const oldest = isObj(w.oldest_incomplete) ? w.oldest_incomplete : null;
+  return {
+    sessions_behind: num(w.sessions_behind),
+    lag_seconds: typeof w.lag_seconds === "number" && Number.isFinite(w.lag_seconds) ? Math.max(0, w.lag_seconds) : null,
+    recorded_head:
+      isObj(head) && typeof head.session_id === "string"
+        ? {
+            session_id: head.session_id,
+            last_sealed_index: num(head.last_sealed_index),
+            sealed_hns: num(head.sealed_hns),
+            reported_at: typeof head.reported_at === "string" ? head.reported_at : null,
+          }
+        : null,
+    blocked_on: toBlockedOn(w.blocked_on) ?? toBlockedOn(oldest?.blocked_on),
   };
 }
 
@@ -142,6 +199,9 @@ function toHeartbeat(w: unknown): Heartbeat | null {
     encoder: typeof h.encoder === "string" && h.encoder ? h.encoder : null,
     app_version: typeof h.app_version === "string" && h.app_version ? h.app_version : null,
     received_at: str(h.received_at),
+    parked: objects(h.parked)
+      .filter((p) => typeof p.session_id === "string")
+      .map((p) => ({ session_id: str(p.session_id), reason: str(p.reason, "No reason given") })),
   };
 }
 
@@ -163,6 +223,8 @@ export function toDetail(w: Loose): SessionDetail {
     meta: { ...(w.meta as unknown as SessionDetail["meta"]), started_at: str(w.meta.started_at) },
     segments,
     events,
+    events_total: Math.max(num(w.events_total), events.length),
+    segment_count: typeof w.segment_count === "number" ? w.segment_count : null,
     last_heartbeat: toHeartbeat(w.last_heartbeat),
     playlist_url: str(w.playlist_url),
   };
@@ -183,6 +245,7 @@ export function toDevice(w: Loose): Device {
     created_at: str(w.created_at),
     last_seen_at: typeof w.last_seen_at === "string" ? w.last_seen_at : null,
     last_heartbeat: toHeartbeat(w.last_heartbeat),
+    watermark: toDeviceWatermark(w.watermark),
   };
 }
 
@@ -255,6 +318,17 @@ export class HttpApi implements Api {
 
   async getSession(id: string): Promise<SessionDetail> {
     return toDetail(await this.get<Loose>(`/v1/sessions/${encodeURIComponent(id)}`));
+  }
+
+  async getWatermark(id: string): Promise<Watermark | null> {
+    try {
+      return toWatermark(await this.get<Loose>(`/v1/sessions/${encodeURIComponent(id)}/watermark`));
+    } catch (err) {
+      // An older server has no such route; the session view then shows
+      // what it can work out from the segment list alone.
+      if (err instanceof ApiFailure && err.status === 404) return null;
+      throw err;
+    }
   }
 
   async segmentEvents(id: string, index: number): Promise<InputEvent[]> {

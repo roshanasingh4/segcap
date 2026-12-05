@@ -66,6 +66,62 @@ export interface SessionSummary {
   segment_counts: SegmentCounts;
   verified_duration_hns: Hns;
   verified_bytes: number;
+  /** Every index below this is verified or lost on the server. */
+  final_through: number;
+  lost_in_prefix: number;
+  /** Session time the last verified segment below `final_through` ends at. */
+  watermark_hns: Hns;
+  watermark_at: string | null;
+  /** Still `recording`, but nothing was heard from the recorder for a while. */
+  stale: boolean;
+}
+
+/** What a session's processed watermark is waiting on. */
+export interface BlockedOn {
+  index: number;
+  /** `absent`: the server has never heard of the segment. */
+  state: "pending" | "uploaded" | "failed" | "absent" | string;
+  /** When the segment entered that state; null for `absent`. */
+  since: string | null;
+  error_code: string | null;
+}
+
+/** `GET /v1/sessions/{id}/watermark`. */
+export interface Watermark {
+  session_id: string;
+  state: SessionState;
+  segment_count: number | null;
+  final_through: number;
+  lost_in_prefix: number;
+  watermark_hns: Hns;
+  advanced_at: string | null;
+  complete: boolean;
+  stale: boolean;
+  blocked_on: BlockedOn | null;
+}
+
+/** The recorder's head as last reported in a heartbeat. */
+export interface RecordedHead {
+  session_id: string;
+  last_sealed_index: number;
+  sealed_hns: Hns;
+  reported_at: string | null;
+}
+
+/** `watermark` of a `GET /v1/devices` element. */
+export interface DeviceWatermark {
+  /** Sessions of the device that are not completely processed. */
+  sessions_behind: number;
+  /** Recorded but not yet processed, in seconds; null when not known. */
+  lag_seconds: number | null;
+  recorded_head: RecordedHead | null;
+  /** Of the oldest incomplete session. */
+  blocked_on: BlockedOn | null;
+}
+
+export interface ParkedSession {
+  session_id: string;
+  reason: string;
 }
 
 export interface SegmentRow {
@@ -86,6 +142,10 @@ export interface SegmentRow {
   has_audio: boolean | null;
   uploaded_at: string | null;
   verified_at: string | null;
+  /** Input events in the segment's events file, once verified. */
+  events_count?: number | null;
+  /** `ok`, `missing`, `paused`, `dropped:<n>`, `invalid:<n>` or `count_mismatch`. */
+  events_status?: string | null;
 }
 
 /**
@@ -112,13 +172,20 @@ export interface Heartbeat {
   encoder: string | null;
   app_version: string | null;
   received_at: string;
+  /** Sessions the uploader stopped sending because the server refuses them. */
+  parked: ParkedSession[];
 }
 
 /** `GET /v1/sessions/{id}`: summary fields plus detail. */
 export interface SessionDetail extends SessionSummary {
   meta: SessionMeta;
   segments: SegmentRow[];
+  /** The newest events (at most 1000), oldest first. */
   events: ClientEvent[];
+  /** All events the session has, including those not in `events`. */
+  events_total: number;
+  /** Segments the session produced; null until it ended and said so. */
+  segment_count: number | null;
   last_heartbeat: Heartbeat | null;
   /** Absolute, or relative to the API server. */
   playlist_url: string;
@@ -132,6 +199,8 @@ export interface Device {
   created_at: string;
   last_seen_at: string | null;
   last_heartbeat: Heartbeat | null;
+  /** null from a server that does not report it. */
+  watermark: DeviceWatermark | null;
 }
 
 export type MouseButton = "left" | "right" | "middle" | "x1" | "x2";

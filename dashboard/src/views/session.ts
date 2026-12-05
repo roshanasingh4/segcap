@@ -1,10 +1,11 @@
-import { HNS_PER_SEC, type ClientEvent, type Hns, type SessionDetail } from "../api/types";
+import { HNS_PER_SEC, type ClientEvent, type Hns, type SessionDetail, type Watermark } from "../api/types";
 import { DemoPlayer, HlsPlayer, type Player } from "../components/player";
 import { Timeline } from "../components/timeline";
 import { h, replace } from "../dom";
 import { formatAgo, formatBytes, formatDateTime, formatEventTime, formatPercent } from "../lib/format";
 import { CELL_STYLES, countSegments, eventLabel, eventSegment, markers, segmentsEnd } from "../lib/segments";
 import { buildMediaMap, formatClock, formatDuration, formatTimecode, liveElapsed, normalizeSegments, resolveSeek, type MediaMap } from "../lib/time";
+import { processedLine, watermarkFromSegments, watermarkTime } from "../lib/watermark";
 import type { Cleanup, Ctx } from "../main";
 import { failure, loading, poll, stateTag } from "./common";
 
@@ -39,10 +40,17 @@ function fact(label: string, value: string | Node, cls = ""): HTMLElement[] {
 }
 
 /** Cheap change detector for polled session detail. */
-function sessionSignature(d: SessionDetail): string {
+function sessionSignature(d: SessionDetail, w: Watermark): string {
   const counts: Record<string, number> = {};
   for (const s of d.segments) counts[s.state] = (counts[s.state] ?? 0) + 1;
-  return [d.state, d.segments.length, d.events.length, JSON.stringify(counts), d.last_heartbeat?.received_at ?? ""].join("|");
+  const mark = [w.final_through, w.complete, w.stale, w.blocked_on?.state ?? "", w.blocked_on?.since ?? ""].join(",");
+  return [d.state, d.segments.length, d.events.length, d.events_total, JSON.stringify(counts), d.last_heartbeat?.received_at ?? "", mark].join("|");
+}
+
+/** The highest segment index the server knows of, or null without any. */
+function lastIndex(d: SessionDetail, w: Watermark): number | null {
+  if (w.segment_count !== null) return w.segment_count > 0 ? w.segment_count - 1 : null;
+  return d.segments.length ? d.segments[d.segments.length - 1].index : null;
 }
 
 export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: URLSearchParams): Cleanup {
@@ -192,7 +200,7 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
     );
   };
 
-  const update = (d: SessionDetail) => {
+  const update = (d: SessionDetail, w: Watermark) => {
     detail = d;
     const target = d.meta.segment_target_hns;
     const segments = normalizeSegments(d.segments, target);
@@ -222,6 +230,7 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
       end: elapsed,
       liveTailFrom: live ? known : null,
       playableEnd: map.playableEnd,
+      processed: { t: watermarkTime(w, segments), label: processedLine(w, lastIndex(d, w)) },
       fps: d.meta.fps,
       segmentTarget: d.meta.segment_target_hns,
     });
@@ -231,10 +240,10 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
       const t = Number.isFinite(startAt) && startAt > 0 ? startAt * SEC : live ? Math.max(0, map.playableEnd - 20 * SEC) : 0;
       seek(Math.min(t, map.playableEnd));
     }
-    renderFacts(d, segments);
+    renderFacts(d, segments, w);
   };
 
-  const renderFacts = (d: SessionDetail, segments: ReturnType<typeof normalizeSegments>) => {
+  const renderFacts = (d: SessionDetail, segments: ReturnType<typeof normalizeSegments>, w: Watermark) => {
     const m = d.meta;
     const c = countSegments(segments);
     const size = segments.reduce((a, s) => a + s.size_bytes, 0);
@@ -263,6 +272,8 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
         "section",
         null,
         h("h2", null, "Segments"),
+        h("p", { class: "processed" }, `${processedLine(w, lastIndex(d, w))}.`),
+        w.stale ? h("p", { class: "processed muted" }, "Nothing has been heard from the recorder for a while. The session stays open until it reports again.") : null,
         h(
           "dl",
           null,
@@ -317,6 +328,7 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
               }),
             )
           : h("p", { class: "muted" }, "The recorder has not reported any events for this session."),
+        d.events_total > evs.length ? h("p", { class: "muted" }, `Showing the newest ${evs.length} of ${d.events_total} events.`) : null,
       ),
     );
   };
@@ -324,14 +336,17 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
   stopPoll = poll(
     async () => {
       try {
-        const d = await ctx.api.getSession(id);
+        // The watermark is an extra: if it cannot be had (an older server,
+        // a hiccup), it is worked out from the segment list instead.
+        const [d, served] = await Promise.all([ctx.api.getSession(id), ctx.api.getWatermark(id).catch(() => null)]);
         if (disposed) return;
+        const w = served ?? watermarkFromSegments(d, d.segments, d.state === "recording" ? null : (d.segment_count ?? null));
         if (!timeline) build(d);
         // Skip the redraw when nothing changed, except to advance a live tail.
-        const sig = sessionSignature(d);
+        const sig = sessionSignature(d, w);
         if (sig === signature && d.state !== "recording") return;
         signature = sig;
-        update(d);
+        update(d, w);
       } catch (err) {
         if (disposed) return;
         const el = failure(ctx, err, "session");
