@@ -63,7 +63,7 @@ struct RecordArgs {
     #[arg(long)]
     bitrate: Option<u32>,
     /// Target segment length in seconds.
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = 4)]
     segment_secs: u32,
     #[arg(long)]
     no_audio: bool,

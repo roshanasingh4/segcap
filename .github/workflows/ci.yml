@@ -48,3 +48,31 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: test
         run: cargo test --workspace
+
+  # The real capture pipeline on a real Windows desktop session: Windows
+  # Graphics Capture, colour conversion, Media Foundation H.264 (software
+  # encoder: hosted runners have no GPU), segmenting, then a hard kill and
+  # recovery. Hardware encoders are exercised with the same script locally.
+  capture-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Install ffmpeg
+        continue-on-error: true
+        run: choco install ffmpeg -y --no-progress
+      - name: Build recorder
+        run: cargo build --release -p segcap-capture -p segcap-core --bins
+      - name: Capture, kill, recover
+        shell: pwsh
+        run: scripts/ci-capture.ps1 -Out "$env:RUNNER_TEMP\segcap-ci"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: capture-windows
+          path: ${{ runner.temp }}/segcap-ci
+          retention-days: 14
