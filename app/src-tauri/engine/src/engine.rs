@@ -77,6 +77,20 @@ pub struct Status {
     pub verified_segments: u64,
     /// Why uploads are not getting through right now, if they are not.
     pub upload_error: Option<String>,
+    /// Segments in the backlog with a video or events file that is not
+    /// in the data folder. They wait for the file to come back and are
+    /// given up after the uploader's grace period.
+    pub waiting_for_files_segments: u32,
+    /// Segments that went up without their input events, because the
+    /// events file was gone for the whole grace period.
+    pub events_lost_segments: u32,
+    /// How many of those have an events file on this PC again. It is
+    /// kept; nothing is uploaded again.
+    pub events_files_returned: u32,
+    /// Lost segments whose video file is on this PC again, after the
+    /// server had recorded the loss. The files are kept and not
+    /// uploaded.
+    pub lost_files_kept: u32,
     /// Why the last recording stopped on its own, or why the recorder
     /// cannot run at all. Cleared when a recording starts.
     pub last_error: Option<String>,
@@ -126,6 +140,10 @@ impl Status {
             uploaded_bytes: 0,
             verified_segments: 0,
             upload_error: None,
+            waiting_for_files_segments: 0,
+            events_lost_segments: 0,
+            events_files_returned: 0,
+            lost_files_kept: 0,
             last_error: None,
             resuming: None,
             notices: Vec::new(),
@@ -288,8 +306,14 @@ pub struct RecentSession {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoveryReport {
     pub session_id: String,
-    /// Sealed segments that survived intact.
+    /// Sealed segments that survived intact: their files are there, or
+    /// the server already has them.
     pub kept_segments: u32,
+    /// Sealed segments whose video file was not found. Nothing is
+    /// decided about them here: they are uploaded if the file returns
+    /// and given up as lost if it stays away.
+    #[serde(default)]
+    pub missing_segments: u32,
     /// Partial segments cut back to their last complete fragment.
     pub repaired_segments: u32,
     /// Segments with nothing playable, recorded as lost.
@@ -534,6 +558,7 @@ impl MockEngine {
         let recovery = opts.recovery.then(|| RecoveryReport {
             session_id: "0193a3b0-1f52-7c88-8e21-94d0b6f3a210".into(),
             kept_segments: 6,
+            missing_segments: 0,
             repaired_segments: 1,
             lost_segments: 0,
             recovered_at: now_rfc3339(),
@@ -736,6 +761,10 @@ impl Engine for MockEngine {
             uploaded_bytes: 0,
             verified_segments: 0,
             upload_error: None,
+            waiting_for_files_segments: 0,
+            events_lost_segments: 0,
+            events_files_returned: 0,
+            lost_files_kept: 0,
             last_error: None,
             resuming: None,
             notices: Vec::new(),

@@ -427,6 +427,103 @@ fn starts_idle_and_honest_without_a_server() {
     });
 }
 
+/// A sealed segment whose file is gone at startup is left to the
+/// uploader, which waits for it. The banner must not count it as kept:
+/// it may still end up lost.
+#[test]
+fn recovery_does_not_count_a_missing_file_as_kept() {
+    let h = Harness::new();
+    let id = SessionId::new();
+    {
+        let data = h.data_dir();
+        let journal = Journal::open(&data.join(JOURNAL_FILE_NAME)).unwrap();
+        let dir = data.join("sessions").join(id.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        journal.create_session(&meta(id, 30), &dir).unwrap();
+        let crashed = FakeSession {
+            journal,
+            id,
+            dir: dir.clone(),
+            next: Mutex::new(0),
+            on_sealed: Mutex::new(None),
+            failed: AtomicBool::new(false),
+            error: Mutex::new(None),
+            input_logging: Mutex::new(Vec::new()),
+        };
+        for i in 0..3 {
+            crashed.begin(i);
+            crashed.write_and_seal(i);
+        }
+        // Segment 1 lost its video before the app came back.
+        std::fs::remove_file(dir.join(segment_file_name(1))).unwrap();
+    }
+
+    let e = h.engine();
+    let report = e.status().recovery.expect("recovery report in status");
+    assert_eq!(
+        (
+            report.kept_segments,
+            report.missing_segments,
+            report.repaired_segments,
+            report.lost_segments
+        ),
+        (2, 1, 0, 0)
+    );
+}
+
+#[test]
+fn the_status_says_what_the_uploader_knows_about_missing_files() {
+    use segcap_uploader::client::{EventsLostSegment, KeptLostFile};
+    let session_id = SessionId::new();
+    let lost = |index, file_returned| EventsLostSegment {
+        session_id,
+        index,
+        sealed_count: 3,
+        sealed_size: 120,
+        file_returned,
+    };
+    let up = UploaderStats {
+        waiting_for_files_segments: 4,
+        events_lost_segments: vec![lost(1, false), lost(2, true), lost(5, false)],
+        lost_files_kept: vec![KeptLostFile {
+            session_id,
+            index: 7,
+        }],
+        ..UploaderStats::default()
+    };
+    let mut st = Status::idle(&Settings::default());
+    assert_eq!(
+        (
+            st.waiting_for_files_segments,
+            st.events_lost_segments,
+            st.events_files_returned,
+            st.lost_files_kept
+        ),
+        (0, 0, 0, 0)
+    );
+    apply_file_stats(&mut st, &up);
+    assert_eq!(
+        (
+            st.waiting_for_files_segments,
+            st.events_lost_segments,
+            st.events_files_returned,
+            st.lost_files_kept
+        ),
+        (4, 3, 1, 1)
+    );
+    // And takes it back when the uploader does.
+    apply_file_stats(&mut st, &UploaderStats::default());
+    assert_eq!(
+        (
+            st.waiting_for_files_segments,
+            st.events_lost_segments,
+            st.events_files_returned,
+            st.lost_files_kept
+        ),
+        (0, 0, 0, 0)
+    );
+}
+
 #[test]
 fn recovery_is_surfaced_at_startup() {
     let h = Harness::new();

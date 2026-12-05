@@ -48,6 +48,7 @@ use segcap_core::model::{SegmentIndex, SegmentState, SessionId, HNS_PER_SEC};
 use segcap_core::segmenter::SealedSegment;
 use segcap_uploader::{
     ApiError, CancellationToken, HostMetrics, Uploader, UploaderConfig, UploaderHandle,
+    UploaderStats,
 };
 use std::collections::BTreeSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -612,6 +613,28 @@ fn open_core(settings: &Settings) -> Result<Core, String> {
     })
 }
 
+/// Whether a segment still needs its video file on this PC (it is not
+/// uploaded yet) and the file is not found.
+fn file_is_missing(s: &segcap_core::journal::SegmentRow) -> bool {
+    matches!(s.state, SegmentState::Sealed | SegmentState::Uploading)
+        && matches!(std::fs::metadata(&s.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// What the uploader says about segments whose files are not where
+/// they were sealed, as the status shows it.
+fn apply_file_stats(st: &mut Status, up: &UploaderStats) {
+    let count = |n: usize| n.min(u32::MAX as usize) as u32;
+    st.waiting_for_files_segments = up.waiting_for_files_segments.min(u64::from(u32::MAX)) as u32;
+    st.events_lost_segments = count(up.events_lost_segments.len());
+    st.events_files_returned = count(
+        up.events_lost_segments
+            .iter()
+            .filter(|e| e.file_returned)
+            .count(),
+    );
+    st.lost_files_kept = count(up.lost_files_kept.len());
+}
+
 /// Turns the core recovery report into what the banner shows, plus a
 /// sentence about anything recovery could not finish.
 fn summarize_recovery(
@@ -623,17 +646,21 @@ fn summarize_recovery(
     sessions.extend(report.segments_lost.iter().map(|s| s.0));
     // Session ids are time-ordered: the banner links to the latest one.
     let banner = sessions.iter().next_back().map(|latest| {
-        let kept = sessions
+        // Recovery leaves a sealed segment whose file is not there to
+        // the uploader, which waits for the file before it gives the
+        // segment up. Such a segment was not kept, and is not lost yet.
+        let (missing, kept): (Vec<_>, Vec<_>) = sessions
             .iter()
             .filter_map(|id| reads.segments(*id).ok())
             .flatten()
             .filter(|s| {
                 s.state != SegmentState::Lost && !s.info.as_ref().is_some_and(|i| i.recovered)
             })
-            .count();
+            .partition(file_is_missing);
         RecoveryReport {
             session_id: latest.to_string(),
-            kept_segments: kept as u32,
+            kept_segments: kept.len() as u32,
+            missing_segments: missing.len() as u32,
             repaired_segments: report.segments_salvaged.len() as u32,
             lost_segments: report.segments_lost.len() as u32,
             recovered_at: now_rfc3339(),
@@ -2253,6 +2280,7 @@ impl Engine for RealEngine {
                 st.upload_rate_bps = up.rate_bytes_per_sec.max(0.0) as u64;
                 st.uploaded_bytes = up.bytes_uploaded;
                 st.verified_segments = up.verified_segments;
+                apply_file_stats(&mut st, &up);
                 st.upload_error = lock(&run.failed).clone().or(up.last_error);
             }
             None => {
