@@ -53,6 +53,16 @@ impl AppRule {
         }
     }
 
+    /// A rule written on one line: `program.exe`, or `program.exe:text`
+    /// for only the windows whose title contains `text`. (A file name
+    /// cannot contain a colon, so the first one separates the two.)
+    pub fn parse(line: &str) -> Self {
+        match line.split_once(':') {
+            Some((exe, title)) => Self::window(exe.trim(), title.trim()),
+            None => Self::app(line.trim()),
+        }
+    }
+
     /// Does the rule name this window?
     pub fn matches(&self, window: &WindowInfo<'_>) -> bool {
         let exe = window.exe.trim().to_lowercase();
@@ -293,8 +303,8 @@ impl RedactionRules {
     /// One sentence for the user when the rules cannot be used.
     pub fn validate(&self) -> Result<(), String> {
         for (name, list) in [
-            ("blocklist", &self.blocklist),
-            ("allow list", &self.allowlist),
+            ("list of programs that are never recorded", &self.blocklist),
+            ("list of programs to record", &self.allowlist),
         ] {
             if list.len() > MAX_RULES {
                 return Err(format!("The {name} can have at most {MAX_RULES} entries."));
@@ -305,7 +315,7 @@ impl RedactionRules {
         }
         if self.allow_only && self.allowlist.is_empty() {
             return Err(
-                "Add at least one program to the allow list, or turn allow-list mode off: with an empty list nothing would be recorded."
+                "Add at least one program to record, or turn off recording only listed programs: with an empty list nothing would be recorded."
                     .into(),
             );
         }
@@ -319,6 +329,20 @@ mod tests {
 
     fn win<'a>(exe: &'a str, title: &'a str) -> WindowInfo<'a> {
         WindowInfo { exe, title }
+    }
+
+    #[test]
+    fn a_rule_can_be_written_on_one_line() {
+        assert_eq!(AppRule::parse(" notepad.exe "), AppRule::app("notepad.exe"));
+        assert_eq!(
+            AppRule::parse("msedge.exe: [InPrivate]"),
+            AppRule::window("msedge.exe", "[InPrivate]")
+        );
+        // Only the first colon separates; the title keeps the rest.
+        assert_eq!(
+            AppRule::parse("app.exe:a: b"),
+            AppRule::window("app.exe", "a: b")
+        );
     }
 
     #[test]
