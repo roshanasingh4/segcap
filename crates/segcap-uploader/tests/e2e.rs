@@ -892,6 +892,17 @@ async fn conflict_is_retried_not_lost() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_ne!(fx.state(0), SegmentState::Lost);
     assert_ne!(fx.state(0), SegmentState::Verified);
+    // The row says why the segment does not move.
+    let row = fx.journal.segment(fx.session, 0).unwrap().unwrap();
+    assert!(
+        row.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("server conflict"),
+        "{:?}",
+        row.last_error
+    );
+    assert!(row.attempts >= 1);
     let st = api.segment_status(fx.session, 0).await.unwrap();
     assert!(
         matches!(st.state.as_str(), "uploaded" | "verified"),
@@ -1030,23 +1041,29 @@ async fn a_session_directory_that_comes_back_in_time_costs_nothing() {
     let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
         cfg.absence_grace = Duration::from_secs(3600);
     });
+    // Several looks, each written to the journal as a look and not as
+    // a failed upload: the row says once what it waits for, and the
+    // waiting counts no attempt.
     wait_for("looks while the directory is away", || {
         (0..2).all(|i| {
             let row = fx.journal.segment(fx.session, i).unwrap().unwrap();
             assert_eq!(row.state, SegmentState::Sealed, "{:?}", row.last_error);
-            row.attempts >= 3
+            fx.journal.absence(fx.session, i).unwrap().video_waited_ms >= 300
         })
     })
     .await;
     let row = fx.journal.segment(fx.session, 0).unwrap().unwrap();
-    assert!(
-        row.last_error
-            .as_deref()
-            .unwrap_or("")
-            .contains("segment file is missing"),
-        "{:?}",
-        row.last_error
-    );
+    let said = row.last_error.clone().unwrap_or_default();
+    assert!(said.contains("segment file is missing"), "{said:?}");
+    assert_eq!(row.attempts, 0, "waiting for a file counted as attempts");
+    let look = fx.journal.absence(fx.session, 0).unwrap().video_look_ms;
+    wait_for("another look", || {
+        fx.journal.absence(fx.session, 0).unwrap().video_look_ms > look
+    })
+    .await;
+    let row = fx.journal.segment(fx.session, 0).unwrap().unwrap();
+    assert_eq!(row.attempts, 0);
+    assert_eq!(row.last_error.as_deref(), Some(said.as_str()));
     assert!(events_of_kind(&fx, "segment_lost").is_empty());
     let mut rx = handle.stats();
     tokio::time::timeout(
@@ -1101,7 +1118,7 @@ async fn a_lost_segment_whose_file_is_back_is_uploaded_unless_the_server_has_its
     fx.journal.mark_session_registered(fx.session).unwrap();
     for i in 0..2 {
         fx.journal
-            .note_gone(fx.session, i, SegmentFile::Video)
+            .note_gone(fx.session, i, SegmentFile::Video, Duration::from_secs(60))
             .unwrap();
         let event = fx
             .journal
@@ -2088,17 +2105,18 @@ async fn events_moved_away_are_not_replaced_by_an_empty_file() {
     });
     // Tried, several times, and not uploaded: the journal knows the
     // segment had events.
-    wait_for("retries while the events file is away", || {
+    wait_for("looks while the events file is away", || {
         let row = fx.journal.segment(fx.session, 0).unwrap().unwrap();
         assert_eq!(
             row.state,
             SegmentState::Sealed,
             "uploaded without its events file"
         );
-        row.attempts >= 2
+        fx.journal.absence(fx.session, 0).unwrap().events_waited_ms >= 200
     })
     .await;
     let row = fx.journal.segment(fx.session, 0).unwrap().unwrap();
+    assert_eq!(row.attempts, 0, "waiting for a file counted as attempts");
     assert!(
         row.last_error
             .as_deref()
@@ -2304,9 +2322,12 @@ async fn a_lost_events_file_costs_one_segments_events_and_nothing_else() {
     task.await.unwrap().unwrap();
 }
 
-/// The grace period of a missing events file is kept in the journal: an
-/// uploader that is restarted in the middle of it neither starts it
-/// over nor skips it.
+/// The grace period of a missing events file is kept in the journal,
+/// and it counts time in which the file was looked for. An uploader
+/// that is restarted in the middle of it does not start it over, and
+/// the time it was not running does not count: a machine that was off
+/// for longer than the grace period does not give the file up on the
+/// first look after it is back on.
 #[tokio::test]
 async fn the_grace_period_survives_a_restart() {
     let Some(srv) = TestServer::start().await else {
@@ -2316,61 +2337,286 @@ async fn the_grace_period_survives_a_restart() {
     let fx = Fixture::new();
     fx.seal(0, 1000);
     std::fs::remove_file(fx.session_dir.join(events_file_name(0))).unwrap();
-    let grace = Duration::from_secs(5);
-    let gone_since = || fx.journal.absence(fx.session, 0).unwrap().events_gone_ms;
-    let attempts = || fx.journal.segment(fx.session, 0).unwrap().unwrap().attempts;
+    let grace = Duration::from_secs(3);
+    let relook = Duration::from_millis(100);
+    let record = || fx.journal.absence(fx.session, 0).unwrap();
 
     let (stop, task, _handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
         cfg.absence_grace = grace;
+        cfg.absence_relook = relook;
     });
-    wait_for("the absence written down", || gone_since().is_some()).await;
-    let first = gone_since().unwrap();
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    wait_for("the absence written down", || {
+        record().events_gone_ms.is_some()
+    })
+    .await;
+    let first = record().events_gone_ms.unwrap();
+    wait_for("some of the grace period waited", || {
+        record().events_waited_ms >= 500
+    })
+    .await;
     stop.cancel();
     task.await.unwrap().unwrap();
     assert_eq!(fx.state(0), SegmentState::Sealed);
     assert!(events_of_kind(&fx, "events_lost").is_empty());
-    let looks = attempts();
+    let before = record();
+    assert!(
+        before.events_waited_ms < 2000,
+        "the test was too slow: {before:?}"
+    );
 
-    // The uploader is not running for a while; then a new one starts.
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // The uploader is not running for longer than the grace period;
+    // then a new one starts.
+    tokio::time::sleep(grace + Duration::from_millis(500)).await;
     let restarted = unix_ms();
     let (stop, task, _handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
         cfg.absence_grace = grace;
+        cfg.absence_relook = relook;
     });
-    // It has looked, and it neither gave the file up on sight (the
-    // grace is not over) nor started the wait again.
-    wait_for("the new run to look at the segment", || attempts() > looks).await;
-    assert!(
-        unix_ms() - first < grace.as_millis() as i64,
-        "the test was too slow"
-    );
+    // It has looked. It did not give the file up on sight, though the
+    // file was first seen gone more than a grace period ago: nobody
+    // looked in between. And it did not start the wait again.
+    wait_for("the new run to look at the segment", || {
+        record().events_look_ms > before.events_look_ms
+    })
+    .await;
+    let after = record();
+    assert!(unix_ms() - first > grace.as_millis() as i64);
     assert_eq!(fx.state(0), SegmentState::Sealed, "the grace was skipped");
-    assert!(events_of_kind(&fx, "events_lost").is_empty());
-    assert_eq!(gone_since(), Some(first), "the grace was started over");
+    assert!(
+        events_of_kind(&fx, "events_lost").is_empty(),
+        "the time the uploader was not running was counted"
+    );
+    assert_eq!(after.events_gone_ms, Some(first));
+    assert!(
+        after.events_waited_ms >= before.events_waited_ms,
+        "the grace was started over: {before:?} then {after:?}"
+    );
 
     wait_for("the events file given up", || {
         !events_of_kind(&fx, "events_lost").is_empty()
     })
     .await;
     let given_up = unix_ms();
+    // What was left of the grace period was waited out after the
+    // restart: all of it but the part the first run had watched and
+    // the little a single look may add (three relooks).
+    let left = grace.as_millis() as i64 - before.events_waited_ms - 3 * relook.as_millis() as i64;
     assert!(
-        given_up - first >= grace.as_millis() as i64,
-        "given up {} ms after the file was first seen gone",
-        given_up - first
-    );
-    // Counted from the first look of the first run, not from the
-    // restart: a wait started over would end a full grace period after
-    // the restart at the earliest.
-    assert!(
-        given_up - restarted < grace.as_millis() as i64,
-        "given up {} ms after the restart: the wait was started over",
+        given_up - restarted >= left,
+        "given up {} ms after the restart with {left} ms of the grace left",
         given_up - restarted
     );
-    assert_eq!(gone_since(), Some(first));
     wait_for("segment verified", || fx.state(0) == SegmentState::Verified).await;
     let remote = remote_segment(&srv, &token, fx.session, 0).await;
     assert_eq!(remote.events_status.as_deref(), Some("missing"));
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// Like [`upload_directly`], with the events file given: what an
+/// uploader had done when it stopped just before writing `Uploaded` to
+/// its journal.
+async fn upload_with_events(api: &ApiClient, info: &SegmentInfo, data: &[u8], events: &[u8]) {
+    let start = api
+        .start_upload(
+            info,
+            events.len() as u64,
+            &hex::encode(Sha256::digest(events)),
+            5 * MIB,
+        )
+        .await
+        .unwrap();
+    let mut parts = Vec::new();
+    for p in &start.video_parts {
+        let chunk = &data[p.offset as usize..(p.offset + p.size) as usize];
+        let etag = api
+            .put_presigned_bytes(&p.url, chunk.to_vec().into())
+            .await
+            .unwrap();
+        parts.push((p.part_number, etag));
+    }
+    api.put_presigned_bytes(&start.events_url, events.to_vec().into())
+        .await
+        .unwrap();
+    api.complete_upload(info.session_id, info.index, &start.upload_id, &parts)
+        .await
+        .unwrap();
+}
+
+/// The server holds segments complete, with the events that were
+/// sealed, but the journal never got to say `Uploaded` (the uploader
+/// stopped, or the answer was lost, right after the upload was
+/// completed). Before the next run the events files are deleted for
+/// good. There is nothing to send any more: the empty events file the
+/// uploader has left to offer is refused, for ever, because the server
+/// holds another one. The segments must not stay `sealed` over that,
+/// and nothing may say their events were lost: the server has them.
+///
+/// Segment 0 is found like that by this build. Segment 1 also carries
+/// the verdict of a run that had given its events up before asking the
+/// server: that is taken back and said.
+#[tokio::test]
+async fn a_segment_the_server_already_holds_is_not_stuck_without_its_events_file() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    let api = ApiClient::new(&srv.base_url, &token);
+    api.register_session(&meta(fx.session)).await.unwrap();
+    let mut sealed_events = Vec::new();
+    for i in 0..2 {
+        let (info, data) = fx.seal(i, 1000);
+        let events_path = fx.session_dir.join(events_file_name(i));
+        let events = std::fs::read(&events_path).unwrap();
+        assert!(!events.is_empty());
+        upload_with_events(&api, &info, &data, &events).await;
+        std::fs::remove_file(&events_path).unwrap();
+        assert_eq!(fx.state(i), SegmentState::Sealed);
+        sealed_events.push(events);
+    }
+    assert!(fx.journal.mark_events_lost(fx.session, 1).unwrap());
+    fx.seal(2, 1000);
+    fx.journal
+        .set_session_state(fx.session, SessionState::Stopped)
+        .unwrap();
+
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |_| {});
+    wait_for("all three verified", || verified_in(&fx) == 3).await;
+    wait_for_async("the session complete on the server", || async {
+        let d = session_detail(&srv, fx.session).await;
+        d["final_through"] == 3 && d["segment_counts"]["verified"] == 3
+    })
+    .await;
+    // The server still holds the events it was given.
+    for (i, events) in sealed_events.iter().enumerate() {
+        let remote = remote_segment(&srv, &token, fx.session, i as u32).await;
+        assert_eq!(remote.state, "verified");
+        assert_eq!(remote.events_status.as_deref(), Some("ok"), "segment {i}");
+        assert_eq!(
+            remote.events_sha256.as_deref(),
+            Some(hex::encode(Sha256::digest(events)).as_str())
+        );
+    }
+    // Nothing was lost, and nothing says so: no verdict for segment 0,
+    // and the one segment 1 came with is taken back.
+    let lost: Vec<_> = events_of_kind(&fx, "events_lost")
+        .iter()
+        .map(|d| d["index"].clone())
+        .collect();
+    assert_eq!(lost, [serde_json::json!(1)]);
+    let found: Vec<_> = events_of_kind(&fx, "events_found")
+        .iter()
+        .map(|d| d["index"].clone())
+        .collect();
+    assert_eq!(found, [serde_json::json!(1)]);
+    for i in 0..2 {
+        let record = fx.journal.absence(fx.session, i).unwrap();
+        assert!(!record.events_lost, "segment {i}: {record:?}");
+    }
+    assert!(fx.journal.events_lost_segments().unwrap().is_empty());
+    assert!(events_of_kind(&fx, "segment_lost").is_empty());
+    let mut rx = handle.stats();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        rx.wait_for(|s| s.events_lost_segments.is_empty() && s.waiting_for_files_segments == 0),
+    )
+    .await
+    .expect("stats still show events that are not lost")
+    .unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// A segment was given up for a missing file while the server was out
+/// of reach, and its file is being copied back when the uploader next
+/// runs: it is there, but shorter than what was sealed. That is not
+/// "another file": the tombstone is held back until the copy is done,
+/// and then the segment is uploaded.
+#[tokio::test]
+async fn a_file_that_is_still_being_copied_back_keeps_its_tombstone_held() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    let (_, data) = fx.seal(0, 1000);
+    let api = ApiClient::new(&srv.base_url, &token);
+    api.register_session(&meta(fx.session)).await.unwrap();
+    fx.journal.mark_session_registered(fx.session).unwrap();
+    fx.journal
+        .note_gone(fx.session, 0, SegmentFile::Video, Duration::from_secs(60))
+        .unwrap();
+    fx.journal
+        .mark_lost_absent(fx.session, 0, "segment file is missing")
+        .unwrap();
+    // The copy has got half way.
+    std::fs::write(fx.path(0), &data[..data.len() / 2]).unwrap();
+
+    let (stop, task, _handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.absence_grace = Duration::from_secs(3600);
+    });
+    // Many looks later the tombstone has still not left.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(fx.journal.unsent_events().unwrap().len(), 1);
+    assert_eq!(fx.state(0), SegmentState::Lost);
+    let status = api.segment_status(fx.session, 0).await.map(|s| s.state);
+    assert_ne!(
+        status.as_deref().ok(),
+        Some("lost"),
+        "the tombstone was sent"
+    );
+
+    // The copy goes on, and finishes.
+    std::fs::write(fx.path(0), &data[..data.len() - 1]).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fx.state(0), SegmentState::Lost);
+    std::fs::write(fx.path(0), &data).unwrap();
+    wait_for("segment verified", || fx.state(0) == SegmentState::Verified).await;
+    assert!(events_of_kind(&fx, "segment_lost").is_empty());
+    assert_eq!(events_of_kind(&fx, "segment_recovered").len(), 1);
+    assert_eq!(
+        api.segment_status(fx.session, 0).await.unwrap().state,
+        "verified"
+    );
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// The other end of that: a file that stays incomplete, unchanged, for
+/// the whole grace period is not the segment coming back. The loss
+/// stands, the server is told, and the file is left where it is.
+#[tokio::test]
+async fn a_file_that_stays_incomplete_does_not_hold_its_tombstone_for_ever() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    let (_, data) = fx.seal(0, 1000);
+    let api = ApiClient::new(&srv.base_url, &token);
+    api.register_session(&meta(fx.session)).await.unwrap();
+    fx.journal.mark_session_registered(fx.session).unwrap();
+    fx.journal
+        .note_gone(fx.session, 0, SegmentFile::Video, Duration::from_secs(60))
+        .unwrap();
+    fx.journal
+        .mark_lost_absent(fx.session, 0, "segment file is missing")
+        .unwrap();
+    let half = &data[..data.len() / 2];
+    std::fs::write(fx.path(0), half).unwrap();
+
+    let (stop, task, _handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.absence_grace = Duration::from_millis(600);
+    });
+    wait_for_async("the tombstone on the server", || async {
+        api.segment_status(fx.session, 0)
+            .await
+            .is_ok_and(|s| s.state == "lost")
+    })
+    .await;
+    assert_eq!(fx.state(0), SegmentState::Lost);
+    assert_eq!(std::fs::read(fx.path(0)).unwrap(), half);
     stop.cancel();
     task.await.unwrap().unwrap();
 }
