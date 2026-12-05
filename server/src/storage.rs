@@ -398,6 +398,11 @@ impl Storage {
             .collect();
         let next = match (out.is_truncated(), out.next_continuation_token()) {
             (Some(true), Some(t)) => Some(t.to_owned()),
+            // More to come and no way to ask for it: the caller must not
+            // take this page for the end of the listing.
+            (Some(true), None) => {
+                anyhow::bail!("ListObjectsV2 {prefix}: truncated page without a continuation token")
+            }
             _ => None,
         };
         Ok((objects, next))
@@ -438,6 +443,9 @@ impl Storage {
             out.next_upload_id_marker(),
         ) {
             (Some(true), Some(k), Some(u)) => Some((k.to_owned(), u.to_owned())),
+            (Some(true), _, _) => {
+                anyhow::bail!("ListMultipartUploads {prefix}: truncated page without next markers")
+            }
             _ => None,
         };
         Ok((uploads, next))
@@ -586,6 +594,51 @@ impl Storage {
             .send()
             .await
             .context("HeadBucket")?;
+        Ok(())
+    }
+
+    /// Whether any object exists under `prefix`.
+    pub async fn any_under(&self, prefix: &str) -> anyhow::Result<bool> {
+        let out = self
+            .client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .max_keys(1)
+            .send()
+            .await
+            .with_context(|| format!("ListObjectsV2 {prefix}"))?;
+        Ok(!out.contents().is_empty())
+    }
+
+    /// A small object, whole, or `None` if it does not exist.
+    pub async fn get_bytes(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let Some(body) = self.get_stream(key).await? else {
+            return Ok(None);
+        };
+        let bytes = body
+            .collect()
+            .await
+            .with_context(|| format!("GetObject {key}: body"))?;
+        Ok(Some(bytes.into_bytes().to_vec()))
+    }
+
+    /// Write a small object.
+    pub async fn put_bytes(
+        &self,
+        key: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        self.client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .content_type(content_type)
+            .body(ByteStream::from(bytes))
+            .send()
+            .await
+            .with_context(|| format!("PutObject {key}"))?;
         Ok(())
     }
 
