@@ -27,7 +27,10 @@
 //!   WAL allows one writer at a time; `busy_timeout` makes writers queue, and
 //!   every write transaction here is a handful of statements.
 
-use crate::model::{SegmentIndex, SegmentInfo, SegmentState, SessionId, SessionMeta, SessionState};
+use crate::events::EventsDigest;
+use crate::model::{
+    Hns, SegmentIndex, SegmentInfo, SegmentState, SessionId, SessionMeta, SessionState,
+};
 use anyhow::Context;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use std::path::{Component, Path, PathBuf};
@@ -109,7 +112,11 @@ type Migration = fn(&Transaction<'_>, &Path) -> anyhow::Result<()>;
 
 /// Schema migrations, applied in order. `PRAGMA user_version` records how
 /// many have run. Append new entries; never edit an applied one.
-const MIGRATIONS: &[Migration] = &[migrate_v1_schema, migrate_v2_relative_paths];
+const MIGRATIONS: &[Migration] = &[
+    migrate_v1_schema,
+    migrate_v2_relative_paths,
+    migrate_v3_events_digest,
+];
 
 const SCHEMA_V1: &str = r#"
     CREATE TABLE sessions (
@@ -198,6 +205,20 @@ fn migrate_v2_relative_paths(tx: &Transaction<'_>, base: &Path) -> anyhow::Resul
             params![id, idx, rel(path), rel(events)],
         )?;
     }
+    Ok(())
+}
+
+/// v3: what the events file held when its segment was sealed, and whether
+/// the uploader has pruned a verified segment's local files. Rows sealed
+/// before this migration keep `NULL` digests: nothing is known about their
+/// events file beyond what is on disk.
+fn migrate_v3_events_digest(tx: &Transaction<'_>, _base: &Path) -> anyhow::Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE segments ADD COLUMN events_sha256 TEXT;
+         ALTER TABLE segments ADD COLUMN events_size INTEGER;
+         ALTER TABLE segments ADD COLUMN events_count INTEGER;
+         ALTER TABLE segments ADD COLUMN files_pruned INTEGER NOT NULL DEFAULT 0;",
+    )?;
     Ok(())
 }
 
@@ -592,6 +613,19 @@ impl Journal {
         })
     }
 
+    /// The server no longer knows the session (it answered 404): forget
+    /// the acknowledgement so the uploader registers it again.
+    pub fn clear_session_registered(&self, id: SessionId) -> anyhow::Result<()> {
+        self.write(|tx| {
+            let n = tx.execute(
+                "UPDATE sessions SET registered = 0, updated_ms = ?2 WHERE id = ?1",
+                params![id.to_string(), now_ms()],
+            )?;
+            anyhow::ensure!(n == 1, JournalError::SessionNotFound(id));
+            Ok(())
+        })
+    }
+
     pub fn session(&self, id: SessionId) -> anyhow::Result<Option<SessionRow>> {
         let conn = self.lock();
         Ok(conn
@@ -640,8 +674,31 @@ impl Journal {
     }
 
     /// `Recording -> Sealed` only: a sealed segment's facts never change.
+    ///
+    /// Also records the size, SHA-256 and event count of the segment's
+    /// events file as it is right now (the caller has finished and fsynced
+    /// it), so the uploader can later tell whether the sidecar it sends is
+    /// the one that was sealed. No file, or a file that cannot be read,
+    /// records nothing; sealing never fails because of the sidecar.
     pub fn seal_segment(&self, info: &SegmentInfo) -> anyhow::Result<()> {
         let size = i64::try_from(info.size_bytes).context("segment size out of range")?;
+        let events = match self.segment(info.session_id, info.index)? {
+            Some(row) => match crate::events::digest_file(&row.events_path) {
+                Ok(d) => d.map(|d| d.0),
+                Err(e) => {
+                    tracing::warn!(path = %row.events_path.display(), error = %e, "events file unreadable at seal");
+                    None
+                }
+            },
+            None => None,
+        };
+        let events_size = events
+            .as_ref()
+            .map(|d| i64::try_from(d.size_bytes))
+            .transpose()
+            .context("events size out of range")?;
+        let events_count = events.as_ref().map(|d| d.count as i64);
+        let events_sha = events.map(|d| d.sha256);
         self.transition_from(
             info.session_id,
             info.index,
@@ -650,7 +707,8 @@ impl Journal {
             |tx, _| {
                 tx.execute(
                     "UPDATE segments SET start_hns = ?3, duration_hns = ?4, size_bytes = ?5,
-                     sha256 = ?6, recovered = ?7, last_error = NULL
+                     sha256 = ?6, recovered = ?7, last_error = NULL,
+                     events_sha256 = ?8, events_size = ?9, events_count = ?10
                  WHERE session_id = ?1 AND idx = ?2",
                     params![
                         info.session_id.to_string(),
@@ -659,7 +717,10 @@ impl Journal {
                         info.duration_hns,
                         size,
                         info.sha256,
-                        info.recovered
+                        info.recovered,
+                        events_sha,
+                        events_size,
+                        events_count
                     ],
                 )?;
                 Ok(())
@@ -871,6 +932,95 @@ impl Journal {
         rows.map(|r| Ok(self.resolve_segment(r?))).collect()
     }
 
+    /// What the events file of a segment held when it was sealed. `None`
+    /// for rows sealed without a readable events file, and for rows sealed
+    /// before the journal recorded this (schema v2 and older).
+    pub fn events_digest(
+        &self,
+        id: SessionId,
+        index: SegmentIndex,
+    ) -> anyhow::Result<Option<EventsDigest>> {
+        let conn = self.lock();
+        let row: Option<(Option<String>, Option<i64>, Option<i64>)> = conn
+            .query_row(
+                "SELECT events_sha256, events_size, events_count FROM segments
+                 WHERE session_id = ?1 AND idx = ?2",
+                params![id.to_string(), index],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((Some(sha256), Some(size), Some(count))) => Some(EventsDigest {
+                size_bytes: size.max(0) as u64,
+                sha256,
+                count: count.max(0) as u64,
+            }),
+            _ => None,
+        })
+    }
+
+    /// The highest sealed index of a session and the session time its
+    /// segment ends at: how far the recorder has got.
+    pub fn sealed_head(&self, id: SessionId) -> anyhow::Result<Option<(SegmentIndex, Hns)>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT idx, start_hns + duration_hns FROM segments
+                 WHERE session_id = ?1 AND sha256 IS NOT NULL
+                 ORDER BY idx DESC LIMIT 1",
+                params![id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// `verified` segments whose local files have not been pruned yet and
+    /// that were last touched (verified) at least `min_age` ago, by session
+    /// and index.
+    pub fn verified_with_files(&self, min_age: Duration) -> anyhow::Result<Vec<SegmentRow>> {
+        let before =
+            now_ms().saturating_sub(i64::try_from(min_age.as_millis()).unwrap_or(i64::MAX));
+        let conn = self.lock();
+        let mut st = conn.prepare(&format!(
+            "SELECT {SEGMENT_COLS} FROM segments g
+             WHERE g.state = 'verified' AND g.files_pruned = 0 AND g.updated_ms <= ?1
+             ORDER BY g.session_id, g.idx"
+        ))?;
+        let rows = st.query_map(params![before], segment_from_row)?;
+        rows.map(|r| Ok(self.resolve_segment(r?))).collect()
+    }
+
+    /// Delete the local files of one `verified` segment and remember that
+    /// they are gone. Returns the bytes freed. The row stays: the journal
+    /// still knows the segment was recorded and verified. Any other state
+    /// is refused: only the server's verdict makes local bytes disposable.
+    pub fn prune_segment_files(&self, id: SessionId, index: SegmentIndex) -> anyhow::Result<u64> {
+        let row = self
+            .segment(id, index)?
+            .ok_or(JournalError::SegmentNotFound { session: id, index })?;
+        anyhow::ensure!(
+            row.state == SegmentState::Verified,
+            "segment {id}/{index} is {:?}; only verified segments are pruned",
+            row.state
+        );
+        let mut freed = 0;
+        for p in [&row.path, &row.events_path] {
+            if let Ok(m) = std::fs::metadata(p) {
+                freed += m.len();
+            }
+            crate::fsutil::remove_file_if_exists(p)?;
+        }
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE segments SET files_pruned = 1
+                 WHERE session_id = ?1 AND idx = ?2 AND state = 'verified'",
+                params![id.to_string(), index],
+            )?;
+            Ok(())
+        })?;
+        Ok(freed)
+    }
+
     /// Segments in `sealed`, `uploading` or `uploaded`, oldest first, across all sessions.
     pub fn pending_uploads(&self) -> anyhow::Result<Vec<SegmentRow>> {
         let conn = self.lock();
@@ -912,6 +1062,19 @@ impl Journal {
         keep_latest: usize,
         delete_files: bool,
     ) -> anyhow::Result<Vec<SessionId>> {
+        self.prune_verified_where(keep_latest, delete_files, |_| true)
+    }
+
+    /// [`Journal::prune_verified`], restricted to the sessions `eligible`
+    /// accepts (asked after the `keep_latest` most recent candidates are
+    /// set aside). The uploader uses it to prune only what the server has
+    /// confirmed complete and what is past the local retention window.
+    pub fn prune_verified_where(
+        &self,
+        keep_latest: usize,
+        delete_files: bool,
+        eligible: impl Fn(&SessionRow) -> bool,
+    ) -> anyhow::Result<Vec<SessionId>> {
         let candidates: Vec<SessionRow> = {
             let conn = self.lock();
             let mut st = conn.prepare(&format!(
@@ -929,6 +1092,9 @@ impl Journal {
         };
         let mut pruned = Vec::new();
         for session in candidates.into_iter().skip(keep_latest) {
+            if !eligible(&session) {
+                continue;
+            }
             let id = session.meta.session_id;
             if delete_files {
                 // Only files the server has verified. A `lost` row's file
@@ -1658,5 +1824,128 @@ mod tests {
         assert!(j
             .create_session(&m2, &dir.path().join("elsewhere"))
             .is_err());
+    }
+    #[test]
+    fn seal_records_the_events_digest_and_old_rows_still_read() {
+        let (dir, j, id) = setup();
+        // With an events file: its digest is recorded at seal.
+        begin(&j, id, 0);
+        let events = b"{\"t_hns\":1,\"type\":\"key\"}\n{\"t_hns\":2,\"type\":\"key\"}\n";
+        std::fs::write(j.base_dir().join("seg0.jsonl"), events).unwrap();
+        j.seal_segment(&info(id, 0)).unwrap();
+        let d = j.events_digest(id, 0).unwrap().unwrap();
+        assert_eq!(d, crate::events::digest_bytes(events).0);
+        assert_eq!(d.count, 2);
+        // Without one: nothing recorded, and sealing still works.
+        begin(&j, id, 1);
+        j.seal_segment(&info(id, 1)).unwrap();
+        assert!(j.events_digest(id, 1).unwrap().is_none());
+        assert!(j.events_digest(id, 9).unwrap().is_none());
+        assert_eq!(j.sealed_head(id).unwrap(), Some((1, 20)));
+        drop(j);
+
+        // A v2 journal (no digest columns) is migrated in place and its
+        // rows read back unchanged.
+        let old = dir.path().join("old.db");
+        let base = absolute_normalized(dir.path()).unwrap();
+        let m = meta("2026-01-02T00:00:00Z");
+        {
+            let mut c = Connection::open(&old).unwrap();
+            let tx = c.transaction().unwrap();
+            migrate_v1_schema(&tx, &base).unwrap();
+            migrate_v2_relative_paths(&tx, &base).unwrap();
+            tx.execute_batch("PRAGMA user_version = 2").unwrap();
+            tx.execute(
+                "INSERT INTO sessions (id, started_at, meta, state, dir, registered, updated_ms)
+                 VALUES (?1, ?2, ?3, 'stopped', 's', 1, 0)",
+                params![
+                    m.session_id.to_string(),
+                    m.started_at,
+                    serde_json::to_string(&m).unwrap()
+                ],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO segments (session_id, idx, state, path, events_path, start_hns,
+                                       duration_hns, size_bytes, sha256, recovered, updated_ms)
+                 VALUES (?1, 0, 'sealed', 's/seg0.mp4', 's/seg0.jsonl', 0, 10, 1234, ?2, 0, 0)",
+                params![m.session_id.to_string(), "ab".repeat(32)],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let j = Journal::open(&old).unwrap();
+        let row = j.segment(m.session_id, 0).unwrap().unwrap();
+        assert_eq!(row.state, SegmentState::Sealed);
+        assert_eq!(row.info, Some(info(m.session_id, 0)));
+        assert!(j.events_digest(m.session_id, 0).unwrap().is_none());
+        assert_eq!(j.pending_uploads().unwrap().len(), 1);
+        assert_eq!(j.sealed_head(m.session_id).unwrap(), Some((0, 10)));
+        // The registered flag can be withdrawn.
+        assert!(j.session(m.session_id).unwrap().unwrap().registered);
+        j.clear_session_registered(m.session_id).unwrap();
+        assert!(!j.session(m.session_id).unwrap().unwrap().registered);
+        assert!(j.clear_session_registered(SessionId::new()).is_err());
+    }
+
+    #[test]
+    fn segment_files_are_pruned_only_once_verified() {
+        let (_d, j, id) = setup();
+        for i in 0..2 {
+            begin(&j, id, i);
+            std::fs::write(j.base_dir().join(format!("seg{i}.mp4")), b"video").unwrap();
+            std::fs::write(j.base_dir().join(format!("seg{i}.jsonl")), b"{}\n").unwrap();
+            j.seal_segment(&info(id, i)).unwrap();
+        }
+        assert!(
+            j.prune_segment_files(id, 0).is_err(),
+            "sealed, not verified"
+        );
+        assert!(j.base_dir().join("seg0.mp4").exists());
+        j.start_upload(id, 0, "u").unwrap();
+        j.mark_uploaded(id, 0).unwrap();
+        j.mark_verified(id, 0).unwrap();
+
+        // Too young for a one hour window; due with no window.
+        assert!(j
+            .verified_with_files(Duration::from_secs(3600))
+            .unwrap()
+            .is_empty());
+        let due = j.verified_with_files(Duration::ZERO).unwrap();
+        assert_eq!(due.iter().map(|r| r.index).collect::<Vec<_>>(), vec![0]);
+        assert_eq!(j.prune_segment_files(id, 0).unwrap(), 8);
+        assert!(!j.base_dir().join("seg0.mp4").exists());
+        assert!(!j.base_dir().join("seg0.jsonl").exists());
+        assert!(j.base_dir().join("seg1.mp4").exists());
+        // Remembered, and the row is still there.
+        assert!(j.verified_with_files(Duration::ZERO).unwrap().is_empty());
+        assert_eq!(
+            j.segment(id, 0).unwrap().unwrap().state,
+            SegmentState::Verified
+        );
+        // Pruning again is harmless.
+        assert_eq!(j.prune_segment_files(id, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn filtered_prune_skips_ineligible_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = Journal::open(&dir.path().join("j.db")).unwrap();
+        let mut ids = Vec::new();
+        for day in 1..=3 {
+            let m = meta(&format!("2026-01-0{day}T00:00:00Z"));
+            j.create_session(&m, &dir.path().join(format!("s{day}")))
+                .unwrap();
+            j.set_session_state(m.session_id, SessionState::Stopped)
+                .unwrap();
+            ids.push(m.session_id);
+        }
+        let keep = ids[1];
+        let pruned = j
+            .prune_verified_where(0, false, |s| s.meta.session_id != keep)
+            .unwrap();
+        assert_eq!(pruned.len(), 2);
+        assert!(!pruned.contains(&keep));
+        assert_eq!(j.sessions().unwrap().len(), 1);
     }
 }

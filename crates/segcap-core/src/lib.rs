@@ -3,6 +3,7 @@
 //! - [`model`]: wire and storage types shared by client and server
 //! - [`media`]: encoded samples and track configs
 //! - [`codec`]: H.264 SPS / access unit and ADTS helpers
+//! - [`events`]: integrity facts about input events files (JSON Lines)
 //! - [`fmp4`]: fragmented MP4 writer and parser (salvage + verification)
 //! - [`journal`]: SQLite journal of sessions, segments and upload parts
 //! - [`segmenter`]: samples in, sealed segment files out
@@ -18,6 +19,7 @@
 pub mod actions;
 pub mod codec;
 pub mod episodes;
+pub mod events;
 pub mod export;
 pub mod fmp4;
 pub mod fsutil;
