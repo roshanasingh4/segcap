@@ -53,7 +53,9 @@ use crate::geometry::{
 };
 use crate::pacing::{decide, keyframe_due, FramePacer, SlotAction, Tick};
 use crate::source::{self, CapturedFrame, FrameSource};
-use crate::stall::{after_capture, classify, AfterCapture, Interval, Phase, Stamp, MAX_BLOCKED};
+use crate::stall::{
+    after_capture, classify, measured_sleep, AfterCapture, Interval, Phase, Stamp, MAX_BLOCKED,
+};
 use crate::stats::Counters;
 use crate::stop::{
     reason_of, retry_rebuild, stop_err, RecoveryBudget, StopReason, REBUILD_RETRY_EVERY,
@@ -591,7 +593,9 @@ impl VideoThread {
                 Interval::Slept { asleep } => {
                     // Kept for whoever restarts the recording: by the
                     // time it looks, the clocks show no sleep any more.
-                    self.counters.note_sleep(asleep);
+                    // Only sleep the clocks measured: a stall next to a
+                    // suspend notice also ends here, and is none.
+                    self.counters.note_sleep(measured_sleep(mark, woke));
                     return Err(slept(asleep));
                 }
                 Interval::Jump { gap } => {
@@ -676,7 +680,9 @@ impl VideoThread {
                 Interval::Slept { asleep } => {
                     // Kept for whoever restarts the recording: by the
                     // time it looks, the clocks show no sleep any more.
-                    self.counters.note_sleep(asleep);
+                    // Only sleep the clocks measured: a stall next to a
+                    // suspend notice also ends here, and is none.
+                    self.counters.note_sleep(measured_sleep(woke, done));
                     return Err(slept(asleep));
                 }
                 // Longer than any call is given: the process was frozen

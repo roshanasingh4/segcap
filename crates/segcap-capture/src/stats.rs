@@ -95,7 +95,9 @@ impl Counters {
     }
 
     /// A capture loop found on its clocks that the machine slept for about
-    /// `asleep` before the loop ran again.
+    /// `asleep` before the loop ran again. Only for sleep the clocks
+    /// measured (`stall::measured_sleep`), never for an interval that was
+    /// taken for a suspend on the strength of a notification alone.
     pub fn note_sleep(&self, asleep: Hns) {
         self.slept_noticed.fetch_add(asleep.max(0), Relaxed);
     }

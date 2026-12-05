@@ -100,6 +100,26 @@ pub enum Interval {
     Jump { gap: Hns },
 }
 
+/// How long the machine slept between `before` and `after`, as the two
+/// clocks measure it: the wall time the awake clock did not count. Zero
+/// when that is not more than [`SLEEP_EVIDENCE`].
+///
+/// This is narrower than [`Interval::Slept`], which [`classify`] also
+/// answers for a long interval that coincided with a suspend or resume
+/// notice although the clocks show no sleep. Such an interval ends the
+/// session as a suspend, but it is no measured sleep: whoever restarts
+/// the recording must not be told that the machine slept.
+pub fn measured_sleep(before: Stamp, after: Stamp) -> Hns {
+    let wall = after.wall.saturating_sub(before.wall);
+    let awake = after.awake.saturating_sub(before.awake).max(0);
+    let asleep = wall.saturating_sub(awake);
+    if asleep > SLEEP_EVIDENCE {
+        asleep
+    } else {
+        0
+    }
+}
+
 /// Classify the interval from `before` to `after`.
 ///
 /// `suspend_notified` is true when the system reported a suspend or resume
@@ -108,9 +128,8 @@ pub enum Interval {
 /// never turns a short interval into anything.
 pub fn classify(before: Stamp, after: Stamp, phase: Phase, suspend_notified: bool) -> Interval {
     let wall = after.wall.saturating_sub(before.wall);
-    let awake = after.awake.saturating_sub(before.awake).max(0);
-    let asleep = wall.saturating_sub(awake);
-    if asleep > SLEEP_EVIDENCE {
+    let asleep = measured_sleep(before, after);
+    if asleep > 0 {
         return Interval::Slept { asleep };
     }
     let excess = match phase {
@@ -371,6 +390,41 @@ mod tests {
             classify(at(0, 0), at(30 * S, 30 * S), Phase::Work, true),
             Interval::Slept { asleep: 30 * S }
         );
+    }
+
+    #[test]
+    fn only_sleep_the_clocks_show_is_measured_sleep() {
+        use crate::stats::Counters;
+        // The clocks show it: the same figure `classify` gives.
+        let (before, after) = (at(0, 0), at(3 * S, S / 2));
+        assert_eq!(measured_sleep(before, after), 3 * S - S / 2);
+        assert_eq!(
+            classify(before, after, Phase::Work, false),
+            Interval::Slept {
+                asleep: measured_sleep(before, after)
+            }
+        );
+        // A stall of 30 s next to a suspend or resume notice, with the
+        // machine awake all along: the session ends as a suspend, but no
+        // sleep was measured, and none is reported to whoever restarts
+        // the recording. That restart then counts against the budget like
+        // any suspend notice with no sleep behind it.
+        let (before, after) = (at(0, 0), at(30 * S, 30 * S));
+        for phase in [Phase::Work, Phase::Idle { expected: FRAME }] {
+            assert!(matches!(
+                classify(before, after, phase, true),
+                Interval::Slept { .. }
+            ));
+        }
+        assert_eq!(measured_sleep(before, after), 0);
+        let c = Counters::default();
+        c.note_sleep(measured_sleep(before, after));
+        assert_eq!(c.slept_as_of((30 * S, 30 * S)), 0);
+        // Up to the evidence threshold the clocks may simply disagree.
+        assert_eq!(measured_sleep(at(0, 0), at(6 * S, 5 * S)), 0);
+        assert_eq!(measured_sleep(at(0, 0), at(6 * S + 1, 5 * S)), S + 1);
+        // The awake clock never runs backwards into sleep.
+        assert_eq!(measured_sleep(at(0, 10 * S), at(S / 2, 9 * S)), 0);
     }
 
     #[test]
