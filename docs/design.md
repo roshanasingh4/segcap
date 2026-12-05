@@ -189,10 +189,12 @@ Recorder window, 420x640:
 | Rate      6.2 MB/s                   |
 +--------------------------------------+
 | Input logging                        |
-| On. Key codes and clicks are saved.  |
-| Logs key codes and clicks with the   |
-| video. Pause before typing anything  |
-| private.                             |
+| On. Keys, mouse and the focused      |
+| window are saved while recording.    |
+| Logs key codes, mouse activity and   |
+| the focused window with the video.   |
+| Pausing stops all of it: keys,       |
+| mouse, focus and window titles.      |
 | [ Pause input logging  Ctrl+Shift+F9]|
 +--------------------------------------+
 | Recent sessions             Open dash|
@@ -284,3 +286,24 @@ Pass 1, recorder:
   nobody asked for. Focus now moves only on navigation.
 - Settings showed "Server" twice (legend and field label); the field is
   "Address".
+
+Pass 3, after the pre-merge review:
+- Event times now use one clock: local time of day in a fixed-width column,
+  with the session timecode in the tooltip. Monospace stays reserved for
+  timecode and hashes.
+- Ruler labels that would collide with a crash flag or run off the right
+  edge are skipped; the hover tooltip flips left and above near the edge.
+- At 1280px the facts column scrolls inside the player's height, removing
+  the hole under the transport.
+- The recorder could look like it was recording in a build that captures
+  nothing. A simulated engine now shows a permanent strip under the header.
+  It is neutral with an amber edge: an all-amber strip merged with the amber
+  recovery banner directly below it.
+- The pause button advertised a shortcut that might not be registered. The
+  key cap appears only when the shortcut works; otherwise an amber-edged
+  note under the button says so and links to Settings.
+- Privacy copy names everything that is logged (key codes, mouse activity,
+  the focused window) and says that pausing stops all of it.
+- Errors no longer fade after six seconds; they stay with a Dismiss button.
+- The idle timecode used the faint ink, below text contrast; it uses the
+  muted ink.

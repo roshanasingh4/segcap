@@ -128,19 +128,65 @@ legend {
 .message {
   position: sticky;
   bottom: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
   padding: 10px var(--space-4);
   background: var(--ink);
   color: var(--rack);
   font-size: var(--step-s);
 }
+.message-text {
+  flex: 1;
+  min-width: 0;
+}
 .message-error {
   box-shadow: inset 3px 0 0 var(--tally);
 }
+.message-close {
+  font: inherit;
+  font-weight: 600;
+  color: inherit;
+  background: none;
+  border: 1px solid currentColor;
+  border-radius: var(--r-key);
+  padding: 1px 8px;
+  cursor: pointer;
+  flex: none;
+}
+.message-close:focus-visible {
+  outline-color: var(--rack);
+}
 
-.preview-note {
-  font-size: var(--step-xs);
-  color: var(--ink-faint);
-  padding: 6px var(--space-4) 10px;
+/* Simulated engine notice: a fixed strip under the header, never
+   dismissible. Neutral ground with an amber edge, so it reads as a standing
+   condition and does not merge with the amber recovery banner below it. */
+.sim-bar {
+  padding: 7px var(--space-4) 7px calc(var(--space-4) - 3px);
+  background: var(--panel-sunk);
+  border-left: 3px solid var(--amber);
+  border-bottom: 1px solid var(--rule);
+  color: var(--ink);
+  font-size: var(--step-s);
+  font-weight: 560;
+}
+
+.priv-warn {
+  margin-top: var(--space-2);
+  font-size: var(--step-s);
+  color: var(--ink);
+  padding-left: 10px;
+  box-shadow: inset 3px 0 0 var(--amber);
+}
+.link {
+  font: inherit;
+  color: var(--cobalt);
+  background: none;
+  border: 0;
+  padding: 0;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
 }
 
 /* ---------- keys ---------- */
@@ -324,7 +370,7 @@ kbd {
   font-weight: 460;
   letter-spacing: -0.02em;
   line-height: 1.1;
-  color: var(--ink-faint);
+  color: var(--ink-muted);
 }
 .on-air .tc.big {
   color: var(--ink);
@@ -649,4 +695,9 @@ legend {
   .mark .mark-ground {
     fill: #303949;
   }
+}
+
+.page-title:focus,
+.body:focus {
+  outline: none;
 }

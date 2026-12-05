@@ -44,15 +44,20 @@ async function boot() {
   const tally = h("div", { class: "tally", "aria-hidden": "true" });
   const device = h("span", { class: "device" });
   const navBtn = h("button", { class: "key quiet", type: "button" });
-  const body = h("main", { class: "body" });
-  const bar = h("div", { class: "message", role: "status", "aria-live": "polite" });
+  const body = h("main", { class: "body", tabindex: "-1" });
+  // Permanent while the simulated engine runs, so a demo build is never
+  // mistaken for one that records.
+  const simBar = h("p", { class: "sim-bar", hidden: true }, "Simulated recorder. Nothing is captured or uploaded.");
+  const barText = h("span", { class: "message-text" });
+  const barClose = h("button", { class: "message-close", type: "button", hidden: true }, "Dismiss");
+  const bar = h("div", { class: "message", role: "status", "aria-live": "polite" }, barText, barClose);
   root.append(
     tally,
     h("header", { class: "top" }, h("span", { class: "brand" }, svg(MARK), "segcap"), device, navBtn),
+    simBar,
     body,
     bar,
   );
-  if (backend.preview) root.append(h("p", { class: "preview-note" }, "Browser preview with a simulated recorder."));
 
   let view: View | null = null;
   let current: ViewName = "recorder";
@@ -75,16 +80,12 @@ async function boot() {
       navigated = true;
       paint();
     },
+    // Errors stay until dismissed; confirmations fade after six seconds.
     fail(err) {
-      app.say(errorMessage(err));
-      bar.classList.add("message-error");
+      show(errorMessage(err), true);
     },
     say(message) {
-      bar.classList.remove("message-error");
-      bar.textContent = message;
-      bar.hidden = false;
-      clearTimeout(barTimer);
-      barTimer = window.setTimeout(() => (bar.hidden = true), 6000);
+      show(message, false);
     },
     async refresh() {
       app.status = await backend.invoke("get_status");
@@ -93,10 +94,24 @@ async function boot() {
   };
   bar.hidden = true;
 
+  function show(message: string, error: boolean) {
+    clearTimeout(barTimer);
+    bar.classList.toggle("message-error", error);
+    barText.textContent = error ? `Error: ${message}` : message;
+    barClose.hidden = !error;
+    bar.hidden = false;
+    if (!error) barTimer = window.setTimeout(() => (bar.hidden = true), 6000);
+  }
+  barClose.addEventListener("click", () => {
+    bar.hidden = true;
+    (view?.focus ?? body).focus({ preventScroll: true });
+  });
+
   const paint = () => {
     const s = app.status;
     document.documentElement.dataset.state = s.state;
     tally.hidden = s.state !== "recording";
+    simBar.hidden = !s.simulated;
     device.textContent = s.device_name;
     view?.update?.(s);
   };

@@ -47,7 +47,8 @@ export function recorderView(app: App): View {
 
   /* Transport */
   const recLabel = h("span", { class: "rec-label" }, "Record");
-  const recKey = h("button", { class: "rec-key", type: "button", "aria-pressed": "false" }, h("span", { class: "rec-lamp", "aria-hidden": "true" }), recLabel);
+  // The visible label flips between Record and Stop, so no aria-pressed.
+  const recKey = h("button", { class: "rec-key", type: "button" }, h("span", { class: "rec-lamp", "aria-hidden": "true" }), recLabel);
   const tc = h("div", { class: "tc big", "aria-hidden": "true" }, "00:00:00:00");
   const tcLive = h("span", { class: "visually-hidden", role: "timer", "aria-live": "off" });
   const sub = h("p", { class: "sub" });
@@ -83,13 +84,15 @@ export function recorderView(app: App): View {
   /* Input logging */
   const privState = h("p", { class: "priv-state" });
   const pauseKey = h("button", { class: "key wide pause", type: "button", "aria-pressed": "false" });
+  const hotkeyWarn = h("p", { class: "priv-warn", hidden: true });
   const privacy = h(
     "section",
     { class: "unit privacy", "aria-label": "Input logging" },
     h("h2", { class: "unit-title" }, "Input logging"),
     privState,
-    h("p", { class: "priv-line" }, "Logs key codes and clicks with the video. Pause before typing anything private."),
+    h("p", { class: "priv-line" }, "Logs key codes, mouse activity and the focused window with the video. Pausing stops all of it: keys, mouse, focus and window titles. Video keeps recording."),
     pauseKey,
+    hotkeyWarn,
   );
 
   /* Footer */
@@ -135,7 +138,7 @@ export function recorderView(app: App): View {
     update(app.status);
   });
 
-  /* Timecode runs locally between 500 ms status pushes. */
+  /* Timecode runs locally between 500 ms status pushes, only while recording. */
   let base = { elapsed: 0, at: performance.now(), recording: false, fps: 30 };
   let raf = 0;
   const reduce = matchMedia("(prefers-reduced-motion: reduce)");
@@ -144,10 +147,16 @@ export function recorderView(app: App): View {
     raf = requestAnimationFrame(frame);
     if (reduce.matches && now - lastPaint < 500) return;
     lastPaint = now;
-    const e = base.recording ? base.elapsed + (now - base.at) * 10_000 : base.elapsed;
-    tc.textContent = timecode(e, base.fps);
+    tc.textContent = timecode(base.elapsed + (now - base.at) * 10_000, base.fps);
   };
-  raf = requestAnimationFrame(frame);
+  const clock = (recording: boolean) => {
+    if (recording && !raf) raf = requestAnimationFrame(frame);
+    if (!recording) {
+      cancelAnimationFrame(raf);
+      raf = 0;
+      tc.textContent = timecode(base.elapsed, base.fps);
+    }
+  };
 
   let lastAnnounced = -1;
 
@@ -184,6 +193,7 @@ export function recorderView(app: App): View {
   const update = (s: Status) => {
     const recording = s.state === "recording";
     base = { elapsed: s.elapsed_hns, at: performance.now(), recording, fps: s.fps };
+    clock(recording);
     const secs = Math.floor(s.elapsed_hns / 10_000_000);
     if (recording && secs % 60 === 0 && secs !== lastAnnounced) {
       lastAnnounced = secs;
@@ -193,7 +203,6 @@ export function recorderView(app: App): View {
     if (!banner.hidden !== !!s.recovery || (s.recovery && !banner.childElementCount)) renderBanner(s);
 
     transport.classList.toggle("on-air", recording);
-    recKey.setAttribute("aria-pressed", String(recording));
     recLabel.textContent = recording ? "Stop" : s.state === "starting" ? "Starting" : s.state === "stopping" ? "Stopping" : "Record";
     recKey.setAttribute("aria-label", recording ? "Stop recording" : "Start recording");
     sub.textContent = recording
@@ -223,11 +232,14 @@ export function recorderView(app: App): View {
     privacy.classList.toggle("paused", !s.input_logging);
     privState.textContent = s.input_logging
       ? recording
-        ? "On. Key codes and clicks are being saved."
-        : "On. Key codes and clicks are saved while recording."
-      : "Paused. Video still records; keys and clicks are not saved.";
+        ? "On. Keys, mouse and the focused window are being saved."
+        : "On. Keys, mouse and the focused window are saved while recording."
+      : "Paused. Video still records; keys, mouse, focus and titles are not saved.";
     pauseKey.setAttribute("aria-pressed", String(!s.input_logging));
-    replace(pauseKey, s.input_logging ? "Pause input logging" : "Resume input logging", h("kbd", null, hotkey));
+    // Advertise the shortcut only when it is registered and works.
+    replace(pauseKey, s.input_logging ? "Pause input logging" : "Resume input logging", s.hotkey_registered ? h("kbd", null, hotkey) : null);
+    hotkeyWarn.hidden = s.hotkey_registered;
+    if (!s.hotkey_registered) replace(hotkeyWarn, `The shortcut ${hotkey} is not working: another app may already use it. `, h("button", { class: "link", type: "button", onclick: () => app.go("settings") }, "Choose another in Settings"));
   };
 
   return {

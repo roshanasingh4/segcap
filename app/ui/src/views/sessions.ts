@@ -6,7 +6,7 @@ const STATE: Record<string, string> = { recording: "Recording", stopped: "Stoppe
 
 export function sessionsView(app: App): View {
   const list = h("ol", { class: "sessions" }, h("li", { class: "help" }, "Loading recent sessions"));
-  const el = h("div", { class: "page" }, h("h1", { class: "page-title" }, "Recent sessions"), list);
+  const el = h("div", { class: "page" }, h("h1", { class: "page-title", tabindex: "-1" }, "Recent sessions"), list);
 
   void app.backend
     .invoke("list_recent_sessions")

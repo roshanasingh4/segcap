@@ -38,6 +38,10 @@ export interface Status {
   enrolled: boolean;
   device_name: string;
   recovery: RecoveryReport | null;
+  /** The simulated engine is running: nothing is captured or uploaded. */
+  simulated: boolean;
+  /** The pause shortcut is registered with the OS and works from any app. */
+  hotkey_registered: boolean;
 }
 
 export type EncoderPreference = "auto" | "hardware" | "software";

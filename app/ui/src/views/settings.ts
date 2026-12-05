@@ -48,7 +48,7 @@ export function comboFromEvent(e: KeyboardEvent): string | null {
 
 export function settingsView(app: App): View {
   const form = h("form", { class: "settings", novalidate: true });
-  const el = h("div", { class: "page" }, h("h1", { class: "page-title" }, "Settings"), form);
+  const el = h("div", { class: "page" }, h("h1", { class: "page-title", tabindex: "-1" }, "Settings"), form);
   const save = h("button", { class: "key primary", type: "submit" }, "Save settings");
   const error = h("p", { class: "form-error", role: "alert", hidden: true });
 
@@ -87,7 +87,11 @@ export function settingsView(app: App): View {
     );
     const audio = toggle("Record system audio", s.audio);
     const titles = toggle("Record window titles", s.record_window_titles, "Titles often include document and file names, such as brand_spot_v7.prproj. When off, only the app name is saved.");
-    const logging = toggle("Log input when recording starts", s.input_logging, "Key codes and clicks are saved with the video. Pause any time from the main window or with the shortcut below.");
+    const logging = toggle(
+      "Log input when recording starts",
+      s.input_logging,
+      "Key codes, mouse activity and the focused window are saved with the video. Pause any time from the main window or with the shortcut below; pausing stops all of it.",
+    );
     const hotkey = h("input", { class: "field mono-field", type: "text", value: s.pause_hotkey, readOnly: true, "aria-label": "Shortcut to pause and resume input logging. Focus and press the new keys." });
     hotkey.addEventListener("keydown", (e) => {
       if (e.key === "Tab" || e.key === "Escape") return;
@@ -114,7 +118,13 @@ export function settingsView(app: App): View {
         field("Capture method", capture, "Automatic uses Windows Graphics Capture and falls back to Desktop Duplication. Changes apply to the next session."),
         audio.row,
       ),
-      h("fieldset", null, h("legend", null, "Privacy"), logging.row, field("Pause shortcut", hotkey, "Works from any app. Focus the field and press the new keys."), titles.row),
+      h("fieldset", null, h("legend", null, "Privacy"), logging.row, field(
+          "Pause shortcut",
+          hotkey,
+          app.status.hotkey_registered
+            ? "Works from any app. Focus the field and press the new keys."
+            : `${s.pause_hotkey} is not working: another app may already use it. Press different keys and save.`,
+        ), titles.row),
       h("fieldset", null, h("legend", null, "Storage"), field("Data folder", dataDir, "Segments and the journal stay here until the server has verified them.")),
       error,
       h("div", { class: "form-actions" }, save, h("button", { class: "key quiet", type: "button", onclick: () => app.go("recorder") }, "Cancel")),

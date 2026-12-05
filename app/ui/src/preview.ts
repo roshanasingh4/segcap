@@ -1,9 +1,11 @@
 /**
  * Browser preview of the recorder, mirroring MockEngine in
  * app/src-tauri/src/engine.rs. Used by `npm run dev` outside Tauri and for
- * screenshots. Query flags: `recording=<seconds>` starts already recording,
- * `recovery=1` shows a crash recovery report, `firstrun=1` starts unenrolled,
- * `paused=1` starts with input logging paused.
+ * screenshots. Like MockEngine it starts unenrolled with no history.
+ * Query flags: `demo=1` starts enrolled with two past sessions,
+ * `recording=<seconds>` starts already recording (implies demo),
+ * `recovery=1` shows a crash recovery report, `paused=1` starts with input
+ * logging paused, `hotkey=0` simulates a shortcut another app holds.
  */
 import type { Backend } from "./backend";
 import type { Commands, Events, RecentSession, SegmentTile, Settings, Status } from "./types";
@@ -15,7 +17,7 @@ export class PreviewBackend implements Backend {
   readonly preview = true;
   private listeners = new Map<keyof Events, Set<(p: never) => void>>();
   private settings: Settings = {
-    server_url: "https://capture.example.com",
+    server_url: "",
     fps: 30,
     encoder: "auto",
     capture_method: "auto",
@@ -25,7 +27,8 @@ export class PreviewBackend implements Backend {
     record_window_titles: true,
     pause_hotkey: "Ctrl+Shift+F9",
   };
-  private enrolled = true;
+  private enrolled = false;
+  private hotkeyOk = true;
   private recording = false;
   private startedAt = 0;
   private lastSeal = 0;
@@ -42,15 +45,18 @@ export class PreviewBackend implements Backend {
   ];
 
   constructor(q: URLSearchParams) {
-    if (q.get("firstrun") === "1") {
-      this.enrolled = false;
-      this.settings.server_url = "";
+    const rec = Number(q.get("recording"));
+    if (q.get("demo") === "1" || rec > 0) {
+      this.enrolled = true;
+      this.settings.server_url = "https://capture.example.com";
+    } else {
+      this.sessions = [];
     }
+    if (q.get("hotkey") === "0") this.hotkeyOk = false;
     if (q.get("paused") === "1") this.settings.input_logging = false;
     if (q.get("recovery") === "1") {
       this.recovery = { session_id: this.sessions[0].session_id, kept_segments: 6, repaired_segments: 1, lost_segments: 0, recovered_at: new Date().toISOString() };
     }
-    const rec = Number(q.get("recording"));
     if (rec > 0) {
       this.start();
       this.startedAt = performance.now() - rec * 1000;
@@ -151,6 +157,8 @@ export class PreviewBackend implements Backend {
       enrolled: this.enrolled,
       device_name: this.enrolled ? "EDIT-BAY-04" : "",
       recovery: this.recovery,
+      simulated: true,
+      hotkey_registered: this.hotkeyOk,
     };
   }
 
@@ -194,13 +202,15 @@ export class PreviewBackend implements Backend {
         const s = a?.settings as Settings;
         if (![15, 24, 30, 60].includes(s.fps)) throw { code: "invalid", message: "Frame rate must be 15, 24, 30 or 60 fps." };
         if (!s.data_dir.trim()) throw { code: "invalid", message: "Choose a data folder for segments and the journal." };
+        if (!/^([a-z]:\\|\\\\|\/)/i.test(s.data_dir.trim())) throw { code: "invalid", message: "Enter the data folder as a full path, for example C:\\Users\\you\\AppData\\Local\\segcap." };
         if (!s.pause_hotkey.trim()) throw { code: "invalid", message: "Set a shortcut for pausing input logging, for example Ctrl+Shift+F9." };
-        this.settings = { ...s };
+        if (s.pause_hotkey !== this.settings.pause_hotkey) this.hotkeyOk = true;
+        // Only enroll changes the server.
+        this.settings = { ...s, server_url: this.settings.server_url };
         return { ...this.settings };
       }
       case "enroll": {
-        const url = String(a?.serverUrl ?? "").trim().replace(/\/+$/, "");
-        if (!/^https?:\/\/.{3,}/.test(url)) throw { code: "invalid", message: "Enter the server address with https://, for example https://capture.example.com." };
+        const url = serverOrigin(String(a?.serverUrl ?? ""));
         if (String(a?.enrollKey ?? "").trim().length < 8) throw { code: "invalid", message: "The enrollment key is too short. Copy SEGCAP_ENROLL_KEY from the server's environment." };
         await new Promise((r) => setTimeout(r, 700));
         this.enrolled = true;
@@ -217,4 +227,22 @@ export class PreviewBackend implements Backend {
         return null;
     }
   }
+}
+
+/** Mirrors normalize_server_url in engine.rs: returns the origin or throws. */
+export function serverOrigin(raw: string): string {
+  const fail = (message: string) => ({ code: "invalid", message });
+  const example = "Enter the server address with https://, for example https://capture.example.com.";
+  let u: URL;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    throw fail(example);
+  }
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname.toLowerCase());
+  if (u.protocol === "http:" && !loopback) throw fail("Use https:// for the server address. Plain http works only for localhost.");
+  if (u.protocol !== "https:" && u.protocol !== "http:") throw fail(example);
+  if (u.username || u.password) throw fail("Remove the user name and password from the server address; the enrollment key goes in its own field.");
+  if (u.search || u.hash || raw.includes("#") || u.pathname !== "/") throw fail("Enter only the server address, without a path, for example https://capture.example.com.");
+  return u.origin;
 }
