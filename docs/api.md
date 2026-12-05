@@ -490,23 +490,34 @@ A file that is gone is not given up at once either, because of the
 renames and moves that look the same. It gets a grace period,
 `absence_grace`, one hour by default:
 
-1. The first look that finds the file gone writes the time to the
-   journal (`video_gone_ms` or `events_gone_ms` on the segment's row).
-   The segment stays `sealed` and in the backlog; nothing is uploaded and
-   the server is told nothing. Its `last_error` says what is missing and
-   how long is left, and the stats count it in
-   `waiting_for_files_segments`.
+1. The first look that finds the file gone starts the wait and writes
+   it to the journal (on the segment's row, per file: `video_gone_ms` or
+   `events_gone_ms`, the time of that look; `video_look_ms` or
+   `events_look_ms`, the time of the latest look; `video_waited_ms` or
+   `events_waited_ms`, how long has been waited). The segment stays
+   `sealed` and in the backlog; nothing is uploaded and the server is
+   told nothing. Its `last_error` says what is missing, and the stats
+   count it in `waiting_for_files_segments`. Waiting is not a failed
+   upload: `last_error` is written when the wait begins, not on every
+   look, and the looks do not count in the row's `attempts`.
 2. The segment is looked at again every `absence_relook` (a minute by
-   default). A look that finds the file ends the wait, clears the time,
-   and the segment is uploaded as if nothing had happened. A look that
-   finds the file out of sight also ends the wait: if the file is found
-   gone again later, the grace period starts over.
-3. When a look finds the file gone and the recorded time is at least
-   `absence_grace` old, the file is given up (below). The time is in the
-   journal, so restarting the recorder neither starts the wait over nor
-   skips it. It is measured on the machine's clock; a recorded time that
-   lies in the future (the clock was set back) is replaced by the time of
-   the look, so the wait is never longer than `absence_grace`.
+   default). A look that finds the file ends the wait, clears the
+   record, and the segment is uploaded as if nothing had happened. A
+   look that finds the file out of sight also ends the wait: if the file
+   is found gone again later, the grace period starts over.
+3. Each look that finds the file gone adds the time since the look
+   before it to the wait, but at most three times `absence_relook`. When
+   the wait reaches `absence_grace`, the file is given up (below).
+
+The wait therefore counts time in which the recorder was looking, not
+time on the clock. Time in which it was not running, the machine was
+switched off or asleep, or by which the clock was set forward, adds at
+most those three relooks, however long it was: a folder that was seen
+gone once in the evening is not given up by the first look after the
+machine is switched on the next morning. A clock that was set back adds
+nothing. The wait is in the journal, so restarting the recorder does not
+start it over. On the clock, the wait is never shorter than
+`absence_grace`; it is longer by whatever time nobody looked.
 
 The video is hashed only after both files have been found, so a segment
 that waits costs a look per try, not a read of the recording. A video
@@ -536,7 +547,16 @@ back and has the size and SHA-256 that were sealed:
 
 A `segment_lost` event that has not been sent yet is held back while its
 file is on disk again, until that look has decided. A file that is back
-with other bytes is left alone and the loss stands.
+with other bytes (it is longer than the sealed file, or it has the
+sealed size and another SHA-256) is left alone and the loss stands.
+
+A file that is shorter than the sealed one, or that cannot be read, is
+not decided: that is what a file looks like while it is being copied
+back, or while another program has it open. It is looked at again at
+every look and its `segment_lost` event stays held back. If it stays
+that way, without its size or modification time changing, for
+`absence_grace`, it is taken for other bytes: the event is sent and the
+loss stands.
 
 #### An events file that is given up
 
@@ -555,9 +575,22 @@ seal. A lost events file therefore costs the events of one segment and
 nothing else: the video is uploaded and verified, the watermark passes
 the index, and the rest of the session follows.
 
-The `events_lost` event is logged once per segment, in the same journal
-transaction that flags the segment, and is sent to the server like any
-other event:
+The segment is flagged, and the `events_lost` event logged, when the
+server has agreed to take the video with the empty events file, not
+when the grace period ends. The server can refuse the empty file: it may
+already hold this very video, `uploaded` or `verified`, with an events
+file. That happens when an upload was completed and the recorder stopped
+(or lost the answer) before its journal said so, and the events file was
+deleted before the next try. The recorder then reads the server's row.
+If it is about the video that was sealed (same SHA-256 and size), the
+segment is `uploaded` in the journal, nothing is sent, and no
+`events_lost` event is logged: nothing was lost. If the row is about
+another video, the conflict is retried with backoff like any other, and
+the segment's `last_error` says so.
+
+The event is logged once each time a segment's events file is given up,
+in the same journal transaction that flags the segment, and is sent to
+the server like any other event:
 
 ```json
 {"kind": "events_lost",
@@ -582,10 +615,16 @@ If the events file comes back:
 - **Within the grace period:** the wait ends and the segment is uploaded
   with the file. No event is logged.
 - **After it was given up, before the upload was completed:** the file
-  goes up with the video after all. The journal takes the flag back and
-  logs one `events_found` event with detail `{"index": 7}`. (If the
-  server already holds the video with the empty events file, that upload
-  stands, and the next case applies.)
+  goes up with the video after all. If it is, by its SHA-256, the file
+  that was sealed, the journal takes the flag back and logs one
+  `events_found` event with detail `{"index": 7}`; any other file in its
+  place goes up as it is and the flag stays. (If the server already
+  holds the video with the empty events file, that upload stands, and
+  the next case applies.) The flag is also taken back, with the same
+  event, when the server turns out to hold the video with the sealed
+  events from an earlier upload. If the upload is rejected afterwards
+  and the file is gone again when it is retried, it is given up again
+  and a second `events_lost` event is logged.
 - **After the video went up as `missing`:** nothing is uploaded again
   and nothing is deleted. Pruning keeps both files, because the server
   does not hold these events (see "Local pruning", condition 5); the
@@ -693,9 +732,12 @@ its segments by what the server says about that index. It never infers
 which ones were lost from a count.
 
 **Upgrading.** The journal gains three columns for the grace period
-(schema version 4). The change is additive and applied when the journal
-is opened; segments recorded before it read as never seen gone. An older
-recorder refuses to open a journal a newer one has written, as before.
+(schema version 4) and four for the time waited (schema version 5). The
+changes are additive and applied when the journal is opened; segments
+recorded before them read as never seen gone. A wait that was running
+under schema version 4 goes on with nothing waited yet, because that
+version timed it by the clock alone. An older recorder refuses to open a
+journal a newer one has written, as before.
 
 A recorder that did not prune before starts with the
 default: on its first pass after the upgrade it deletes the local files of
