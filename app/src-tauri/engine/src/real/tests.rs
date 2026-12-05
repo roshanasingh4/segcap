@@ -3072,6 +3072,49 @@ fn a_recording_sealed_for_an_install_goes_on_when_the_install_is_given_up() {
 }
 
 #[test]
+fn a_given_up_install_does_not_resume_a_recording_the_user_stopped() {
+    let h = Harness::new();
+    let (gate, stop) = Gate::new();
+    let e = h.hooked_engine(Hooks {
+        stop,
+        ..Hooks::default()
+    });
+    e.start_recording().unwrap();
+    // The user stops; the last segment is still being saved when the
+    // install begins to seal.
+    let stopper = {
+        let e = e.clone();
+        thread::spawn(move || e.stop_recording())
+    };
+    wait_state(&e, RecorderState::Stopping);
+    h.gate.begin_install().unwrap();
+    let sealer = {
+        let e = e.clone();
+        thread::spawn(move || seal_before_install(&e, Duration::from_secs(20)))
+    };
+    thread::sleep(Duration::from_millis(150));
+    gate.open();
+    stopper.join().unwrap().unwrap();
+    let sealed = sealer.join().unwrap();
+    assert_eq!(
+        sealed,
+        Sealed {
+            idle: true,
+            ended_recording: false
+        }
+    );
+    // The install is given up: what the user stopped stays stopped.
+    h.gate.end_install();
+    assert!(matches!(
+        resume_after_install(&*e, &h.gate, sealed),
+        Ok(false)
+    ));
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert_eq!(h.fake.starts(), 1);
+    assert!(h.errors().is_empty());
+}
+
+#[test]
 fn a_pending_restart_does_not_start_once_the_gate_is_closed() {
     let h = Harness::new();
     let e = h.engine();

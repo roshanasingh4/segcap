@@ -489,16 +489,21 @@ fn install_now(app: &AppHandle) -> CmdResult<()> {
     // new session, unless the app was torn down or is quitting. Still
     // under `exit`: a quit asked for meanwhile seals this one too.
     if !torn_down {
-        if let Err(e) = resume_after_install(&*state.engine, &state.gate, sealed) {
-            let _ = app.emit(
-                "error",
-                segcap_app_engine::engine::EngineError {
-                    code: "install".into(),
-                    message: format!(
-                        "The recording that was stopped for the update could not be started again: {e}"
-                    ),
-                },
-            );
+        match resume_after_install(&*state.engine, &state.gate, sealed) {
+            Ok(_) => {}
+            // The user started one in the meantime: it is recording.
+            Err(segcap_app_engine::engine::EngineFailure::Busy(_)) => {}
+            Err(e) => {
+                let _ = app.emit(
+                    "error",
+                    segcap_app_engine::engine::EngineError {
+                        code: "install".into(),
+                        message: format!(
+                            "The recording that was stopped for the update could not be started again: {e}"
+                        ),
+                    },
+                );
+            }
         }
         super::push_status(app);
     }

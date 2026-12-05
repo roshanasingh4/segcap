@@ -461,8 +461,11 @@ pub struct Sealed {
     pub idle: bool,
     /// The seal itself ended a recording, or cancelled a restart that was
     /// pending: one that got in between the check that nothing records
-    /// and the closing of the gate. A stop the user had already asked for
-    /// does not count.
+    /// and the closing of the gate. This is taken from the answer to the
+    /// seal's own stop: only one the engine accepted counts. A recording
+    /// the user stopped does not, whether their stop was under way when
+    /// the seal began or got in just ahead of the seal's (which is then
+    /// refused as busy), and neither does a stop that failed.
     pub ended_recording: bool,
 }
 
@@ -472,15 +475,22 @@ pub struct Sealed {
 pub fn seal_before_install<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duration) -> Sealed {
     let deadline = Instant::now() + timeout;
     let left = || deadline.saturating_duration_since(Instant::now());
-    let mut stopping: Option<mpsc::Receiver<()>> = None;
+    // The stop under way, if any: answers whether it was this seal's stop
+    // that ended the recording.
+    let mut stopping: Option<mpsc::Receiver<bool>> = None;
     let mut ended_recording = false;
     loop {
         match engine.status().state {
             RecorderState::Idle => {
+                // The engine is idle a moment before the stop that made
+                // it so returns: hear how it went.
+                if let Some(done) = stopping.take() {
+                    ended_recording |= done.recv_timeout(left()).unwrap_or(false);
+                }
                 return Sealed {
                     idle: true,
                     ended_recording,
-                }
+                };
             }
             // A pending restart is cancelled the same way a recording is
             // stopped; an attempt that is under way is stopped as soon as
@@ -491,18 +501,18 @@ pub fn seal_before_install<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duratio
                 let spawned = std::thread::Builder::new()
                     .name("segcap-quit-stop".into())
                     .spawn(move || {
-                        // A refusal means the state moved under us; the
-                        // loop sees where to.
-                        if let Err(e @ EngineFailure::Internal(_)) = engine.stop_recording() {
+                        // A refusal means the state moved under us (the
+                        // user stopped it first, for one); the loop sees
+                        // where to. Only a stop that was accepted is
+                        // this seal's doing.
+                        let stopped = engine.stop_recording();
+                        if let Err(e @ EngineFailure::Internal(_)) = &stopped {
                             eprintln!("stop on quit failed: {e}");
                         }
-                        let _ = done_tx.send(());
+                        let _ = done_tx.send(stopped.is_ok());
                     });
                 match spawned {
-                    Ok(_) => {
-                        stopping = Some(done);
-                        ended_recording = true;
-                    }
+                    Ok(_) => stopping = Some(done),
                     Err(e) => eprintln!("stop on quit could not start: {e}"),
                 }
             }
@@ -522,14 +532,13 @@ pub fn seal_before_install<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duratio
         match &stopping {
             // Wakes as soon as the stop returns, and never waits past the
             // deadline for it.
-            Some(done) => {
-                if !matches!(
-                    done.recv_timeout(pause),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ) {
+            Some(done) => match done.recv_timeout(pause) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                answer => {
+                    ended_recording |= answer.unwrap_or(false);
                     stopping = None;
                 }
-            }
+            },
             None => std::thread::sleep(pause),
         }
     }
@@ -971,6 +980,7 @@ mod tests {
     struct StuckStop {
         inner: MockEngine,
         stopping: AtomicBool,
+        how: StopGoes,
     }
 
     impl Engine for StuckStop {
@@ -985,9 +995,21 @@ mod tests {
             self.inner.start_recording()
         }
         fn stop_recording(&self) -> EngineResult<()> {
-            self.stopping.store(true, Ordering::SeqCst);
-            loop {
-                std::thread::sleep(Duration::from_secs(3600));
+            match self.how {
+                StopGoes::Never => {
+                    self.stopping.store(true, Ordering::SeqCst);
+                    loop {
+                        std::thread::sleep(Duration::from_secs(3600));
+                    }
+                }
+                StopGoes::UserWasFirst => {
+                    self.inner.stop_recording()?;
+                    Err(EngineFailure::Busy("Not recording.".into()))
+                }
+                StopGoes::Fails => {
+                    self.inner.stop_recording()?;
+                    Err(EngineFailure::Internal("the disk is full".into()))
+                }
             }
         }
         fn set_input_logging(&self, enabled: bool) -> EngineResult<()> {
@@ -1013,6 +1035,18 @@ mod tests {
         }
     }
 
+    /// How the stop of a [`StuckStop`] goes.
+    #[derive(Clone, Copy)]
+    enum StopGoes {
+        /// It never comes back.
+        Never,
+        /// The user's stop got in just ahead: the recording is stopped,
+        /// and this stop is refused as busy.
+        UserWasFirst,
+        /// The recording stops, with an error.
+        Fails,
+    }
+
     #[test]
     fn quitting_is_bounded_even_when_the_stop_never_returns() {
         let engine = Arc::new(StuckStop {
@@ -1024,6 +1058,7 @@ mod tests {
                 },
             ),
             stopping: AtomicBool::new(false),
+            how: StopGoes::Never,
         });
         engine.start_recording().unwrap();
         let began = Instant::now();
@@ -1033,6 +1068,55 @@ mod tests {
         assert!(took < Duration::from_secs(5), "{took:?}");
         // The stop was attempted, once.
         assert!(engine.stopping.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_seal_only_claims_a_recording_its_own_stop_ended() {
+        let gate = Arc::new(ExitGate::default());
+        let limit = Duration::from_secs(10);
+        // The seal's stop is accepted: it ended the recording, and a
+        // given-up install starts it again.
+        let engine = Arc::new(demo_engine());
+        engine.start_recording().unwrap();
+        let sealed = seal_before_install(&engine, limit);
+        assert_eq!(
+            sealed,
+            Sealed {
+                idle: true,
+                ended_recording: true
+            }
+        );
+        assert!(matches!(
+            resume_after_install(&*engine, &gate, sealed),
+            Ok(true)
+        ));
+        assert_eq!(engine.status().state, RecorderState::Recording);
+
+        // The user's stop got in just ahead of the seal's, or the stop
+        // failed: the recording is over, but not by this seal, and a
+        // given-up install leaves it stopped.
+        for how in [StopGoes::UserWasFirst, StopGoes::Fails] {
+            let engine = Arc::new(StuckStop {
+                inner: demo_engine(),
+                stopping: AtomicBool::new(false),
+                how,
+            });
+            engine.start_recording().unwrap();
+            let sealed = seal_before_install(&engine, limit);
+            assert_eq!(
+                sealed,
+                Sealed {
+                    idle: true,
+                    ended_recording: false
+                }
+            );
+            assert!(matches!(
+                resume_after_install(&*engine, &gate, sealed),
+                Ok(false)
+            ));
+            assert_eq!(engine.status().state, RecorderState::Idle);
+        }
+        assert!(gate.wait_for_starts(Duration::ZERO));
     }
 
     #[test]
