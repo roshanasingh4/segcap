@@ -67,7 +67,7 @@ On Linux, `cargo check` in `src-tauri` needs
 The browser preview (`npm run dev`, then open http://localhost:1420) uses
 `ui/src/preview.ts`, a TypeScript mirror of `MockEngine`. It starts
 unenrolled. Flags: `?demo=1` (enrolled, two past sessions),
-`?recording=<seconds>`, `?recovery=1`, `?paused=1`, `?hotkey=0` (shortcut
+`?recording=<seconds>`, `?recovery=1`, `?files=1` (segments with missing and returned files), `?paused=1`, `?hotkey=0` (shortcut
 held by another app), `?view=settings|sessions`,
 `?update=ready|required|downloading|held|halted|failed|local` (what the
 About section shows).
@@ -227,7 +227,10 @@ The plugin's own webview commands are not granted in
   `%LOCALAPPDATA%\segcap-data`; see below),
   opens the journal and runs crash recovery. A session that was interrupted
   shows in the recovery banner (`Status.recovery`, until dismissed) and as
-  "Interrupted" in recent sessions. If the data directory is in use or
+  "Interrupted" in recent sessions. The banner counts a sealed segment
+  whose video file is not found as `missing_segments`, not as kept:
+  recovery leaves it to the uploader, which uploads it if the file returns
+  and gives it up as lost if it does not. If the data directory is in use or
   cannot be opened the app still starts; `Status.last_error` says why and
   recording fails with the same message.
 - **Default data directory.** `%LOCALAPPDATA%\segcap-data`, next to and
@@ -275,7 +278,14 @@ The plugin's own webview commands are not granted in
   owned by the engine for the whole life of the app: uploads continue after
   a recording stops and resume from the journal after a restart. Every
   sealed segment wakes it. `Status` carries its backlog, rate, uploaded
-  bytes, verified count and last error (`upload_error`). When not enrolled
+  bytes, verified count and last error (`upload_error`). It also carries
+  what the uploader knows about files that are not where they were sealed,
+  each shown as a line under the backlog while it is not zero:
+  `waiting_for_files_segments` (backlog segments waiting for a file that is
+  not in the data folder), `events_lost_segments` (segments uploaded
+  without their input events, with `events_files_returned` of them having
+  an events file on this PC again) and `lost_files_kept` (lost segments
+  whose file is back and is kept, not uploaded). When not enrolled
   nothing is uploaded, `Status.enrolled` is false, `backlog_*` counts the
   segments kept on this PC and the window says "Not connected. Recordings
   stay on this PC."

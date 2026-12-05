@@ -4,7 +4,8 @@
  * screenshots. Like MockEngine it starts unenrolled with no history.
  * Query flags: `demo=1` starts enrolled with two past sessions,
  * `recording=<seconds>` starts already recording (implies demo),
- * `recovery=1` shows a crash recovery report, `paused=1` starts with input
+ * `recovery=1` shows a crash recovery report, `files=1` shows segments
+ * with missing and returned files, `paused=1` starts with input
  * logging paused, `hotkey=0` simulates a shortcut another app holds,
  * `update=ready|required|downloading|held|halted|failed|local` sets what the
  * About section shows (default: a stable build that is up to date).
@@ -42,6 +43,7 @@ export class PreviewBackend implements Backend {
   private verifyAt: { index: number; at: number }[] = [];
   private rate = 0;
   private recovery: Status["recovery"] = null;
+  private files = false;
   private update: UpdateStatus = {
     version: "0.1.0",
     channel: "stable",
@@ -73,8 +75,9 @@ export class PreviewBackend implements Backend {
     this.previewUpdate(q.get("update"));
     if (q.get("paused") === "1") this.settings.input_logging = false;
     if (q.get("recovery") === "1") {
-      this.recovery = { session_id: this.sessions[0].session_id, kept_segments: 6, repaired_segments: 1, lost_segments: 0, recovered_at: new Date().toISOString() };
+      this.recovery = { session_id: this.sessions[0].session_id, kept_segments: 6, missing_segments: q.get("files") === "1" ? 2 : 0, repaired_segments: 1, lost_segments: 0, recovered_at: new Date().toISOString() };
     }
+    this.files = q.get("files") === "1";
     if (rec > 0) {
       this.start();
       this.startedAt = performance.now() - rec * 1000;
@@ -203,6 +206,10 @@ export class PreviewBackend implements Backend {
       uploaded_bytes: 0,
       verified_segments: 0,
       upload_error: null,
+      waiting_for_files_segments: this.files ? 2 : 0,
+      events_lost_segments: this.files ? 3 : 0,
+      events_files_returned: this.files ? 1 : 0,
+      lost_files_kept: this.files ? 1 : 0,
       last_error: null,
       resuming: null,
       notices: [],

@@ -19,6 +19,8 @@ export interface SegmentTile {
 export interface RecoveryReport {
   session_id: string;
   kept_segments: number;
+  /** Sealed segments whose video file was not found: not kept, not lost yet. */
+  missing_segments: number;
   repaired_segments: number;
   lost_segments: number;
   recovered_at: string;
@@ -47,6 +49,14 @@ export interface Status {
   verified_segments: number;
   /** Why uploads are not getting through right now. */
   upload_error: string | null;
+  /** Backlog segments with a file that is not in the data folder; they wait for it. */
+  waiting_for_files_segments: number;
+  /** Segments uploaded without their input events: the events file was gone. */
+  events_lost_segments: number;
+  /** How many of those have an events file on this PC again. */
+  events_files_returned: number;
+  /** Lost segments whose file is back on this PC; kept, not uploaded. */
+  lost_files_kept: number;
   /** Why the last recording stopped on its own, or why the recorder cannot run. */
   last_error: string | null;
   /** While state is "resuming": what the recorder waits for, e.g. "Resuming after sleep". */
