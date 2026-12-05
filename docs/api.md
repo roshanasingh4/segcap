@@ -65,9 +65,11 @@ Body:
 neither). `events_count` is the number of events (lines that are JSON
 objects) the recorder counted when it sealed the segment. `events_status`
 says what the recorder knows about the file: `ok`, `missing` (input logging
-was on, yet there is no file; an empty one is uploaded in its place),
-`paused` (input logging was off) or `dropped:<n>` (the recorder discarded
-`n` events). Anything else is `400 invalid`. See "Events integrity".
+was on, yet there certainly is no file and the recorder knows of no events
+in it; an empty one is uploaded in its place, see "Events files that are
+not there"), `paused` (input logging was off) or `dropped:<n>` (the
+recorder discarded `n` events). Anything else is `400 invalid`. See
+"Events integrity".
 
 → `200`
 ```json
@@ -126,11 +128,29 @@ Readable with the viewer token and by the device that owns the session
 there are no more rows. One request reads at most `limit` rows through the
 primary key, whatever the session's length.
 
+Each row says which bytes it is about, for both files of the segment:
+
+| Field | Meaning |
+|---|---|
+| `sha256`, `size_bytes` | SHA-256 (lowercase hex) and size of the video file |
+| `events_sha256`, `events_size` | SHA-256 (lowercase hex) and size of the events file. An empty file has size 0 and the SHA-256 of no bytes |
+| `events_status`, `events_count` | see "Events integrity" |
+
+All four checksum and size fields are the values the client registered
+with the upload. Once the row is `verified` the verifier has read the
+stored bytes of both files and found exactly these sizes and checksums
+(a segment whose events file does not match its registration is `failed`,
+not `verified`), and they do not change afterwards: a later upload of
+other bytes for a `verified` index is `409 conflict`. They are `null` on a
+row that has none (a `lost` tombstone for a segment that was never
+uploaded).
+
 This is the bounded read a recorder uses before it deletes local files: for
 exactly the indexes it is about to delete it checks that the row is
-`verified` and that `sha256` and `size_bytes` are those of its own file
-(see "Local pruning"). It is also how the dashboard reads the rows of a
-session past the first 500.
+`verified`, that `sha256` and `size_bytes` are those of its own video file,
+and that `events_sha256` and `events_size` are those of its own events
+file (see "Local pruning"). It is also how the dashboard reads the rows of
+a session past the first 500.
 
 ### `GET /v1/sessions/{session_id}/watermark`
 How far the server has processed a session. Readable with the viewer token
@@ -187,7 +207,12 @@ answer is always the current view. `wait` is at most 25 (more is
 `400 invalid`) and is cut to two seconds less than the server's request
 deadline; without `after` the request never waits. A waiting request holds
 no database connection, and works across server instances (advances are
-announced with Postgres `NOTIFY`, with a 5 s re-check as a safety net).
+announced with Postgres `NOTIFY`; as a safety net each waiting request
+also looks again every 5 to 7.5 s, at an interval drawn at random for each
+look, so requests that began to wait together do not come back together).
+When a server process falls behind on announcements, its waiting requests
+may have missed theirs: each then looks again after a random delay of up
+to 2 s, not all at the same instant.
 A waiting request also gives back its place under the concurrent request
 limit for the time it waits, so held long polls never keep heartbeats or
 uploads out.
@@ -199,6 +224,13 @@ over a cap is not an error: it is answered at once with the current view,
 exactly as if `wait` had run out. A client must therefore not assume that
 an answer without news took `wait` seconds, and should pause briefly
 before asking again (the recorder waits 2 s).
+
+A long poll does not fail because the database is busy. If a waiting
+request cannot get a database connection for one of its looks, it is
+answered with the view of its last look, again as if `wait` had run out.
+If the request finds no connection before it has any view to give, the
+answer is `503 unavailable` with a `Retry-After` header (in seconds), as
+for every other route in that situation; it is never `500`.
 
 A long poll is woken by every change to the view, not only by an advance:
 the blocking segment going from `pending` to `uploaded` (which changes
@@ -366,6 +398,7 @@ zero; queue gauges are read from the database on each request.
 | `segcap_verify_jobs_buried` | gauge | jobs buried because they never finished |
 | `segcap_watermark_long_polls` | gauge | watermark long polls waiting right now |
 | `segcap_watermark_long_polls_over_cap_total` | counter | long polls answered at once because a waiting cap was reached |
+| `segcap_watermark_long_polls_pool_timeout_total` | counter | waiting long polls answered with their last view because no database connection came free in time |
 | `segcap_http_requests_in_flight` | gauge | API requests running right now |
 | `segcap_segments_verified_total` | counter | segments verified |
 | `segcap_segments_failed_total{code}` | counter | segments failed, by `error_code` |
@@ -392,23 +425,53 @@ contract above. Other clients are free to differ, except where this says
 
 The uploader tells two kinds of "no" apart.
 
-- The server refuses the device or the session as a whole: `401` or `403`.
-  Nothing of that session can get through until someone acts, so the
-  session is *parked*: no further uploads for it, its files stay, nothing
-  is marked lost, and other sessions carry on. A parked session is tried
-  again once an hour (`park_retry`) and reported in the heartbeat's
-  `parked` list and in the uploader's stats.
-- The server refuses one segment as it is: `413`, `400`, `422`, or
-  `limit_exceeded` (too large, over the session's quota, invalid). Only
-  that segment is set aside, as *refused*. Its files stay, it is not
-  marked lost, and the rest of its session uploads normally. It is offered
-  again once per park interval in case the server's limits were raised.
-  It shows in the stats (`refused_segments`), in the heartbeat's `refused`
-  list, and as one `segment_refused` event with detail
+- The server refuses the device for the session, or the session as a
+  whole: `401` or `403` on any request about it, or a registration
+  (`PUT /v1/sessions/{id}`) answered with anything that is neither success
+  nor a transient error, such as the per-device session quota. Nothing of
+  that session can get through until someone acts, so the session is
+  *parked*: no uploads, events or watermark polls for it, its files stay,
+  nothing is marked lost, and other sessions carry on. A parked session is
+  tried again once an hour (`park_retry`) or when the recorder restarts,
+  and is reported in the heartbeat's `parked` list and in the uploader's
+  stats. A session the server does not know (`404`) is not parked: it is
+  registered again.
+- The server refuses one segment as it is: `400`, `413`, `422`, or the
+  error code `limit_exceeded` with any status (too large, over the
+  session's index limit, invalid). Only that segment is set aside, as
+  *refused*. Its files stay, it is not marked lost, and the rest of its
+  session uploads normally. It is offered again once per park interval, in
+  case the server's limits were raised, and once after a restart. It shows
+  in the stats (`refused_segments`), in the heartbeat's `refused` list,
+  and as one `segment_refused` event with detail
   `{"index": 7, "reason": "..."}` per distinct reason.
 
 Neither ever deletes a file. A session with a refused segment does not
 reach `complete` on the server until the segment is accepted or given up.
+
+### Events files that are not there
+
+A segment's events file that cannot be found when the segment is about to
+be uploaded is never quietly replaced by an empty file. The recorder's
+journal records the size, SHA-256 and event count of the events file when
+the segment is sealed, and the uploader goes by that:
+
+| The events file is not found, and | the uploader |
+|---|---|
+| its folder cannot be seen either (storage that is away) | waits and tries again; nothing is uploaded |
+| the journal recorded events in it at seal | waits and tries again for as long as the file is missing; the segment is never uploaded without it |
+| the journal recorded an empty file at seal | uploads an empty file (the same bytes) |
+| the journal recorded nothing, and the folder is there without the file | uploads an empty file with `events_status` `missing` (or `paused`) |
+
+The journal has no record for segments sealed by a recorder older than
+this record, and for segments whose events file could not be read at
+seal. For those, a file that is certainly not there is all the uploader
+can go by, so the last row applies. If such a file turns up again later,
+it is not lost: pruning compares the bytes on disk with what the server
+holds (below) and keeps both files of the segment.
+
+The same check of the video file and the events file runs when an
+interrupted upload is resumed, not only before a new one.
 
 ### Local pruning
 
@@ -418,8 +481,9 @@ looked for once a minute (`prune_interval`). `local_retention: None`
 turns it off and keeps every file. The journal keeps the segment's row
 (flagged as pruned) until its whole session is finished with.
 
-Pruning fails closed. A segment's files are deleted only when all of the
-following hold in the same prune pass:
+A segment has two local files, the video and the events file, and
+nothing else is ever deleted by pruning. Pruning fails closed: the files
+are deleted only when all of the following hold in the same prune pass:
 
 1. The journal has the segment as verified for at least `local_retention`.
 2. A watermark fetched from the server in this pass (never one remembered
@@ -427,18 +491,59 @@ following hold in the same prune pass:
    device and puts the index below `final_through`.
 3. A segments range read in this pass shows the row for exactly that
    index as `verified`, with the `sha256` and `size_bytes` the journal
-   recorded for the local file.
+   recorded for the video file.
+4. The video file on disk, hashed in this pass, has that SHA-256 and
+   size.
+5. The events file on disk, hashed in this pass, has the row's
+   `events_sha256` and `events_size`; and where the journal recorded the
+   events file at seal, the row's values equal that record too. An events
+   file that is certainly not on disk needs no confirmation of its own,
+   but if the journal recorded one at seal, the row must hold exactly
+   that.
+
+What each deletion requires:
+
+| What is deleted | Confirmation required |
+|---|---|
+| A segment's video file | 1 to 5: the server holds a verified copy of these very bytes, and of the segment's events |
+| A segment's events file | 1 to 5: the server holds a verified copy of these very bytes |
+| A session's rows in the journal | every verified segment's files were pruned as above (or are certainly gone), every event was sent, and a watermark fetched in this pass says the session is `complete` with the `segment_count` the journal holds |
+| A session's folder | its journal rows were just removed, and it is empty. A folder with anything left in it stays |
+
+Nothing else is deleted: files of segments that are `lost`, `refused` or
+not yet verified are never touched, and the journal itself is not derived
+data that could be rebuilt from the files.
+
+If the video matches and the events file does not (condition 5), both
+files stay. The recorder says so once per segment: an error in its stats,
+a count in `prune_unconfirmed_segments`, and one `prune_unconfirmed` event
+with detail `{"index": 7, "reason": "..."}`. This is what protects an
+events file that was out of its folder when the segment was uploaded and
+came back afterwards.
 
 No answer, an answer about another session or device, a missing row, a
-different state or a different checksum all mean the files stay, and the
-session is looked at again ten minutes later (sooner when a long poll
-reports that its watermark moved). A server whose database was restored
-from a backup, or that lost a segment for any reason, therefore costs no
-local data: the recorder uploads again instead. One pass asks about at
-most 8 sessions and reads at most 4 pages of rows for each; the rest
-waits for the next pass.
+different state or a different checksum all mean the files stay. A
+segment that was asked about and could not be pruned is set aside and
+asked about again after ten minutes, then after twice as long each time,
+up to six hours (and once after a restart). A server whose database was
+restored from a backup, or that lost a segment for any reason, therefore
+costs no local data: the recorder uploads again instead.
 
-A session's journal rows and directory are removed only after all of its
+One pass asks about at most 8 sessions and reads at most 4 pages of rows
+(4000 indexes) for each. The reads start at the first segment that is
+neither pruned nor set aside, so segments that cannot be confirmed never
+keep the pruner from the ones behind them; what a pass does not reach,
+the next pass does. A session with nothing the server would vouch for
+right now (everything above the watermark, or no answer) is looked at
+again ten minutes later, sooner when a long poll reports that its
+watermark moved.
+
+A file that cannot be deleted (another program has it open, access is
+denied) or read holds up only its own segment: the pass goes on with the
+others, the segment is counted in `prune_failed_segments`, and it is
+tried again after a few seconds, then less often, up to five minutes.
+
+A session's journal rows and folder are removed only after all of its
 files were pruned and a fresh watermark says the session is `complete`
 with the `segment_count` the journal holds.
 
@@ -487,8 +592,10 @@ contract above. Fields may be added; clients must ignore unknown fields.
   - `rate_limited` (429): only `POST /v1/devices`, see below.
   - `limit_exceeded`: a size cap (413) or a count quota (429), see
     "Limits". Retrying the same request is pointless.
-  - `unavailable` (503): the server is at its concurrent request cap or the
-    request missed its deadline. Retry with backoff.
+  - `unavailable` (503): the server is at its concurrent request cap, the
+    request missed its deadline, or no database connection came free in
+    time (then with a `Retry-After` header, in seconds). Retry with
+    backoff.
 - `POST /v1/devices` is rate limited per client address (burst 10, then one
   attempt per 6 s, counted before the key is checked). IPv6 clients are
   grouped by /64. Over the limit: `429 {"error": "rate_limited", ...}`.
@@ -601,6 +708,9 @@ what the upload declared, or the segment is `failed`. Beyond that the
 verifier reads the file (up to 16 MiB of it) as JSON Lines and records two
 facts per segment, shown in `SessionDetail`:
 
+- `events_sha256`, `events_size`: the checksum and size the upload
+  declared, which the verifier found in the stored bytes. They name the
+  events file the server holds for the segment.
 - `events_count`: lines that are JSON objects.
 - `events_status`: the client's declared status (`ok`, `missing`, `paused`,
   `dropped:<n>`; `ok` if it declared none), unless the bytes say otherwise:
@@ -648,7 +758,14 @@ the events.
 `?limit=<1..500, default 100>&after=<cursor>`. `next_after` is the cursor
 of the next page (pass it as `after`), `null` on the last page; cursors are
 opaque. `last_heartbeat` also carries `refused` when the recorder sent it.
-Ordered by `last_seen_at`, most recent first (devices never seen last). `watermark` has the meaning
+Ordered and paged by enrollment: `created_at`, newest first, then
+`device_id`. Both are fixed when a device enrolls, so following
+`next_after` lists every device exactly once whatever heartbeats arrive
+meanwhile; a device that enrolls during the walk sorts before the first
+page and is in the next walk. The order is not "most recently seen":
+`last_seen_at` changes with every heartbeat and cannot be paged on. A
+client that wants that order sorts the rows it fetched (the dashboard
+does). `watermark` has the meaning
 of `GET /v1/devices/{id}/watermark`, with a short form of
 `oldest_incomplete` (ask the device or session watermark route for
 `blocked_on`).
@@ -691,7 +808,8 @@ All `SessionSummary` fields, plus:
     "sha256": "...", "recovered": false, "error": null, "error_code": null,
     "fragment_count": 30, "width": 1920, "height": 1080, "has_audio": true,
     "uploaded_at": "...", "verified_at": "...",
-    "events_count": 212, "events_status": "ok"
+    "events_count": 212, "events_status": "ok",
+    "events_sha256": "...", "events_size": 18233
   }],
   "events": [{"id": 9001, "client_event_id": 42, "kind": "crash_recovered", "detail": {}, "created_at": "..."}],
   "segments_next_from": null,
@@ -703,7 +821,9 @@ All `SessionSummary` fields, plus:
 `duration_hns` is the probed duration once verified, the client's value
 before. `playlist_url` is relative when `SEGCAP_PUBLIC_URL` is unset.
 `events_count` and `events_status` are `null` until the segment is
-verified (see "Events integrity").
+verified unless the client declared them (see "Events integrity").
+`events_sha256` and `events_size` are what the upload registered; on a
+`verified` row they are checked against the stored bytes.
 
 The response is bounded in events: `events` holds the newest 1000, oldest
 first, and `events_total` says how many the session has. It is bounded in segments too: `segments` holds the first 500 rows by
