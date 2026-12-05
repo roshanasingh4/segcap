@@ -60,6 +60,15 @@ struct RecordArgs {
     /// Monitor index as listed by `probe` (default: primary monitor).
     #[arg(long)]
     monitor: Option<usize>,
+    /// Record the monitor with this stable id (`stable_id` in the `probe`
+    /// output) or GDI device name. Wins over --monitor; fails when no
+    /// attached monitor matches.
+    #[arg(long)]
+    monitor_id: Option<String>,
+    /// Keep the requested size and frame rate when only a software encoder
+    /// is available (by default it is limited to 1920x1080 at 30 fps).
+    #[arg(long)]
+    allow_heavy_software: bool,
     /// Video bitrate in bits per second (default: derived from size and fps).
     #[arg(long)]
     bitrate: Option<u32>,
@@ -139,6 +148,8 @@ fn record(args: RecordArgs) -> Result<bool> {
     cfg.encoder_pref = args.encoder;
     cfg.capture_method = args.capture;
     cfg.monitor = args.monitor.map(MonitorSelector::Index).unwrap_or_default();
+    cfg.monitor_id = args.monitor_id;
+    cfg.allow_heavy_software_encode = args.allow_heavy_software;
     cfg.bitrate = args.bitrate;
     cfg.segment_target = args.segment_secs as i64 * HNS_PER_SEC;
     cfg.audio = !args.no_audio;
@@ -161,6 +172,7 @@ fn record(args: RecordArgs) -> Result<bool> {
         "event": "started",
         "session_id": handle.session_id().to_string(),
         "session_dir": handle.session_dir(),
+        "geometry": handle.geometry(),
         "stats": handle.stats(),
     }));
     let deadline = Instant::now() + Duration::from_secs_f64(args.seconds.max(0.0));
@@ -186,8 +198,19 @@ fn record(args: RecordArgs) -> Result<bool> {
         tracing::info!("interrupted; stopping cleanly");
     }
     let summary = handle.stop()?;
-    let ok = summary.error.is_none() && !summary.segments.is_empty();
-    emit(json!({ "event": "summary", "ok": ok, "summary": summary }));
+    // A session that ended on its own (even for a restartable reason such
+    // as a suspend) did not do what was asked: record for the whole time.
+    let ok = summary.stop_reason == segcap_capture::StopReason::Requested
+        && summary.error.is_none()
+        && !summary.segments.is_empty();
+    emit(json!({
+        "event": "summary",
+        "ok": ok,
+        "stop_reason": summary.stop_reason,
+        "restartable": summary.restartable,
+        "geometry": summary.geometry,
+        "summary": summary,
+    }));
     Ok(ok)
 }
 
