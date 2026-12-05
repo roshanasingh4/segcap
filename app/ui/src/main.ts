@@ -75,7 +75,9 @@ async function boot() {
       replace(body, view.el);
       view.update?.(app.status);
       navBtn.textContent = name === "recorder" ? "Settings" : "Back";
-      navBtn.hidden = name === "enroll" && !app.status.enrolled;
+      // The simulated recorder insists on enrollment; the real one also
+      // records without a server, so the first-run page can be left.
+      navBtn.hidden = name === "enroll" && !app.status.enrolled && app.status.simulated;
       if (navigated) (view.focus ?? body).focus({ preventScroll: true });
       navigated = true;
       paint();

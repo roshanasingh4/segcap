@@ -2,11 +2,14 @@
 //! app/README.md; the recorder boundary is the `Engine` trait in engine.rs.
 
 pub mod engine;
+pub mod real;
+pub mod store;
 
 use engine::{
-    Engine, EngineEvent, EngineFailure, Enrollment, EventSink, MockEngine, MockOptions, RealEngine,
+    Engine, EngineEvent, EngineFailure, Enrollment, EventSink, MockEngine, MockOptions,
     RecentSession, RecorderState, Settings, Status,
 };
+use real::RealEngine;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -108,12 +111,14 @@ async fn stop_recording(app: AppHandle, state: State<'_, AppState>) -> CmdResult
 }
 
 #[tauri::command]
-fn set_input_logging(
+async fn set_input_logging(
     app: AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
 ) -> CmdResult<Status> {
-    state.engine.set_input_logging(enabled)?;
+    // Persists the choice (a file write), so off the main thread.
+    let engine = state.engine.clone();
+    blocking(move || engine.set_input_logging(enabled)).await?;
     let status = state.status();
     let _ = app.emit("status", &status);
     Ok(status)
@@ -243,8 +248,13 @@ fn refresh_tray(app: &AppHandle, status: &Status) {
         ),
         RecorderState::Starting => "segcap: starting".into(),
         RecorderState::Stopping => "segcap: stopping".into(),
-        RecorderState::Idle if status.backlog_segments > 0 => format!(
+        RecorderState::Idle if status.backlog_segments > 0 && status.enrolled => format!(
             "segcap: stopped, uploading {} segments",
+            status.backlog_segments
+        ),
+        // No server: say where the recordings are, never that they upload.
+        RecorderState::Idle if status.backlog_segments > 0 => format!(
+            "segcap: not recording, {} segments on this PC",
             status.backlog_segments
         ),
         RecorderState::Idle => "segcap: not recording".into(),
@@ -261,9 +271,11 @@ fn refresh_tray(app: &AppHandle, status: &Status) {
         RecorderState::Stopping => "Stopping...",
         RecorderState::Idle => "Start recording",
     });
+    // The real recorder also works without a server (recordings stay on
+    // this PC); only the simulated one insists on enrollment.
     let _ = t
         .toggle
-        .set_enabled(!busy && (recording || status.enrolled));
+        .set_enabled(!busy && (recording || status.enrolled || !status.simulated));
 }
 
 fn after_state_change(app: &AppHandle) {
@@ -353,6 +365,8 @@ fn quit_app(app: &AppHandle) {
                 eprintln!("stop on quit failed: {e}");
             }
         }
+        // Uploads stop here and resume from the journal on the next launch.
+        engine.shutdown();
         app.exit(0);
     });
 }
@@ -361,18 +375,22 @@ fn on_pause_hotkey(app: &AppHandle, _shortcut: &Shortcut, event: ShortcutEvent) 
     if event.state() != ShortcutState::Pressed {
         return;
     }
-    let state = app.state::<AppState>();
-    let enabled = !state.engine.status().input_logging;
-    if let Err(e) = state.engine.set_input_logging(enabled) {
-        let _ = app.emit(
-            "error",
-            engine::EngineError {
-                code: "hotkey".into(),
-                message: e.to_string(),
-            },
-        );
-    }
-    after_state_change(app);
+    // The toggle persists the choice (a file write): keep it off this thread.
+    let engine = app.state::<AppState>().engine.clone();
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let enabled = !engine.status().input_logging;
+        if let Err(e) = engine.set_input_logging(enabled) {
+            let _ = app.emit(
+                "error",
+                engine::EngineError {
+                    code: "hotkey".into(),
+                    message: e.to_string(),
+                },
+            );
+        }
+        after_state_change(&app);
+    });
 }
 
 /// Result of registering a pause shortcut, to be committed or rolled back.
@@ -425,8 +443,8 @@ fn rollback_hotkey(app: &AppHandle, swap: HotkeySwap) {
     }
 }
 
-/// Pushes `status` every 500 ms while recording (and while uploads drain),
-/// and keeps the tray tooltip current.
+/// Pushes `status` every 500 ms while recording (and while uploads drain or
+/// segments wait on this PC), and keeps the tray tooltip current.
 fn spawn_status_loop(app: AppHandle) {
     std::thread::Builder::new()
         .name("status-push".into())

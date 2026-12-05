@@ -3,10 +3,9 @@
 //! The UI only talks to an [`Engine`]. [`MockEngine`] simulates a recorder so
 //! the app can be built and demoed anywhere; it is selected only by the
 //! `mock-engine` cargo feature or `SEGCAP_MOCK=1`, and every status it returns
-//! says `simulated: true` so the window can say so. [`RealEngine`] is the
-//! place to wire `segcap-capture` (recording), `segcap-core` (journal,
-//! recovery) and `segcap-uploader` (uploads, heartbeat). Until then it fails
-//! every action with a clear error instead of panicking.
+//! says `simulated: true` so the window can say so. [`RealEngine`] (in
+//! `real.rs`) drives `segcap-capture` (recording), `segcap-core` (journal,
+//! recovery) and `segcap-uploader` (uploads, heartbeat).
 //!
 //! Engines push asynchronous facts through an [`EventSink`]; the app layer
 //! turns them into Tauri events. `status` is pulled every 500 ms by the app
@@ -56,13 +55,25 @@ pub struct Status {
     pub recent_segments: Vec<SegmentTile>,
     /// Recorder overhead (capture + encode + upload), percent of one machine.
     pub cpu_percent: f32,
-    pub gpu_percent: f32,
+    /// `None` when GPU load is not measured (the real engine does not yet).
+    pub gpu_percent: Option<f32>,
     pub encoder_name: String,
     pub hardware_encoder: bool,
     pub input_logging: bool,
     pub backlog_segments: u32,
     pub backlog_bytes: u64,
     pub upload_rate_bps: u64,
+    /// Bytes sent to storage since the app started.
+    pub uploaded_bytes: u64,
+    /// Segments the server verified since the app started.
+    pub verified_segments: u64,
+    /// Why uploads are not getting through right now, if they are not.
+    pub upload_error: Option<String>,
+    /// Why the last recording stopped on its own, or why the recorder
+    /// cannot run at all. Cleared when a recording starts.
+    pub last_error: Option<String>,
+    /// False when no server is connected: nothing is uploaded and
+    /// `backlog_*` counts segments kept on this PC.
     pub enrolled: bool,
     pub device_name: String,
     /// Last crash recovery, until the user dismisses it.
@@ -86,13 +97,17 @@ impl Status {
             current_segment: None,
             recent_segments: Vec::new(),
             cpu_percent: 0.0,
-            gpu_percent: 0.0,
+            gpu_percent: None,
             encoder_name: String::new(),
             hardware_encoder: false,
             input_logging: settings.input_logging,
             backlog_segments: 0,
             backlog_bytes: 0,
             upload_rate_bps: 0,
+            uploaded_bytes: 0,
+            verified_segments: 0,
+            upload_error: None,
+            last_error: None,
             enrolled: false,
             device_name: String::new(),
             recovery: None,
@@ -120,9 +135,15 @@ pub enum CaptureMethod {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub server_url: String,
     pub fps: u32,
+    /// Video bitrate in kbit/s. `None` derives one from the screen size and
+    /// frame rate.
+    pub bitrate_kbps: Option<u32>,
+    /// Target length of one segment, in seconds.
+    pub segment_seconds: u32,
     pub encoder: EncoderPreference,
     pub capture_method: CaptureMethod,
     pub audio: bool,
@@ -140,6 +161,8 @@ impl Default for Settings {
         Self {
             server_url: String::new(),
             fps: 30,
+            bitrate_kbps: None,
+            segment_seconds: 4,
             encoder: EncoderPreference::Auto,
             capture_method: CaptureMethod::Auto,
             audio: true,
@@ -151,9 +174,17 @@ impl Default for Settings {
     }
 }
 
+/// `%LOCALAPPDATA%\\segcap` on Windows. Elsewhere (development and CI only)
+/// the XDG data directory.
 pub fn default_data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
+    let var = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    var("LOCALAPPDATA")
+        .or_else(|| var("XDG_DATA_HOME"))
+        .or_else(|| var("HOME").map(|h| h.join(".local").join("share")))
         .unwrap_or_else(std::env::temp_dir)
         .join("segcap")
 }
@@ -267,6 +298,9 @@ pub trait Engine: Send + Sync + 'static {
     fn recent_sessions(&self) -> Vec<RecentSession>;
     /// Clear the recovery banner.
     fn dismiss_recovery(&self);
+    /// Called once when the app quits, after any recording was stopped:
+    /// stop background work (uploads resume on the next launch).
+    fn shutdown(&self) {}
 }
 
 pub fn now_rfc3339() -> String {
@@ -572,7 +606,7 @@ impl Engine for MockEngine {
             } else {
                 0.2
             },
-            gpu_percent: if recording { 5.9 + jitter2 * 2.2 } else { 0.0 },
+            gpu_percent: Some(if recording { 5.9 + jitter2 * 2.2 } else { 0.0 }),
             encoder_name: match s.settings.encoder {
                 EncoderPreference::Software => "Microsoft H.264 Video Encoder MFT".into(),
                 _ => "NVIDIA H.264 Encoder MFT".into(),
@@ -582,6 +616,10 @@ impl Engine for MockEngine {
             backlog_segments: s.queue.len() as u32,
             backlog_bytes: s.queue.iter().map(|q| q.1 - q.2).sum(),
             upload_rate_bps: s.rate_bps,
+            uploaded_bytes: 0,
+            verified_segments: 0,
+            upload_error: None,
+            last_error: None,
             enrolled: s.enrollment.is_some(),
             device_name: s
                 .enrollment
@@ -744,6 +782,18 @@ pub fn validate_settings(s: &Settings) -> EngineResult<()> {
             "Frame rate must be 15, 24, 30 or 60 fps.".into(),
         ));
     }
+    if !(1..=60).contains(&s.segment_seconds) {
+        return Err(EngineFailure::Invalid(
+            "Segment length must be between 1 and 60 seconds.".into(),
+        ));
+    }
+    if s.bitrate_kbps
+        .is_some_and(|b| !(100..=200_000).contains(&b))
+    {
+        return Err(EngineFailure::Invalid(
+            "Video bitrate must be between 100 and 200000 kbit/s, or empty for automatic.".into(),
+        ));
+    }
     if s.data_dir.trim().is_empty() {
         return Err(EngineFailure::Invalid(
             "Choose a data folder for segments and the journal.".into(),
@@ -761,111 +811,6 @@ pub fn validate_settings(s: &Settings) -> EngineResult<()> {
         ));
     }
     Ok(())
-}
-
-/* ------------------------------------------------------------------ */
-/* RealEngine                                                          */
-/* ------------------------------------------------------------------ */
-
-/// Message for every action the unwired engine cannot do.
-pub const ENGINE_UNAVAILABLE: &str = "recorder engine not available in this build";
-
-/// The production engine. Not wired yet: every action fails with
-/// [`ENGINE_UNAVAILABLE`] and the comments say what to call. It never panics,
-/// so a build without the recorder still opens, shows its state and quits.
-pub struct RealEngine {
-    #[allow(dead_code)]
-    sink: EventSink,
-    settings: Mutex<Settings>,
-}
-
-impl RealEngine {
-    /// On construction:
-    /// 1. Load settings from `<data_dir>/settings.json` (or defaults) and the
-    ///    device token from the OS credential store (`enroll` puts it there).
-    /// 2. Open the journal (`segcap_core::journal`) in `<data_dir>/journal.db`.
-    /// 3. Run crash recovery (`segcap_core::recovery`) over sessions left in
-    ///    `Recording` state: salvage partial segments to their last complete
-    ///    fragment, mark empty ones `Lost`, set the session `Interrupted`, and
-    ///    report a `crash_recovered` client event. Send the result through
-    ///    `sink(EngineEvent::RecoveryReport(..))` and keep it for `status`.
-    /// 4. Start the uploader (`segcap_uploader`) on the journal's backlog, with
-    ///    a heartbeat every 15 s, forwarding progress as `UploadProgress`.
-    pub fn new(sink: EventSink) -> Self {
-        Self {
-            sink,
-            settings: Mutex::new(Settings::default()),
-        }
-    }
-
-    fn unavailable<T>() -> EngineResult<T> {
-        Err(EngineFailure::Internal(ENGINE_UNAVAILABLE.into()))
-    }
-}
-
-impl Engine for RealEngine {
-    fn status(&self) -> Status {
-        // Combine: recorder state and session clock from the capture
-        // pipeline (`segcap_capture`), the last 12 segment rows from the
-        // journal, backlog and rate from the uploader, and process CPU plus
-        // GPU engine utilisation (PDH `\GPU Engine(*)\Utilization Percentage`
-        // filtered to this pid) for the overhead meters.
-        Status::idle(&self.settings.lock().unwrap())
-    }
-
-    fn start_recording(&self) -> EngineResult<()> {
-        // Create `SessionMeta` (SessionId::new(), encoder from the capture
-        // probe honouring `Settings::encoder`), register it with the journal
-        // and `PUT /v1/sessions/{id}` via the uploader (queued if offline),
-        // then start `segcap_capture` with a segmenter callback that seals
-        // segments into the journal and emits `SegmentSealed`.
-        Self::unavailable()
-    }
-
-    fn stop_recording(&self) -> EngineResult<()> {
-        // Stop capture, let the segmenter seal the last segment, set the
-        // session `Stopped` in the journal and post the state to the server.
-        // The uploader keeps draining the backlog.
-        Self::unavailable()
-    }
-
-    fn set_input_logging(&self, _enabled: bool) -> EngineResult<()> {
-        // Toggle the input hook in segcap_capture, write an
-        // `InputEventKind::InputLogging { enabled }` event at the current
-        // session time, send a `logging_paused`/`logging_resumed` client event
-        // with `t_hns`, and persist `Settings::input_logging`.
-        Self::unavailable()
-    }
-
-    fn settings(&self) -> Settings {
-        // Read `settings.json` next to the journal (serde_json).
-        self.settings.lock().unwrap().clone()
-    }
-
-    fn save_settings(&self, _settings: Settings) -> EngineResult<Settings> {
-        // Keep `server_url`, validate_settings(), write atomically (temp file
-        // + rename), apply `record_window_titles` and `input_logging` to a
-        // running session now; fps, encoder, capture method and audio apply
-        // from the next session.
-        Self::unavailable()
-    }
-
-    fn enroll(&self, _server_url: &str, _enroll_key: &str) -> EngineResult<Enrollment> {
-        // normalize_server_url(), then POST {origin}/v1/devices with
-        // `Authorization: Bearer <key>` and {"name": COMPUTERNAME,
-        // "os_version": ...}; store the returned token in the Windows
-        // credential manager, never in settings.json.
-        Self::unavailable()
-    }
-
-    fn recent_sessions(&self) -> Vec<RecentSession> {
-        // Last 5 sessions from the journal with per-state segment counts.
-        Vec::new()
-    }
-
-    fn dismiss_recovery(&self) {
-        // Forget the in-memory recovery report.
-    }
 }
 
 #[cfg(test)]
@@ -887,6 +832,16 @@ mod tests {
         s.fps = 30;
         s.data_dir = "relative\\segcap".into();
         assert!(validate_settings(&s).is_err());
+        let mut s = Settings {
+            segment_seconds: 0,
+            ..Settings::default()
+        };
+        assert!(validate_settings(&s).is_err());
+        s.segment_seconds = 4;
+        s.bitrate_kbps = Some(50);
+        assert!(validate_settings(&s).is_err());
+        s.bitrate_kbps = Some(8000);
+        assert!(validate_settings(&s).is_ok());
     }
 
     #[test]
@@ -926,17 +881,6 @@ mod tests {
         let saved = e.save_settings(s).unwrap();
         assert_eq!(saved.server_url, "https://capture.example.com");
         assert_eq!(saved.fps, 60);
-    }
-
-    #[test]
-    fn real_engine_fails_softly() {
-        let e = RealEngine::new(Arc::new(|_| {}));
-        assert!(!e.status().simulated);
-        assert!(
-            matches!(e.start_recording(), Err(EngineFailure::Internal(m)) if m == ENGINE_UNAVAILABLE)
-        );
-        assert!(e.enroll("https://a.example.com", "key-key-key").is_err());
-        assert!(e.recent_sessions().is_empty());
     }
 
     #[test]

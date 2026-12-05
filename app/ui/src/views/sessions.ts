@@ -31,7 +31,13 @@ export function sessionsView(app: App): View {
               "div",
               { class: "session-sub" },
               `${duration(s.duration_hns)}, ${plural(s.segments, "segment")}`,
-              s.lost_segments ? `, ${s.lost_segments} lost` : s.verified_segments < s.segments ? `, ${s.segments - s.verified_segments} still uploading` : ", all verified",
+              s.lost_segments
+                ? `, ${s.lost_segments} lost`
+                : s.verified_segments < s.segments
+                  ? app.status.enrolled
+                    ? `, ${s.segments - s.verified_segments} still uploading`
+                    : `, ${s.segments - s.verified_segments} on this PC, not uploaded`
+                  : ", all verified",
             ),
             h("button", { class: "key quiet", type: "button", onclick: () => app.backend.invoke("open_dashboard", { sessionId: s.session_id }).catch(app.fail) }, "Open in dashboard"),
           ),

@@ -10,7 +10,9 @@ app/
   package.json        UI build + Tauri CLI
   ui/                 window UI (vanilla TypeScript)
   src-tauri/          Rust shell: commands, tray, hotkey, Engine boundary
-    src/engine.rs     Engine trait, MockEngine, RealEngine (not wired yet)
+    src/engine.rs     Engine trait, types shared with the UI, MockEngine
+    src/real.rs       RealEngine: recorder, journal, recovery, uploader
+    src/store.rs      settings and enrollment files, device token store
     src/lib.rs        commands, events, tray, single instance
     tauri.conf.json   identifier dev.segcap.app, NSIS bundle
     icons/            generated from icons/mark.svg (npm run icons)
@@ -38,10 +40,9 @@ npm run dev                   # UI only, in a browser, with a simulated recorder
 | default (`mock-engine` feature off) | `RealEngine` |
 | `--features mock-engine`, or `SEGCAP_MOCK=1` at run time | `MockEngine` |
 
-`RealEngine` is not wired to the capture crates yet. Every action returns
-`internal: recorder engine not available in this build`, shown in the
-window; it never panics, so the app still opens, enrolls nothing and quits
-cleanly. Whenever `MockEngine` runs, `Status.simulated` is true and the
+`RealEngine` records with `segcap-capture`, keeps the journal and crash
+recovery of `segcap-core` and uploads with `segcap-uploader`; see "The real
+engine" below. Whenever `MockEngine` runs, `Status.simulated` is true and the
 window shows a permanent strip: "Simulated recorder. Nothing is captured or
 uploaded." The tray tooltip ends with "(simulated)".
 
@@ -70,9 +71,10 @@ held by another app), `?view=settings|sessions`.
   Quit while that runs is ignored.
 - **Tray menu:** Start recording / Stop recording, Show segcap, Quit segcap.
   The toggle reads "Starting..." or "Stopping..." and is disabled while a
-  change is under way, and disabled when the device is not enrolled. Left
+  change is under way. Left
   click shows the window. The tooltip shows the state, for example
-  `segcap: recording 00:24:13` or `segcap: stopped, uploading 3 segments`.
+  `segcap: recording 00:24:13`, `segcap: stopped, uploading 3 segments` or,
+  with no server, `segcap: not recording, 3 segments on this PC`.
   Tray handles are cloned out of their lock before any tray call, so a tray
   update from the status thread cannot deadlock with the main thread.
 - **Input logging pause.** A global shortcut (default `Ctrl+Shift+F9`,
@@ -109,7 +111,7 @@ on the JS side (Tauri converts them). Errors reject with
 | Command | Args | Returns | Notes |
 | --- | --- | --- | --- |
 | `get_status` | | `Status` | Cheap; also pushed as the `status` event |
-| `start_recording` | | `Status` | Fails with `invalid` when not enrolled |
+| `start_recording` | | `Status` | Works without a server (recordings stay on this PC); `busy` if one is running |
 | `stop_recording` | | `Status` | Seals the open segment; uploads continue |
 | `set_input_logging` | `{ enabled }` | `Status` | Video keeps recording |
 | `get_settings` | | `Settings` | |
@@ -128,18 +130,56 @@ Types are defined in `src-tauri/src/engine.rs` and mirrored in
 | --- | --- | --- |
 | `status` | `Status` | Every 500 ms while recording or uploading, and after any state change |
 | `segment_sealed` | `{ index, duration_hns, size_bytes, recovered }` | A segment file was closed, fsynced and hashed |
-| `upload_progress` | `{ index, state, bytes_sent, bytes_total, backlog_segments, backlog_bytes, rate_bps }` | During uploads |
+| `upload_progress` | `{ index, state, bytes_sent, bytes_total, backlog_segments, backlog_bytes, rate_bps }` | During uploads (simulated engine only; the real one reports uploads through `status`) |
 | `recovery_report` | `{ session_id, kept_segments, repaired_segments, lost_segments, recovered_at }` | After crash recovery on launch (also kept in `Status.recovery`) |
 | `error` | `{ code, message }` | Engine, tray or shortcut failures |
 
-## Wiring the real engine
+## The real engine
 
-`RealEngine` in `src-tauri/src/engine.rs` implements `Engine` with bodies
-that return `ENGINE_UNAVAILABLE`; each method's comment says which crate and
-call it needs. It is already selected in default builds (`run`, inside
-`setup`, in `src-tauri/src/lib.rs`). The app layer already handles threading (slow calls run on a
-blocking pool), the 500 ms status push, tray updates and event forwarding
-through the `EventSink`.
+`RealEngine` (`src-tauri/src/real.rs`) is selected in default builds.
+
+- **Startup.** Loads `settings.json` from the config directory
+  (`%APPDATA%\segcap`), takes the data directory's instance locks for as
+  long as the app runs (default data directory `%LOCALAPPDATA%\segcap`),
+  opens the journal and runs crash recovery. A session that was interrupted
+  shows in the recovery banner (`Status.recovery`, until dismissed) and as
+  "Interrupted" in recent sessions. If the data directory is in use or
+  cannot be opened the app still starts; `Status.last_error` says why and
+  recording fails with the same message.
+- **Recording.** `start_recording` builds a `RecorderConfig` from the
+  settings (frame rate, bitrate, 4 second segments by default, encoder,
+  capture method, audio, window titles, input logging) and blocks while
+  `Status.state` is `starting`; `stop_recording` blocks while it is
+  `stopping` and the last segment is sealed. Both are called from the
+  blocking pool, never the main thread. A monitor thread checks the
+  recorder twice a second: if the pipeline failed it seals what was
+  recorded, returns to `idle`, sets `Status.last_error` and emits `error`
+  with code `recorder_failed`.
+- **Uploads.** When enrolled, one `segcap-uploader` runs on a tokio runtime
+  owned by the engine for the whole life of the app: uploads continue after
+  a recording stops and resume from the journal after a restart. Every
+  sealed segment wakes it. `Status` carries its backlog, rate, uploaded
+  bytes, verified count and last error (`upload_error`). When not enrolled
+  nothing is uploaded, `Status.enrolled` is false, `backlog_*` counts the
+  segments kept on this PC and the window says "Not connected. Recordings
+  stay on this PC."
+- **Enrollment.** `enroll` validates the address, calls `POST /v1/devices`
+  and stores the device token in Windows Credential Manager (`keyring`
+  crate), keyed by the server address. The token is never written to
+  `settings.json`, `enrollment.json` (device id and name) or a log. On other
+  platforms, which are for development and CI only, the token goes to
+  `device-token.json` in the config directory with mode 0600.
+- **Settings** are written atomically (temp file, fsync, rename). Input
+  logging applies to a running session at once; capture settings apply to
+  the next session; a new data folder is used from the next start.
+- **Not measured yet:** GPU load (`Status.gpu_percent` is null and the meter
+  is hidden) and CPU load while idle.
+
+The recorder sits behind `RecorderBackend` / `ActiveRecorder`, so the tests
+in `src/real/tests.rs` run the engine on any platform with a fake recorder
+that seals real journal rows and files. Capture itself only works on
+Windows; elsewhere `start_recording` returns the capture crate's
+"unsupported platform" error and everything else works.
 
 ## Checks
 

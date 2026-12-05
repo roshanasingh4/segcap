@@ -28,13 +28,23 @@ export interface Status {
   current_segment: number | null;
   recent_segments: SegmentTile[];
   cpu_percent: number;
-  gpu_percent: number;
+  /** null when GPU load is not measured. */
+  gpu_percent: number | null;
   encoder_name: string;
   hardware_encoder: boolean;
   input_logging: boolean;
   backlog_segments: number;
   backlog_bytes: number;
+  /** Bytes per second. */
   upload_rate_bps: number;
+  /** Since the app started. */
+  uploaded_bytes: number;
+  verified_segments: number;
+  /** Why uploads are not getting through right now. */
+  upload_error: string | null;
+  /** Why the last recording stopped on its own, or why the recorder cannot run. */
+  last_error: string | null;
+  /** False when no server is connected: nothing uploads, backlog_* counts segments kept on this PC. */
   enrolled: boolean;
   device_name: string;
   recovery: RecoveryReport | null;
@@ -50,6 +60,9 @@ export type CaptureMethod = "auto" | "graphics_capture" | "desktop_duplication";
 export interface Settings {
   server_url: string;
   fps: number;
+  /** kbit/s; null derives it from the screen size and frame rate. */
+  bitrate_kbps: number | null;
+  segment_seconds: number;
   encoder: EncoderPreference;
   capture_method: CaptureMethod;
   audio: boolean;

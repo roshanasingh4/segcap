@@ -26,6 +26,14 @@ export function enrollView(app: App): View {
     h("div", { class: "field-row" }, h("label", { class: "lbl", for: "enroll-key" }, "Enrollment key"), key, h("p", { id: "key-help", class: "help" }, "SEGCAP_ENROLL_KEY on the server. It is not stored on this computer.")),
     error,
     submit,
+    first && !app.status.simulated
+      ? h(
+          "div",
+          { class: "field-row" },
+          h("button", { class: "key quiet wide", type: "button", onclick: () => app.go("recorder") }, "Record without a server"),
+          h("p", { class: "help" }, "Recordings stay on this PC until you connect to a server in Settings."),
+        )
+      : null,
   );
 
   form.addEventListener("submit", async (e) => {

@@ -24,7 +24,10 @@ function meter(label: string) {
   const peaks: { t: number; v: number }[] = [];
   return {
     row,
-    set(pct: number) {
+    set(pct: number | null) {
+      // Not measured: no row, rather than a meter stuck at zero.
+      row.hidden = pct === null;
+      if (pct === null) return;
       const now = performance.now();
       peaks.push({ t: now, v: pct });
       while (peaks.length && now - peaks[0].t > 3000) peaks.shift();
@@ -71,14 +74,17 @@ export function recorderView(app: App): View {
   /* Segments */
   const strip = h("ol", { class: "strip", "aria-label": "Last 12 segments" });
   const segTitle = h("span", { class: "unit-aside num" });
+  const backlogLabel = h("dt", null, "Backlog");
   const backlog = h("span", { class: "num" });
   const upRate = h("span", { class: "num" });
+  const upError = h("p", { class: "priv-warn", hidden: true });
   const segments = h(
     "section",
     { class: "unit", "aria-label": "Segments" },
     h("div", { class: "unit-head" }, h("h2", { class: "unit-title" }, "Segments"), segTitle),
     strip,
-    h("dl", { class: "pairs" }, h("dt", null, "Backlog"), h("dd", null, backlog, upRate)),
+    h("dl", { class: "pairs" }, backlogLabel, h("dd", null, backlog, upRate)),
+    upError,
   );
 
   /* Input logging */
@@ -113,7 +119,8 @@ export function recorderView(app: App): View {
     try {
       const recording = app.status.state === "recording";
       app.status = await app.backend.invoke(recording ? "stop_recording" : "start_recording");
-      app.say(recording ? "Recording stopped. Remaining segments keep uploading in the background." : "Recording started.");
+      const stopped = app.status.enrolled ? "Recording stopped. Remaining segments keep uploading in the background." : "Recording stopped. Not connected to a server: the segments stay on this PC.";
+      app.say(recording ? stopped : "Recording started.");
       update(app.status);
     } catch (e) {
       app.fail(e);
@@ -207,13 +214,21 @@ export function recorderView(app: App): View {
     recKey.setAttribute("aria-label", recording ? "Stop recording" : "Start recording");
     sub.textContent = recording
       ? `Writing segment ${s.current_segment ?? 0}. Closing this window keeps recording in the tray.`
-      : s.enrolled
-        ? "Ready to record. Start and stop here or from the tray icon."
-        : "Enroll this device in Settings before recording.";
+      : s.state === "stopping"
+        ? "Saving the last segment."
+        : s.last_error
+          ? s.last_error
+          : s.enrolled
+            ? "Ready to record. Start and stop here or from the tray icon."
+            : s.simulated
+              ? "Enroll this device in Settings before recording."
+              : "Not connected to a server. Recordings stay on this PC.";
 
     cpu.set(s.cpu_percent);
     gpu.set(s.gpu_percent);
-    encoderName.textContent = s.encoder_name;
+    // The encoder is only known once a recording has started.
+    encoderName.textContent = s.encoder_name || "Chosen when recording starts";
+    encoderBadge.hidden = !s.encoder_name;
     encoderBadge.textContent = s.hardware_encoder ? "Hardware" : "Software";
     encoderBadge.className = `badge ${s.hardware_encoder ? "badge-hw" : "badge-sw"}`;
 
@@ -226,8 +241,13 @@ export function recorderView(app: App): View {
     }
     replace(strip, cells);
     segTitle.textContent = s.current_segment !== null ? `Segment ${s.current_segment}` : tiles.length ? `Last ${tiles[tiles.length - 1].index}` : "None yet";
-    backlog.textContent = s.backlog_segments ? `${plural(s.backlog_segments, "segment")}, ${bytes(s.backlog_bytes)}` : "Empty. Every sealed segment is uploaded.";
-    upRate.textContent = s.backlog_segments && s.upload_rate_bps ? `, uploading at ${rate(s.upload_rate_bps)}` : "";
+    // Never claim an upload without a server: say where the segments are.
+    backlogLabel.textContent = s.enrolled ? "Backlog" : "Server";
+    if (s.enrolled) backlog.textContent = s.backlog_segments ? `${plural(s.backlog_segments, "segment")}, ${bytes(s.backlog_bytes)}` : "Empty. Every sealed segment is uploaded.";
+    else backlog.textContent = `Not connected. Recordings stay on this PC${s.backlog_segments ? `: ${plural(s.backlog_segments, "segment")}, ${bytes(s.backlog_bytes)}` : ""}.`;
+    upRate.textContent = s.enrolled && s.backlog_segments && s.upload_rate_bps ? `, uploading at ${rate(s.upload_rate_bps)}` : "";
+    upError.hidden = !(s.enrolled && s.upload_error);
+    if (s.enrolled && s.upload_error) upError.textContent = `Uploads are not getting through and will be retried: ${s.upload_error}`;
 
     privacy.classList.toggle("paused", !s.input_logging);
     privState.textContent = s.input_logging

@@ -85,6 +85,12 @@ export function settingsView(app: App): View {
       ],
       s.capture_method,
     );
+    const lengths = [...new Set([2, 4, 6, 10, s.segment_seconds])].sort((a, b) => a - b);
+    const segment = select<number>(
+      lengths.map((n) => [n, `${n} s`]),
+      s.segment_seconds,
+    );
+    const bitrate = h("input", { class: "field", type: "number", min: "100", max: "200000", step: "100", inputMode: "numeric", placeholder: "Automatic", value: s.bitrate_kbps === null ? "" : String(s.bitrate_kbps) });
     const audio = toggle("Record system audio", s.audio);
     const titles = toggle("Record window titles", s.record_window_titles, "Titles often include document and file names, such as brand_spot_v7.prproj. When off, only the app name is saved.");
     const logging = toggle(
@@ -104,7 +110,7 @@ export function settingsView(app: App): View {
     const server = h(
       "div",
       { class: "server" },
-      h("div", null, h("div", { class: "lbl" }, "Address"), h("div", { class: "server-url" }, s.server_url || "Not enrolled"), app.status.enrolled ? h("div", { class: "help" }, `Enrolled as ${app.status.device_name}`) : null),
+      h("div", null, h("div", { class: "lbl" }, "Address"), h("div", { class: "server-url" }, s.server_url || "Not connected to a server. Recordings stay on this PC."), app.status.enrolled ? h("div", { class: "help" }, `Enrolled as ${app.status.device_name}`) : null),
       h("button", { class: "key", type: "button", onclick: () => app.go("enroll") }, app.status.enrolled ? "Enroll again" : "Enroll"),
     );
 
@@ -115,6 +121,8 @@ export function settingsView(app: App): View {
         null,
         h("legend", null, "Capture"),
         h("div", { class: "pair-fields" }, field("Frame rate", fps), field("Encoder", encoder)),
+        h("div", { class: "pair-fields" }, field("Segment length", segment), field("Bitrate, kbit/s", bitrate)),
+        h("p", { class: "help" }, "A crash loses at most the fragment being written, never a sealed segment. Leave the bitrate empty to match the screen size and frame rate."),
         field("Capture method", capture, "Automatic uses Windows Graphics Capture and falls back to Desktop Duplication. Changes apply to the next session."),
         audio.row,
       ),
@@ -125,7 +133,7 @@ export function settingsView(app: App): View {
             ? "Works from any app. Focus the field and press the new keys."
             : `${s.pause_hotkey} is not working: another app may already use it. Press different keys and save.`,
         ), titles.row),
-      h("fieldset", null, h("legend", null, "Storage"), field("Data folder", dataDir, "Segments and the journal stay here until the server has verified them.")),
+      h("fieldset", null, h("legend", null, "Storage"), field("Data folder", dataDir, "Segments and the journal stay here until the server has verified them. A new folder is used the next time segcap starts.")),
       error,
       h("div", { class: "form-actions" }, save, h("button", { class: "key quiet", type: "button", onclick: () => app.go("recorder") }, "Cancel")),
     );
@@ -137,6 +145,8 @@ export function settingsView(app: App): View {
       const next: Settings = {
         ...s,
         fps: Number(fps.value),
+        segment_seconds: Number(segment.value),
+        bitrate_kbps: bitrate.value.trim() ? Math.round(Number(bitrate.value)) : null,
         encoder: encoder.value as EncoderPreference,
         capture_method: capture.value as CaptureMethod,
         audio: audio.input.checked,
