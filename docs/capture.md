@@ -17,9 +17,16 @@ is in [api.md](api.md).
   stretch of silence is.
 - Input events: mouse, keys (virtual-key and scan codes, never text),
   foreground window changes. Logging can be paused at any time.
+- Not everything: keys typed into password fields are counted instead
+  of recorded, and while a program on the never-recorded list is in
+  front (or the PC is locked) the video is black, the audio silent and
+  input only counted. [privacy.md](privacy.md) says exactly what is
+  left out and when.
 - Context events that are recorded even while input logging is paused:
   `display_geometry`, `session_locked`, `session_unlocked`, `input_blind`,
-  `input_restored`, `audio_endpoint`, `video_gap`. They carry no user
+  `input_restored`, `audio_endpoint`, `video_gap`, and
+  `redaction_started` / `redaction_ended` for a redaction that blacks
+  the video. They carry no user
   input. An audio device is identified by a short hash tag (`ep-` and
   eight hex digits), never by its name, which usually contains the
   owner's name.
@@ -295,5 +302,11 @@ size is kept; only the frame rate is limited then.
   application (DRM video, some password managers and banking
   applications) appear as black rectangles.
 - **Lock screen.** The recorder does not pause when the workstation is
-  locked; it records the lock screen and marks the stretch with
-  `session_locked` / `session_unlocked`. Pausing is the caller's decision.
+  locked. It keeps the timeline going with black frames and silence
+  (a redaction with the reason `secure_desktop`, see
+  [privacy.md](privacy.md)) and marks the stretch with `session_locked`
+  / `session_unlocked`. Pausing is the caller's decision.
+- **Redaction goes by the foreground window.** A program on the
+  never-recorded list is hidden while it is in front, not while it is
+  visible behind another window. The other limits of redaction are
+  listed in [privacy.md](privacy.md).

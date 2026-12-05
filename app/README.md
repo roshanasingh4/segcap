@@ -121,6 +121,15 @@ About section shows).
   plainly what is logged: "Logs key codes, mouse activity and the focused
   window with the video", and that pausing stops all of it: keys, mouse,
   focus and window titles.
+- **Never recorded.** Keys typed into password fields are always left
+  out. Settings has a list of programs that are never recorded (password
+  managers and private browser windows out of the box) and an optional
+  list of the only programs that are. A change applies to a running
+  recording at once. While something is being left out the recorder
+  window says what and why, and the tray tooltip ends in
+  `, not recording this window` or `, leaving out keys`. What exactly is
+  left out, and the limits, are in
+  [docs/privacy.md](../docs/privacy.md).
 - **Shortcut registration.** A new shortcut is registered before the old one
   is released, and the old one is released only after the new one works and
   the settings are saved; any failure leaves the previous shortcut working.

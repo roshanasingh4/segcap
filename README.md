@@ -19,6 +19,10 @@ Design notes: [`docs/design.md`](docs/design.md). What the server keeps in
 object storage, how it is cleaned up and what it costs:
 [`docs/storage.md`](docs/storage.md).
 
+What the recorder leaves out while it records (keys typed into password
+fields, programs on a never-recorded list, the lock screen), and where
+that falls short: [`docs/privacy.md`](docs/privacy.md).
+
 ## Releases
 
 The recorder ships on three channels (canary, dev, stable) with signed
