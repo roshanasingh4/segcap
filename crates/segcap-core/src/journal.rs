@@ -239,6 +239,19 @@ fn stored_form(base: &Path, abs: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// `p` with its longest existing ancestor canonicalized (symlinks, and on
+/// Windows short names and drive aliases, resolved) and the rest appended.
+/// `None` if no ancestor can be canonicalized.
+fn canonical_prefix(p: &Path) -> Option<PathBuf> {
+    for a in p.ancestors() {
+        if let Ok(c) = std::fs::canonicalize(a) {
+            let rest = p.strip_prefix(a).ok()?;
+            return Some(normalize(&c.join(rest)));
+        }
+    }
+    None
+}
+
 /// Cheaply cloneable handle; internally an `Arc<Mutex<rusqlite::Connection>>`
 /// so the segmenter thread and the uploader task can share one journal.
 ///
@@ -393,15 +406,24 @@ impl Journal {
     /// Stored form of a path we are about to write.
     fn to_stored(&self, p: &Path) -> anyhow::Result<String> {
         let abs = absolute_normalized(p)?;
-        if abs.strip_prefix(self.base.as_path()).is_err() {
-            return Err(JournalError::PathOutsideJournal {
-                path: abs,
-                base: self.base.to_path_buf(),
-            }
-            .into());
+        if abs.strip_prefix(self.base.as_path()).is_ok() {
+            return stored_form(&self.base, &abs)
+                .with_context(|| format!("path is not valid UTF-8: {}", abs.display()));
         }
-        stored_form(&self.base, &abs)
-            .with_context(|| format!("path is not valid UTF-8: {}", abs.display()))
+        // Lexically outside: the same location may still be spelled
+        // differently (a symlinked data dir, a Windows short name), so
+        // compare the canonical forms where the paths exist.
+        if let (Some(cb), Some(ca)) = (canonical_prefix(&self.base), canonical_prefix(&abs)) {
+            if ca.strip_prefix(&cb).is_ok() {
+                return stored_form(&cb, &ca)
+                    .with_context(|| format!("path is not valid UTF-8: {}", abs.display()));
+            }
+        }
+        Err(JournalError::PathOutsideJournal {
+            path: abs,
+            base: self.base.to_path_buf(),
+        }
+        .into())
     }
 
     /// Absolute path for a stored one. Legacy absolute values pass through.
@@ -504,6 +526,27 @@ impl Journal {
             )
             .with_context(|| format!("create session {}", meta.session_id))?;
             Ok(())
+        })
+    }
+
+    /// Put a session (back) into `Recording` and return the next free
+    /// segment index, in one transaction. A recorder calls this before it
+    /// writes anything, so pruning (which only deletes sessions that are
+    /// not recording, re-checked in its own transaction) can never remove a
+    /// session that is about to receive segments.
+    pub fn resume_session(&self, id: SessionId) -> anyhow::Result<SegmentIndex> {
+        self.write(|tx| {
+            let n = tx.execute(
+                "UPDATE sessions SET state = ?2, updated_ms = ?3 WHERE id = ?1",
+                params![id.to_string(), SessionState::Recording.as_str(), now_ms()],
+            )?;
+            anyhow::ensure!(n == 1, JournalError::SessionNotFound(id));
+            let next: Option<i64> = tx.query_row(
+                "SELECT MAX(idx) + 1 FROM segments WHERE session_id = ?1",
+                params![id.to_string()],
+                |r| r.get(0),
+            )?;
+            Ok(SegmentIndex::try_from(next.unwrap_or(0))?)
         })
     }
 
@@ -859,10 +902,11 @@ impl Journal {
 
     /// Delete the rows of finished sessions whose segments are all
     /// `verified` or `lost` and whose events were all sent, keeping the
-    /// `keep_latest` most recent such sessions. With `delete_files`, their
-    /// segment and sidecar files are removed first (and the session dir if
-    /// it ends up empty), so a crash midway leaves rows without files, never
-    /// files without rows. Returns the pruned session ids.
+    /// `keep_latest` most recent such sessions. With `delete_files`, the
+    /// files of their `verified` segments are removed first, so a crash
+    /// midway leaves rows without files, never files without rows; files of
+    /// `lost` rows are never touched. The session dir is removed after its
+    /// rows, if it is empty. Returns the pruned session ids.
     pub fn prune_verified(
         &self,
         keep_latest: usize,
@@ -887,13 +931,17 @@ impl Journal {
         for session in candidates.into_iter().skip(keep_latest) {
             let id = session.meta.session_id;
             if delete_files {
+                // Only files the server has verified. A `lost` row's file
+                // is never deleted: if it exists, it reappeared after the
+                // row was tombstoned and is kept for a human to look at.
                 for seg in self.segments(id)? {
-                    crate::fsutil::remove_file_if_exists(&seg.path)?;
-                    crate::fsutil::remove_file_if_exists(&seg.events_path)?;
+                    if seg.state == SegmentState::Verified {
+                        crate::fsutil::remove_file_if_exists(&seg.path)?;
+                        crate::fsutil::remove_file_if_exists(&seg.events_path)?;
+                    }
                 }
-                // Only succeeds if nothing else lives there.
-                let _ = std::fs::remove_dir(&session.dir);
             }
+            let mut deleted = false;
             self.write(|tx| {
                 // Re-check inside the transaction: another connection may
                 // have changed the session since the candidate query.
@@ -906,11 +954,18 @@ impl Journal {
                                        AND e.sent = 0)",
                     params![id.to_string()],
                 )?;
-                if n == 1 {
-                    pruned.push(id);
-                }
+                deleted = n == 1;
                 Ok(())
             })?;
+            if deleted {
+                pruned.push(id);
+                // After the rows are gone, so a recorder resuming the
+                // session (which makes the delete above a no-op) never
+                // loses its directory. Only succeeds if it is empty.
+                if delete_files {
+                    let _ = std::fs::remove_dir(&session.dir);
+                }
+            }
         }
         Ok(pruned)
     }
@@ -1525,5 +1580,83 @@ mod tests {
         }
         assert!(d3.join("seg_000000.mp4").exists());
         assert!(j.prune_verified(1, true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pruning_keeps_files_of_lost_rows_and_skips_resumed_sessions() {
+        let (d, j, id) = setup();
+        let sdir = j.session(id).unwrap().unwrap().dir;
+        std::fs::create_dir_all(&sdir).unwrap();
+        let files = |i: u32| {
+            let p = sdir.join(crate::model::segment_file_name(i));
+            let e = sdir.join(crate::model::events_file_name(i));
+            std::fs::write(&p, b"x").unwrap();
+            std::fs::write(&e, b"").unwrap();
+            j.begin_segment(id, i, &p, &e).unwrap();
+            (p, e)
+        };
+        let (p0, e0) = files(0);
+        j.seal_segment(&info(id, 0)).unwrap();
+        j.mark_uploaded(id, 0).unwrap();
+        j.mark_verified(id, 0).unwrap();
+        // Tombstoned while its file was out of sight; the file came back.
+        let (p1, e1) = files(1);
+        j.mark_lost(id, 1, "segment file missing").unwrap();
+        for (eid, ..) in j.unsent_events().unwrap() {
+            j.mark_event_sent(eid).unwrap();
+        }
+        j.set_session_state(id, SessionState::Stopped).unwrap();
+
+        // A recorder resumes the session first: pruning leaves it alone.
+        assert_eq!(j.resume_session(id).unwrap(), 2);
+        assert!(j.prune_verified(0, true).unwrap().is_empty());
+        assert!(j.session(id).unwrap().is_some() && sdir.exists());
+        j.set_session_state(id, SessionState::Stopped).unwrap();
+
+        assert_eq!(j.prune_verified(0, true).unwrap(), vec![id]);
+        assert!(!p0.exists() && !e0.exists());
+        assert!(
+            p1.exists() && e1.exists(),
+            "files of a lost row were deleted"
+        );
+        assert!(sdir.exists()); // not empty, so kept
+        drop(d);
+    }
+
+    #[test]
+    fn resume_session_numbers_after_existing_segments() {
+        let (_d, j, id) = setup();
+        assert_eq!(j.resume_session(id).unwrap(), 0);
+        begin(&j, id, 0);
+        begin(&j, id, 1);
+        j.set_session_state(id, SessionState::Interrupted).unwrap();
+        assert_eq!(j.resume_session(id).unwrap(), 2);
+        assert_eq!(
+            j.session(id).unwrap().unwrap().state,
+            SessionState::Recording
+        );
+        assert!(j.resume_session(SessionId::new()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_through_a_symlinked_base_are_stored_relative() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join("sessions")).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // Journal opened through the link, session given by the real path.
+        let j = Journal::open(&link.join("j.db")).unwrap();
+        let m = meta("2026-01-01T00:00:00Z");
+        j.create_session(&m, &real.join("sessions").join("s"))
+            .unwrap();
+        let s = j.session(m.session_id).unwrap().unwrap();
+        assert_eq!(s.dir, link.join("sessions").join("s"));
+        // Genuinely outside is still refused.
+        let m2 = meta("2026-01-02T00:00:00Z");
+        assert!(j
+            .create_session(&m2, &dir.path().join("elsewhere"))
+            .is_err());
     }
 }
