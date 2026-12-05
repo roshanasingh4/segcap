@@ -1,0 +1,474 @@
+//! BGRA -> NV12 conversion and scaling into the fixed encoder size.
+//!
+//! Primary path: the D3D11 video processor (fixed-function hardware on real
+//! GPUs), writing into a small ring of NV12 textures that are handed to the
+//! encoder zero-copy. Fallback when the device has no video processor (WARP
+//! on GPU-less VMs): read back BGRA and convert on the CPU
+//! (`crate::cpu_convert`), producing a system-memory NV12 frame.
+//!
+//! Colour: input is full-range sRGB-ish (BT.709 primaries, gamma 2.2);
+//! output is BT.709 limited range ("studio"), which is what the encoder
+//! signals in the VUI and what every player assumes for HD content.
+
+use crate::cpu_convert::{bgra_to_nv12, nv12_len};
+use crate::d3d::D3D;
+use crate::geometry::fit_rect;
+use crate::source::CapturedFrame;
+use crate::winerr::HrExt;
+use anyhow::{bail, Context, Result};
+use std::sync::Arc;
+use windows::core::Interface;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
+
+/// A converted frame ready for the encoder.
+#[derive(Clone)]
+pub enum VideoFrame {
+    /// NV12 texture on the capture device.
+    Gpu(ID3D11Texture2D),
+    /// Tightly packed NV12 in system memory.
+    Cpu(Arc<Vec<u8>>),
+}
+
+pub enum Converter {
+    Gpu(Box<GpuConverter>),
+    Cpu(CpuConverter),
+}
+
+impl Converter {
+    /// Prefer the GPU video processor; fall back to the CPU path with a log
+    /// line saying why.
+    pub fn new(d3d: &D3D, out_w: u32, out_h: u32, fps: u32, allow_gpu: bool) -> Result<Self> {
+        if allow_gpu {
+            match GpuConverter::new(d3d, out_w, out_h, fps) {
+                Ok(c) => {
+                    tracing::info!(
+                        output = format_args!("{out_w}x{out_h}"),
+                        "colour conversion: D3D11 video processor BGRA -> NV12 (BT.709 limited)"
+                    );
+                    return Ok(Self::Gpu(Box::new(c)));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "D3D11 video processor unavailable; using CPU BGRA -> NV12 conversion")
+                }
+            }
+        }
+        tracing::info!(
+            output = format_args!("{out_w}x{out_h}"),
+            "colour conversion: CPU BGRA -> NV12 (BT.709 limited)"
+        );
+        Ok(Self::Cpu(CpuConverter::new(d3d, out_w, out_h)))
+    }
+
+    pub fn is_gpu(&self) -> bool {
+        matches!(self, Self::Gpu(_))
+    }
+
+    pub fn convert(&mut self, frame: &CapturedFrame) -> Result<VideoFrame> {
+        match self {
+            Self::Gpu(c) => c.convert(frame).map(VideoFrame::Gpu),
+            Self::Cpu(c) => c.convert(frame).map(VideoFrame::Cpu),
+        }
+    }
+}
+
+const NV12_RING: usize = 8;
+
+pub struct GpuConverter {
+    vdev: ID3D11VideoDevice,
+    vctx: ID3D11VideoContext,
+    out_w: u32,
+    out_h: u32,
+    fps: u32,
+    in_size: (u32, u32),
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    outputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    next: usize,
+    /// Input views keyed by texture pointer; WGC recycles its 2 textures.
+    input_views: Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
+}
+
+fn create_nv12_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+    let mut desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    // SAFETY: valid descriptor and out pointer.
+    let first = unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) };
+    if first.is_err() {
+        // Not every driver accepts VIDEO_ENCODER binding; render target alone
+        // is what most MF encoders sample from anyway.
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+        // SAFETY: as above.
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }.with_ctx(|| {
+            format!("ID3D11Device::CreateTexture2D(NV12 {w}x{h}, bind=RENDER_TARGET)")
+        })?;
+    }
+    tex.context("CreateTexture2D returned no NV12 texture")
+}
+
+impl GpuConverter {
+    pub fn new(d3d: &D3D, out_w: u32, out_h: u32, fps: u32) -> Result<Self> {
+        let Some(vdev) = d3d.video.clone() else {
+            bail!("device has no ID3D11VideoDevice (created without VIDEO_SUPPORT or the driver does not expose one)");
+        };
+        let vctx: ID3D11VideoContext = d3d
+            .context
+            .cast()
+            .ctx("ID3D11DeviceContext::QueryInterface(ID3D11VideoContext)")?;
+        let (enumerator, processor) =
+            Self::make_processor(&vdev, (out_w, out_h), out_w, out_h, fps)?;
+        let mut outputs = Vec::with_capacity(NV12_RING);
+        for _ in 0..NV12_RING {
+            let tex = create_nv12_texture(&d3d.device, out_w, out_h)?;
+            let view = Self::output_view(&vdev, &enumerator, &tex)?;
+            outputs.push((tex, view));
+        }
+        let mut c = Self {
+            vdev,
+            vctx,
+            out_w,
+            out_h,
+            fps,
+            in_size: (out_w, out_h),
+            enumerator,
+            processor,
+            outputs,
+            next: 0,
+            input_views: Vec::new(),
+        };
+        c.configure_processor();
+        Ok(c)
+    }
+
+    fn make_processor(
+        vdev: &ID3D11VideoDevice,
+        input: (u32, u32),
+        out_w: u32,
+        out_h: u32,
+        fps: u32,
+    ) -> Result<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)> {
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: fps,
+                Denominator: 1,
+            },
+            InputWidth: input.0,
+            InputHeight: input.1,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: fps,
+                Denominator: 1,
+            },
+            OutputWidth: out_w,
+            OutputHeight: out_h,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        };
+        // SAFETY: valid descriptor.
+        let en = unsafe { vdev.CreateVideoProcessorEnumerator(&desc) }.with_ctx(|| {
+            format!(
+                "ID3D11VideoDevice::CreateVideoProcessorEnumerator(in {}x{}, out {out_w}x{out_h}, {fps} fps)",
+                input.0, input.1
+            )
+        })?;
+        // SAFETY: plain queries on a valid enumerator.
+        let bgra = unsafe { en.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM) }
+            .ctx("ID3D11VideoProcessorEnumerator::CheckVideoProcessorFormat(B8G8R8A8_UNORM)")?;
+        // SAFETY: as above.
+        let nv12 = unsafe { en.CheckVideoProcessorFormat(DXGI_FORMAT_NV12) }
+            .ctx("ID3D11VideoProcessorEnumerator::CheckVideoProcessorFormat(NV12)")?;
+        if bgra & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 == 0 {
+            bail!("video processor cannot read B8G8R8A8_UNORM (support flags {bgra:#x})");
+        }
+        if nv12 & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32 == 0 {
+            bail!("video processor cannot write NV12 (support flags {nv12:#x})");
+        }
+        // SAFETY: valid enumerator; rate conversion index 0 always exists.
+        let vp = unsafe { vdev.CreateVideoProcessor(&en, 0) }
+            .ctx("ID3D11VideoDevice::CreateVideoProcessor(rate conversion 0)")?;
+        Ok((en, vp))
+    }
+
+    fn output_view(
+        vdev: &ID3D11VideoDevice,
+        en: &ID3D11VideoProcessorEnumerator,
+        tex: &ID3D11Texture2D,
+    ) -> Result<ID3D11VideoProcessorOutputView> {
+        let desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut view = None;
+        // SAFETY: valid resource, enumerator and descriptor.
+        unsafe { vdev.CreateVideoProcessorOutputView(tex, en, &desc, Some(&mut view)) }
+            .ctx("ID3D11VideoDevice::CreateVideoProcessorOutputView(NV12)")?;
+        view.context("CreateVideoProcessorOutputView returned no view")
+    }
+
+    fn configure_processor(&mut self) {
+        let vp = &self.processor;
+        // SAFETY: all calls are state setters on a valid processor.
+        unsafe {
+            self.vctx.VideoProcessorSetStreamFrameFormat(
+                vp,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            self.vctx
+                .VideoProcessorSetStreamAutoProcessingMode(vp, 0, false);
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: self.out_w as i32,
+                bottom: self.out_h as i32,
+            };
+            self.vctx
+                .VideoProcessorSetOutputTargetRect(vp, true, Some(&full));
+            let black = D3D11_VIDEO_COLOR {
+                Anonymous: D3D11_VIDEO_COLOR_0 {
+                    RGBA: D3D11_VIDEO_COLOR_RGBA {
+                        R: 0.0,
+                        G: 0.0,
+                        B: 0.0,
+                        A: 1.0,
+                    },
+                },
+            };
+            self.vctx
+                .VideoProcessorSetOutputBackgroundColor(vp, false, &black);
+            if let Ok(v1) = self.vctx.cast::<ID3D11VideoContext1>() {
+                v1.VideoProcessorSetStreamColorSpace1(
+                    vp,
+                    0,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+                v1.VideoProcessorSetOutputColorSpace1(
+                    vp,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                );
+            } else {
+                // Legacy bitfield: Usage(1) RGB_Range(1) YCbCr_Matrix(1)
+                // YCbCr_xvYCC(1) Nominal_Range(2). Input: RGB full range = 0.
+                // Output: BT.709 matrix (bit 2), nominal range 16-235 (1 << 4).
+                let input = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+                let output = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: (1 << 2) | (1 << 4),
+                };
+                self.vctx.VideoProcessorSetStreamColorSpace(vp, 0, &input);
+                self.vctx.VideoProcessorSetOutputColorSpace(vp, &output);
+            }
+        }
+    }
+
+    fn input_view(&mut self, tex: &ID3D11Texture2D) -> Result<ID3D11VideoProcessorInputView> {
+        if let Some((_, v)) = self
+            .input_views
+            .iter()
+            .find(|(t, _)| t.as_raw() == tex.as_raw())
+        {
+            return Ok(v.clone());
+        }
+        if self.input_views.len() >= 8 {
+            self.input_views.clear();
+        }
+        let desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let mut view = None;
+        // SAFETY: valid resource, enumerator and descriptor.
+        unsafe {
+            self.vdev
+                .CreateVideoProcessorInputView(tex, &self.enumerator, &desc, Some(&mut view))
+        }
+        .ctx("ID3D11VideoDevice::CreateVideoProcessorInputView(BGRA capture texture)")?;
+        let view = view.context("CreateVideoProcessorInputView returned no view")?;
+        self.input_views.push((tex.clone(), view.clone()));
+        Ok(view)
+    }
+
+    pub fn convert(&mut self, frame: &CapturedFrame) -> Result<ID3D11Texture2D> {
+        let size = (frame.content_width, frame.content_height);
+        if size != self.in_size {
+            tracing::info!(
+                input = format_args!("{}x{}", size.0, size.1),
+                output = format_args!("{}x{}", self.out_w, self.out_h),
+                "capture size changed; rebuilding video processor (scaling with letterbox)"
+            );
+            let (en, vp) =
+                Self::make_processor(&self.vdev, size, self.out_w, self.out_h, self.fps)?;
+            self.enumerator = en;
+            self.processor = vp;
+            self.input_views.clear();
+            let mut outputs = Vec::with_capacity(NV12_RING);
+            for (tex, _) in &self.outputs {
+                outputs.push((
+                    tex.clone(),
+                    Self::output_view(&self.vdev, &self.enumerator, tex)?,
+                ));
+            }
+            self.outputs = outputs;
+            self.in_size = size;
+            self.configure_processor();
+        }
+        let input = self.input_view(&frame.texture)?;
+        let (out_tex, out_view) = self.outputs[self.next].clone();
+        self.next = (self.next + 1) % self.outputs.len();
+        let fit = fit_rect(size.0, size.1, self.out_w, self.out_h);
+        let src = RECT {
+            left: 0,
+            top: 0,
+            right: size.0 as i32,
+            bottom: size.1 as i32,
+        };
+        let dst = RECT {
+            left: fit.left as i32,
+            top: fit.top as i32,
+            right: fit.right() as i32,
+            bottom: fit.bottom() as i32,
+        };
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(input)),
+            ..Default::default()
+        };
+        let streams = [stream];
+        // SAFETY: processor, views and rects are valid for this device.
+        let r = unsafe {
+            self.vctx
+                .VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src));
+            self.vctx
+                .VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&dst));
+            self.vctx
+                .VideoProcessorBlt(&self.processor, &out_view, 0, &streams)
+        };
+        // Release the input view reference held by the stream struct.
+        let [mut stream] = streams;
+        // SAFETY: taken exactly once; the field is not used afterwards.
+        drop(unsafe { std::mem::ManuallyDrop::take(&mut stream.pInputSurface) });
+        r.with_ctx(|| {
+            format!(
+                "ID3D11VideoContext::VideoProcessorBlt(BGRA {}x{} -> NV12 {}x{}, dest rect {:?})",
+                size.0, size.1, self.out_w, self.out_h, fit
+            )
+        })?;
+        Ok(out_tex)
+    }
+}
+
+/// CPU readback converter.
+pub struct CpuConverter {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    out_w: u32,
+    out_h: u32,
+    staging: Option<(ID3D11Texture2D, u32, u32)>,
+}
+
+impl CpuConverter {
+    pub fn new(d3d: &D3D, out_w: u32, out_h: u32) -> Self {
+        Self {
+            device: d3d.device.clone(),
+            context: d3d.context.clone(),
+            out_w,
+            out_h,
+            staging: None,
+        }
+    }
+
+    fn staging(&mut self, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+        if let Some((t, sw, sh)) = &self.staging {
+            if *sw == w && *sh == h {
+                return Ok(t.clone());
+            }
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        // SAFETY: valid descriptor and out pointer.
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex)) }
+            .with_ctx(|| format!("ID3D11Device::CreateTexture2D(BGRA staging {w}x{h})"))?;
+        let tex = tex.context("CreateTexture2D returned no staging texture")?;
+        self.staging = Some((tex.clone(), w, h));
+        Ok(tex)
+    }
+
+    pub fn convert(&mut self, frame: &CapturedFrame) -> Result<Arc<Vec<u8>>> {
+        let (w, h) = (frame.content_width, frame.content_height);
+        let staging = self.staging(w, h)?;
+        let region = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: w,
+            bottom: h,
+            back: 1,
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: both textures are BGRA on this device; the box lies inside
+        // the source; the staging texture is CPU readable.
+        unsafe {
+            self.context.CopySubresourceRegion(
+                &staging,
+                0,
+                0,
+                0,
+                0,
+                &frame.texture,
+                0,
+                Some(&region),
+            );
+            self.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .with_ctx(|| format!("ID3D11DeviceContext::Map(BGRA staging {w}x{h}, READ)"))?;
+        let pitch = mapped.RowPitch as usize;
+        // SAFETY: Map succeeded, so pData points at `pitch * h` readable bytes
+        // until Unmap.
+        let src =
+            unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, pitch * h as usize) };
+        let mut out = vec![0u8; nv12_len(self.out_w, self.out_h)];
+        bgra_to_nv12(src, w, h, pitch, self.out_w, self.out_h, &mut out);
+        // SAFETY: balances the Map above.
+        unsafe { self.context.Unmap(&staging, 0) };
+        Ok(Arc::new(out))
+    }
+}

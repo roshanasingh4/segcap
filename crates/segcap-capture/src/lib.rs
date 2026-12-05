@@ -30,6 +30,26 @@ pub mod pcm;
 pub mod stats;
 pub mod timeline;
 
+#[cfg(windows)]
+mod audio;
+#[cfg(windows)]
+mod convert;
+#[cfg(windows)]
+mod d3d;
+#[cfg(windows)]
+mod dxgi_dup;
+#[cfg(windows)]
+mod encoder;
+#[cfg(windows)]
+mod mf;
+#[cfg(windows)]
+mod source;
+#[cfg(windows)]
+mod sysinfo;
+#[cfg(windows)]
+mod wgc;
+#[cfg(windows)]
+mod winerr;
 
 pub use config::{CaptureMethod, CodecChoice, EncoderPreference, MonitorSelector, RecorderConfig};
 pub use stats::RecorderStats;
