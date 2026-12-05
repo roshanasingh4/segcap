@@ -52,7 +52,8 @@ pub fn remove_file_if_exists(path: &Path) -> anyhow::Result<bool> {
 }
 
 /// Truncate a JSON Lines file after its last newline, dropping a partial
-/// final line left by a crash, and fsync it. Returns the bytes dropped.
+/// final line left by a crash, and fsync it (always, even if nothing
+/// was cut). Returns the bytes dropped.
 /// A missing file is left missing and reports 0.
 pub fn truncate_to_last_line(path: &Path) -> anyhow::Result<u64> {
     let mut f = match OpenOptions::new().read(true).write(true).open(path) {
@@ -81,8 +82,11 @@ pub fn truncate_to_last_line(path: &Path) -> anyhow::Result<u64> {
     if keep < len {
         f.set_len(keep)
             .with_context(|| format!("truncate {}", path.display()))?;
-        f.sync_all()?;
     }
+    // Always fsync: the caller is about to declare this file sealed, and
+    // its bytes may so far only be in the page cache.
+    f.sync_all()
+        .with_context(|| format!("fsync {}", path.display()))?;
     Ok(len - keep)
 }
 
