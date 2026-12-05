@@ -158,6 +158,9 @@ Start with `dry-run`, read `GET /v1/storage` or the
 page of `GET /v1/storage/audit`, then switch to `enforce`. What `enforce`
 removes in a run is exactly what a dry run with the same settings
 announces (`a_dry_run_deletes_nothing_and_says_what_it_would_delete`).
+If the bucket already held objects before the job first enforced, it
+has to be bound to the database once; `binding` in the dry run's
+counters says so (`marker_absent`). See "One bucket, one database".
 
 ### Why a run cannot delete something that is needed
 
