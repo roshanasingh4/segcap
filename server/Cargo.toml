@@ -5,7 +5,49 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+# aws-sdk-s3 sets the floor; the s3s test fake needs 1.96.
+rust-version = "1.96"
+
+[lib]
+name = "segcap_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "segcap-server"
+path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
 segcap-core.workspace = true
+axum = { version = "0.8", features = ["macros"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "cors", "fs", "request-id", "util"] }
+tokio-util = "0.7"
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "migrate", "macros", "uuid", "chrono", "json"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+subtle = "2"
+rand = "0.9"
+base64 = "0.22"
+# Test harness (feature "testing"): in-process S3 fake and throwaway databases.
+s3s = { version = "0.17", optional = true }
+s3s-fs = { version = "0.17", optional = true }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"], optional = true }
+
+[features]
+testing = ["dep:s3s", "dep:s3s-fs", "dep:hyper-util", "dep:reqwest"]
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+segcap-server = { path = ".", features = ["testing"] }

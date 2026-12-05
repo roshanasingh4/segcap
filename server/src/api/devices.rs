@@ -1,0 +1,119 @@
+use super::Json;
+use crate::auth::{generate_token, hash_token, DeviceAuth, EnrollAuth};
+use crate::error::{ApiError, ApiResult};
+use crate::AppState;
+use axum::extract::{ConnectInfo, FromRequestParts, State};
+use axum::http::request::Parts;
+use axum::http::StatusCode;
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+pub struct EnrollRequest {
+    pub name: String,
+    pub os_version: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct EnrollResponse {
+    pub device_id: Uuid,
+    pub token: String,
+}
+
+/// Rate limit by client address before the enrollment key is even looked
+/// at, so failed guesses are throttled too.
+pub struct EnrollRateLimit;
+
+impl FromRequestParts<AppState> for EnrollRateLimit {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip())
+            .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
+        if state.enroll_limiter.check(ip) {
+            Ok(Self)
+        } else {
+            tracing::warn!(%ip, "enrollment rate limited");
+            Err(ApiError::too_many_requests())
+        }
+    }
+}
+
+fn clean(field: &str, v: &str) -> ApiResult<String> {
+    let v = v.trim();
+    if v.is_empty() || v.len() > 256 || v.chars().any(char::is_control) {
+        return Err(ApiError::invalid(format!(
+            "{field} must be 1 to 256 printable characters"
+        )));
+    }
+    Ok(v.to_owned())
+}
+
+pub async fn enroll(
+    _limit: EnrollRateLimit,
+    _auth: EnrollAuth,
+    State(state): State<AppState>,
+    Json(req): Json<EnrollRequest>,
+) -> ApiResult<(StatusCode, Json<EnrollResponse>)> {
+    let name = clean("name", &req.name)?;
+    let os_version = clean("os_version", &req.os_version)?;
+    let device_id = Uuid::now_v7();
+    let token = generate_token();
+    sqlx::query("INSERT INTO devices (id, name, os_version, token_hash) VALUES ($1, $2, $3, $4)")
+        .bind(device_id)
+        .bind(&name)
+        .bind(&os_version)
+        .bind(hash_token(&token).as_slice())
+        .execute(&state.db)
+        .await?;
+    tracing::info!(%device_id, %name, "device enrolled");
+    Ok((
+        StatusCode::CREATED,
+        Json(EnrollResponse { device_id, token }),
+    ))
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Heartbeat {
+    pub session_id: Option<Uuid>,
+    #[serde(default)]
+    pub backlog_segments: u64,
+    #[serde(default)]
+    pub backlog_bytes: u64,
+    pub cpu_percent: Option<f64>,
+    pub gpu_percent: Option<f64>,
+    pub encoder: Option<String>,
+    pub app_version: Option<String>,
+}
+
+pub async fn heartbeat(
+    auth: DeviceAuth,
+    State(state): State<AppState>,
+    Json(hb): Json<Heartbeat>,
+) -> ApiResult<StatusCode> {
+    let mut value = serde_json::to_value(&hb).map_err(ApiError::internal)?;
+    value["received_at"] = serde_json::Value::String(chrono::Utc::now().to_rfc3339());
+    let mut tx = state.db.begin().await?;
+    sqlx::query("UPDATE devices SET last_heartbeat = $2, last_seen_at = now() WHERE id = $1")
+        .bind(auth.device_id)
+        .bind(&value)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(sid) = hb.session_id {
+        // Only the owning device's heartbeat is attached to a session; a
+        // stale or foreign id is ignored rather than rejected, so a
+        // heartbeat never fails because of it.
+        sqlx::query("UPDATE sessions SET last_heartbeat = $3 WHERE id = $1 AND device_id = $2")
+            .bind(sid)
+            .bind(auth.device_id)
+            .bind(&value)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}

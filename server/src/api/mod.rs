@@ -1,0 +1,144 @@
+//! HTTP routes. The contract is `docs/api.md`.
+
+mod devices;
+mod read;
+mod sessions;
+mod uploads;
+
+use crate::error::{ApiError, ApiResult};
+use crate::AppState;
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts};
+use axum::http::{header, HeaderValue, Method};
+use axum::response::IntoResponse;
+use axum::routing::{get, post, put};
+use axum::Router;
+use std::time::Duration;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::trace::TraceLayer;
+use uuid::Uuid;
+
+/// `axum::Json` with errors in the API's error shape.
+#[derive(FromRequest)]
+#[from_request(via(axum::Json), rejection(ApiError))]
+pub struct Json<T>(pub T);
+
+impl<T: serde::Serialize> IntoResponse for Json<T> {
+    fn into_response(self) -> axum::response::Response {
+        axum::Json(self.0).into_response()
+    }
+}
+
+/// `axum::extract::Path` with errors in the API's error shape.
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Path), rejection(ApiError))]
+pub struct Path<T>(pub T);
+
+/// `axum::extract::Query` with errors in the API's error shape.
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Query), rejection(ApiError))]
+pub struct Query<T>(pub T);
+
+/// Parse a session id from the path. Ids are used in object keys, so they
+/// are always re-formatted from the parsed value (canonical lowercase,
+/// hyphenated), never echoed from the request.
+pub fn parse_session_id(raw: &str) -> ApiResult<Uuid> {
+    Uuid::parse_str(raw).map_err(|_| ApiError::invalid(format!("invalid session id {raw:?}")))
+}
+
+/// Ensure `device` owns `session`: 404 if it does not exist, 403 if another
+/// device created it.
+pub async fn check_owner<'e, E>(db: E, session: Uuid, device: Uuid) -> ApiResult<()>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let owner: Option<Uuid> = sqlx::query_scalar("SELECT device_id FROM sessions WHERE id = $1")
+        .bind(session)
+        .fetch_optional(db)
+        .await?;
+    match owner {
+        None => Err(ApiError::not_found("session not found")),
+        Some(o) if o != device => Err(ApiError::forbidden("session belongs to another device")),
+        Some(_) => Ok(()),
+    }
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+async fn api_not_found() -> ApiError {
+    ApiError::not_found("no such route")
+}
+
+pub fn router(state: AppState) -> Router {
+    let v1 = Router::new()
+        .route("/devices", post(devices::enroll).get(read::list_devices))
+        .route("/heartbeat", post(devices::heartbeat))
+        .route("/sessions", get(read::list_sessions))
+        .route(
+            "/sessions/{session_id}",
+            put(sessions::register).get(read::session_detail),
+        )
+        .route("/sessions/{session_id}/state", post(sessions::set_state))
+        .route("/sessions/{session_id}/events", post(sessions::post_event))
+        .route("/sessions/{session_id}/playlist.m3u8", get(read::playlist))
+        .route(
+            "/sessions/{session_id}/segments/{index}",
+            get(read::segment_status),
+        )
+        .route(
+            "/sessions/{session_id}/segments/{index}/uploads",
+            post(uploads::start),
+        )
+        .route(
+            "/sessions/{session_id}/segments/{index}/complete",
+            post(uploads::complete),
+        )
+        .route(
+            "/sessions/{session_id}/segments/{index}/events",
+            get(read::segment_events),
+        )
+        .fallback(api_not_found)
+        // Upload-start bodies are the largest: a SegmentInfo and a few numbers.
+        .layer(DefaultBodyLimit::max(256 * 1024));
+
+    // The dashboard may be hosted elsewhere; it authenticates with a bearer
+    // token (no cookies), so a permissive origin policy is safe.
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::any())
+        .allow_methods([Method::GET, Method::OPTIONS])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .max_age(Duration::from_secs(3600));
+
+    let mut app = Router::new()
+        .route("/healthz", get(healthz))
+        .nest("/v1", v1)
+        .layer(cors)
+        .layer(TraceLayer::new_for_http());
+
+    if let Some(dir) = state.config.dashboard_dir.clone() {
+        let index = dir.join("index.html");
+        app = app.fallback_service(
+            ServeDir::new(&dir)
+                .append_index_html_on_directories(true)
+                .fallback(ServeFile::new(index)),
+        );
+    }
+
+    app.layer(axum::middleware::map_response(security_headers))
+        .with_state(state)
+}
+
+async fn security_headers(mut res: axum::response::Response) -> axum::response::Response {
+    let h = res.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    res
+}
