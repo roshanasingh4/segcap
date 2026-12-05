@@ -16,16 +16,22 @@
 //!   caller may log it and keep pushing.
 //! - Video must be constant frame rate (CFR) and must not stop: the capture
 //!   side repeats the last frame when the screen is static. Audio is only
-//!   written together with video, so while video stalls audio piles up. An
-//!   audio sample more than [`MAX_AUDIO_LEAD`] past the last video sample,
-//!   or one that would grow the audio queue past [`MAX_AUDIO_QUEUE`]
-//!   samples, is rejected with an error naming the stall.
+//!   written together with video, so while video stalls audio piles up.
+//!   Once a video sample has been seen, an audio sample more than
+//!   [`MAX_AUDIO_LEAD`] past the last video sample is rejected with an
+//!   error naming the stall. Before any video (a slow encoder start), up
+//!   to [`MAX_AUDIO_BEFORE_VIDEO`] of audio is buffered, then audio is
+//!   rejected the same way. Either way the queue never exceeds
+//!   [`MAX_AUDIO_QUEUE`] samples.
+//! - Empty samples are rejected.
 //! - Video must not use B-frames: pts equal to dts is assumed by the
 //!   sample durations (composition offsets are written but never needed).
 //! - Until the first video keyframe arrives, video is dropped (a decoder
-//!   cannot start without an IDR) and audio is held, up to the last
-//!   [`PRE_KEYFRAME_AUDIO`] of it. At the keyframe, held audio older than
-//!   the keyframe is dropped, so every segment starts with video.
+//!   cannot start without an IDR) and audio is held: everything before the
+//!   first video sample (within the bound above), then the last
+//!   [`PRE_KEYFRAME_AUDIO`] once non-keyframes are arriving. At the
+//!   keyframe, held audio older than the keyframe is dropped, so every
+//!   segment starts with video.
 //! - A new segment starts at the first video keyframe at or after
 //!   `segment_target` since the current segment began. A new fragment
 //!   (moof+mdat) starts at every video keyframe, and also when the GOP
@@ -36,6 +42,9 @@
 //!   of the segment whose fragment is flushed next with a boundary after
 //!   the event's `t_hns` (events are expected in `t_hns` order), so an
 //!   event lands in the segment that covers its time.
+//! - `new` first puts the session (back) into `Recording`, in the same
+//!   journal transaction that picks the next segment index, so a session
+//!   being resumed cannot be pruned underneath the recorder.
 //! - `finish` seals the last segment and marks the session `Stopped`.
 //!
 //! # Blocking
@@ -122,6 +131,10 @@ pub const MAX_GOP_BYTES: usize = 64 * 1024 * 1024;
 /// stalled; such audio is rejected.
 pub const MAX_AUDIO_LEAD: Hns = 2 * HNS_PER_SEC;
 
+/// Audio buffered before the first video sample arrives (encoder start-up),
+/// measured from the oldest buffered sample.
+pub const MAX_AUDIO_BEFORE_VIDEO: Hns = 10 * HNS_PER_SEC;
+
 /// Most audio samples buffered while waiting for video. Enough for
 /// [`MAX_FRAGMENT_SPAN`] plus [`MAX_AUDIO_LEAD`] at 96 kHz.
 pub const MAX_AUDIO_QUEUE: usize = 4096;
@@ -168,19 +181,14 @@ impl Segmenter {
     pub fn new(cfg: SegmenterConfig, journal: Journal) -> anyhow::Result<Self> {
         ensure!(cfg.segment_target > 0, "segment_target must be positive");
         ensure!(cfg.video.fps > 0, "video fps must be positive");
-        ensure!(
-            journal.session(cfg.session_id)?.is_some(),
-            "session {} is not in the journal",
-            cfg.session_id
-        );
+        // First journal action: mark the session recording and pick the next
+        // index (after any segments already journaled, so a restarted
+        // segmenter never collides with them) in one transaction.
+        let next_index = journal
+            .resume_session(cfg.session_id)
+            .with_context(|| format!("resume session {}", cfg.session_id))?;
         fsutil::create_dir_all_durable(&cfg.dir)
             .with_context(|| format!("create session dir {}", cfg.dir.display()))?;
-        // Resume numbering after any segments already journaled for this
-        // session, so a restarted segmenter never collides with them.
-        let next_index = journal
-            .segments(cfg.session_id)?
-            .last()
-            .map_or(0, |s| s.index + 1);
         Ok(Self {
             nominal_video_hns: HNS_PER_SEC / Hns::from(cfg.video.fps),
             cfg,
@@ -227,7 +235,13 @@ impl Segmenter {
                 sample.dts
             );
         }
-        if sample.track == TrackKind::Audio && self.media_start.is_some() {
+        ensure!(
+            !sample.data.is_empty(),
+            "{:?} sample at dts {} is empty",
+            sample.track,
+            sample.dts
+        );
+        if sample.track == TrackKind::Audio {
             self.check_audio_stall(sample.dts)?;
         }
         let r = match sample.track {
@@ -257,6 +271,15 @@ impl Segmenter {
 
     fn check_audio_stall(&self, dts: Hns) -> anyhow::Result<()> {
         let Some(video) = self.last_video_dts else {
+            // No video yet: allow a slow encoder start, within bounds.
+            let oldest = self.audio.front().map_or(dts, |a| a.dts);
+            ensure!(
+                dts - oldest <= MAX_AUDIO_BEFORE_VIDEO && self.audio.len() < MAX_AUDIO_QUEUE,
+                "no video yet: {} ms of audio ({} samples) is buffered; the video \
+                 encoder must start delivering frames",
+                (dts - oldest) / 10_000,
+                self.audio.len()
+            );
             return Ok(());
         };
         ensure!(
@@ -311,8 +334,9 @@ impl Segmenter {
     fn push_audio(&mut self, sample: EncodedSample) {
         let newest = sample.dts;
         self.audio.push_back(sample);
-        if self.media_start.is_none() {
-            // Before the first keyframe: keep only the most recent audio.
+        if self.media_start.is_none() && self.last_video_dts.is_some() {
+            // Video is arriving but no keyframe yet: keep only the most
+            // recent audio.
             while self
                 .audio
                 .front()
@@ -343,6 +367,12 @@ impl Segmenter {
         // leave the session `recording` so crash recovery salvages it.
         self.ensure_usable()?;
         self.flush_gop(None)?;
+        if self.current.is_none() && !self.pending_events.is_empty() {
+            tracing::warn!(
+                count = self.pending_events.len(),
+                "no segment was recorded; dropping queued input events"
+            );
+        }
         let sealed = match self.current {
             Some(_) => Some(self.seal_current()?),
             None => None,
@@ -364,12 +394,35 @@ impl Segmenter {
         self.journal
             .begin_segment(self.cfg.session_id, index, &path, &events_path)?;
         self.next_index += 1;
-        let writer = Fmp4Writer::create(&path, &self.cfg.video, self.cfg.audio.as_ref())?;
-        let file = OpenOptions::new()
+        let writer = match Fmp4Writer::create(&path, &self.cfg.video, self.cfg.audio.as_ref()) {
+            Ok(w) => w,
+            Err(e) => {
+                if already_exists(&e) {
+                    self.abandon_colliding(index, &path);
+                }
+                return Err(e);
+            }
+        };
+        let file = match OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&events_path)
-            .with_context(|| format!("create {}", events_path.display()))?;
+        {
+            Ok(f) => f,
+            Err(io) => {
+                let e = anyhow::Error::new(io).context(format!("create {}", events_path.display()));
+                if already_exists(&e) {
+                    // The video file is ours and empty of media: remove it
+                    // so the tombstoned row names no file of ours.
+                    drop(writer);
+                    if let Err(rm) = fsutil::remove_file_if_exists(&path) {
+                        tracing::warn!(error = %rm, "could not remove {}", path.display());
+                    }
+                    self.abandon_colliding(index, &events_path);
+                }
+                return Err(e);
+            }
+        };
         fsutil::sync_dir(&self.cfg.dir)?;
         self.current = Some(OpenSegment {
             index,
@@ -380,6 +433,21 @@ impl Segmenter {
             start_hns,
         });
         Ok(())
+    }
+
+    /// A file we did not create sits where segment `index` should go. Mark
+    /// the row lost right away (best effort): a `lost` row's files are never
+    /// deleted, so crash recovery cannot mistake the stranger for an
+    /// unsalvageable segment of ours and delete it.
+    fn abandon_colliding(&self, index: SegmentIndex, existing: &std::path::Path) {
+        let reason = format!("{} already exists; not overwritten", existing.display());
+        tracing::error!(index, "{reason}");
+        if let Err(e) = self
+            .journal
+            .mark_lost_with_event(self.cfg.session_id, index, &reason)
+        {
+            tracing::warn!(error = %e, index, "could not tombstone the colliding segment");
+        }
     }
 
     /// Write the buffered GOP plus the audio before `next_video_dts` as one
@@ -419,7 +487,9 @@ impl Segmenter {
             Some(b) => self
                 .pending_events
                 .iter()
-                .take_while(|e| e.t_hns < b)
+                // The boundary as the file records it (90 kHz ticks), so an
+                // event always falls inside its segment's journaled span.
+                .take_while(|e| e.t_hns < quantize_hns(b))
                 .count(),
             None => self.pending_events.len(),
         };
@@ -475,6 +545,20 @@ impl Segmenter {
             events_path: seg.events_path,
         })
     }
+}
+
+/// `hns` rounded to the video timescale and back: how a timestamp reads
+/// once written to a segment.
+fn quantize_hns(hns: Hns) -> Hns {
+    let ts = crate::fmp4::VIDEO_TIMESCALE;
+    crate::fmp4::ticks_to_hns(crate::fmp4::hns_to_ticks(hns, ts), ts)
+}
+
+fn already_exists(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+    })
 }
 
 fn write_event(w: &mut BufWriter<File>, e: &InputEvent) -> anyhow::Result<()> {
@@ -758,18 +842,38 @@ mod tests {
         let r = &j.segments(id).unwrap()[0];
         assert_eq!(first_audio_hns(&r.path), 0);
 
-        // Long audio lead-in before the first keyframe: only the last two
-        // seconds are held, and only audio from the keyframe on is written.
+        // Slow encoder start: up to 10 s of audio before any video is held,
+        // beyond that audio is refused.
         let (_d, j, mut seg) = setup(60, true);
         let id = seg.cfg.session_id;
-        for k in 0..470 {
-            seg.push(audio(k)).unwrap(); // about 10 s
+        let mut k = 0;
+        while audio(k).dts <= MAX_AUDIO_BEFORE_VIDEO {
+            seg.push(audio(k)).unwrap();
+            k += 1;
         }
+        let err = seg.push(audio(k)).unwrap_err().to_string();
+        assert!(err.contains("no video yet"), "{err}");
+        // Non-keyframe video arrives: from then on only the last two
+        // seconds of audio are held, and only audio from the keyframe on
+        // is written.
+        let mut v = video(10 * 30 + 1);
+        v.keyframe = false;
+        seg.push(v).unwrap();
+        seg.push(audio(k)).unwrap();
+        k += 1;
         assert!(seg.audio.len() <= 95, "{} held", seg.audio.len());
-        let first = 9 * 30;
+        while audio(k).dts < 11 * HNS_PER_SEC {
+            seg.push(audio(k)).unwrap();
+            k += 1;
+        }
+        let first = 11 * 30;
         seg.push(video(first)).unwrap();
         for n in first + 1..first + 40 {
             seg.push(video(n)).unwrap();
+            while audio(k).dts <= n * FRAME {
+                seg.push(audio(k)).unwrap();
+                k += 1;
+            }
         }
         seg.finish().unwrap().unwrap();
         let r = &j.segments(id).unwrap()[0];
@@ -844,8 +948,19 @@ mod tests {
                 .map(|l| serde_json::from_str::<InputEvent>(l).unwrap().t_hns)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(ts(0), (0..30).map(|n| n * FRAME).collect::<Vec<_>>());
-        assert_eq!(ts(1), (30..45).map(|n| n * FRAME).collect::<Vec<_>>());
+        // Each event lies inside its segment's journaled span. Frame 30's
+        // dts (9_999_990) is stored as 90_000 ticks, so segment 0 ends at
+        // exactly 1 s and the event at 9_999_990 belongs to it.
+        let all: Vec<_> = (0..45).map(|n| n * FRAME).collect();
+        for (i, r) in rows.iter().enumerate() {
+            let info = r.info.as_ref().unwrap();
+            for t in ts(i) {
+                assert!(t >= info.start_hns || i == 0);
+                assert!(t < info.start_hns + info.duration_hns || i == rows.len() - 1);
+            }
+        }
+        assert_eq!(ts(0), all[..31]);
+        assert_eq!(ts(1), all[31..]);
     }
 
     #[test]
@@ -856,13 +971,50 @@ mod tests {
         std::fs::write(&stray, b"keep me\n").unwrap();
         assert!(seg.push(video(0)).is_err());
         assert_eq!(std::fs::read(&stray).unwrap(), b"keep me\n");
-        // The failed open leaves a `recording` row for crash recovery.
-        assert_eq!(j.segments(id).unwrap()[0].state, SegmentState::Recording);
+        // The row is tombstoned at once, so recovery leaves the file alone.
+        assert_eq!(j.segments(id).unwrap()[0].state, SegmentState::Lost);
+        assert!(!seg.cfg.dir.join(segment_file_name(0)).exists());
+        crate::recovery::recover(&j).unwrap();
+        assert_eq!(std::fs::read(&stray).unwrap(), b"keep me\n");
         assert!(seg
             .push_event(InputEvent {
                 t_hns: 0,
                 kind: InputEventKind::MouseMove { x: 0, y: 0 },
             })
             .is_err());
+    }
+
+    #[test]
+    fn empty_samples_are_rejected_without_side_effects() {
+        let (_d, _j, mut seg) = setup(60, true);
+        let mut v = video(0);
+        v.data.clear();
+        assert!(seg.push(v).is_err());
+        let mut a = audio(0);
+        a.data.clear();
+        assert!(seg.push(a).is_err());
+        seg.push(video(0)).unwrap();
+        seg.push(audio(0)).unwrap();
+        assert!(seg.finish().unwrap().is_some());
+    }
+
+    #[test]
+    fn new_resumes_a_stopped_session() {
+        let (_d, j, mut seg) = setup(60, false);
+        let cfg = seg.cfg.clone();
+        seg.push(video(0)).unwrap();
+        seg.finish().unwrap();
+        assert_eq!(
+            j.session(cfg.session_id).unwrap().unwrap().state,
+            SessionState::Stopped
+        );
+        let mut seg = Segmenter::new(cfg.clone(), j.clone()).unwrap();
+        assert_eq!(
+            j.session(cfg.session_id).unwrap().unwrap().state,
+            SessionState::Recording
+        );
+        assert!(j.prune_verified(0, false).unwrap().is_empty());
+        seg.push(video(30)).unwrap();
+        assert_eq!(seg.finish().unwrap().unwrap().index, 1);
     }
 }
