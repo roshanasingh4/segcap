@@ -4,15 +4,23 @@ use std::time::Instant;
 use windows::core::PWSTR;
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::SystemInformation::{
     ComputerNamePhysicalDnsHostname, GetComputerNameExW, OSVERSIONINFOW,
 };
 use windows::Win32::System::Threading::{
     GetActiveProcessorCount, GetCurrentProcess, GetProcessTimes,
 };
+use windows::Win32::System::Threading::{
+    GetCurrentThread, OpenProcess, OpenProcessToken, SetThreadPriority,
+    PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY,
+};
+use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutNameW;
 
 /// Physical (not scaled) pixel coordinates everywhere: monitor sizes, hook
 /// mouse positions. Best effort; fails harmlessly if already set (for
@@ -61,6 +69,69 @@ pub fn os_version() -> String {
         "Windows {}.{}.{}",
         v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber
     )
+}
+
+/// Keyboard layout id (KLID) of the calling thread, e.g. `00000409`.
+pub fn keyboard_layout() -> Option<String> {
+    let mut buf = [0u16; 9];
+    // SAFETY: the buffer has the KL_NAMELENGTH the API requires.
+    unsafe { GetKeyboardLayoutNameW(&mut buf) }.ok()?;
+    let s = crate::winerr::wide_to_string(&buf);
+    (!s.is_empty()).then_some(s)
+}
+
+/// Local time minus UTC, in minutes, right now.
+pub fn utc_offset_minutes() -> Option<i32> {
+    let mut tz = TIME_ZONE_INFORMATION::default();
+    // SAFETY: valid out pointer.
+    let id = unsafe { GetTimeZoneInformation(&mut tz) };
+    // TIME_ZONE_ID_INVALID
+    if id == u32::MAX {
+        return None;
+    }
+    Some(crate::geometry::utc_offset_minutes(
+        tz.Bias,
+        tz.StandardBias,
+        tz.DaylightBias,
+        id,
+    ))
+}
+
+/// Whether process `pid` runs elevated. Best effort: a process whose token
+/// cannot even be opened from this (non-elevated) process is reported as
+/// elevated, since that is what denies the access. `None` when the process
+/// cannot be opened at all (it exited, or it is a protected system process).
+pub fn process_elevated(pid: u32) -> Option<bool> {
+    // SAFETY: handles are closed below; out pointers are valid.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+        let _ = CloseHandle(process);
+        if opened.is_err() {
+            return Some(true);
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let r = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        r.ok()?;
+        Some(elevation.TokenIsElevated != 0)
+    }
+}
+
+/// Set the calling thread's priority; failure is logged and ignored.
+pub fn set_current_thread_priority(priority: THREAD_PRIORITY, what: &str) {
+    // SAFETY: pseudo handle of the calling thread.
+    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), priority) } {
+        tracing::debug!(error = %e, thread = what, "SetThreadPriority not applied");
+    }
 }
 
 fn ft(f: FILETIME) -> u64 {

@@ -16,8 +16,9 @@
 
 use crate::config::RecorderConfig;
 use crate::stats::RecorderStats;
+use crate::stop::StopReason;
 use anyhow::Result;
-use segcap_core::model::{Hns, InputEvent, InputEventKind, SessionId};
+use segcap_core::model::{DisplayGeometry, Hns, InputEvent, InputEventKind, SessionId};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,8 +35,20 @@ pub struct RecorderSummary {
     pub input_events: bool,
     pub duration_secs: f64,
     pub stats: RecorderStats,
-    /// Set when the pipeline stopped because of an error. Everything
-    /// recorded up to that point was still sealed.
+    /// Why the session ended: `requested` for a normal `stop()`, otherwise
+    /// what ended it (also written to the journal as a `recorder_stopped`
+    /// session event).
+    pub stop_reason: StopReason,
+    /// True when `stop_reason` is an interruption (suspend, clock jump,
+    /// display or device lost, encoder changed) that the caller should
+    /// answer by starting a new session.
+    pub restartable: bool,
+    /// The display geometry at the end of the session (see the
+    /// `display_geometry` event).
+    pub geometry: Option<DisplayGeometry>,
+    /// Set when the pipeline stopped on its own, for any reason other than
+    /// a requested stop. Everything recorded up to that point was still
+    /// sealed.
     pub error: Option<String>,
 }
 
@@ -167,8 +180,33 @@ impl RecorderHandle {
         match self.never {}
     }
 
-    /// True once a pipeline thread hit an unrecoverable error; the caller
-    /// should `stop()` to seal what was recorded.
+    /// Why the pipeline stopped on its own, once it has (`None` while it is
+    /// recording). `StopReason::restartable` tells an interruption that a
+    /// new session recovers from (suspend, monitor unplugged, device lost)
+    /// from an error.
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        #[cfg(windows)]
+        {
+            self.inner.counters.stop_reason()
+        }
+        #[cfg(not(windows))]
+        match self.never {}
+    }
+
+    /// The recorded monitor, where its image sits in the video, and the
+    /// desktop topology, as of now.
+    pub fn geometry(&self) -> Option<DisplayGeometry> {
+        #[cfg(windows)]
+        {
+            self.inner.counters.geometry()
+        }
+        #[cfg(not(windows))]
+        match self.never {}
+    }
+
+    /// True once the pipeline stopped on its own (an error, or an
+    /// interruption such as a suspend; see [`RecorderHandle::stop_reason`]).
+    /// The caller should `stop()` to seal what was recorded.
     pub fn is_failed(&self) -> bool {
         #[cfg(windows)]
         {
@@ -183,6 +221,8 @@ impl RecorderHandle {
 
     /// Pause or resume input logging. Emits an `InputLogging` event when the
     /// state changes; while paused no input or focus event is recorded.
+    /// Context events that carry no user input (display geometry, lock
+    /// state, audio endpoint changes, video gaps) are still recorded.
     pub fn set_input_logging(&self, enabled: bool) {
         #[cfg(windows)]
         {
@@ -215,7 +255,9 @@ mod win {
     use crate::config::OnSealed;
     use crate::gate::{Gate, SinkMsg};
     use crate::input::{self, InputThread};
+    use crate::power::PowerWatch;
     use crate::stats::Counters;
+    use crate::stop::reason_or;
     use crate::sysinfo::{self, CpuMeter};
     use crate::video::{VideoReady, VideoSettings, VideoThread};
     use anyhow::{anyhow, bail, Context};
@@ -247,6 +289,7 @@ mod win {
         video: Option<JoinHandle<()>>,
         audio_thread: Option<JoinHandle<()>>,
         input_thread: Option<(JoinHandle<()>, Arc<AtomicU32>)>,
+        power: Option<PowerWatch>,
         segmenter: Option<JoinHandle<Result<Vec<SealedInfo>>>>,
         cpu: Mutex<CpuMeter>,
         started: Instant,
@@ -283,11 +326,13 @@ mod win {
         let vt = VideoThread {
             settings: VideoSettings {
                 monitor: cfg.monitor,
+                monitor_id: cfg.monitor_id.clone(),
                 method: cfg.capture_method,
                 fps: cfg.fps,
                 bitrate: cfg.bitrate,
                 output_size: cfg.output_size,
                 pref: cfg.encoder_pref,
+                allow_heavy_software: cfg.allow_heavy_software_encode,
             },
             tx: tx.clone(),
             stop: stop.clone(),
@@ -307,8 +352,17 @@ mod win {
             .capture_method
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(vinfo.capture_method.to_string());
+        // Known before any thread runs, so the handle and the input thread
+        // never see a session without geometry.
+        counters.set_geometry(vinfo.geometry.clone());
+        for n in &vinfo.notices {
+            counters.add_notice(n.clone());
+        }
 
-        // 2. Audio stack (optional; absence is not an error).
+        // 2. Audio stack. The session has an audio track whenever the AAC
+        // encoder exists, whether or not an output device is present right
+        // now: the track carries silence until one appears. Only a missing
+        // encoder means no track.
         let mut audio_go = None;
         let mut audio_thread = None;
         let mut audio = false;
@@ -329,7 +383,10 @@ mod win {
                     audio_thread = Some(h);
                 }
                 Ok(Err(e)) => {
-                    tracing::warn!(error = %format!("{e:#}"), "system audio unavailable; recording video without an audio track");
+                    tracing::warn!(error = %format!("{e:#}"), "no AAC encoder; recording video without an audio track");
+                    counters.add_notice(
+                        "no audio track: the AAC encoder is unavailable on this system".into(),
+                    );
                     let _ = h.join();
                 }
                 Err(_) => tracing::warn!("audio initialisation timed out; recording without audio"),
@@ -344,7 +401,7 @@ mod win {
             os_version: sysinfo::os_version(),
             width: vinfo.width,
             height: vinfo.height,
-            fps: cfg.fps,
+            fps: vinfo.fps,
             video_codec: cfg.codec.to_model(),
             encoder_name: vinfo.encoder.name.clone(),
             hardware_encoder: vinfo.encoder.hardware,
@@ -374,6 +431,7 @@ mod win {
             input_events = cfg.input_events,
             capture_method = vinfo.capture_method,
             monitor = %vinfo.monitor.device_name,
+            monitor_id = %vinfo.monitor.stable_id,
             "session created"
         );
 
@@ -383,7 +441,18 @@ mod win {
         let seg_counters = counters.clone();
         let seg_stop = stop.clone();
         let seg_journal = journal.clone();
+        // Give way to the capture threads only when a hardware encoder
+        // leaves the CPU mostly idle. The thread shares the journal and the
+        // counters with them, so it never enters background mode (a
+        // background thread holding a shared lock would stall its waiters).
+        let seg_low_priority = vinfo.encoder.hardware;
         let segmenter = spawn("segcap-segmenter", move || {
+            if seg_low_priority {
+                sysinfo::set_current_thread_priority(
+                    windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                    "segmenter",
+                );
+            }
             segmenter_thread(
                 rx,
                 seg_journal,
@@ -397,6 +466,16 @@ mod win {
 
         // 5. Go.
         let clock = SessionClock::start();
+        // Suspend ends the session (typed, restartable) before the machine
+        // sleeps. Without the notification the clock jump after resume
+        // still does, just later.
+        let power = match PowerWatch::register(counters.clone(), stop.clone(), tx.clone()) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "suspend notifications unavailable; a suspend is detected after resume instead");
+                None
+            }
+        };
         let _ = vgo_tx.send(clock);
         if let Some(g) = audio_go {
             let _ = g.send(clock);
@@ -410,7 +489,6 @@ mod win {
         );
         let (logging, paused_event) = initial_input_logging(cfg.input_events, paused, clock.now());
         let input_enabled = Arc::new(AtomicBool::new(logging));
-        let mut input_thread = None;
         // Before the input thread exists, so nothing can precede it.
         if let Some(e) = paused_event {
             if tx.try_send(SinkMsg::Event(e)).is_err() {
@@ -419,14 +497,17 @@ mod win {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
-        if cfg.input_events {
+        // The thread runs even with input events off: it also owns the
+        // lock/unlock notifications, which are context, not input.
+        let input_thread = {
             let (iready_tx, iready_rx) = bounded(1);
             let it = InputThread {
                 tx: tx.clone(),
                 enabled: input_enabled.clone(),
+                install_hooks: cfg.input_events,
                 capture_titles: cfg.capture_window_titles,
                 counters: counters.clone(),
-                frame_interval: segcap_core::model::HNS_PER_SEC / cfg.fps as i64,
+                frame_interval: segcap_core::model::HNS_PER_SEC / vinfo.fps.max(1) as i64,
                 thread_id: Arc::new(AtomicU32::new(0)),
             };
             let tid = it.thread_id.clone();
@@ -444,8 +525,8 @@ mod win {
                     tracing::warn!("input hook thread did not report readiness within 5 s");
                 }
             }
-            input_thread = Some((h, tid));
-        }
+            Some((h, tid))
+        };
 
         Ok(RecorderHandle {
             inner: Inner {
@@ -461,6 +542,7 @@ mod win {
                 video: Some(video),
                 audio_thread,
                 input_thread,
+                power,
                 segmenter: Some(segmenter),
                 cpu: Mutex::new(CpuMeter::new()),
                 started: Instant::now(),
@@ -519,21 +601,30 @@ mod win {
                 }
             }
         };
-        let fail = |source: &str, error: String| {
-            counters.set_error(format!("{source}: {error}"));
+        let fail = |reason: StopReason, source: &str, error: String| {
+            counters.set_stop(reason, format!("{source}: {error}"));
             stop.store(true, Ordering::Release);
+            // An interruption is not an error; it is recorded once, as the
+            // stop reason, below.
+            if reason.restartable() {
+                return;
+            }
             if let Err(e) = journal.log_event(
                 session_id,
                 "recorder_error",
-                &serde_json::json!({ "source": source, "error": error }),
+                &serde_json::json!({ "source": source, "error": error, "reason": reason }),
             ) {
                 tracing::warn!(error = %format!("{e:#}"), "could not log recorder_error to the journal");
             }
         };
         while let Ok(msg) = rx.recv() {
             match msg {
-                SinkMsg::Fatal { source, error } => {
-                    fail(source, error);
+                SinkMsg::Fatal {
+                    reason,
+                    source,
+                    error,
+                } => {
+                    fail(reason, source, error);
                     break;
                 }
                 // Shutdown asked for the last segment to be sealed. Producers
@@ -549,14 +640,18 @@ mod win {
                     Ok(sealed) => sealed.into_iter().for_each(|s| report(s, &mut sealed_all)),
                     Err(e) => {
                         tracing::error!(error = %format!("{e:#}"), "segmenter failed");
-                        fail("segmenter", format!("{e:#}"));
+                        fail(
+                            reason_or(&e, StopReason::WriteError),
+                            "segmenter",
+                            format!("{e:#}"),
+                        );
                         break;
                     }
                 },
             }
         }
         // Drain whatever producers still send while they shut down so their
-        // blocking sends cannot deadlock, without writing more after a failure.
+        // sends cannot block, without writing more after a failure.
         let failed = counters.failed.load(Ordering::Relaxed);
         if failed {
             std::thread::spawn(move || while rx.recv().is_ok() {});
@@ -574,14 +669,48 @@ mod win {
                 "samples dropped at the segmenter gate"
             );
         }
-        let sealed = gate.finish()?;
-        sealed.into_iter().for_each(|s| report(s, &mut sealed_all));
-        if !started {
-            // No keyframe ever arrived; the segmenter never ran, so mark the
-            // session stopped ourselves (recovery would otherwise flag it as
-            // interrupted).
-            journal.set_session_state(session_id, SessionState::Stopped)?;
+        let finished = gate.finish().and_then(|sealed| {
+            sealed.into_iter().for_each(|s| report(s, &mut sealed_all));
+            if !started {
+                // No keyframe ever arrived; the segmenter never ran, so mark
+                // the session stopped ourselves (recovery would otherwise
+                // flag it as interrupted).
+                journal.set_session_state(session_id, SessionState::Stopped)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = &finished {
+            counters.set_stop(
+                reason_or(e, StopReason::WriteError),
+                format!("sealing the last segment: {e:#}"),
+            );
         }
+        // The one place every session records how it ended.
+        let reason = counters.stop_reason().unwrap_or(StopReason::Requested);
+        let message = if reason.is_abnormal() {
+            counters
+                .error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        } else {
+            None
+        };
+        tracing::info!(reason = %reason, restartable = reason.restartable(), "recorder stopped");
+        if let Err(e) = journal.log_event(
+            session_id,
+            "recorder_stopped",
+            &serde_json::json!({
+                "reason": reason,
+                "restartable": reason.restartable(),
+                "message": message,
+                "segments": sealed_all.len(),
+            }),
+        ) {
+            tracing::warn!(error = %format!("{e:#}"), "could not log recorder_stopped to the journal");
+        }
+        counters.segmenter_done.store(true, Ordering::Release);
+        finished?;
         Ok(sealed_all)
     }
 
@@ -616,6 +745,8 @@ mod win {
         pub fn shutdown(&mut self) -> Result<RecorderSummary> {
             self.done = true;
             self.stop.store(true, Ordering::Release);
+            // No more suspend callbacks into a pipeline that is going away.
+            self.power.take();
             if let Some((h, tid)) = self.input_thread.take() {
                 // The thread id is published before the hooks are installed,
                 // so WM_QUIT always reaches the message loop. A thread that
@@ -669,6 +800,7 @@ mod win {
                 None => Vec::new(),
             };
             let stats = self.stats();
+            let stop_reason = stats.stop_reason.unwrap_or(StopReason::Requested);
             Ok(RecorderSummary {
                 session_id: self.session_id,
                 session_dir: self.session_dir.clone(),
@@ -676,6 +808,9 @@ mod win {
                 audio: self.audio,
                 input_events: self.input_configured,
                 duration_secs: self.started.elapsed().as_secs_f64(),
+                stop_reason,
+                restartable: stop_reason.restartable(),
+                geometry: self.counters.geometry(),
                 error: stats.error.clone(),
                 stats,
             })
@@ -730,6 +865,7 @@ mod tests {
                 scan: 30,
                 down: true,
                 modifiers: Modifiers::default(),
+                injected: false,
             },
         }))
         .unwrap();

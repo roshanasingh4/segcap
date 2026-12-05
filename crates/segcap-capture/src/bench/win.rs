@@ -660,6 +660,8 @@ pub fn run(opts: &BenchOptions, interrupted: &AtomicBool) -> Result<Report> {
     let mut cfg = RecorderConfig::new(&data.path, journal.clone());
     cfg.fps = opts.fps;
     cfg.encoder_pref = opts.encoder;
+    // The benchmark measures the configuration it was asked for.
+    cfg.allow_heavy_software_encode = true;
     cfg.audio = opts.audio;
     cfg.input_events = opts.input_events;
     let handle = Recorder::start(cfg)

@@ -1,5 +1,6 @@
 //! Live counters shared between the pipeline threads and the handle.
 
+use crate::stop::StopReason;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -21,9 +22,28 @@ pub struct Counters {
     pub segments_sealed: AtomicU64,
     pub current_segment: AtomicU32,
     pub device_recoveries: AtomicU32,
+    /// Video frames dropped because the segmenter could not keep up.
+    pub frames_dropped_backpressure: AtomicU64,
+    pub video_gaps: AtomicU64,
+    /// AAC frames dropped because the segmenter could not keep up.
+    pub audio_frames_dropped: AtomicU64,
+    /// Times the hooks stopped receiving input the OS was reporting.
+    pub input_blind_episodes: AtomicU64,
+    /// Workstation lock state: 0 unknown, 1 unlocked, 2 locked.
+    pub session_lock: AtomicU32,
+    /// A suspend or resume notification was received during this session.
+    pub suspend_seen: AtomicBool,
     pub failed: AtomicBool,
+    /// The segmenter thread sealed (or gave up on) the last segment.
+    pub segmenter_done: AtomicBool,
+    pub stop_reason: Mutex<Option<StopReason>>,
+    /// Things the user should know that are not errors (fallbacks, limits).
+    pub notices: Mutex<Vec<String>>,
     pub encoder: Mutex<Option<crate::EncoderInfo>>,
     pub capture_method: Mutex<Option<String>>,
+    /// The current display geometry and a counter that changes with it.
+    pub geometry: Mutex<Option<segcap_core::model::DisplayGeometry>>,
+    pub geometry_generation: AtomicU32,
     pub error: Mutex<Option<String>>,
     /// Encoder submission to output, per frame (see [`crate::latency`]).
     pub encode_latency: Mutex<crate::latency::LatencyHistogram>,
@@ -34,12 +54,66 @@ impl Counters {
         c.fetch_add(n, Relaxed);
     }
 
+    /// Record an unclassified error. See [`Counters::set_stop`].
     pub fn set_error(&self, e: String) {
-        self.failed.store(true, Relaxed);
-        let mut g = self.error.lock().unwrap_or_else(|p| p.into_inner());
-        if g.is_none() {
-            *g = Some(e);
+        self.set_stop(StopReason::Error, e);
+    }
+
+    /// Record why the pipeline is stopping on its own. The first reason
+    /// wins: later ones are usually consequences of it. Sets the flag behind
+    /// `RecorderHandle::is_failed`, so the caller knows to call `stop()`.
+    /// Returns true when this call set the reason.
+    pub fn set_stop(&self, reason: StopReason, message: String) -> bool {
+        let mut r = self.stop_reason.lock().unwrap_or_else(|p| p.into_inner());
+        let first = r.is_none();
+        if first {
+            *r = Some(reason);
+            let mut g = self.error.lock().unwrap_or_else(|p| p.into_inner());
+            if g.is_none() {
+                *g = Some(message);
+            }
         }
+        drop(r);
+        self.failed.store(true, Relaxed);
+        first
+    }
+
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        *self.stop_reason.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The reason for a clock discontinuity: a suspend if the system told us
+    /// about one, an unexplained jump otherwise.
+    pub fn jump_reason(&self) -> StopReason {
+        if self.suspend_seen.load(Relaxed) {
+            StopReason::Suspend
+        } else {
+            StopReason::ClockJump
+        }
+    }
+
+    pub fn add_notice(&self, notice: String) {
+        let mut g = self.notices.lock().unwrap_or_else(|p| p.into_inner());
+        if g.len() < 32 && !g.contains(&notice) {
+            g.push(notice);
+        }
+    }
+
+    /// Publish the display geometry (read by the handle and the input thread).
+    pub fn set_geometry(&self, g: segcap_core::model::DisplayGeometry) {
+        *self.geometry.lock().unwrap_or_else(|p| p.into_inner()) = Some(g);
+        self.geometry_generation.fetch_add(1, Relaxed);
+    }
+
+    pub fn geometry(&self) -> Option<segcap_core::model::DisplayGeometry> {
+        self.geometry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn set_session_locked(&self, locked: bool) {
+        self.session_lock.store(if locked { 2 } else { 1 }, Relaxed);
     }
 
     pub fn snapshot(&self, cpu_percent: Option<f64>) -> RecorderStats {
@@ -70,6 +144,22 @@ impl Counters {
             segments_sealed: self.segments_sealed.load(Relaxed),
             current_segment: self.current_segment.load(Relaxed),
             device_recoveries: self.device_recoveries.load(Relaxed),
+            frames_dropped_backpressure: self.frames_dropped_backpressure.load(Relaxed),
+            video_gaps: self.video_gaps.load(Relaxed),
+            audio_frames_dropped: self.audio_frames_dropped.load(Relaxed),
+            input_blind_episodes: self.input_blind_episodes.load(Relaxed),
+            session_locked: match self.session_lock.load(Relaxed) {
+                1 => Some(false),
+                2 => Some(true),
+                _ => None,
+            },
+            stop_reason: self.stop_reason(),
+            restartable: self.stop_reason().is_some_and(StopReason::restartable),
+            notices: self
+                .notices
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
             process_cpu_percent: cpu_percent,
             encode_latency: self
                 .encode_latency
@@ -107,6 +197,25 @@ pub struct RecorderStats {
     pub segments_sealed: u64,
     pub current_segment: u32,
     pub device_recoveries: u32,
+    /// Video frames dropped (in whole GOPs) because the disk writer could
+    /// not keep up, and the number of gaps that left in the video.
+    pub frames_dropped_backpressure: u64,
+    pub video_gaps: u64,
+    pub audio_frames_dropped: u64,
+    /// Times the input hooks went blind (see the `input_blind` event).
+    pub input_blind_episodes: u64,
+    /// Whether the workstation is locked. `None` until the first lock or
+    /// unlock notification. The recorder does not pause on lock; the caller
+    /// decides.
+    pub session_locked: Option<bool>,
+    /// Why the pipeline stopped on its own, once it has. `None` while it is
+    /// healthy. After `stop()` the summary carries the final reason.
+    pub stop_reason: Option<StopReason>,
+    /// True when `stop_reason` is an interruption that a new session
+    /// recovers from (suspend, clock jump, display or device lost).
+    pub restartable: bool,
+    /// Notices that are not errors: encoder fallbacks, applied limits.
+    pub notices: Vec<String>,
     /// Process CPU usage since the previous `stats()` call, as a percentage
     /// of all logical processors (0..=100).
     pub process_cpu_percent: Option<f64>,
@@ -144,5 +253,39 @@ mod tests {
         let s = c.snapshot(None);
         assert_eq!(s.error.as_deref(), Some("a"));
         assert!(c.failed.load(Relaxed));
+        assert_eq!(s.stop_reason, Some(StopReason::Error));
+        assert!(!s.restartable);
+    }
+
+    #[test]
+    fn first_stop_reason_wins_and_marks_restartable() {
+        let c = Counters::default();
+        assert_eq!(c.snapshot(None).stop_reason, None);
+        assert_eq!(c.jump_reason(), StopReason::ClockJump);
+        c.suspend_seen.store(true, Relaxed);
+        assert_eq!(c.jump_reason(), StopReason::Suspend);
+        assert!(c.set_stop(StopReason::Suspend, "system is suspending".into()));
+        // Consequences of the stop (a producer finding the segmenter gone)
+        // do not replace it.
+        assert!(!c.set_stop(StopReason::Error, "segmenter thread is gone".into()));
+        let s = c.snapshot(None);
+        assert_eq!(s.stop_reason, Some(StopReason::Suspend));
+        assert!(s.restartable);
+        assert_eq!(s.error.as_deref(), Some("system is suspending"));
+        assert!(c.failed.load(Relaxed));
+    }
+
+    #[test]
+    fn notices_are_deduplicated_and_lock_state_is_tristate() {
+        let c = Counters::default();
+        c.add_notice("a".into());
+        c.add_notice("a".into());
+        c.add_notice("b".into());
+        assert_eq!(c.snapshot(None).notices, vec!["a", "b"]);
+        assert_eq!(c.snapshot(None).session_locked, None);
+        c.set_session_locked(true);
+        assert_eq!(c.snapshot(None).session_locked, Some(true));
+        c.set_session_locked(false);
+        assert_eq!(c.snapshot(None).session_locked, Some(false));
     }
 }

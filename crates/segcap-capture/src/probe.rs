@@ -70,6 +70,7 @@ mod win {
             timestamp: 0,
             content_width: W,
             content_height: H,
+            rotation: crate::geometry::Rotation::None,
             _hold: None,
         };
         let mut conv = convert::GpuConverter::new(dev, W, H, 30)?;
@@ -147,6 +148,7 @@ mod win {
                 "supported": wgc::is_supported(),
                 "cursor_capture_property": wgc::has_session_property("IsCursorCaptureEnabled"),
                 "border_property": wgc::has_session_property("IsBorderRequired"),
+                "min_update_interval_property": wgc::has_session_property("MinUpdateInterval"),
             },
             "monitors": monitor_json,
             "adapters": adapters,

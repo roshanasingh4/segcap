@@ -1,11 +1,14 @@
 //! D3D11 device creation and monitor/adapter enumeration via DXGI.
 
 use crate::config::MonitorSelector;
+use crate::geometry::{pick_monitor, MonitorPick};
+use crate::stop::{stop_err, StopReason};
 use crate::winerr::{wide_to_string, HrExt};
 use anyhow::{bail, Context, Result};
+use segcap_core::model::{MonitorDesc, PixelRect};
 use serde::Serialize;
-use windows::core::Interface;
-use windows::Win32::Foundation::HMODULE;
+use windows::core::{Interface, BOOL, PCWSTR};
+use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -16,12 +19,24 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
     D3D11_SDK_VERSION,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, DXGI_ADAPTER_FLAG_SOFTWARE,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput6,
+    DXGI_ADAPTER_FLAG_SOFTWARE,
 };
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW,
+    DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFO,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EDD_GET_DEVICE_INTERFACE_NAME, MONITORINFOF_PRIMARY,
+};
+
+/// GPU scheduling priority of the capture device relative to other
+/// processes (range -7..=7, 0 is normal). Slightly below normal: when the
+/// GPU is saturated the recorder gives way to what the user is doing.
+const GPU_THREAD_PRIORITY: i32 = -2;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AdapterInfo {
@@ -41,6 +56,9 @@ pub struct MonitorInfo {
     pub index: usize,
     /// GDI device name, e.g. `\\.\DISPLAY1`.
     pub device_name: String,
+    /// Stable id: the monitor device interface path when the OS reports one
+    /// (it survives re-enumeration and reboots), else the GDI device name.
+    pub stable_id: String,
     pub left: i32,
     pub top: i32,
     pub width: u32,
@@ -49,8 +67,28 @@ pub struct MonitorInfo {
     pub dpi: Option<u32>,
     /// DXGI_MODE_ROTATION value (1 = identity).
     pub rotation: i32,
+    /// Current refresh rate in Hz, when the mode reports one.
+    pub refresh_hz: Option<f32>,
+    /// True when the output runs in HDR (ST.2084 / BT.2020).
+    pub hdr: Option<bool>,
     pub adapter_index: u32,
     pub adapter_name: String,
+}
+
+impl MonitorInfo {
+    pub fn desc(&self) -> MonitorDesc {
+        MonitorDesc {
+            id: self.stable_id.clone(),
+            name: self.device_name.clone(),
+            rect: PixelRect {
+                left: self.left,
+                top: self.top,
+                width: self.width,
+                height: self.height,
+            },
+            primary: self.primary,
+        }
+    }
 }
 
 /// A monitor plus the DXGI objects needed to capture it.
@@ -78,6 +116,74 @@ fn adapter_info(index: u32, a: &IDXGIAdapter1) -> Result<AdapterInfo> {
         ),
         software: d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
     })
+}
+
+/// Device interface path of the monitor attached to GDI display `name`
+/// (`\\?\DISPLAY#...#{guid}`), if the OS has one.
+fn monitor_device_path(name: &[u16; 32]) -> Option<String> {
+    let mut dd = DISPLAY_DEVICEW {
+        cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `name` is a NUL-terminated buffer from DXGI; `dd` is a
+    // properly sized out structure.
+    let ok = unsafe {
+        EnumDisplayDevicesW(
+            PCWSTR(name.as_ptr()),
+            0,
+            &mut dd,
+            EDD_GET_DEVICE_INTERFACE_NAME,
+        )
+    }
+    .as_bool();
+    let id = wide_to_string(&dd.DeviceID);
+    (ok && !id.is_empty()).then_some(id)
+}
+
+fn refresh_rate(name: &[u16; 32]) -> Option<f32> {
+    let mut dm = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: NUL-terminated device name and a properly sized DEVMODEW.
+    let ok = unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }
+        .as_bool();
+    // 0 and 1 mean "hardware default".
+    (ok && dm.dmDisplayFrequency > 1).then_some(dm.dmDisplayFrequency as f32)
+}
+
+fn hdr_active(output: &IDXGIOutput) -> Option<bool> {
+    let o6 = output.cast::<IDXGIOutput6>().ok()?;
+    // SAFETY: plain COM call on a valid output.
+    let d = unsafe { o6.GetDesc1() }.ok()?;
+    Some(d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+}
+
+/// Cheap snapshot of the desktop layout (monitor handles and rectangles)
+/// from GDI. Used to notice a topology change without re-enumerating DXGI
+/// every time.
+pub fn display_fingerprint() -> Vec<(isize, [i32; 4])> {
+    unsafe extern "system" fn each(h: HMONITOR, _dc: HDC, rc: *mut RECT, data: LPARAM) -> BOOL {
+        // SAFETY: `data` is the Vec passed to EnumDisplayMonitors below,
+        // alive for the whole (synchronous) enumeration; `rc` is valid or null.
+        unsafe {
+            let v = &mut *(data.0 as *mut Vec<(isize, [i32; 4])>);
+            let r = if rc.is_null() { RECT::default() } else { *rc };
+            v.push((h.0 as isize, [r.left, r.top, r.right, r.bottom]));
+        }
+        true.into()
+    }
+    let mut v: Vec<(isize, [i32; 4])> = Vec::new();
+    // SAFETY: the callback only touches `v`, which outlives the call.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(each),
+            LPARAM(&mut v as *mut Vec<(isize, [i32; 4])> as isize),
+        )
+    };
+    v
 }
 
 fn factory() -> Result<IDXGIFactory1> {
@@ -132,10 +238,13 @@ pub fn monitors() -> Result<Vec<Monitor>> {
                 .ok()
                 .map(|_| dx);
             let r = d.DesktopCoordinates;
+            let device_name = wide_to_string(&d.DeviceName);
             out.push(Monitor {
                 info: MonitorInfo {
                     index: out.len(),
-                    device_name: wide_to_string(&d.DeviceName),
+                    stable_id: monitor_device_path(&d.DeviceName)
+                        .unwrap_or_else(|| device_name.clone()),
+                    device_name,
                     left: r.left,
                     top: r.top,
                     width: (r.right - r.left).max(0) as u32,
@@ -143,6 +252,8 @@ pub fn monitors() -> Result<Vec<Monitor>> {
                     primary,
                     dpi,
                     rotation: d.Rotation.0,
+                    refresh_hz: refresh_rate(&d.DeviceName),
+                    hdr: hdr_active(&output),
                     adapter_index: ainfo.index,
                     adapter_name: ainfo.name.clone(),
                 },
@@ -156,7 +267,17 @@ pub fn monitors() -> Result<Vec<Monitor>> {
     Ok(out)
 }
 
-pub fn select_monitor(sel: MonitorSelector) -> Result<Monitor> {
+/// The desktop topology as stable ids and rectangles.
+pub fn topology(all: &[Monitor]) -> Vec<MonitorDesc> {
+    all.iter().map(|m| m.info.desc()).collect()
+}
+
+/// The monitor to record at session start, plus the whole topology.
+/// `monitor_id` (a stable id or a GDI device name) wins over `sel`.
+pub fn select_monitor(
+    sel: MonitorSelector,
+    monitor_id: Option<&str>,
+) -> Result<(Monitor, Vec<MonitorDesc>)> {
     let all = monitors()?;
     if all.is_empty() {
         bail!(
@@ -164,15 +285,34 @@ pub fn select_monitor(sel: MonitorSelector) -> Result<Monitor> {
              AttachedToDesktop); is this a non-interactive session?"
         );
     }
-    let n = all.len();
-    let m = match sel {
-        MonitorSelector::Primary => {
-            let i = all.iter().position(|m| m.info.primary).unwrap_or(0);
-            all.into_iter().nth(i)
-        }
-        MonitorSelector::Index(i) => all.into_iter().nth(i),
+    let descs = topology(&all);
+    let pick = match (monitor_id, sel) {
+        (Some(id), _) => MonitorPick::Id(id),
+        (None, MonitorSelector::Primary) => MonitorPick::Primary,
+        (None, MonitorSelector::Index(i)) => MonitorPick::Index(i),
     };
-    m.with_context(|| format!("monitor {sel:?} does not exist ({n} monitors attached)"))
+    let i = pick_monitor(&descs, pick).map_err(anyhow::Error::msg)?;
+    let m = all.into_iter().nth(i).context("monitor index in range")?;
+    Ok((m, descs))
+}
+
+/// Find the monitor a running session records again, by stable id only.
+/// When it is no longer attached the session ends with
+/// [`StopReason::DisplayLost`]; it never moves to another screen.
+pub fn reselect_monitor(stable_id: &str) -> Result<(Monitor, Vec<MonitorDesc>)> {
+    let all = monitors()?;
+    let descs = topology(&all);
+    let Some(i) = crate::geometry::reselect_monitor(&descs, stable_id) else {
+        return Err(stop_err(
+            StopReason::DisplayLost,
+            format!(
+                "the recorded monitor {stable_id} is no longer attached ({} monitors attached)",
+                descs.len()
+            ),
+        ));
+    };
+    let m = all.into_iter().nth(i).context("monitor index in range")?;
+    Ok((m, descs))
 }
 
 /// The D3D11 device every stage shares.
@@ -238,6 +378,18 @@ pub fn create_device(adapter: &IDXGIAdapter1, info: &AdapterInfo) -> Result<D3D>
     // SAFETY: plain COM call.
     unsafe {
         let _ = mt.SetMultithreadProtected(true);
+    }
+    // Give way to interactive GPU work. Not every adapter supports it
+    // (software rasterizers may refuse); nothing depends on it.
+    match device.cast::<IDXGIDevice>() {
+        // SAFETY: plain COM call on a valid device.
+        Ok(dxgi) => match unsafe { dxgi.SetGPUThreadPriority(GPU_THREAD_PRIORITY) } {
+            Ok(()) => tracing::debug!(priority = GPU_THREAD_PRIORITY, "GPU thread priority set"),
+            Err(e) => {
+                tracing::debug!(error = %e, "IDXGIDevice::SetGPUThreadPriority not applied")
+            }
+        },
+        Err(e) => tracing::debug!(error = %e, "ID3D11Device has no IDXGIDevice"),
     }
     let video = device.cast::<ID3D11VideoDevice>().ok();
     tracing::info!(

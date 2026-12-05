@@ -6,35 +6,52 @@
 //! (`pacing::keyframe_due`), so a static screen still yields one keyframe
 //! per second, as the segmenter requires.
 //!
+//! How the thread ends a session (always through a typed
+//! [`StopReason`], see `stop`):
+//! - the session clock jumps by more than the discontinuity threshold
+//!   (suspend, frozen process): `Suspend` or `ClockJump`. Nothing is encoded
+//!   across the gap;
+//! - the recorded monitor goes away: `DisplayLost`. The session never moves
+//!   to another monitor;
+//! - the graphics device is lost more often than the recovery budget allows
+//!   (three times in ten minutes): `DeviceLost`. Within the budget, device,
+//!   source, converter and encoder are rebuilt for the same monitor with
+//!   identical settings and a keyframe is forced;
+//! - the encoder's SPS/PPS change after they were written (a rebuild picked
+//!   a different encoder): `EncoderChanged`. A session's segments share one
+//!   init segment, so the session ends and a new one starts clean;
+//! - the disk writer accepts no video for a minute: `SegmenterStall`.
+//!   Shorter stalls drop whole GOPs and are recorded as `video_gap` events.
+//!
 //! GPU conversion falls back to the CPU path at runtime: if the D3D11 video
 //! processor fails for a reason other than device loss, the converter is
 //! replaced by the CPU one (and a hardware encoder, which needs D3D11
 //! frames, by a software one), the event is logged to the journal, and the
-//! session continues. If that changes the SPS/PPS after they were already
-//! sent, the session stops cleanly (see below).
-//!
-//! Device loss (`DXGI_ERROR_DEVICE_REMOVED/RESET`: driver update, TDR, GPU
-//! unplugged) rebuilds device, source, converter and encoder with identical
-//! settings and forces a keyframe. If the new encoder's SPS/PPS differ from
-//! the session's, the session is stopped cleanly with an error instead of
-//! writing a stream that no longer matches its init segment.
+//! session continues.
 
 use crate::clock::SessionClock;
 use crate::config::{CaptureMethod, EncoderPreference, MonitorSelector};
 use crate::convert::{Converter, VideoFrame};
-use crate::d3d::{self, MonitorInfo, D3D};
+use crate::d3d::{self, Monitor, MonitorInfo, D3D};
 use crate::encoder::{EncodedFrame, EncoderSettings, VideoEncoder};
-use crate::gate::{self, SinkMsg};
-use crate::geometry::{default_bitrate, default_output_size};
+use crate::gate::{self, Delivery, SinkMsg, VideoThrottle};
+use crate::geometry::{
+    clamp_output_size, content_rect, default_bitrate, default_output_size, software_limit,
+    topology_change, Rotation, TopologyChange,
+};
 use crate::pacing::{decide, keyframe_due, FramePacer, SlotAction, Tick};
 use crate::source::{self, CapturedFrame, FrameSource};
 use crate::stats::Counters;
+use crate::stop::{reason_of, stop_err, RecoveryBudget, StopReason};
 use crate::winerr::is_device_lost;
 use crate::EncoderInfo;
 use anyhow::{bail, Context, Result};
 use crossbeam_channel::{Receiver, Sender};
 use segcap_core::media::{
     annexb_to_avcc, split_annexb, EncodedSample, TrackKind, VideoTrackConfig,
+};
+use segcap_core::model::{
+    DisplayGeometry, Hns, InputEvent, InputEventKind, MonitorDesc, PixelRect, HNS_PER_SEC,
 };
 use std::sync::atomic::{
     AtomicBool,
@@ -46,11 +63,15 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone)]
 pub struct VideoSettings {
     pub monitor: MonitorSelector,
+    /// Stable monitor id; wins over `monitor`.
+    pub monitor_id: Option<String>,
     pub method: CaptureMethod,
     pub fps: u32,
     pub bitrate: Option<u32>,
     pub output_size: Option<(u32, u32)>,
     pub pref: EncoderPreference,
+    /// Keep the requested size and rate even with a software encoder.
+    pub allow_heavy_software: bool,
 }
 
 /// Reported to `Recorder::start` once the stack is up.
@@ -59,8 +80,14 @@ pub struct VideoReady {
     pub encoder: EncoderInfo,
     pub width: u32,
     pub height: u32,
+    /// The frame rate actually used (the requested one unless the software
+    /// encoder limit applied).
+    pub fps: u32,
     pub capture_method: &'static str,
     pub monitor: MonitorInfo,
+    pub geometry: DisplayGeometry,
+    /// Limits and fallbacks applied while building the stack.
+    pub notices: Vec<String>,
 }
 
 struct Stack {
@@ -79,46 +106,159 @@ struct Stack {
 /// Microsoft Basic Render Driver / WARP: the "GPU" is the CPU.
 const VENDOR_MICROSOFT_BASIC_RENDER: u32 = 0x1414;
 
-fn build(s: &VideoSettings, fixed: Option<(u32, u32)>) -> Result<(Stack, VideoReady)> {
-    let monitor = d3d::select_monitor(s.monitor)?;
-    let dev = d3d::create_device(&monitor.adapter, &monitor.adapter_info)?;
-    let (w, h) = fixed
-        .or(s.output_size)
-        .unwrap_or_else(|| default_output_size(monitor.info.width, monitor.info.height));
-    let source = source::open(s.method, &monitor, &dev)?;
+/// What a rebuild must reproduce exactly.
+#[derive(Debug, Clone)]
+struct Fixed {
+    monitor_id: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+}
+
+fn make_converter_and_encoder(
+    dev: &D3D,
+    monitor: &Monitor,
+    (w, h, fps): (u32, u32, u32),
+    bitrate: Option<u32>,
+    pref: EncoderPreference,
+) -> Result<(Converter, VideoEncoder, EncoderSettings)> {
     // On the Basic Render Driver the video processor is emulated on the CPU
     // and only ends up feeding a software encoder through a readback; the
     // CPU converter is cheaper there.
     let allow_gpu = !(monitor.adapter_info.vendor_id == VENDOR_MICROSOFT_BASIC_RENDER
-        && s.pref != EncoderPreference::Hardware);
+        && pref != EncoderPreference::Hardware);
     if !allow_gpu {
         tracing::info!("Microsoft Basic Render Driver adapter; using the CPU converter");
     }
-    let converter = Converter::new(&dev, w, h, s.fps, allow_gpu)?;
+    let converter = Converter::new(dev, w, h, fps, allow_gpu)?;
     let enc_settings = EncoderSettings {
         width: w,
         height: h,
-        fps: s.fps,
-        bitrate: s.bitrate.unwrap_or_else(|| default_bitrate(w, h, s.fps)),
-        pref: s.pref,
+        fps,
+        bitrate: bitrate.unwrap_or_else(|| default_bitrate(w, h, fps)),
+        pref,
     };
-    let encoder = VideoEncoder::create(&dev, &enc_settings, converter.is_gpu())?;
+    let encoder = VideoEncoder::create(dev, &enc_settings, converter.is_gpu())?;
+    Ok((converter, encoder, enc_settings))
+}
+
+fn monitor_rect(info: &MonitorInfo) -> PixelRect {
+    PixelRect {
+        left: info.left,
+        top: info.top,
+        width: info.width,
+        height: info.height,
+    }
+}
+
+fn build(s: &VideoSettings, fixed: Option<&Fixed>) -> Result<(Stack, VideoReady)> {
+    let (monitor, topology) = match fixed {
+        Some(f) => d3d::reselect_monitor(&f.monitor_id)?,
+        None => d3d::select_monitor(s.monitor, s.monitor_id.as_deref())?,
+    };
+    let dev = d3d::create_device(&monitor.adapter, &monitor.adapter_info)?;
+    let mut notices = Vec::new();
+    let (mut w, mut h, mut fps) = match fixed {
+        Some(f) => (f.width, f.height, f.fps),
+        None => {
+            let (w, h) = s.output_size.unwrap_or_else(|| {
+                let native = default_output_size(monitor.info.width, monitor.info.height);
+                let clamped = clamp_output_size(monitor.info.width, monitor.info.height, s.fps);
+                if clamped != native {
+                    notices.push(format!(
+                        "video is scaled from {}x{} to {}x{}: H.264 encoders handle at most 4096x2304 (set an output size to override)",
+                        native.0, native.1, clamped.0, clamped.1
+                    ));
+                }
+                clamped
+            });
+            (w, h, s.fps)
+        }
+    };
+    let (mut converter, mut encoder, mut enc_settings) =
+        make_converter_and_encoder(&dev, &monitor, (w, h, fps), s.bitrate, s.pref)?;
+    if fixed.is_none() && !encoder.info().hardware {
+        if s.pref == EncoderPreference::Auto {
+            notices.push(format!(
+                "no usable hardware H.264 encoder; using the software encoder {} (higher CPU use)",
+                encoder.info().name
+            ));
+        }
+        // An explicit output size is the caller's decision; the frame rate
+        // and the default size are ours.
+        let limit = software_limit(w, h, fps).map(|(lw, lh, lfps)| match s.output_size {
+            Some(_) => (w, h, lfps),
+            None => (lw, lh, lfps),
+        });
+        match limit {
+            Some(l) if l != (w, h, fps) && !s.allow_heavy_software => {
+                notices.push(format!(
+                    "software encoding is limited to 1920x1080 at 30 fps: recording {}x{} at {} fps instead of {w}x{h} at {fps} fps (allow_heavy_software_encode overrides this)",
+                    l.0, l.1, l.2
+                ));
+                // Release the first encoder before creating its replacement.
+                drop(encoder);
+                drop(converter);
+                (w, h, fps) = l;
+                (converter, encoder, enc_settings) = make_converter_and_encoder(
+                    &dev,
+                    &monitor,
+                    l,
+                    s.bitrate,
+                    EncoderPreference::Software,
+                )?;
+            }
+            _ => {}
+        }
+    }
+    let source = source::open(s.method, &monitor, &dev, fps)?;
+    for n in &notices {
+        tracing::warn!("{n}");
+    }
+    let rotation = Rotation::from_dxgi(monitor.info.rotation);
+    let geometry = DisplayGeometry {
+        monitor_id: monitor.info.stable_id.clone(),
+        monitor_rect: monitor_rect(&monitor.info),
+        output_width: w,
+        output_height: h,
+        content_rect: content_rect(monitor.info.width, monitor.info.height, w, h),
+        native_width: monitor.info.width,
+        native_height: monitor.info.height,
+        monitor_name: monitor.info.device_name.clone(),
+        dpi_scale: monitor.info.dpi.map(|d| d as f32 / 96.0),
+        rotation_degrees: rotation.degrees(),
+        refresh_hz: monitor.info.refresh_hz,
+        hdr_active: monitor.info.hdr,
+        capture_method: source.name().to_string(),
+        cursor_in_video: source.cursor_in_video(),
+        keyboard_layout: crate::sysinfo::keyboard_layout(),
+        utc_offset_minutes: crate::sysinfo::utc_offset_minutes(),
+        topology,
+    };
     let ready = VideoReady {
         encoder: encoder.info().clone(),
         width: w,
         height: h,
+        fps,
         capture_method: source.name(),
         monitor: monitor.info.clone(),
+        geometry,
+        notices,
     };
     tracing::info!(
         monitor = %monitor.info.device_name,
-        monitor_size = format_args!("{}x{}", monitor.info.width, monitor.info.height),
+        monitor_id = %monitor.info.stable_id,
+        monitor_rect = format_args!(
+            "{},{} {}x{}",
+            monitor.info.left, monitor.info.top, monitor.info.width, monitor.info.height
+        ),
+        primary = monitor.info.primary,
         adapter = %monitor.adapter_info.name,
         capture_method = source.name(),
         converter = if converter.is_gpu() { "d3d11_video_processor" } else { "cpu" },
         encoder = %encoder.info().name,
         hardware = encoder.info().hardware,
-        output = format_args!("{w}x{h}@{}", s.fps),
+        output = format_args!("{w}x{h}@{fps}"),
         bitrate = enc_settings.bitrate,
         "video pipeline ready"
     );
@@ -147,6 +287,7 @@ struct Session {
     width: u32,
     height: u32,
     fps: u32,
+    clock: SessionClock,
     params: Option<(Vec<u8>, Vec<u8>)>,
     /// Slot of the last frame submitted to the current encoder; `None`
     /// after a (re)build, which forces the next frame to be an IDR.
@@ -154,9 +295,22 @@ struct Session {
     last_pts: Option<i64>,
     /// Submission instants of frames still inside the encoder.
     submitted: crate::latency::SubmitTracker,
+    /// Back-pressure policy and the (non-blocking) way to the segmenter.
+    throttle: VideoThrottle,
+    sink: Sender<SinkMsg>,
+    geometry: DisplayGeometry,
+    /// GDI layout snapshot the geometry was last checked against.
+    layout: Vec<(isize, [i32; 4])>,
+    /// Consecutive layout checks that did not find the recorded monitor.
+    monitor_missing: u32,
 }
 
-const MAX_DEVICE_RECOVERIES: u32 = 3;
+/// The recorded monitor must be missing in this many consecutive checks
+/// before the session ends: a mode change can make it vanish for a moment.
+const MONITOR_MISSING_CHECKS: u32 = 2;
+
+/// How often the desktop layout is compared with the recorded geometry.
+const TOPOLOGY_POLL: Duration = Duration::from_secs(2);
 
 impl VideoThread {
     pub fn run(self, ready: Sender<Result<VideoReady>>, go: Receiver<SessionClock>) {
@@ -174,44 +328,187 @@ impl VideoThread {
                 return;
             }
         };
-        let (w, h) = (info.width, info.height);
+        let fixed = Fixed {
+            monitor_id: info.geometry.monitor_id.clone(),
+            width: info.width,
+            height: info.height,
+            fps: info.fps,
+        };
+        let geometry = info.geometry.clone();
         let _ = ready.send(Ok(info));
         let Ok(clock) = go.recv() else { return };
         let mut session = Session {
-            width: w,
-            height: h,
-            fps: self.settings.fps,
+            width: fixed.width,
+            height: fixed.height,
+            fps: fixed.fps,
+            clock,
             params: None,
             last_slot: None,
             last_pts: None,
             submitted: Default::default(),
+            throttle: VideoThrottle::default(),
+            sink: self.tx.clone(),
+            geometry,
+            layout: d3d::display_fingerprint(),
+            monitor_missing: 0,
         };
-        if let Err(e) = self.capture_loop(stack, clock, &mut session) {
+        if let Err(e) = self.capture_loop(stack, &fixed, &mut session) {
+            let reason = reason_of(&e);
             let msg = format!("{e:#}");
-            tracing::error!(error = %msg, "video pipeline failed; stopping the session");
-            self.counters.set_error(msg.clone());
-            gate::send_fatal(&self.tx, "video", msg);
+            if reason.restartable() {
+                tracing::warn!(reason = %reason, error = %msg, "recording interrupted; a new session can continue");
+            } else {
+                tracing::error!(reason = %reason, error = %msg, "video pipeline failed; stopping the session");
+            }
+            self.counters.set_stop(reason, msg.clone());
+            gate::send_fatal(&self.tx, reason, "video", msg);
         }
     }
 
-    fn capture_loop(
-        &self,
-        mut stack: Stack,
-        clock: SessionClock,
-        session: &mut Session,
-    ) -> Result<()> {
-        let fps = self.settings.fps;
-        let mut pacer = FramePacer::new(fps, clock.now());
+    /// Record the geometry in the event stream, the journal and the shared
+    /// state the handle and the input thread read.
+    fn publish_geometry(&self, g: &DisplayGeometry, t: Hns) {
+        self.counters.set_geometry(g.clone());
+        let event = InputEvent {
+            t_hns: t,
+            kind: InputEventKind::DisplayGeometry(Box::new(g.clone())),
+        };
+        // Worth a short wait (the first one is what readers map pointer
+        // coordinates with), but never a stall of the capture loop.
+        if gate::send_within(&self.tx, SinkMsg::Event(event), Duration::from_millis(250)).is_err() {
+            self.counters.input_events_dropped.fetch_add(1, Relaxed);
+        }
+        if let Ok(detail) = serde_json::to_value(g) {
+            gate::offer(
+                &self.tx,
+                SinkMsg::Notice {
+                    kind: "display_geometry",
+                    detail,
+                },
+            );
+        }
+        tracing::info!(
+            monitor_id = %g.monitor_id,
+            monitor = %g.monitor_name,
+            rect = format_args!(
+                "{},{} {}x{}",
+                g.monitor_rect.left, g.monitor_rect.top, g.monitor_rect.width, g.monitor_rect.height
+            ),
+            native = format_args!("{}x{}", g.native_width, g.native_height),
+            output = format_args!("{}x{}", g.output_width, g.output_height),
+            monitors = g.topology.len(),
+            cursor_in_video = g.cursor_in_video,
+            "display geometry"
+        );
+    }
+
+    /// Compare the desktop layout with the recorded geometry. Ends the
+    /// session when the recorded monitor is gone.
+    fn check_topology(&self, session: &mut Session) -> Result<()> {
+        let layout = d3d::display_fingerprint();
+        if layout == session.layout {
+            session.monitor_missing = 0;
+            return Ok(());
+        }
+        let all = match d3d::monitors() {
+            Ok(a) => a,
+            Err(e) => {
+                // Mid-change enumeration can fail; look again next time.
+                tracing::debug!(error = %format!("{e:#}"), "monitor enumeration failed during a layout change");
+                return Ok(());
+            }
+        };
+        let now: Vec<MonitorDesc> = d3d::topology(&all);
+        let change = topology_change(
+            &session.geometry.topology,
+            &now,
+            &session.geometry.monitor_id,
+        );
+        if change == TopologyChange::CapturedLost {
+            // `session.layout` is left alone so the next check looks again.
+            session.monitor_missing += 1;
+            if session.monitor_missing < MONITOR_MISSING_CHECKS {
+                tracing::warn!(monitor_id = %session.geometry.monitor_id, "the recorded monitor is not listed; checking once more before ending the session");
+                return Ok(());
+            }
+            return Err(stop_err(
+                StopReason::DisplayLost,
+                format!(
+                    "the recorded monitor {} ({}) is no longer attached ({} monitors attached)",
+                    session.geometry.monitor_name,
+                    session.geometry.monitor_id,
+                    now.len()
+                ),
+            ));
+        }
+        session.monitor_missing = 0;
+        session.layout = layout;
+        match change {
+            TopologyChange::Unchanged | TopologyChange::CapturedLost => Ok(()),
+            TopologyChange::Changed { captured } => {
+                let g = &mut session.geometry;
+                if let Some(m) = all
+                    .iter()
+                    .find(|m| m.info.stable_id.eq_ignore_ascii_case(&captured.id))
+                {
+                    g.monitor_name = m.info.device_name.clone();
+                    g.dpi_scale = m.info.dpi.map(|d| d as f32 / 96.0);
+                    g.rotation_degrees = Rotation::from_dxgi(m.info.rotation).degrees();
+                    g.refresh_hz = m.info.refresh_hz;
+                    g.hdr_active = m.info.hdr;
+                }
+                g.monitor_rect = captured.rect;
+                g.topology = now;
+                let g = g.clone();
+                self.publish_geometry(&g, session.clock.now());
+                Ok(())
+            }
+        }
+    }
+
+    /// Fold what a new frame says (its size, whether the cursor is drawn)
+    /// into the geometry.
+    fn note_frame(&self, session: &mut Session, frame: &CapturedFrame, cursor_in_video: bool) {
+        let (nw, nh) = frame
+            .rotation
+            .upright_size(frame.content_width, frame.content_height);
+        let g = &mut session.geometry;
+        if (g.native_width, g.native_height) == (nw, nh) && g.cursor_in_video == cursor_in_video {
+            return;
+        }
+        g.native_width = nw;
+        g.native_height = nh;
+        g.content_rect = content_rect(nw, nh, g.output_width, g.output_height);
+        g.cursor_in_video = cursor_in_video;
+        let g = g.clone();
+        self.publish_geometry(&g, session.clock.now());
+    }
+
+    fn capture_loop(&self, mut stack: Stack, fixed: &Fixed, session: &mut Session) -> Result<()> {
+        let clock = session.clock;
+        let mut pacer = FramePacer::new(session.fps, clock.now());
         let mut last: Option<VideoFrame> = None;
-        let mut recoveries = 0u32;
+        let mut budget = RecoveryBudget::device_recovery();
+        let started = Instant::now();
         let mut behind_logged = false;
+        let mut last_topology_poll = Instant::now();
+        let first = session.geometry.clone();
+        self.publish_geometry(&first, 0);
         while !self.stop.load(Acquire) {
             let wait = pacer.next_deadline() - clock.now();
             if wait > 0 {
                 std::thread::sleep(Duration::from_nanos(wait as u64 * 100));
                 continue;
             }
-            let tick = pacer.on_tick(clock.now());
+            let tick = pacer.try_tick(clock.now()).map_err(|jump| {
+                stop_err(
+                    self.counters.jump_reason(),
+                    format!(
+                        "the session clock jumped {:.1} s between two frames (system suspend, or the process was frozen); ending the recording at the last frame before the gap",
+                        jump.gap as f64 / HNS_PER_SEC as f64
+                    ),
+                )
+            })?;
             if tick.skipped > 0 {
                 self.counters.slots_skipped.fetch_add(tick.skipped, Relaxed);
                 if !behind_logged {
@@ -219,19 +516,42 @@ impl VideoThread {
                     behind_logged = true;
                 }
             }
+            if last_topology_poll.elapsed() >= TOPOLOGY_POLL {
+                last_topology_poll = Instant::now();
+                self.check_topology(session)?;
+            }
             let step = self.step(&mut stack, &clock, &mut last, tick, session);
             match step {
                 Ok(()) => {}
-                Err(e) if is_device_lost(&e) && recoveries < MAX_DEVICE_RECOVERIES => {
-                    recoveries += 1;
+                Err(e) if is_device_lost(&e) => {
+                    if !budget.try_take(started.elapsed()) {
+                        return Err(stop_err(
+                            StopReason::DeviceLost,
+                            format!(
+                                "the graphics device was lost again after {} recoveries within ten minutes: {e:#}",
+                                budget.used()
+                            ),
+                        ));
+                    }
                     self.counters.device_recoveries.fetch_add(1, Relaxed);
-                    tracing::warn!(error = %format!("{e:#}"), attempt = recoveries, "D3D device lost; rebuilding capture, converter and encoder with identical settings");
+                    tracing::warn!(error = %format!("{e:#}"), recent_recoveries = budget.used(), "D3D device lost; rebuilding capture, converter and encoder with identical settings");
                     drop(stack);
                     last = None;
                     std::thread::sleep(Duration::from_millis(500));
-                    let (s, info) = build(&self.settings, Some((session.width, session.height)))
-                        .context("rebuilding the video pipeline after device loss")?;
-                    tracing::info!(encoder = %info.encoder.name, "video pipeline rebuilt after device loss");
+                    let (s, info) = build(&self.settings, Some(fixed)).map_err(|e| {
+                        // The monitor being gone is its own reason; anything
+                        // else is the device not coming back.
+                        match reason_of(&e) {
+                            StopReason::Error => stop_err(
+                                StopReason::DeviceLost,
+                                format!(
+                                    "rebuilding the video pipeline after device loss failed: {e:#}"
+                                ),
+                            ),
+                            _ => e,
+                        }
+                    })?;
+                    tracing::info!(encoder = %info.encoder.name, monitor_id = %info.geometry.monitor_id, "video pipeline rebuilt after device loss");
                     *self
                         .counters
                         .encoder
@@ -239,6 +559,9 @@ impl VideoThread {
                         .unwrap_or_else(|p| p.into_inner()) = Some(info.encoder);
                     stack = s;
                     session.last_slot = None; // next frame is a forced IDR
+                                              // The rebuild took real time; it is not a clock jump.
+                    let passed = pacer.resync(clock.now());
+                    self.counters.slots_skipped.fetch_add(passed, Relaxed);
                 }
                 Err(e) => return Err(e),
             }
@@ -255,6 +578,11 @@ impl VideoThread {
                 tracing::warn!(error = %format!("{e:#}"), encoder = %stack.encoder.info().name, "draining the video encoder failed; the last frames may be missing");
             }
         }
+        // Release the encoder (a hardware encoder session is a scarce
+        // resource), the capture session and the device now, not whenever
+        // the thread happens to be joined.
+        drop(last);
+        drop(stack);
         Ok(())
     }
 
@@ -305,6 +633,10 @@ impl VideoThread {
             stack.encoder = enc;
             stack.enc_settings = settings;
             session.last_slot = None;
+            self.counters.add_notice(format!(
+                "GPU colour conversion failed; switched to CPU conversion and the software encoder {} (higher CPU use)",
+                stack.encoder.info().name
+            ));
         }
         gate::send(
             &self.tx,
@@ -338,6 +670,7 @@ impl VideoThread {
                     .frames_dropped
                     .fetch_add(dropped as u64, Relaxed);
                 let frame = frame.context("source reported frames but returned none")?;
+                self.note_frame(session, &frame, stack.source.cursor_in_video());
                 tracing::trace!(
                     capture_age_hns = clock.now() - frame.timestamp,
                     "frame selected for slot"
@@ -361,7 +694,12 @@ impl VideoThread {
                 last.clone().context("duplicate without a previous frame")?
             }
         };
-        let force = keyframe_due(session.last_slot, tick.slot, session.fps);
+        // A keyframe is due once per second, and at once when the writer
+        // has room again after video was dropped under back-pressure.
+        let force = keyframe_due(session.last_slot, tick.slot, session.fps)
+            || session
+                .throttle
+                .take_keyframe_request(&session.sink, clock.now());
         session.submitted.submit(tick.pts, Instant::now());
         let outs = stack.encoder.encode(&vf, tick.pts, tick.duration, force)?;
         session.last_slot = Some(tick.slot);
@@ -446,11 +784,14 @@ impl VideoThread {
                 let changed = au.sps.as_ref().is_some_and(|s| s != sps)
                     || au.pps.as_ref().is_some_and(|p| p != pps);
                 if changed {
-                    bail!(
-                        "encoder {} emitted different SPS/PPS mid-session (after a device rebuild?); \
-                         stopping cleanly rather than writing a stream that does not match the init segment",
-                        encoder.info().name
-                    );
+                    return Err(stop_err(
+                        StopReason::EncoderChanged,
+                        format!(
+                            "encoder {} emitted different SPS/PPS mid-session (after a device rebuild or an encoder fallback); \
+                             ending this session rather than writing a stream that does not match its init segment",
+                            encoder.info().name
+                        ),
+                    ));
                 }
             }
         }
@@ -480,7 +821,56 @@ impl VideoThread {
             keyframe: out.keyframe,
             data: au.data,
         };
-        gate::send(&self.tx, SinkMsg::Sample(sample))
+        let now = session.clock.now();
+        match session.throttle.deliver(&mut session.sink, sample, now)? {
+            Delivery::Sent => {}
+            Delivery::Dropped => {
+                let n = self
+                    .counters
+                    .frames_dropped_backpressure
+                    .fetch_add(1, Relaxed);
+                if n == 0 {
+                    tracing::warn!(pts = out.pts, "the segment writer is not keeping up (slow disk?); dropping video until it has room for a keyframe");
+                    self.counters.add_notice(
+                        "the disk could not keep up at some point: video was dropped and resumed at a keyframe (see video_gap events)".into(),
+                    );
+                }
+            }
+            Delivery::Resumed(gap) => {
+                self.counters.video_gaps.fetch_add(1, Relaxed);
+                tracing::warn!(
+                    start_hns = gap.start,
+                    duration_ms = gap.duration / segcap_core::model::HNS_PER_MS,
+                    dropped_frames = gap.dropped_frames,
+                    "video resumed at a keyframe after a back-pressure gap"
+                );
+                // Stamped at the resume time so the event stream stays in
+                // time order; the gap itself is described by the payload.
+                let event = InputEvent {
+                    t_hns: gap.start + gap.duration,
+                    kind: InputEventKind::VideoGap {
+                        start_hns: gap.start,
+                        duration_hns: gap.duration,
+                        dropped_frames: gap.dropped_frames,
+                    },
+                };
+                if !gate::offer(&self.tx, SinkMsg::Event(event)) {
+                    self.counters.input_events_dropped.fetch_add(1, Relaxed);
+                }
+                gate::offer(
+                    &self.tx,
+                    SinkMsg::Notice {
+                        kind: "video_gap",
+                        detail: serde_json::json!({
+                            "start_hns": gap.start,
+                            "duration_hns": gap.duration,
+                            "dropped_frames": gap.dropped_frames,
+                        }),
+                    },
+                );
+            }
+        }
+        Ok(())
     }
 }
 

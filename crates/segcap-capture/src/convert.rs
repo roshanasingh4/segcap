@@ -12,7 +12,7 @@
 
 use crate::cpu_convert::{bgra_to_nv12, nv12_len};
 use crate::d3d::D3D;
-use crate::geometry::fit_rect;
+use crate::geometry::{fit_rect, rotate_bgra, Rotation};
 use crate::source::CapturedFrame;
 use crate::winerr::HrExt;
 use anyhow::{bail, Context, Result};
@@ -91,6 +91,8 @@ pub struct GpuConverter {
     next: usize,
     /// Input views keyed by texture pointer; WGC recycles its few pool textures.
     input_views: Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
+    /// Stream rotation is currently enabled on the processor.
+    rotating: bool,
 }
 
 fn create_nv12_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D> {
@@ -153,9 +155,17 @@ impl GpuConverter {
             outputs,
             next: 0,
             input_views: Vec::new(),
+            rotating: false,
         };
         c.configure_processor();
         Ok(c)
+    }
+
+    fn can_rotate(&self) -> bool {
+        let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
+        // SAFETY: valid enumerator and out pointer.
+        unsafe { self.enumerator.GetVideoProcessorCaps(&mut caps) }.is_ok()
+            && caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION.0 as u32 != 0
     }
 
     fn make_processor(
@@ -334,12 +344,29 @@ impl GpuConverter {
             }
             self.outputs = outputs;
             self.in_size = size;
+            self.rotating = false;
             self.configure_processor();
+        }
+        // A rotated monitor arrives as its unrotated surface (DXGI
+        // duplication only). The processor turns it; where it cannot, this
+        // fails and the caller falls back to the CPU converter.
+        let rotation = match frame.rotation {
+            Rotation::None => D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
+            Rotation::Cw90 => D3D11_VIDEO_PROCESSOR_ROTATION_90,
+            Rotation::Cw180 => D3D11_VIDEO_PROCESSOR_ROTATION_180,
+            Rotation::Cw270 => D3D11_VIDEO_PROCESSOR_ROTATION_270,
+        };
+        if frame.rotation != Rotation::None && !self.can_rotate() {
+            bail!(
+                "the D3D11 video processor cannot rotate (monitor rotated by {} degrees)",
+                frame.rotation.degrees()
+            );
         }
         let input = self.input_view(&frame.texture)?;
         let (out_tex, out_view) = self.outputs[self.next].clone();
         self.next = (self.next + 1) % self.outputs.len();
-        let fit = fit_rect(size.0, size.1, self.out_w, self.out_h);
+        let (upright_w, upright_h) = frame.rotation.upright_size(size.0, size.1);
+        let fit = fit_rect(upright_w, upright_h, self.out_w, self.out_h);
         let src = RECT {
             left: 0,
             top: 0,
@@ -364,6 +391,15 @@ impl GpuConverter {
                 .VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src));
             self.vctx
                 .VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&dst));
+            if frame.rotation != Rotation::None || self.rotating {
+                self.vctx.VideoProcessorSetStreamRotation(
+                    &self.processor,
+                    0,
+                    frame.rotation != Rotation::None,
+                    rotation,
+                );
+                self.rotating = frame.rotation != Rotation::None;
+            }
             self.vctx
                 .VideoProcessorBlt(&self.processor, &out_view, 0, &streams)
         };
@@ -467,7 +503,22 @@ impl CpuConverter {
             std::slice::from_raw_parts(mapped.pData as *const u8, bgra_mapped_len(pitch, w, h))
         };
         let mut out = vec![0u8; nv12_len(self.out_w, self.out_h)];
-        bgra_to_nv12(src, w, h, pitch, self.out_w, self.out_h, &mut out);
+        if frame.rotation == Rotation::None {
+            bgra_to_nv12(src, w, h, pitch, self.out_w, self.out_h, &mut out);
+        } else {
+            // A rotated monitor captured through DXGI duplication: turn the
+            // surface upright first.
+            let (upright, uw, uh) = rotate_bgra(src, w, h, pitch, frame.rotation);
+            bgra_to_nv12(
+                &upright,
+                uw,
+                uh,
+                uw as usize * 4,
+                self.out_w,
+                self.out_h,
+                &mut out,
+            );
+        }
         // SAFETY: balances the Map above.
         unsafe { self.context.Unmap(&staging, 0) };
         Ok(Arc::new(out))

@@ -239,7 +239,7 @@ impl VideoEncoder {
             let codec = mft.cast::<ICodecAPI>().ok();
 
             let applied = match &codec {
-                Some(api) => apply_codec_settings(api, s, &name),
+                Some(api) => apply_codec_settings(api, s, &name, hardware),
                 None => {
                     tracing::warn!(encoder = %name, "encoder exposes no ICodecAPI; GOP and rate control left at defaults");
                     CodecApplied::default()
@@ -795,8 +795,85 @@ struct CodecApplied {
     low_latency: bool,
 }
 
-fn apply_codec_settings(api: &ICodecAPI, s: &EncoderSettings, name: &str) -> CodecApplied {
+/// Peak bitrate allowed over the mean when the encoder supports
+/// peak-constrained VBR: bursts (a window opening, a scroll) may take half
+/// again the mean rate, no more, so segment sizes stay predictable.
+fn peak_bitrate(mean: u32) -> u32 {
+    mean.saturating_add(mean / 2)
+}
+
+/// Screen content is mostly static, where encoder effort buys nothing;
+/// lean towards speed (0 = fastest, 100 = best quality).
+const HARDWARE_QUALITY_VS_SPEED: u32 = 33;
+
+/// Hardware encoders only: rate control with a peak cap, and a
+/// speed-leaning quality preset. Every property is optional (support varies
+/// by vendor and driver); whatever is refused is left at the encoder's
+/// default and logged. Returns true when peak-constrained VBR is active.
+fn apply_hardware_tuning(api: &ICodecAPI, s: &EncoderSettings, name: &str) -> bool {
+    // SAFETY: plain queries with valid GUID pointers.
+    let supported = |key: &windows::core::GUID| unsafe { api.IsSupported(key) }.is_ok();
+    let mut peak_vbr = false;
+    if supported(&CODECAPI_AVEncCommonMaxBitRate) {
+        let mode = codec_set(
+            api,
+            &CODECAPI_AVEncCommonRateControlMode,
+            "CODECAPI_AVEncCommonRateControlMode",
+            variant_u32(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
+            "PeakConstrainedVBR",
+        );
+        let peak = peak_bitrate(s.bitrate);
+        let max = mode.and_then(|()| {
+            codec_set(
+                api,
+                &CODECAPI_AVEncCommonMaxBitRate,
+                "CODECAPI_AVEncCommonMaxBitRate",
+                variant_u32(peak),
+                &peak.to_string(),
+            )
+        });
+        match max {
+            Ok(()) => peak_vbr = true,
+            Err(e) => {
+                tracing::debug!(encoder = %name, error = %format!("{e:#}"), "peak-constrained VBR not accepted; using unconstrained VBR")
+            }
+        }
+    }
+    if supported(&CODECAPI_AVEncCommonQualityVsSpeed) {
+        if let Err(e) = codec_set(
+            api,
+            &CODECAPI_AVEncCommonQualityVsSpeed,
+            "CODECAPI_AVEncCommonQualityVsSpeed",
+            variant_u32(HARDWARE_QUALITY_VS_SPEED),
+            &HARDWARE_QUALITY_VS_SPEED.to_string(),
+        ) {
+            tracing::debug!(encoder = %name, error = %format!("{e:#}"), "quality/speed preset not accepted");
+        }
+    }
+    tracing::info!(encoder = %name, peak_constrained_vbr = peak_vbr, "hardware encoder tuning applied");
+    peak_vbr
+}
+
+fn apply_codec_settings(
+    api: &ICodecAPI,
+    s: &EncoderSettings,
+    name: &str,
+    hardware: bool,
+) -> CodecApplied {
     let gop = s.fps;
+    // The software encoder keeps the settings it has always had.
+    let peak_vbr = hardware && apply_hardware_tuning(api, s, name);
+    let (rate_mode, rate_mode_name) = if peak_vbr {
+        (
+            eAVEncCommonRateControlMode_PeakConstrainedVBR,
+            "PeakConstrainedVBR",
+        )
+    } else {
+        (
+            eAVEncCommonRateControlMode_UnconstrainedVBR,
+            "UnconstrainedVBR",
+        )
+    };
     let settings: [(
         &windows::core::GUID,
         &str,
@@ -806,8 +883,8 @@ fn apply_codec_settings(api: &ICodecAPI, s: &EncoderSettings, name: &str) -> Cod
         (
             &CODECAPI_AVEncCommonRateControlMode,
             "CODECAPI_AVEncCommonRateControlMode",
-            variant_u32(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
-            "UnconstrainedVBR".into(),
+            variant_u32(rate_mode.0 as u32),
+            rate_mode_name.into(),
         ),
         (
             &CODECAPI_AVEncCommonMeanBitRate,

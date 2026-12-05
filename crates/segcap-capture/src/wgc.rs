@@ -16,14 +16,17 @@
 
 use crate::clock::SessionClock;
 use crate::d3d::{Monitor, D3D};
+use crate::geometry::Rotation;
 use crate::source::{CapturedFrame, FrameSource, WgcFrameHold};
+use crate::stop::{stop_err, StopReason};
 use crate::winerr::HrExt;
 use anyhow::{bail, Result};
+use segcap_core::model::{HNS_PER_MS, HNS_PER_SEC};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::{IInspectable, Interface, HSTRING};
 use windows::Foundation::Metadata::ApiInformation;
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -69,7 +72,7 @@ pub struct WgcSource {
 }
 
 impl WgcSource {
-    pub fn new(monitor: &Monitor, d3d: &D3D) -> Result<Self> {
+    pub fn new(monitor: &Monitor, d3d: &D3D, fps: u32) -> Result<Self> {
         if !is_supported() {
             bail!("GraphicsCaptureSession::IsSupported() returned false (Windows 10 1903+ with a desktop session required)");
         }
@@ -162,6 +165,27 @@ impl WgcSource {
                 tracing::info!(error = %e, "GraphicsCaptureSession::SetIsBorderRequired(false) not permitted; border stays visible");
             }
         }
+        // Windows 11 24H2 (build 26100) and later: let the compositor skip
+        // updates the session cannot use. One frame period is the natural
+        // limit, kept at 1 ms or more. Older systems deliver every composed
+        // frame and the capture loop drops the surplus.
+        //
+        // Dirty regions (`DirtyRegionMode`, `Direct3D11CaptureFrame::
+        // DirtyRegions`, same builds) are deliberately not used to skip
+        // conversion work: it is not established that a cursor-only update
+        // reports a non-empty region, and a wrong "nothing changed" would
+        // freeze the cursor in the video. WGC already delivers no frame at
+        // all while the desktop is idle, which is the case that matters.
+        let mut min_interval_ms = None;
+        if has_session_property("MinUpdateInterval") {
+            let period = (HNS_PER_SEC / fps.max(1) as i64).max(HNS_PER_MS);
+            match session.SetMinUpdateInterval(TimeSpan { Duration: period }) {
+                Ok(()) => min_interval_ms = Some(period as f64 / HNS_PER_MS as f64),
+                Err(e) => {
+                    tracing::debug!(error = %e, "GraphicsCaptureSession::SetMinUpdateInterval not applied")
+                }
+            }
+        }
         session
             .StartCapture()
             .ctx("GraphicsCaptureSession::StartCapture")?;
@@ -171,6 +195,7 @@ impl WgcSource {
             width = size.Width,
             height = size.Height,
             cursor = has_session_property("IsCursorCaptureEnabled"),
+            min_update_interval_ms = ?min_interval_ms,
             "Windows.Graphics.Capture session started"
         );
         Ok(Self {
@@ -204,9 +229,18 @@ impl FrameSource for WgcSource {
         "wgc"
     }
 
+    fn cursor_in_video(&self) -> bool {
+        // WGC draws the cursor unless it is switched off, which this
+        // recorder never does (the switch only exists from Windows 10 2004).
+        true
+    }
+
     fn poll(&mut self, clock: &SessionClock) -> Result<(Option<CapturedFrame>, u32)> {
         if self.closed.load(Ordering::Acquire) {
-            bail!("the captured monitor went away (GraphicsCaptureItem::Closed fired)");
+            return Err(stop_err(
+                StopReason::DisplayLost,
+                "the captured monitor went away (GraphicsCaptureItem::Closed fired)",
+            ));
         }
         let latest = self.slot.lock().unwrap_or_else(|p| p.into_inner()).take();
         // Frames the handler took since the last poll; all but the newest
@@ -257,6 +291,7 @@ impl FrameSource for WgcSource {
                 timestamp: clock.qpc_hns_to_session(t.Duration),
                 content_width: (content.Width.max(1) as u32).min(desc.Width),
                 content_height: (content.Height.max(1) as u32).min(desc.Height),
+                rotation: Rotation::None,
                 _hold: Some(WgcFrameHold(frame)),
             }),
             count,

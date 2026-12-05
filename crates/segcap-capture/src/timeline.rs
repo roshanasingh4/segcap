@@ -30,6 +30,13 @@ pub struct AudioTimeline {
     tolerance_frames: u64,
 }
 
+/// The audio timeline would have to jump by `gap` to reach the requested
+/// time; see [`AudioTimeline::try_fill_to`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Discontinuity {
+    pub gap: Hns,
+}
+
 /// How to place a packet of `frames` frames on the timeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Placement {
@@ -79,6 +86,41 @@ impl AudioTimeline {
         }
         self.written += p.silence_before + (frames - p.skip);
         p
+    }
+
+    /// How far session time `t` lies ahead of the timeline (negative when
+    /// the timeline is already past it).
+    pub fn gap_to(&self, t: Hns) -> Hns {
+        t - self.position()
+    }
+
+    /// [`AudioTimeline::fill_to`], refusing gaps larger than `max_gap`: the
+    /// timeline is left untouched and the gap is returned, so the caller
+    /// never produces silence in proportion to a clock jump (hours of sleep
+    /// would otherwise become hundreds of megabytes of PCM).
+    pub fn try_fill_to(&mut self, t: Hns, max_gap: Hns) -> Result<u64, Discontinuity> {
+        let gap = self.gap_to(t);
+        if gap > max_gap {
+            return Err(Discontinuity { gap });
+        }
+        Ok(self.fill_to(t))
+    }
+
+    /// [`AudioTimeline::place`], refusing a packet that starts more than
+    /// `max_gap` ahead of the timeline (see [`AudioTimeline::try_fill_to`]).
+    pub fn try_place(
+        &mut self,
+        start: Option<Hns>,
+        frames: u64,
+        max_gap: Hns,
+    ) -> Result<Placement, Discontinuity> {
+        if let Some(start) = start {
+            let gap = self.gap_to(start);
+            if gap > max_gap {
+                return Err(Discontinuity { gap });
+            }
+        }
+        Ok(self.place(start, frames))
     }
 
     /// Silence frames needed so the timeline reaches session time `t`
@@ -177,6 +219,35 @@ mod tests {
         assert_eq!(t.fill_to(10 * HNS_PER_MS), 0);
         assert_eq!(t.fill_to(5 * HNS_PER_MS), 0);
         assert_eq!(t.position(), 10 * HNS_PER_MS);
+    }
+
+    #[test]
+    fn clock_jump_is_refused_without_allocating() {
+        use crate::stop::DISCONTINUITY_THRESHOLD as MAX;
+        let mut t = AudioTimeline::new(R, AudioTimeline::DEFAULT_TOLERANCE);
+        assert_eq!(t.try_fill_to(HNS_PER_SEC, MAX), Ok(48_000));
+        // Ordinary idle silence, up to and including the threshold, fills.
+        assert_eq!(t.try_fill_to(HNS_PER_SEC + MAX, MAX), Ok(5 * 48_000));
+        let before = t.frames_written();
+        // The injected clock jumps eight hours (resume from sleep): refused,
+        // and the timeline did not move.
+        let jump = t.position() + 8 * 3600 * HNS_PER_SEC;
+        assert_eq!(
+            t.try_fill_to(jump, MAX),
+            Err(Discontinuity {
+                gap: 8 * 3600 * HNS_PER_SEC
+            })
+        );
+        assert_eq!(t.frames_written(), before);
+        // Same for a packet stamped after the jump.
+        assert!(t.try_place(Some(jump), 480, MAX).is_err());
+        assert_eq!(t.frames_written(), before);
+        // A packet at the current position, an untimed one and one in the
+        // past are unaffected.
+        assert!(t.try_place(Some(t.position()), 480, MAX).is_ok());
+        assert!(t.try_place(None, 480, MAX).is_ok());
+        assert_eq!(t.try_place(Some(0), 480, MAX).unwrap().skip, 480);
+        assert_eq!(t.gap_to(t.position() + 7), 7);
     }
 
     #[test]

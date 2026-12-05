@@ -14,7 +14,17 @@
 //!   derives the previous sample's duration from the next dts, so a skipped
 //!   slot simply makes one frame last longer.
 
+use crate::stop::DISCONTINUITY_THRESHOLD;
 use segcap_core::model::{Hns, HNS_PER_SEC};
+
+/// The clock is further past the next slot than any overload explains: the
+/// machine was suspended or the clock jumped. See
+/// [`crate::stop::DISCONTINUITY_THRESHOLD`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockJump {
+    /// How far past the due slot the clock is.
+    pub gap: Hns,
+}
 
 #[derive(Debug, Clone)]
 pub struct FramePacer {
@@ -74,6 +84,31 @@ impl FramePacer {
     /// Session time at which the next slot is due.
     pub fn next_deadline(&self) -> Hns {
         self.slot_time(self.next_slot)
+    }
+
+    /// Like [`FramePacer::on_tick`], but refuses to skip across a clock
+    /// discontinuity: when `now` is more than the discontinuity threshold
+    /// past the due slot, nothing is emitted, the pacer is left untouched
+    /// and the gap is reported so the caller can end the recording. Without
+    /// this a resume from sleep would stretch one frame over the whole time
+    /// the machine was off.
+    pub fn try_tick(&mut self, now: Hns) -> Result<Tick, ClockJump> {
+        let gap = now - self.next_deadline();
+        if gap > DISCONTINUITY_THRESHOLD {
+            return Err(ClockJump { gap });
+        }
+        Ok(self.on_tick(now))
+    }
+
+    /// Restart pacing at the first slot at or after `now`, never moving
+    /// backwards. For a pause the pipeline itself caused and already
+    /// accounts for (rebuilding the capture stack after device loss), so it
+    /// is not mistaken for a clock jump. Returns the slots passed over.
+    pub fn resync(&mut self, now: Hns) -> u64 {
+        let next = self.first_slot_at_or_after(now.max(0)).max(self.next_slot);
+        let skipped = next - self.next_slot;
+        self.next_slot = next;
+        skipped
     }
 
     /// Call when `now >= next_deadline()`. Returns the slot to emit.
@@ -192,6 +227,53 @@ mod tests {
         assert_eq!(t.slot, 4);
         assert_eq!(t.skipped, 3);
         assert_eq!(p.next_deadline(), p.slot_time(5));
+    }
+
+    #[test]
+    fn clock_jump_is_reported_not_skipped() {
+        let mut p = FramePacer::new(30, 0);
+        for _ in 0..90 {
+            let due = p.next_deadline();
+            p.try_tick(due).unwrap();
+        }
+        let before = p.next_deadline();
+        // Overload below the threshold still skips slots as before.
+        let t = p.try_tick(before + 2 * HNS_PER_SEC).unwrap();
+        assert_eq!(t.skipped, 60);
+        // The machine slept for three hours: the injected clock is far past
+        // the next slot. No tick, no state change, the gap is reported.
+        let due = p.next_deadline();
+        let woke = due + 3 * 3600 * HNS_PER_SEC;
+        assert_eq!(
+            p.try_tick(woke),
+            Err(ClockJump {
+                gap: 3 * 3600 * HNS_PER_SEC
+            })
+        );
+        assert_eq!(p.next_deadline(), due);
+        // Exactly at the threshold is still overload, one unit past is not.
+        assert!(p.clone().try_tick(due + DISCONTINUITY_THRESHOLD).is_ok());
+        assert!(p
+            .clone()
+            .try_tick(due + DISCONTINUITY_THRESHOLD + 1)
+            .is_err());
+    }
+
+    #[test]
+    fn resync_moves_forward_only() {
+        let mut p = FramePacer::new(30, 0);
+        p.on_tick(0);
+        // A 7 s rebuild pause: resync, then ticking works without a jump.
+        let now = 7 * HNS_PER_SEC + 5;
+        assert_eq!(p.resync(now), 210);
+        assert!(p.next_deadline() >= now);
+        let t = p.try_tick(p.next_deadline()).unwrap();
+        assert_eq!(t.skipped, 0);
+        assert_eq!(t.slot, 211);
+        // Resync to the past changes nothing.
+        let d = p.next_deadline();
+        assert_eq!(p.resync(0), 0);
+        assert_eq!(p.next_deadline(), d);
     }
 
     #[test]

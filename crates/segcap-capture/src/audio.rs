@@ -7,16 +7,29 @@
 //! when it changes or the current one is invalidated (unplugged), the
 //! capture is reopened and the gap is filled with silence, so the audio
 //! track stays aligned with the session clock.
+//!
+//! The audio track exists whenever the AAC encoder does, even when no output
+//! device is present at session start: the track then carries silence and
+//! real audio is attached as soon as a device appears. Every change of the
+//! endpoint is recorded as an `audio_endpoint` event, so silence in the
+//! track can be told apart from a missing device.
+//!
+//! Silence is never produced in proportion to a clock jump: a gap larger
+//! than the discontinuity threshold (system suspend) ends the session with a
+//! restartable stop reason instead.
 
 use crate::aac::{aac_lc_asc, asc_from_mf_user_data, priming_frames, AAC_FRAME_SAMPLES};
 use crate::clock::SessionClock;
 use crate::mf::{self, Output};
 use crate::pcm::{downmix_to_stereo, f32_to_i16_bytes, to_f32, SampleFormat, StereoResampler};
-use crate::timeline::{frames_to_hns, AudioTimeline};
+use crate::stop::{reason_of, stop_err, LogThrottle, StopReason, DISCONTINUITY_THRESHOLD};
+use crate::timeline::{frames_to_hns, AudioTimeline, Discontinuity};
 use crate::winerr::{hr_error, HrExt};
 use anyhow::{anyhow, bail, Context, Result};
 use segcap_core::media::{AudioTrackConfig, EncodedSample, TrackKind};
-use segcap_core::model::{Hns, HNS_PER_MS};
+use segcap_core::model::{
+    AudioEndpointState, Hns, InputEvent, InputEventKind, HNS_PER_MS, HNS_PER_SEC,
+};
 use serde::Serialize;
 use windows::core::GUID;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -234,6 +247,14 @@ impl Loopback {
     pub fn start(&self) -> Result<()> {
         // SAFETY: plain COM call.
         unsafe { self.client.Start() }.ctx("IAudioClient::Start(loopback)")
+    }
+
+    /// The endpoint mix format, e.g. `48000 Hz 2 ch F32`.
+    pub fn format_desc(&self) -> String {
+        format!(
+            "{} Hz {} ch {:?}",
+            self.format.rate, self.format.channels, self.format.sample
+        )
     }
 
     /// Read all available packets, converted, into `f`. Returns the number of
@@ -567,10 +588,13 @@ impl AudioWriter {
         self.pcm.resize(self.pcm.len() + frames as usize * 4, 0);
     }
 
-    /// Place a converted packet on the timeline.
-    pub fn packet(&mut self, p: &Packet<'_>) {
+    /// Place a converted packet on the timeline. A packet that starts more
+    /// than the discontinuity threshold ahead of the timeline is refused.
+    pub fn packet(&mut self, p: &Packet<'_>) -> Result<(), Discontinuity> {
         let frames = (p.samples.len() / 2) as u64;
-        let place = self.timeline.place(p.start, frames);
+        let place = self
+            .timeline
+            .try_place(p.start, frames, DISCONTINUITY_THRESHOLD)?;
         if place.silence_before > 0 {
             tracing::debug!(
                 frames = place.silence_before,
@@ -581,14 +605,17 @@ impl AudioWriter {
         }
         let skip = (place.skip as usize * 2).min(p.samples.len());
         f32_to_i16_bytes(&p.samples[skip..], &mut self.pcm);
+        Ok(())
     }
 
-    /// No audio is flowing: extend the timeline with silence up to `t`.
-    pub fn silence_to(&mut self, t: Hns) {
-        let n = self.timeline.fill_to(t);
+    /// No audio is flowing: extend the timeline with silence up to `t`,
+    /// refusing a gap larger than the discontinuity threshold.
+    pub fn silence_to(&mut self, t: Hns) -> Result<(), Discontinuity> {
+        let n = self.timeline.try_fill_to(t, DISCONTINUITY_THRESHOLD)?;
         if n > 0 {
             self.push_silence(n);
         }
+        Ok(())
     }
 
     /// Encode every complete 1024-frame block.
@@ -620,6 +647,19 @@ pub fn current_default_id() -> Option<String> {
     default_render().ok().and_then(|d| device_id(&d).ok())
 }
 
+/// How often a failing reopen of the default endpoint is logged.
+const REOPEN_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn jump_error(counters: &crate::stats::Counters, d: Discontinuity) -> anyhow::Error {
+    stop_err(
+        counters.jump_reason(),
+        format!(
+            "the audio timeline is {:.1} s behind the session clock (system suspend, or the process was frozen); ending the recording instead of inserting that much silence",
+            d.gap as f64 / HNS_PER_SEC as f64
+        ),
+    )
+}
+
 /// Everything the audio thread needs.
 pub struct AudioThread {
     pub tx: crossbeam_channel::Sender<crate::gate::SinkMsg>,
@@ -629,8 +669,10 @@ pub struct AudioThread {
 
 impl AudioThread {
     /// Initialise; report availability through `ready`; wait for the session
-    /// clock on `go`; then capture until `stop`. Never panics; failures after
-    /// start end the audio track early with a warning (video continues).
+    /// clock on `go`; then capture until `stop`. Never panics. Only a
+    /// missing AAC encoder means "no audio track"; a missing output device
+    /// does not. Encoder failures after start end the audio track early with
+    /// a warning (video continues); a clock discontinuity ends the session.
     pub fn run(
         self,
         ready: crossbeam_channel::Sender<Result<String>>,
@@ -643,15 +685,25 @@ impl AudioThread {
                 return;
             }
         };
-        let init = AacEncoder::new().and_then(|enc| Ok((enc, Loopback::open()?)));
-        let (encoder, loopback) = match init {
-            Ok(v) => v,
+        let encoder = match AacEncoder::new() {
+            Ok(e) => e,
             Err(e) => {
                 let _ = ready.send(Err(e));
                 return;
             }
         };
-        let _ = ready.send(Ok(format!("{} via {}", loopback.name, encoder.name)));
+        let loopback = match Loopback::open() {
+            Ok(l) => Some(l),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "no usable audio output device; the audio track carries silence until one appears");
+                None
+            }
+        };
+        let source = loopback.as_ref().map_or_else(
+            || "silence (no output device)".to_string(),
+            |l| l.name.clone(),
+        );
+        let _ = ready.send(Ok(format!("{source} via {}", encoder.name)));
         let Ok(clock) = go.recv() else { return };
         if let Err(e) = crate::gate::send(
             &self.tx,
@@ -661,51 +713,122 @@ impl AudioThread {
             return;
         }
         if let Err(e) = self.capture_loop(clock, encoder, loopback) {
-            tracing::error!(error = %format!("{e:#}"), "audio capture stopped; the audio track ends here");
+            let reason = reason_of(&e);
+            let msg = format!("{e:#}");
+            if reason == StopReason::Error {
+                tracing::error!(error = %msg, "audio capture stopped; the audio track ends here");
+                self.counters
+                    .add_notice("audio capture failed; the audio track ends early".into());
+            } else {
+                // A clock discontinuity concerns the whole session.
+                tracing::warn!(reason = %reason, error = %msg, "recording interrupted (audio)");
+                self.counters.set_stop(reason, msg.clone());
+                self.stop.store(true, std::sync::atomic::Ordering::Release);
+                crate::gate::send_fatal(&self.tx, reason, "audio", msg);
+            }
         }
     }
 
+    /// Queue encoded audio without ever blocking: audio must not stall
+    /// behind a slow disk any more than video does. What cannot be queued is
+    /// dropped and counted.
     fn send_all(&self, samples: Vec<EncodedSample>) -> Result<()> {
+        use crossbeam_channel::TrySendError;
         use std::sync::atomic::Ordering::Relaxed;
         for s in samples {
             self.counters.audio_frames_encoded.fetch_add(1, Relaxed);
-            crate::gate::send(&self.tx, crate::gate::SinkMsg::Sample(s))?;
+            match self.tx.try_send(crate::gate::SinkMsg::Sample(s)) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    self.counters.audio_frames_dropped.fetch_add(1, Relaxed);
+                }
+                Err(TrySendError::Disconnected(_)) => bail!("segmenter thread is gone"),
+            }
         }
         Ok(())
+    }
+
+    /// Record an endpoint change in the event stream. These are context,
+    /// not user input, so they do not depend on input logging.
+    fn endpoint_event(
+        &self,
+        clock: &SessionClock,
+        state: AudioEndpointState,
+        lb: Option<&Loopback>,
+    ) {
+        let event = InputEvent {
+            t_hns: clock.now(),
+            kind: InputEventKind::AudioEndpoint {
+                state,
+                device: lb.map(|l| l.name.clone()),
+                format: lb.map(Loopback::format_desc),
+            },
+        };
+        if !crate::gate::offer(&self.tx, crate::gate::SinkMsg::Event(event)) {
+            self.counters
+                .input_events_dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn capture_loop(
         &self,
         clock: SessionClock,
         encoder: AacEncoder,
-        loopback: Loopback,
+        loopback: Option<Loopback>,
     ) -> Result<()> {
         use std::sync::atomic::Ordering::{Acquire, Relaxed};
         use std::time::{Duration, Instant};
         let mut writer = AudioWriter::new(encoder);
-        let mut lb = Some(loopback);
+        let mut lb = loopback;
         if let Some(l) = &lb {
-            l.start()?;
+            if let Err(e) = l.start() {
+                tracing::warn!(device = %l.name, error = %format!("{e:#}"), "could not start loopback capture; filling silence");
+                lb = None;
+            }
         }
+        match &lb {
+            Some(l) => self.endpoint_event(&clock, AudioEndpointState::Opened, Some(l)),
+            None => self.endpoint_event(&clock, AudioEndpointState::Unavailable, None),
+        }
+        let started = Instant::now();
+        let mut reopen_log = LogThrottle::new(REOPEN_LOG_INTERVAL);
         let mut last_check = Instant::now();
         while !self.stop.load(Acquire) {
             std::thread::sleep(Duration::from_millis(10));
             let mut got = 0;
+            let mut lost = None;
             if let Some(l) = lb.as_mut() {
-                match l.read(&clock, |p| writer.packet(&p)) {
+                let mut jump = None;
+                let read = l.read(&clock, |p| {
+                    if jump.is_none() {
+                        jump = writer.packet(&p).err();
+                    }
+                });
+                if let Some(d) = jump {
+                    return Err(jump_error(&self.counters, d));
+                }
+                match read {
                     Ok(n) => got = n,
                     Err(e) => {
                         if is_device_gone(&e) {
-                            tracing::warn!(device = %l.name, "audio endpoint invalidated (unplugged or disabled); reopening");
+                            tracing::warn!(device = %l.name, "audio endpoint invalidated (unplugged or disabled); filling silence until an endpoint is available");
                         } else {
                             tracing::warn!(device = %l.name, error = %hr_error("IAudioCaptureClient read", &e), "loopback read failed; reopening");
                         }
-                        lb = None;
+                        lost = Some(l.name.clone());
                     }
                 }
             }
+            if lost.is_some() {
+                if let Some(l) = lb.take() {
+                    self.endpoint_event(&clock, AudioEndpointState::Lost, Some(&l));
+                }
+            }
             if got == 0 {
-                writer.silence_to(clock.now() - SILENCE_LAG);
+                writer
+                    .silence_to(clock.now() - SILENCE_LAG)
+                    .map_err(|d| jump_error(&self.counters, d))?;
             }
             if last_check.elapsed() >= Duration::from_secs(1) {
                 last_check = Instant::now();
@@ -718,12 +841,19 @@ impl AudioThread {
                 if switched {
                     match Loopback::open().and_then(|l| l.start().map(|_| l)) {
                         Ok(l) => {
-                            tracing::info!(device = %l.name, "default audio endpoint changed; loopback reopened");
+                            tracing::info!(device = %l.name, "audio endpoint attached; loopback capture (re)started");
+                            self.endpoint_event(&clock, AudioEndpointState::Restored, Some(&l));
+                            reopen_log.reset();
                             lb = Some(l);
                         }
                         Err(e) => {
-                            tracing::warn!(error = %format!("{e:#}"), "could not open the default audio endpoint; filling silence");
-                            lb = None;
+                            // Retried every second; say so once a minute.
+                            if let Some(suppressed) = reopen_log.check(started.elapsed()) {
+                                tracing::warn!(error = %format!("{e:#}"), suppressed, "could not open the default audio endpoint; filling silence and retrying");
+                            }
+                            if let Some(l) = lb.take() {
+                                self.endpoint_event(&clock, AudioEndpointState::Lost, Some(&l));
+                            }
                         }
                     }
                 }
@@ -734,8 +864,16 @@ impl AudioThread {
             let out = writer.flush(false)?;
             self.send_all(out)?;
         }
-        // Close the timeline at the stop instant so audio covers the video.
-        writer.silence_to(clock.now());
+        // Close the timeline at the stop instant so audio covers the video,
+        // unless that instant is on the far side of a clock jump.
+        if writer.silence_to(clock.now()).is_err() {
+            tracing::warn!(
+                "not padding the audio track to the stop time: the session clock jumped"
+            );
+        }
+        self.counters
+            .audio_silence_frames
+            .fetch_add(writer.take_silence_count(), Relaxed);
         let mut out = writer.flush(true)?;
         out.extend(writer.encoder.drain()?);
         self.send_all(out)

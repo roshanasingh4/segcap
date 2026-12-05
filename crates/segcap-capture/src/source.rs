@@ -3,6 +3,7 @@
 use crate::clock::SessionClock;
 use crate::config::CaptureMethod;
 use crate::d3d::{Monitor, D3D};
+use crate::geometry::Rotation;
 use crate::{dxgi_dup, wgc};
 use anyhow::{bail, Context, Result};
 use segcap_core::model::Hns;
@@ -20,6 +21,10 @@ pub struct CapturedFrame {
     pub timestamp: Hns,
     pub content_width: u32,
     pub content_height: u32,
+    /// How far the image must be turned clockwise to be upright. Always
+    /// `None` for WGC (it delivers upright images); DXGI duplication
+    /// delivers the unrotated surface of a rotated monitor.
+    pub rotation: Rotation,
     /// Keeps the WGC frame (and therefore its pool buffer) alive until the
     /// converter has consumed the texture; closed on drop.
     pub(crate) _hold: Option<WgcFrameHold>,
@@ -43,6 +48,8 @@ pub trait FrameSource {
     /// call (older ones are released) and how many new frames arrived in
     /// total, so the caller can count drops.
     fn poll(&mut self, clock: &SessionClock) -> Result<(Option<CapturedFrame>, u32)>;
+    /// Whether the mouse cursor is drawn into the frames right now.
+    fn cursor_in_video(&self) -> bool;
 }
 
 /// How long WGC gets to deliver its first frame in `Auto` mode before we
@@ -58,12 +65,20 @@ pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// before the session starts. In `Auto` mode a silent WGC is replaced by
 /// DXGI duplication. The first frame is kept and handed out by the first
 /// `poll`, so slot 0 of the session has a real image.
-pub fn open(method: CaptureMethod, monitor: &Monitor, d3d: &D3D) -> Result<Box<dyn FrameSource>> {
+///
+/// `fps` is the session frame rate; sources that can limit their update rate
+/// use it so they do not produce frames nobody encodes.
+pub fn open(
+    method: CaptureMethod,
+    monitor: &Monitor,
+    d3d: &D3D,
+    fps: u32,
+) -> Result<Box<dyn FrameSource>> {
     let started = Instant::now();
     let dev = &monitor.info.device_name;
     let primed = match method {
         CaptureMethod::Wgc => {
-            let mut s: Box<dyn FrameSource> = Box::new(wgc::WgcSource::new(monitor, d3d)?);
+            let mut s: Box<dyn FrameSource> = Box::new(wgc::WgcSource::new(monitor, d3d, fps)?);
             let first = first_frame(s.as_mut(), FIRST_FRAME_TIMEOUT)?.with_context(|| {
                 format!("Windows.Graphics.Capture started but delivered no frame for monitor {dev} within {} s (try --capture dxgi)", FIRST_FRAME_TIMEOUT.as_secs())
             })?;
@@ -79,7 +94,7 @@ pub fn open(method: CaptureMethod, monitor: &Monitor, d3d: &D3D) -> Result<Box<d
         }
         CaptureMethod::Auto => {
             let wgc_problem = if wgc::is_supported() {
-                match wgc::WgcSource::new(monitor, d3d) {
+                match wgc::WgcSource::new(monitor, d3d, fps) {
                     Ok(s) => {
                         let mut s: Box<dyn FrameSource> = Box::new(s);
                         match first_frame(s.as_mut(), WGC_FIRST_FRAME_TIMEOUT) {
@@ -165,6 +180,10 @@ impl Primed {
 impl FrameSource for Primed {
     fn name(&self) -> &'static str {
         self.inner.name()
+    }
+
+    fn cursor_in_video(&self) -> bool {
+        self.inner.cursor_in_video()
     }
 
     fn poll(&mut self, clock: &SessionClock) -> Result<(Option<CapturedFrame>, u32)> {

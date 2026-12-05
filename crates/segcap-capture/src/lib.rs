@@ -23,6 +23,7 @@ pub mod clock;
 pub mod coalesce;
 pub mod config;
 pub mod cpu_convert;
+pub mod cursor;
 pub mod gate;
 pub mod geometry;
 pub mod instance;
@@ -32,6 +33,7 @@ pub mod pcm;
 pub mod pipeline;
 pub mod probe;
 pub mod stats;
+pub mod stop;
 pub mod timeline;
 
 #[cfg(windows)]
@@ -49,6 +51,8 @@ mod input;
 #[cfg(windows)]
 mod mf;
 #[cfg(windows)]
+mod power;
+#[cfg(windows)]
 mod source;
 #[cfg(windows)]
 mod sysinfo;
@@ -62,6 +66,7 @@ mod winerr;
 pub use config::{CaptureMethod, CodecChoice, EncoderPreference, MonitorSelector, RecorderConfig};
 pub use pipeline::{Recorder, RecorderHandle, RecorderSummary};
 pub use stats::RecorderStats;
+pub use stop::StopReason;
 
 /// Returned by every entry point on platforms other than Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

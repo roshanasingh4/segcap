@@ -103,6 +103,12 @@ pub struct RecorderConfig {
     /// Open journal. `Journal` is a cheap clonable handle.
     pub journal: Journal,
     pub monitor: MonitorSelector,
+    /// Record the monitor with this stable id (the `stable_id` that
+    /// `segcap-rec probe` prints, or a GDI device name such as
+    /// `\\.\DISPLAY2`). Takes precedence over `monitor`. Starting fails
+    /// when no attached monitor has this id; the recorder never picks a
+    /// different screen instead.
+    pub monitor_id: Option<String>,
     /// Constant output frame rate.
     pub fps: u32,
     /// Target video bitrate in bits per second. `None` picks one from the
@@ -112,8 +118,14 @@ pub struct RecorderConfig {
     pub encoder_pref: EncoderPreference,
     pub capture_method: CaptureMethod,
     /// Output size override. `None` means the monitor's native resolution
-    /// rounded down to even dimensions.
+    /// rounded down to even dimensions, reduced to at most 4096x2304 (see
+    /// [`crate::geometry::clamp_output_size`]).
     pub output_size: Option<(u32, u32)>,
+    /// When only a software encoder is available the recorder limits itself
+    /// to 1920x1080 at 30 fps (and says so in the stats notices), because
+    /// software H.264 above that costs more CPU than a background recorder
+    /// should take. Set this to keep the requested size and frame rate.
+    pub allow_heavy_software_encode: bool,
     pub audio: bool,
     pub input_events: bool,
     /// Record foreground window titles in `FocusChange` events. Titles can
@@ -138,22 +150,24 @@ pub struct RecorderConfig {
 
 impl RecorderConfig {
     pub const DEFAULT_FPS: u32 = 60;
-    pub const DEFAULT_SEGMENT_TARGET: Hns = 10 * HNS_PER_SEC;
+    pub const DEFAULT_SEGMENT_TARGET: Hns = 4 * HNS_PER_SEC;
 
     /// Defaults: primary monitor, 60 fps, H.264, automatic encoder and
-    /// capture method, audio and input events on, 10 second segments.
+    /// capture method, audio and input events on, 4 second segments.
     pub fn new(data_dir: impl Into<PathBuf>, journal: Journal) -> Self {
         Self {
             data_dir: data_dir.into(),
             session_dir: None,
             journal,
             monitor: MonitorSelector::Primary,
+            monitor_id: None,
             fps: Self::DEFAULT_FPS,
             bitrate: None,
             codec: CodecChoice::H264,
             encoder_pref: EncoderPreference::Auto,
             capture_method: CaptureMethod::Auto,
             output_size: None,
+            allow_heavy_software_encode: false,
             audio: true,
             input_events: true,
             capture_window_titles: true,
@@ -232,12 +246,17 @@ impl fmt::Debug for RecorderConfig {
             .field("data_dir", &self.data_dir)
             .field("session_dir", &self.session_dir)
             .field("monitor", &self.monitor)
+            .field("monitor_id", &self.monitor_id)
             .field("fps", &self.fps)
             .field("bitrate", &self.bitrate)
             .field("codec", &self.codec)
             .field("encoder_pref", &self.encoder_pref)
             .field("capture_method", &self.capture_method)
             .field("output_size", &self.output_size)
+            .field(
+                "allow_heavy_software_encode",
+                &self.allow_heavy_software_encode,
+            )
             .field("audio", &self.audio)
             .field("input_events", &self.input_events)
             .field("capture_window_titles", &self.capture_window_titles)
