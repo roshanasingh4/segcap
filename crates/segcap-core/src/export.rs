@@ -1,0 +1,1404 @@
+//! Dataset export: packages one recorded session into the directory an AI
+//! lab trains from. The format is specified in `docs/dataset.md`; the
+//! short version:
+//!
+//! ```text
+//! <out>/
+//!   manifest.json                  schema, session, clock, clips, gaps, totals, hashes
+//!   events.jsonl                   every input event, time ordered, with its frame
+//!   video/clip_0000.mp4            contiguous segments joined into one fMP4
+//!   video/clip_0000.frames.jsonl   only for a clip that is not constant frame rate
+//!   README.md                      the format in plain language
+//! ```
+//!
+//! # How clips are made
+//!
+//! A clip is a pure remux: the init section (ftyp + moov) of its first
+//! segment, then the moof + mdat pairs of every segment, byte for byte.
+//! That is valid because the writer in [`crate::fmp4`] addresses sample
+//! data relative to each moof (`default-base-is-moof`) and stamps decode
+//! times on the session clock, so a fragment means the same thing at any
+//! file offset. The only bytes changed are the `mfhd` sequence numbers,
+//! renumbered 1..N per clip. Timestamps stay session absolute.
+//!
+//! A new clip starts after a gap, when the next segment does not begin
+//! exactly where the previous one ended, or when the init section changes.
+//!
+//! # Guarantees
+//!
+//! - Only segments the journal has in `sealed` or a later state are read;
+//!   a segment still `recording` is skipped and reported.
+//! - Every segment's size and SHA-256 are checked against the journal
+//!   before a byte of it is used.
+//! - Media is streamed through a fixed buffer. What is held in memory is
+//!   one segment's sample table, eight bytes per frame of the clip being
+//!   written, and the events of at most two segments.
+//! - The export is built in a temporary directory beside the destination
+//!   and renamed into place, so the destination is either absent or whole.
+//! - The same input gives a byte-identical export: nothing in it depends
+//!   on the time, the machine or the paths involved.
+//! - Segment and sidecar files are treated as hostile: parsing goes through
+//!   [`fmp4::probe_detailed`] (capped, checked arithmetic), sidecars are
+//!   size and line capped, and nothing here panics on bad bytes.
+
+use crate::fmp4::{self, VIDEO_TIMESCALE};
+use crate::fsutil;
+use crate::journal::{Journal, SegmentRow};
+use crate::model::{SegmentIndex, SegmentState, SessionId, SessionMeta, VideoCodec, HNS_PER_SEC};
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+/// Version of the export layout and of `manifest.json`. Bumped on any
+/// change a reader could notice.
+pub const SCHEMA_VERSION: u32 = 1;
+pub const MANIFEST_FILE: &str = "manifest.json";
+pub const EVENTS_FILE: &str = "events.jsonl";
+pub const README_FILE: &str = "README.md";
+pub const VIDEO_DIR: &str = "video";
+
+/// Init sections (ftyp + moov) are a few hundred bytes; anything above
+/// this is not one of ours.
+const MAX_INIT_BYTES: u64 = 8 * 1024 * 1024;
+/// A sidecar larger than this is refused rather than loaded.
+const MAX_EVENTS_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_EVENT_LINE_BYTES: u64 = 1024 * 1024;
+const MAX_EVENT_TYPE_BYTES: usize = 64;
+/// Distinct event types counted in the manifest.
+const MAX_EVENT_TYPES: usize = 256;
+const COPY_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// Fields the export adds to every event; an input field of the same name
+/// is dropped so the meaning of these is never in doubt.
+const RESERVED_EVENT_FIELDS: [&str; 6] = ["t_hns", "t_s", "frame", "clip", "clip_frame", "type"];
+
+/// What the caller can choose.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// Export a session that has unusable segments (lost according to the
+    /// journal, or failing verification now), recording each run of them
+    /// as a gap. Without this, the first such segment fails the export.
+    pub include_lost_gaps: bool,
+    /// Drop keyboard events.
+    pub no_keys: bool,
+    /// Blank window titles (the application name is kept).
+    pub no_titles: bool,
+}
+
+/// Why a segment could not be exported. Serialized in the manifest's gaps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapReason {
+    /// The journal says the segment is lost (crash, missing file, or
+    /// repeated server rejection).
+    Lost,
+    /// The journal has the segment but the file is gone (for example
+    /// pruned after upload).
+    MissingFile,
+    SizeMismatch,
+    Sha256Mismatch,
+    /// Not a parseable segment, or one this exporter cannot join
+    /// (reordered frames, absolute data offsets, foreign timescale).
+    MalformedVideo,
+    MissingEvents,
+    MalformedEvents,
+    /// Starts before the end of the video already exported.
+    TimeOverlap,
+}
+
+impl GapReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lost => "lost",
+            Self::MissingFile => "missing_file",
+            Self::SizeMismatch => "size_mismatch",
+            Self::Sha256Mismatch => "sha256_mismatch",
+            Self::MalformedVideo => "malformed_video",
+            Self::MissingEvents => "missing_events",
+            Self::MalformedEvents => "malformed_events",
+            Self::TimeOverlap => "time_overlap",
+        }
+    }
+}
+
+/// Typed failures callers may want to match on (via `downcast_ref`).
+#[derive(Debug, thiserror::Error)]
+pub enum ExportError {
+    #[error("session {0} is not in the journal")]
+    UnknownSession(SessionId),
+    #[error(
+        "segment {index} cannot be exported: {} ({detail}); \
+         pass --include-lost-gaps to export around it and record the gap",
+        .reason.as_str()
+    )]
+    Segment {
+        index: SegmentIndex,
+        reason: GapReason,
+        detail: String,
+    },
+    #[error("session {0} has no exportable segment")]
+    NothingToExport(SessionId),
+    #[error("output {0} already exists and is not an empty directory")]
+    OutputExists(PathBuf),
+}
+
+// ---------------------------------------------------------------------------
+// Manifest
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub schema_version: u32,
+    /// Always `"segcap-dataset"`.
+    pub format: String,
+    /// True if the export is the whole session: no gaps and no segment
+    /// skipped because it was still recording.
+    pub complete: bool,
+    pub session: ManifestSession,
+    pub clock: ManifestClock,
+    pub redaction: Redaction,
+    pub clips: Vec<Clip>,
+    pub gaps: Vec<Gap>,
+    /// Segments left out because the recorder had not sealed them yet.
+    pub skipped_recording_segments: Vec<SegmentIndex>,
+    pub totals: Totals,
+    /// Every file of the export except this manifest, sorted by path.
+    pub files: Vec<FileEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestSession {
+    pub session_id: SessionId,
+    /// Wall clock at session start, RFC 3339 UTC. For display; never
+    /// used for synchronization.
+    pub started_at: String,
+    /// `recording`, `stopped` or `interrupted` at export time.
+    pub state: String,
+    pub width: u32,
+    pub height: u32,
+    /// Nominal frame rate the recorder was configured for.
+    pub fps: u32,
+    pub video_codec: VideoCodec,
+    pub audio: bool,
+    pub input_events: bool,
+    pub encoder_name: String,
+    pub hardware_encoder: bool,
+    pub os_version: String,
+}
+
+/// How to read every time in the export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestClock {
+    /// `"hns"`: 100 ns units since session start.
+    pub unit: String,
+    pub hns_per_second: i64,
+    pub origin: String,
+    /// Ticks per second of the video track (`start_ticks`, `pts_ticks`).
+    pub video_timescale: u32,
+    /// `"session_absolute"`: a frame's timestamp inside a clip file is
+    /// its time on the session clock, not an offset from the clip start.
+    pub video_timestamps: String,
+    pub hns_to_seconds: String,
+    pub hns_to_ticks: String,
+    pub time_to_frame: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Redaction {
+    /// Keyboard events were removed.
+    pub keys_removed: bool,
+    /// Window titles were blanked.
+    pub titles_removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clip {
+    pub index: u32,
+    /// Path inside the export, with forward slashes.
+    pub file: String,
+    pub first_segment: SegmentIndex,
+    pub last_segment: SegmentIndex,
+    /// Why this clip does not continue the previous one: `session_start`,
+    /// `gap`, `time_discontinuity` or `init_change`.
+    pub starts_after: String,
+    pub width: u32,
+    pub height: u32,
+    pub has_audio: bool,
+    pub fragments: u32,
+    /// Session-wide index of this clip's first frame.
+    pub first_frame: u64,
+    pub frame_count: u64,
+    /// Time of the first frame, in video ticks and in HNS.
+    pub start_ticks: u64,
+    pub start_hns: i64,
+    /// End of the last frame.
+    pub end_ticks: u64,
+    pub duration_hns: i64,
+    /// True if every frame starts exactly `frame_duration_ticks` after the
+    /// one before: frame `i` is at `start_ticks + i * frame_duration_ticks`.
+    pub cfr: bool,
+    /// Present when `cfr` is true.
+    pub frame_duration_ticks: Option<u64>,
+    /// Present when `cfr` is false: per-frame times, one JSON line each.
+    pub frames_file: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gap {
+    pub first_segment: SegmentIndex,
+    pub last_segment: SegmentIndex,
+    /// Where the missing stretch starts and how long it is, when the
+    /// journal and the neighbouring segments say enough to know.
+    pub start_hns: Option<i64>,
+    pub duration_hns: Option<i64>,
+    pub segments: Vec<GapSegment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GapSegment {
+    pub index: SegmentIndex,
+    pub reason: GapReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Totals {
+    pub clips: u32,
+    pub gaps: u32,
+    pub segments_exported: u32,
+    pub segments_lost: u32,
+    pub frames: u64,
+    /// Sum of the clip durations.
+    pub duration_hns: i64,
+    /// Bytes of the source segment files that were exported.
+    pub source_bytes: u64,
+    /// Bytes of every file in `files`.
+    pub bytes: u64,
+    pub events: u64,
+    pub events_by_type: BTreeMap<String, u64>,
+    /// Events that fall outside every clip (`frame` is null).
+    pub events_without_frame: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub path: String,
+    pub bytes: u64,
+    /// Lowercase hex.
+    pub sha256: String,
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// Export `session` from `journal` into the directory `out`, which must
+/// not exist or be empty. Returns the manifest that was written.
+pub fn export_session(
+    journal: &Journal,
+    session: SessionId,
+    out: &Path,
+    opts: &ExportOptions,
+) -> anyhow::Result<Manifest> {
+    let row = journal
+        .session(session)?
+        .ok_or(ExportError::UnknownSession(session))?;
+    let mut segments = journal.segments(session)?;
+    segments.sort_by_key(|s| s.index);
+
+    let out = std::path::absolute(out).with_context(|| format!("resolve {}", out.display()))?;
+    ensure_absent_or_empty(&out)?;
+    let (Some(parent), Some(name)) = (out.parent(), out.file_name()) else {
+        anyhow::bail!("output {} has no parent directory", out.display());
+    };
+    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = parent.join(tmp_name);
+    // The name carries our pid, so anything already there is debris from
+    // a dead process, never another export in flight.
+    remove_dir_all_if_exists(&tmp)?;
+
+    let built = build(&tmp, &row.meta, row.state.as_str(), &segments, opts)
+        .and_then(|manifest| publish(&tmp, &out, parent).map(|()| manifest));
+    if built.is_err() {
+        if let Err(e) = remove_dir_all_if_exists(&tmp) {
+            tracing::warn!(dir = %tmp.display(), error = %e, "could not remove the partial export");
+        }
+    }
+    built
+}
+
+fn ensure_absent_or_empty(out: &Path) -> anyhow::Result<()> {
+    match std::fs::read_dir(out) {
+        Ok(mut entries) => match entries.next() {
+            None => Ok(()),
+            Some(Ok(_)) => Err(ExportError::OutputExists(out.to_path_buf()).into()),
+            Some(Err(e)) => Err(e).with_context(|| format!("read {}", out.display())),
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        // A file, or a directory we cannot list: either way not ours to replace.
+        Err(_) => Err(ExportError::OutputExists(out.to_path_buf()).into()),
+    }
+}
+
+fn remove_dir_all_if_exists(dir: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("remove {}", dir.display())),
+    }
+}
+
+/// Move the finished temporary directory into place.
+fn publish(tmp: &Path, out: &Path, parent: &Path) -> anyhow::Result<()> {
+    fsutil::sync_dir(&tmp.join(VIDEO_DIR))?;
+    fsutil::sync_dir(tmp)?;
+    // `remove_dir` only removes an empty directory, so this cannot destroy
+    // anything that appeared since the first check. (Renaming a directory
+    // over an existing one is not portable.)
+    match std::fs::remove_dir(out) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(_) => return Err(ExportError::OutputExists(out.to_path_buf()).into()),
+    }
+    std::fs::rename(tmp, out)
+        .with_context(|| format!("rename {} to {}", tmp.display(), out.display()))?;
+    fsutil::sync_dir(parent)
+}
+
+// ---------------------------------------------------------------------------
+// Output files
+// ---------------------------------------------------------------------------
+
+/// A file being written, hashed as it goes so nothing is read back.
+struct HashingWriter {
+    rel: String,
+    path: PathBuf,
+    inner: BufWriter<File>,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl HashingWriter {
+    fn create(root: &Path, rel: &str) -> anyhow::Result<Self> {
+        let path = root.join(rel);
+        let file = File::create_new(&path).with_context(|| format!("create {}", path.display()))?;
+        Ok(Self {
+            rel: rel.to_string(),
+            path,
+            inner: BufWriter::with_capacity(256 * 1024, file),
+            hasher: Sha256::new(),
+            bytes: 0,
+        })
+    }
+
+    fn put(&mut self, data: &[u8]) -> anyhow::Result<()> {
+        self.inner
+            .write_all(data)
+            .with_context(|| format!("write {}", self.path.display()))?;
+        self.hasher.update(data);
+        self.bytes += data.len() as u64;
+        Ok(())
+    }
+
+    /// Flush, fsync and describe the file.
+    fn finish(self) -> anyhow::Result<FileEntry> {
+        let file = self
+            .inner
+            .into_inner()
+            .map_err(|e| e.into_error())
+            .with_context(|| format!("flush {}", self.path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("fsync {}", self.path.display()))?;
+        Ok(FileEntry {
+            path: self.rel,
+            bytes: self.bytes,
+            sha256: hex::encode(self.hasher.finalize()),
+        })
+    }
+}
+
+fn write_small(root: &Path, rel: &str, data: &[u8]) -> anyhow::Result<FileEntry> {
+    let mut w = HashingWriter::create(root, rel)?;
+    w.put(data)?;
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Frame timelines
+// ---------------------------------------------------------------------------
+
+/// Start times of a clip's frames, in video ticks.
+#[derive(Debug)]
+enum FrameTimes {
+    /// Frame `i` starts at `start + i * step`.
+    Constant {
+        step: u64,
+        count: u64,
+    },
+    Table(Vec<u64>),
+}
+
+/// A finished clip, as the event mapper needs it.
+#[derive(Debug)]
+struct Timeline {
+    start: u64,
+    end: u64,
+    first_frame: u64,
+    times: FrameTimes,
+}
+
+/// Index of the frame on screen at `tick`: the last one that starts at or
+/// before it. `times` is non-empty, ascending and starts at or before `tick`.
+fn frame_in_table(times: &[u64], tick: u64) -> u64 {
+    (times.partition_point(|&t| t <= tick) as u64).saturating_sub(1)
+}
+
+impl Timeline {
+    fn frame_at(&self, tick: u64) -> u64 {
+        match &self.times {
+            FrameTimes::Constant { step, count } => {
+                ((tick - self.start) / (*step).max(1)).min(count.saturating_sub(1))
+            }
+            FrameTimes::Table(t) => frame_in_table(t, tick),
+        }
+    }
+}
+
+/// If every frame starts the same number of ticks after the previous one,
+/// that number. A single frame lasts until the end of the clip.
+fn constant_step(times: &[u64], end: u64) -> Option<u64> {
+    let first = *times.first()?;
+    let Some(&second) = times.get(1) else {
+        return Some(end.saturating_sub(first));
+    };
+    let step = second - first;
+    times
+        .windows(2)
+        .all(|w| w[1] - w[0] == step)
+        .then_some(step)
+}
+
+fn ticks_to_hns(ticks: u64) -> i64 {
+    fmp4::ticks_to_hns(i64::try_from(ticks).unwrap_or(i64::MAX), VIDEO_TIMESCALE)
+}
+
+/// `hns` as decimal seconds with all seven digits, exact (no float).
+fn seconds(hns: i64) -> String {
+    let sign = if hns < 0 { "-" } else { "" };
+    let abs = hns.unsigned_abs();
+    let per = HNS_PER_SEC as u64;
+    format!("{sign}{}.{:07}", abs / per, abs % per)
+}
+
+// ---------------------------------------------------------------------------
+// Segments
+// ---------------------------------------------------------------------------
+
+/// A reason plus the specifics for the error message.
+struct Problem {
+    reason: GapReason,
+    detail: String,
+}
+
+fn problem<T>(reason: GapReason, detail: impl Into<String>) -> anyhow::Result<Result<T, Problem>> {
+    Ok(Err(Problem {
+        reason,
+        detail: detail.into(),
+    }))
+}
+
+/// A verified segment, ready to append.
+struct Prepared {
+    file: File,
+    init: Vec<u8>,
+    width: u32,
+    height: u32,
+    has_audio: bool,
+    /// (offset, len, absolute offset of the mfhd sequence number).
+    fragments: Vec<(u64, u64, Option<u64>)>,
+    /// Start of every video frame, ascending.
+    times: Vec<u64>,
+    end: u64,
+    source_bytes: u64,
+    events: Vec<Event>,
+}
+
+/// Check one journal row against the files it names. The outer error is
+/// an I/O failure (always fatal); the inner one says the segment itself is
+/// unusable.
+fn prepare(
+    row: &SegmentRow,
+    exported_until: u64,
+    opts: &ExportOptions,
+) -> anyhow::Result<Result<Prepared, Problem>> {
+    use GapReason::*;
+    if row.state == SegmentState::Lost {
+        return problem(Lost, "the journal marks it lost");
+    }
+    let Some(info) = &row.info else {
+        return problem(Lost, "the journal has no size or checksum for it");
+    };
+    let path = &row.path;
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return problem(MissingFile, format!("{} does not exist", path.display()));
+        }
+        Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+    };
+    let len = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?
+        .len();
+    if len != info.size_bytes {
+        return problem(
+            SizeMismatch,
+            format!("journal says {} bytes, file has {len}", info.size_bytes),
+        );
+    }
+    let sha256 = fsutil::sha256_file(path)?;
+    if !sha256.eq_ignore_ascii_case(&info.sha256) {
+        return problem(
+            Sha256Mismatch,
+            format!("journal says sha256 {}, file has {sha256}", info.sha256),
+        );
+    }
+
+    let probe = match fmp4::probe_detailed(path) {
+        Ok(p) => p,
+        Err(e) if fmp4::is_format_error(&e) => return problem(MalformedVideo, format!("{e:#}")),
+        Err(e) => return Err(e),
+    };
+    if probe.video_timescale != VIDEO_TIMESCALE {
+        return problem(
+            MalformedVideo,
+            format!("video timescale {} is not supported", probe.video_timescale),
+        );
+    }
+    if probe.report.complete_len != len {
+        return problem(
+            MalformedVideo,
+            format!(
+                "only the first {} of {len} bytes are complete fragments",
+                probe.report.complete_len
+            ),
+        );
+    }
+    if probe.report.init_len > MAX_INIT_BYTES {
+        return problem(MalformedVideo, "init section too large");
+    }
+    let mut fragments = Vec::with_capacity(probe.fragments.len());
+    let mut times = Vec::with_capacity(probe.report.video_samples as usize);
+    let mut end = 0u64;
+    for f in &probe.fragments {
+        if !f.relocatable {
+            return problem(
+                MalformedVideo,
+                "a fragment addresses its data by absolute file offset",
+            );
+        }
+        if f.video_reordered {
+            return problem(MalformedVideo, "frames are reordered (B-frames)");
+        }
+        fragments.push((f.offset, f.len, f.sequence_offset));
+        if f.video_durations.is_empty() {
+            continue;
+        }
+        // The probe guarantees a fragment never starts before the previous
+        // one ended, and that base + durations stays below i64::MAX.
+        let mut t = f.video_base_ticks;
+        for &d in &f.video_durations {
+            if d == 0 || times.last().is_some_and(|&prev| t <= prev) {
+                return problem(MalformedVideo, "frame times do not increase");
+            }
+            times.push(t);
+            let Some(next) = t.checked_add(u64::from(d)) else {
+                return problem(MalformedVideo, "frame time overflows");
+            };
+            t = next;
+        }
+        end = t;
+    }
+    let Some(&start) = times.first() else {
+        return problem(MalformedVideo, "no video frames");
+    };
+    if start < exported_until {
+        return problem(
+            TimeOverlap,
+            format!("starts at tick {start}, before the previous segment's end {exported_until}"),
+        );
+    }
+
+    let mut init = vec![0u8; probe.report.init_len as usize];
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.read_exact(&mut init))
+        .with_context(|| format!("read {}", path.display()))?;
+
+    let events = match load_events(&row.events_path, opts)? {
+        Ok(e) => e,
+        Err(p) => return Ok(Err(p)),
+    };
+    Ok(Ok(Prepared {
+        file,
+        init,
+        width: probe.report.width,
+        height: probe.report.height,
+        has_audio: probe.report.has_audio,
+        fragments,
+        times,
+        end,
+        source_bytes: len,
+        events,
+    }))
+}
+
+/// Copy `len` bytes at `offset` of `src` to `dst`, overwriting the four
+/// bytes at absolute source offset `patch.0` with `patch.1` on the way.
+fn copy_range(
+    src: &mut File,
+    dst: &mut HashingWriter,
+    offset: u64,
+    len: u64,
+    patch: Option<(u64, [u8; 4])>,
+    buf: &mut [u8],
+) -> anyhow::Result<()> {
+    src.seek(SeekFrom::Start(offset))?;
+    let mut pos = offset;
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = remaining.min(buf.len() as u64) as usize;
+        let chunk = &mut buf[..n];
+        src.read_exact(chunk)?;
+        if let Some((at, bytes)) = patch {
+            for (i, b) in bytes.iter().enumerate() {
+                let Some(q) = at.checked_add(i as u64) else {
+                    break;
+                };
+                if q >= pos && q - pos < n as u64 {
+                    chunk[(q - pos) as usize] = *b;
+                }
+            }
+        }
+        dst.put(chunk)?;
+        pos += n as u64;
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+/// One input event, reduced to what the merge needs.
+struct Event {
+    t_hns: i64,
+    /// `t_hns` on the video timescale, rounded exactly as the muxer rounds
+    /// frame times, so an event stamped with a frame's time maps to it.
+    tick: i64,
+    kind: String,
+    /// `"type":"...",` followed by the remaining fields in key order,
+    /// without the surrounding braces.
+    body: String,
+}
+
+/// Canonical JSON: object keys in byte order at every depth, so the output
+/// does not depend on how serde_json happens to be configured.
+fn write_canonical(out: &mut String, v: &serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_unstable();
+            out.push('{');
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::Value::from(k.as_str()).to_string());
+                out.push(':');
+                write_canonical(out, &map[k]);
+            }
+            out.push('}');
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical(out, item);
+            }
+            out.push(']');
+        }
+        scalar => out.push_str(&scalar.to_string()),
+    }
+}
+
+/// Parse one sidecar line. `Ok(None)` means the event is redacted away.
+fn parse_event(line: &[u8], opts: &ExportOptions) -> Result<Option<Event>, String> {
+    let value: serde_json::Value = serde_json::from_slice(line).map_err(|e| e.to_string())?;
+    let serde_json::Value::Object(mut map) = value else {
+        return Err("not a JSON object".into());
+    };
+    let t_hns = map
+        .get("t_hns")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or("no integer t_hns")?;
+    let kind = match map.get("type").and_then(serde_json::Value::as_str) {
+        Some(k) if !k.is_empty() && k.len() <= MAX_EVENT_TYPE_BYTES => k.to_string(),
+        _ => return Err("no usable type".into()),
+    };
+    if opts.no_keys && kind == "key" {
+        return Ok(None);
+    }
+    if opts.no_titles {
+        if let Some(title) = map.get_mut("title") {
+            *title = serde_json::Value::String(String::new());
+        }
+    }
+    let mut body = String::with_capacity(line.len());
+    body.push_str("\"type\":");
+    body.push_str(&serde_json::Value::from(kind.as_str()).to_string());
+    let mut keys: Vec<&String> = map
+        .keys()
+        .filter(|k| !RESERVED_EVENT_FIELDS.contains(&k.as_str()))
+        .collect();
+    keys.sort_unstable();
+    for k in keys {
+        body.push(',');
+        body.push_str(&serde_json::Value::from(k.as_str()).to_string());
+        body.push(':');
+        write_canonical(&mut body, &map[k]);
+    }
+    Ok(Some(Event {
+        t_hns,
+        tick: fmp4::hns_to_ticks(t_hns, VIDEO_TIMESCALE),
+        kind,
+        body,
+    }))
+}
+
+/// Read a sidecar, apply redaction and sort by time (stable, so events
+/// with equal times keep their recorded order).
+fn load_events(path: &Path, opts: &ExportOptions) -> anyhow::Result<Result<Vec<Event>, Problem>> {
+    use GapReason::*;
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return problem(MissingEvents, format!("{} does not exist", path.display()));
+        }
+        Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+    };
+    let len = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?
+        .len();
+    if len > MAX_EVENTS_FILE_BYTES {
+        return problem(MalformedEvents, format!("{len} bytes is too large"));
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut events = Vec::new();
+    let mut line = Vec::new();
+    let mut number = 0u64;
+    loop {
+        line.clear();
+        let n = (&mut reader)
+            .take(MAX_EVENT_LINE_BYTES + 1)
+            .read_until(b'\n', &mut line)
+            .with_context(|| format!("read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        number += 1;
+        if line.len() as u64 > MAX_EVENT_LINE_BYTES {
+            return problem(MalformedEvents, format!("line {number} is too long"));
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match parse_event(&line, opts) {
+            Ok(Some(e)) => events.push(e),
+            Ok(None) => {}
+            Err(why) => return problem(MalformedEvents, format!("line {number}: {why}")),
+        }
+    }
+    events.sort_by_key(|e| e.t_hns);
+    Ok(Ok(events))
+}
+
+// ---------------------------------------------------------------------------
+// The build
+// ---------------------------------------------------------------------------
+
+/// The clip being written.
+struct OpenClip {
+    index: u32,
+    writer: HashingWriter,
+    init: Vec<u8>,
+    width: u32,
+    height: u32,
+    has_audio: bool,
+    first_segment: SegmentIndex,
+    last_segment: SegmentIndex,
+    starts_after: &'static str,
+    fragments: u32,
+    first_frame: u64,
+    times: Vec<u64>,
+    end: u64,
+}
+
+/// A run of unusable segments being collected.
+struct OpenGap {
+    start_hns: Option<i64>,
+    end_hns: Option<i64>,
+    segments: Vec<GapSegment>,
+}
+
+struct Builder<'a> {
+    root: &'a Path,
+    opts: &'a ExportOptions,
+    files: Vec<FileEntry>,
+    clips: Vec<Clip>,
+    timelines: Vec<Timeline>,
+    open: Option<OpenClip>,
+    gaps: Vec<Gap>,
+    gap: Option<OpenGap>,
+    skipped: Vec<SegmentIndex>,
+    /// True once something was left out since the last exported segment.
+    hole: bool,
+    /// End of the video exported so far, in ticks.
+    exported_until: u64,
+    /// Latest point on the session clock any segment is known to reach.
+    known_until_hns: Option<i64>,
+    frames: u64,
+    totals: Totals,
+    events_out: HashingWriter,
+    /// Events not yet written, ascending by time.
+    held: Vec<Event>,
+    last_written_hns: Option<i64>,
+    buf: Vec<u8>,
+}
+
+fn clip_file(index: u32) -> String {
+    format!("{VIDEO_DIR}/clip_{index:04}.mp4")
+}
+
+fn frames_file(index: u32) -> String {
+    format!("{VIDEO_DIR}/clip_{index:04}.frames.jsonl")
+}
+
+impl Builder<'_> {
+    fn lose(&mut self, row: &SegmentRow, p: Problem) -> anyhow::Result<()> {
+        if !self.opts.include_lost_gaps {
+            return Err(ExportError::Segment {
+                index: row.index,
+                reason: p.reason,
+                detail: p.detail,
+            }
+            .into());
+        }
+        tracing::warn!(
+            index = row.index,
+            reason = p.reason.as_str(),
+            detail = %p.detail,
+            "segment left out of the export"
+        );
+        self.close_clip()?;
+        self.hole = true;
+        self.totals.segments_lost += 1;
+        let journaled = row.info.as_ref().map(|i| {
+            let end = i.start_hns.saturating_add(i.duration_hns);
+            (i.start_hns, end)
+        });
+        let known = self.known_until_hns;
+        let gap = self.gap.get_or_insert_with(|| OpenGap {
+            start_hns: known.or(journaled.map(|j| j.0)),
+            end_hns: None,
+            segments: Vec::new(),
+        });
+        gap.segments.push(GapSegment {
+            index: row.index,
+            reason: p.reason,
+        });
+        if let Some((_, end)) = journaled {
+            gap.end_hns = Some(gap.end_hns.map_or(end, |e| e.max(end)));
+            self.known_until_hns = Some(known.map_or(end, |k| k.max(end)));
+        }
+        Ok(())
+    }
+
+    /// Finish the gap being collected; `next_start_hns` is where exported
+    /// video resumes, if it does.
+    fn close_gap(&mut self, next_start_hns: Option<i64>) {
+        let Some(g) = self.gap.take() else {
+            return;
+        };
+        let (Some(first), Some(last)) = (g.segments.first(), g.segments.last()) else {
+            return;
+        };
+        let end = next_start_hns.or(g.end_hns);
+        let duration_hns = match (g.start_hns, end) {
+            (Some(s), Some(e)) if e >= s => Some(e - s),
+            _ => None,
+        };
+        self.gaps.push(Gap {
+            first_segment: first.index,
+            last_segment: last.index,
+            start_hns: g.start_hns,
+            duration_hns,
+            segments: g.segments,
+        });
+    }
+
+    fn close_clip(&mut self) -> anyhow::Result<()> {
+        let Some(c) = self.open.take() else {
+            return Ok(());
+        };
+        let file = c.writer.finish()?;
+        let Some(&start) = c.times.first() else {
+            anyhow::bail!("internal error: clip {} has no frames", c.index);
+        };
+        let count = c.times.len() as u64;
+        let step = constant_step(&c.times, c.end);
+        let frames_file = match step {
+            Some(_) => None,
+            None => {
+                let rel = frames_file(c.index);
+                let mut w = HashingWriter::create(self.root, &rel)?;
+                for (i, &t) in c.times.iter().enumerate() {
+                    let next = c.times.get(i + 1).copied().unwrap_or(c.end);
+                    let hns = ticks_to_hns(t);
+                    let line = format!(
+                        "{{\"clip\":{},\"clip_frame\":{i},\"frame\":{},\"pts_ticks\":{t},\
+                         \"duration_ticks\":{},\"t_hns\":{hns},\"t_s\":{}}}\n",
+                        c.index,
+                        c.first_frame + i as u64,
+                        next - t,
+                        seconds(hns),
+                    );
+                    w.put(line.as_bytes())?;
+                }
+                self.files.push(w.finish()?);
+                Some(rel)
+            }
+        };
+        let start_hns = ticks_to_hns(start);
+        self.totals.duration_hns += ticks_to_hns(c.end) - start_hns;
+        self.clips.push(Clip {
+            index: c.index,
+            file: file.path.clone(),
+            first_segment: c.first_segment,
+            last_segment: c.last_segment,
+            starts_after: c.starts_after.to_string(),
+            width: c.width,
+            height: c.height,
+            has_audio: c.has_audio,
+            fragments: c.fragments,
+            first_frame: c.first_frame,
+            frame_count: count,
+            start_ticks: start,
+            start_hns,
+            end_ticks: c.end,
+            duration_hns: ticks_to_hns(c.end) - start_hns,
+            cfr: step.is_some(),
+            frame_duration_ticks: step,
+            frames_file,
+        });
+        self.files.push(file);
+        self.timelines.push(Timeline {
+            start,
+            end: c.end,
+            first_frame: c.first_frame,
+            times: match step {
+                Some(step) => FrameTimes::Constant { step, count },
+                None => FrameTimes::Table(c.times),
+            },
+        });
+        Ok(())
+    }
+
+    fn append(&mut self, row: &SegmentRow, mut p: Prepared) -> anyhow::Result<()> {
+        let Some(&start) = p.times.first() else {
+            anyhow::bail!("internal error: prepared segment without frames");
+        };
+        self.close_gap(Some(ticks_to_hns(start)));
+        let reason = match &self.open {
+            _ if self.hole => Some("gap"),
+            None => Some("session_start"),
+            Some(c) if c.init != p.init => Some("init_change"),
+            Some(c) if c.end != start => Some("time_discontinuity"),
+            Some(_) => None,
+        };
+        if let Some(starts_after) = reason {
+            self.close_clip()?;
+            let index = u32::try_from(self.clips.len()).context("too many clips")?;
+            let mut writer = HashingWriter::create(self.root, &clip_file(index))?;
+            writer.put(&p.init)?;
+            self.open = Some(OpenClip {
+                index,
+                writer,
+                init: std::mem::take(&mut p.init),
+                width: p.width,
+                height: p.height,
+                has_audio: p.has_audio,
+                first_segment: row.index,
+                last_segment: row.index,
+                starts_after,
+                fragments: 0,
+                first_frame: self.frames,
+                times: Vec::new(),
+                end: start,
+            });
+        }
+        self.hole = false;
+        let Some(clip) = self.open.as_mut() else {
+            anyhow::bail!("internal error: no open clip");
+        };
+        for &(offset, len, sequence_at) in &p.fragments {
+            clip.fragments = clip
+                .fragments
+                .checked_add(1)
+                .context("too many fragments in one clip")?;
+            let patch = sequence_at.map(|at| (at, clip.fragments.to_be_bytes()));
+            copy_range(
+                &mut p.file,
+                &mut clip.writer,
+                offset,
+                len,
+                patch,
+                &mut self.buf,
+            )
+            .with_context(|| format!("copy {}", row.path.display()))?;
+        }
+        clip.last_segment = row.index;
+        clip.end = p.end;
+        self.frames += p.times.len() as u64;
+        clip.times.append(&mut p.times);
+        self.exported_until = p.end;
+        let end_hns = ticks_to_hns(p.end);
+        self.known_until_hns = Some(self.known_until_hns.map_or(end_hns, |k| k.max(end_hns)));
+        self.totals.segments_exported += 1;
+        self.totals.source_bytes += p.source_bytes;
+
+        // Merge this segment's events with the ones held back, then write
+        // everything before this segment's first frame: nothing a later
+        // segment brings can sort before that unless it is more than a
+        // whole segment late, which `write_events` refuses.
+        if let Some(first) = p.events.first() {
+            if self.last_written_hns.is_some_and(|w| first.t_hns < w) {
+                anyhow::bail!(
+                    "segment {}: an event at t_hns {} is older than events of earlier \
+                     segments that are already merged; the event files are out of order",
+                    row.index,
+                    first.t_hns
+                );
+            }
+        }
+        self.held.append(&mut p.events);
+        self.held.sort_by_key(|e| e.t_hns);
+        let start = i64::try_from(start).unwrap_or(i64::MAX);
+        let ready = self.held.partition_point(|e| e.tick < start);
+        self.write_events(ready)
+    }
+
+    /// Clip index and frame index within it for the frame on screen at `tick`.
+    fn locate(&self, tick: i64) -> Option<(usize, u64)> {
+        let tick = u64::try_from(tick).ok()?;
+        if let Some(c) = &self.open {
+            if c.times.first().is_some_and(|&s| tick >= s) {
+                return (tick < c.end).then(|| (c.index as usize, frame_in_table(&c.times, tick)));
+            }
+        }
+        let i = self
+            .timelines
+            .partition_point(|t| t.start <= tick)
+            .checked_sub(1)?;
+        let t = &self.timelines[i];
+        (tick < t.end).then(|| (i, t.frame_at(tick)))
+    }
+
+    /// Write the first `n` held events.
+    fn write_events(&mut self, n: usize) -> anyhow::Result<()> {
+        let events: Vec<Event> = self.held.drain(..n).collect();
+        let mut line = String::new();
+        for e in events {
+            use std::fmt::Write as _;
+            line.clear();
+            let _ = write!(
+                line,
+                "{{\"t_hns\":{},\"t_s\":{},",
+                e.t_hns,
+                seconds(e.t_hns)
+            );
+            match self.locate(e.tick) {
+                Some((clip, clip_frame)) => {
+                    let first = match &self.open {
+                        Some(c) if c.index as usize == clip => c.first_frame,
+                        _ => self.timelines[clip].first_frame,
+                    };
+                    let _ = write!(
+                        line,
+                        "\"frame\":{},\"clip\":{clip},\"clip_frame\":{clip_frame},",
+                        first + clip_frame
+                    );
+                }
+                None => {
+                    line.push_str("\"frame\":null,\"clip\":null,\"clip_frame\":null,");
+                    self.totals.events_without_frame += 1;
+                }
+            }
+            line.push_str(&e.body);
+            line.push_str("}\n");
+            self.events_out.put(line.as_bytes())?;
+            self.totals.events += 1;
+            if self.totals.events_by_type.len() >= MAX_EVENT_TYPES
+                && !self.totals.events_by_type.contains_key(&e.kind)
+            {
+                anyhow::bail!(
+                    "more than {MAX_EVENT_TYPES} distinct event types; \
+                     the event files are not segcap's"
+                );
+            }
+            *self.totals.events_by_type.entry(e.kind).or_insert(0) += 1;
+            self.last_written_hns = Some(e.t_hns);
+        }
+        Ok(())
+    }
+}
+
+fn build(
+    root: &Path,
+    meta: &SessionMeta,
+    state: &str,
+    segments: &[SegmentRow],
+    opts: &ExportOptions,
+) -> anyhow::Result<Manifest> {
+    std::fs::create_dir(root).with_context(|| format!("create {}", root.display()))?;
+    let video_dir = root.join(VIDEO_DIR);
+    std::fs::create_dir(&video_dir).with_context(|| format!("create {}", video_dir.display()))?;
+
+    let mut b = Builder {
+        root,
+        opts,
+        files: Vec::new(),
+        clips: Vec::new(),
+        timelines: Vec::new(),
+        open: None,
+        gaps: Vec::new(),
+        gap: None,
+        skipped: Vec::new(),
+        hole: false,
+        exported_until: 0,
+        known_until_hns: None,
+        frames: 0,
+        totals: Totals::default(),
+        events_out: HashingWriter::create(root, EVENTS_FILE)?,
+        held: Vec::new(),
+        last_written_hns: None,
+        buf: vec![0u8; COPY_BUFFER_BYTES],
+    };
+    for row in segments {
+        if row.state == SegmentState::Recording {
+            // Still being written: not data yet, and not a loss either.
+            b.close_clip()?;
+            b.hole = true;
+            b.skipped.push(row.index);
+            continue;
+        }
+        match prepare(row, b.exported_until, opts)? {
+            Ok(p) => b.append(row, p)?,
+            Err(p) => b.lose(row, p)?,
+        }
+    }
+    b.close_clip()?;
+    b.close_gap(None);
+    let rest = b.held.len();
+    b.write_events(rest)?;
+    if b.clips.is_empty() {
+        return Err(ExportError::NothingToExport(meta.session_id).into());
+    }
+
+    let Builder {
+        mut files,
+        clips,
+        gaps,
+        skipped,
+        frames,
+        mut totals,
+        events_out,
+        ..
+    } = b;
+    files.push(events_out.finish()?);
+    files.push(write_small(root, README_FILE, README.as_bytes())?);
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    totals.clips = clips.len() as u32;
+    totals.gaps = gaps.len() as u32;
+    totals.frames = frames;
+    totals.bytes = files.iter().map(|f| f.bytes).sum();
+
+    let manifest = Manifest {
+        schema_version: SCHEMA_VERSION,
+        format: "segcap-dataset".into(),
+        complete: gaps.is_empty() && skipped.is_empty(),
+        session: ManifestSession {
+            session_id: meta.session_id,
+            started_at: meta.started_at.clone(),
+            state: state.to_string(),
+            width: meta.width,
+            height: meta.height,
+            fps: meta.fps,
+            video_codec: meta.video_codec,
+            audio: meta.audio,
+            input_events: meta.input_events,
+            encoder_name: meta.encoder_name.clone(),
+            hardware_encoder: meta.hardware_encoder,
+            os_version: meta.os_version.clone(),
+        },
+        clock: ManifestClock {
+            unit: "hns".into(),
+            hns_per_second: HNS_PER_SEC,
+            origin: "session start; video, audio and events share this clock".into(),
+            video_timescale: VIDEO_TIMESCALE,
+            video_timestamps: "session_absolute".into(),
+            hns_to_seconds: "t_s = t_hns / 10000000".into(),
+            hns_to_ticks: "tick = round_half_away_from_zero(t_hns * 9 / 1000)".into(),
+            time_to_frame: "the clip with start_ticks <= tick < end_ticks, if any; in it \
+                            clip_frame = floor((tick - start_ticks) / frame_duration_ticks) \
+                            when cfr, else the last line of frames_file with \
+                            pts_ticks <= tick; frame = first_frame + clip_frame"
+                .into(),
+        },
+        redaction: Redaction {
+            keys_removed: opts.no_keys,
+            titles_removed: opts.no_titles,
+        },
+        clips,
+        gaps,
+        skipped_recording_segments: skipped,
+        totals,
+        files,
+    };
+    let mut json = serde_json::to_vec_pretty(&manifest)?;
+    json.push(b'\n');
+    write_small(root, MANIFEST_FILE, &json)?;
+    Ok(manifest)
+}
+
+/// The README written into every export.
+const README: &str = include_str!("export_readme.md");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seconds_are_exact() {
+        assert_eq!(seconds(0), "0.0000000");
+        assert_eq!(seconds(333_333), "0.0333333");
+        assert_eq!(seconds(123_456_789_012), "12345.6789012");
+        assert_eq!(seconds(-1), "-0.0000001");
+        assert_eq!(seconds(i64::MIN), "-922337203685.4775808");
+    }
+
+    #[test]
+    fn constant_step_detection() {
+        assert_eq!(constant_step(&[], 10), None);
+        assert_eq!(constant_step(&[5], 8), Some(3));
+        assert_eq!(constant_step(&[0, 3000, 6000], 9000), Some(3000));
+        // The last frame's own length does not matter, only frame starts.
+        assert_eq!(constant_step(&[0, 3000, 6000], 6001), Some(3000));
+        assert_eq!(constant_step(&[0, 3000, 6001], 9000), None);
+    }
+
+    #[test]
+    fn frame_lookup() {
+        let t = Timeline {
+            start: 100,
+            end: 400,
+            first_frame: 7,
+            times: FrameTimes::Constant {
+                step: 100,
+                count: 3,
+            },
+        };
+        assert_eq!(t.frame_at(100), 0);
+        assert_eq!(t.frame_at(199), 0);
+        assert_eq!(t.frame_at(200), 1);
+        assert_eq!(t.frame_at(399), 2);
+        let table = [100, 150, 390];
+        assert_eq!(frame_in_table(&table, 100), 0);
+        assert_eq!(frame_in_table(&table, 149), 0);
+        assert_eq!(frame_in_table(&table, 150), 1);
+        assert_eq!(frame_in_table(&table, 389), 1);
+        assert_eq!(frame_in_table(&table, 399), 2);
+    }
+
+    #[test]
+    fn events_are_canonical_and_redacted() {
+        let line = br#"{"type":"key","t_hns":5,"vk":65,"scan":30,"down":true,"modifiers":{"shift":true,"ctrl":false,"alt":false,"win":false},"frame":99}"#;
+        let e = parse_event(line, &ExportOptions::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!((e.t_hns, e.kind.as_str()), (5, "key"));
+        assert_eq!(
+            e.body,
+            r#""type":"key","down":true,"modifiers":{"alt":false,"ctrl":false,"shift":true,"win":false},"scan":30,"vk":65"#
+        );
+        let no_keys = ExportOptions {
+            no_keys: true,
+            ..Default::default()
+        };
+        assert!(parse_event(line, &no_keys).unwrap().is_none());
+
+        let focus =
+            br#"{"t_hns":9,"type":"focus_change","app":"Resolve.exe","title":"secret.drp","pid":4}"#;
+        let no_titles = ExportOptions {
+            no_titles: true,
+            ..Default::default()
+        };
+        let e = parse_event(focus, &no_titles).unwrap().unwrap();
+        assert_eq!(
+            e.body,
+            r#""type":"focus_change","app":"Resolve.exe","pid":4,"title":"""#
+        );
+        for bad in [
+            &b"[]"[..],
+            b"{\"type\":\"key\"}",
+            b"{\"t_hns\":1}",
+            b"{\"t_hns\":1.5,\"type\":\"key\"}",
+            b"{\"t_hns\":1,\"type\":7}",
+            b"{\"t_hns\":1,\"type\":\"\"}",
+            b"\xff\xfe",
+        ] {
+            assert!(parse_event(bad, &ExportOptions::default()).is_err());
+        }
+    }
+
+    #[test]
+    fn copy_range_patches_across_chunk_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src");
+        let data: Vec<u8> = (0..=99).collect();
+        std::fs::write(&src_path, &data).unwrap();
+        let mut src = File::open(&src_path).unwrap();
+        let mut w = HashingWriter::create(dir.path(), "dst").unwrap();
+        let mut buf = [0u8; 7];
+        // The patch at 26..30 straddles the chunks [20, 27) and [27, 34).
+        copy_range(&mut src, &mut w, 20, 30, Some((26, [1, 2, 3, 4])), &mut buf).unwrap();
+        // A patch outside the range changes nothing.
+        copy_range(&mut src, &mut w, 60, 5, Some((90, [9; 4])), &mut buf).unwrap();
+        let entry = w.finish().unwrap();
+        let mut want: Vec<u8> = (20..50).collect();
+        want[6..10].copy_from_slice(&[1, 2, 3, 4]);
+        want.extend(60..65);
+        assert_eq!(std::fs::read(dir.path().join("dst")).unwrap(), want);
+        assert_eq!(entry.bytes, want.len() as u64);
+        assert_eq!(entry.sha256, hex::encode(Sha256::digest(&want)));
+    }
+}

@@ -34,3 +34,7 @@ tempfile.workspace = true
 [[test]]
 name = "crash"
 required-features = ["cli"]
+
+[[test]]
+name = "export"
+required-features = ["cli"]

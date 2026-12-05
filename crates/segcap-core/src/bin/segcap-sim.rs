@@ -4,10 +4,12 @@
 //! the real journal, segmenter and recovery code, printing one JSON line per
 //! sealed segment on stdout. With `--realtime` it paces input like a live
 //! encoder, which lets tests kill it mid-segment. `recover` and `probe`
-//! expose crash recovery and the fMP4 parser.
+//! expose crash recovery and the fMP4 parser; `export` packages a session
+//! as a training dataset (`docs/dataset.md`).
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use segcap_core::export::{self, ExportOptions};
 use segcap_core::fmp4::{self, ProbeReport};
 use segcap_core::fsutil;
 use segcap_core::instance::InstanceLock;
@@ -63,6 +65,29 @@ enum Cmd {
     },
     /// Parse a segment file and print what is complete.
     Probe { file: PathBuf },
+    /// Package a recorded session as a training dataset: joined video
+    /// clips, one time-ordered event file and a manifest.
+    Export {
+        /// Directory holding the journal and sessions/.
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Session id (UUID).
+        #[arg(long)]
+        session: SessionId,
+        /// Destination directory; must not exist or be empty.
+        #[arg(long)]
+        out: PathBuf,
+        /// Export around unusable segments (lost, missing or failing
+        /// verification) and record them as gaps, instead of failing.
+        #[arg(long)]
+        include_lost_gaps: bool,
+        /// Leave keyboard events out.
+        #[arg(long)]
+        no_keys: bool,
+        /// Blank window titles (application names are kept).
+        #[arg(long)]
+        no_titles: bool,
+    },
 }
 
 fn main() {
@@ -98,6 +123,42 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             print_line(&report_json(&report))
         }
         Cmd::Probe { file } => print_line(&probe_json(&fmp4::probe(&file)?)),
+        Cmd::Export {
+            data_dir,
+            session,
+            out,
+            include_lost_gaps,
+            no_keys,
+            no_titles,
+        } => {
+            let journal_path = data_dir.join(JOURNAL_FILE_NAME);
+            // Opening would create an empty journal in a mistyped directory.
+            anyhow::ensure!(
+                journal_path.is_file(),
+                "no journal at {}",
+                journal_path.display()
+            );
+            // No instance lock: the export only reads sealed segments, so
+            // it may run next to a recorder.
+            let journal = Journal::open(&journal_path)?;
+            let opts = ExportOptions {
+                include_lost_gaps,
+                no_keys,
+                no_titles,
+            };
+            let m = export::export_session(&journal, session, &out, &opts)?;
+            print_line(&json!({
+                "out": out,
+                "session_id": m.session.session_id,
+                "complete": m.complete,
+                "clips": m.totals.clips,
+                "gaps": m.totals.gaps,
+                "frames": m.totals.frames,
+                "duration_hns": m.totals.duration_hns,
+                "events": m.totals.events,
+                "bytes": m.totals.bytes,
+            }))
+        }
     }
 }
 
