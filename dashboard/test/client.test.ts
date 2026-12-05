@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { ApiFailure, normalizeBase, toDetail, toDevice, toSummary } from "../src/api/client";
+import { ApiFailure, normalizeBase, toDetail, toDevice, toSummaries, toSummary } from "../src/api/client";
 import { formatDateTime } from "../src/lib/format";
-import { CELL_STYLES, segmentLabel } from "../src/lib/segments";
+import { CELL_STYLES, countSegments, segmentLabel } from "../src/lib/segments";
+import { liveElapsed } from "../src/lib/time";
 
 describe("server address", () => {
   it("accepts https and loopback http, and returns the origin", () => {
@@ -64,15 +65,40 @@ describe("wire mapping", () => {
     expect(d.last_seen_at).toBe("2026-12-05T10:05:00Z");
   });
 
-  it("draws a segment state it does not know as pending", () => {
+  it("draws a segment state it does not know as a neutral unknown cell", () => {
     const d = toDetail({
       session_id: "a",
       meta: { segment_target_hns: 1 },
       segments: [{ index: 0, state: "quarantined" }, { index: 1, state: null }, { index: 2 }, { index: 3, state: "lost" }],
     });
-    expect(d.segments.map((x) => x.state)).toEqual(["pending", "pending", "pending", "lost"]);
+    expect(d.segments.map((x) => x.state)).toEqual(["unknown", "unknown", "unknown", "lost"]);
     for (const seg of d.segments) expect(CELL_STYLES[seg.state]).toBeDefined();
-    expect(segmentLabel(d.segments[0])).toBe("Uploading");
+    expect(segmentLabel(d.segments[0])).toBe("Unknown");
+    expect(CELL_STYLES.unknown.tone).toBe("faint");
+    const c = countSegments(d.segments);
+    expect([c.unknown, c.pending, c.lost, c.total]).toEqual([3, 0, 1, 4]);
+  });
+
+  it("renders a null or missing meta.started_at as Unknown, and keeps it out of the live length", () => {
+    for (const meta of [{ started_at: null }, {}, { started_at: 0 }]) {
+      const d = toDetail({ session_id: "a", state: "recording", meta });
+      expect(d.meta.started_at).toBe("");
+      expect(formatDateTime(d.meta.started_at)).toBe("Unknown");
+      expect(liveElapsed(d.meta.started_at, Date.parse("2026-12-05T10:00:00Z"), 50, 10)).toBe(50);
+    }
+    const ok = toDetail({ session_id: "a", meta: { started_at: "2026-12-05T10:00:00Z", fps: 30 } });
+    expect(ok.meta.started_at).toBe("2026-12-05T10:00:00Z");
+    expect(ok.meta.fps).toBe(30);
+    const now = Date.parse("2026-12-05T10:00:01Z");
+    expect(liveElapsed(ok.meta.started_at, now, 0, 100_000_000)).toBe(10_000_000);
+    expect(liveElapsed(ok.meta.started_at, now, 0, 2_000_000)).toBe(4_000_000);
+    expect(liveElapsed(ok.meta.started_at, now, 30_000_000, 2_000_000)).toBe(30_000_000);
+  });
+
+  it("drops summaries without a non-empty string session_id", () => {
+    const list = toSummaries([{ session_id: "a" }, { session_id: "" }, { session_id: null }, { session_id: 7 }, { state: "recording" }, null, { session_id: "b" }]);
+    expect(list.map((s) => s.session_id)).toEqual(["a", "b"]);
+    expect(toSummaries(undefined)).toEqual([]);
   });
 
   it("tolerates null summary fields, and the list still sorts and formats", () => {

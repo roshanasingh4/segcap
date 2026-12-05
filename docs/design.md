@@ -110,6 +110,7 @@ segment states.
 | Uploading / pending | Cobalt outline, 30% fill | Uploading |
 | Failed verification | Silkscreen outline, crossed | Failed verification |
 | Lost | No cell; hatched gap the width of the lost time | Lost |
+| Unknown (a state this build does not recognise) | Faint silkscreen outline, empty | Unknown |
 | Recovered | Any state, plus an amber cue notch on top and amber base line | Recovered after crash |
 | Recording | Tally red cell at the live edge | Recording |
 

@@ -39,12 +39,12 @@ export interface HlsPlayerOptions {
   url: string;
   token: () => string | null;
   audio: boolean;
-  /** Whether the session is still recording (live playlist). */
-  live: () => boolean;
   /** Recoverable problem worth telling the user about; "" clears it. */
   onError(message: string): void;
   /** Playback gave up; the view offers a reload. */
   onFatal(message: string): void;
+  /** This browser cannot play at all; permanent, and a reload will not help. */
+  onUnsupported(message: string): void;
 }
 
 /** Retries for network and expired-URL errors before giving up. */
@@ -128,7 +128,8 @@ export class HlsPlayer implements Player {
       // an option: the playlist lists relative `/v1/.../media` URLs that
       // need the bearer header, and a video element can neither send it nor
       // resolve those URLs from a data: playlist.
-      this.opts.onError("This browser cannot play this recording. Use a current Chrome, Edge, Firefox or Safari.");
+      this.gaveUp = true;
+      this.opts.onUnsupported("This browser cannot play this recording. Use a current desktop Chrome, Edge, Firefox or Safari.");
     }
   }
 

@@ -206,3 +206,16 @@ export function resolveSeek(map: MediaMap, t: Hns): SeekResult {
   if (r.gap) return { kind: "lost", index: r.index, t: next(r.sessionStart + r.duration) };
   return { kind: "ok", t };
 }
+
+/**
+ * Length of a live session: what the wall clock says has been recorded, but
+ * at least the known segments and at most two segment targets past them (a
+ * session stuck in "recording" must not grow forever). Without a usable
+ * start time only the known segments count.
+ */
+export function liveElapsed(startedAt: string, nowMs: number, known: Hns, segmentTarget: Hns): Hns {
+  const started = Date.parse(startedAt);
+  if (!Number.isFinite(started)) return known;
+  const wall = (nowMs - started) * 10_000;
+  return Math.max(known, Math.min(wall, known + 2 * segmentTarget));
+}

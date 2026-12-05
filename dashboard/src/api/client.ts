@@ -119,9 +119,9 @@ function toSegment(w: Loose): SegmentRow {
   return {
     ...(w as unknown as SegmentRow),
     index: num(w.index),
-    // The timeline and labels index a fixed table by state, so a state this
-    // build does not know is drawn as pending.
-    state: SEGMENT_STATES.includes(w.state as SegmentState) ? (w.state as SegmentState) : "pending",
+    // A state this build does not know gets its own neutral "Unknown" cell;
+    // nothing here claims an upload that may not be happening.
+    state: SEGMENT_STATES.includes(w.state as SegmentState) ? (w.state as SegmentState) : "unknown",
     start_hns: num(w.start_hns),
     duration_hns: num(w.duration_hns),
     size_bytes: num(w.size_bytes),
@@ -158,12 +158,21 @@ export function toDetail(w: Loose): SessionDetail {
   }));
   return {
     ...toSummary(w),
-    meta: w.meta as unknown as SessionDetail["meta"],
+    // A null or missing start time becomes "", which formats as "Unknown"
+    // (new Date(null) would be 1 Jan 1970).
+    meta: { ...(w.meta as unknown as SessionDetail["meta"]), started_at: str(w.meta.started_at) },
     segments,
     events,
     last_heartbeat: toHeartbeat(w.last_heartbeat),
     playlist_url: str(w.playlist_url),
   };
+}
+
+/** Summaries without a usable id are dropped: they cannot be opened or keyed. */
+export function toSummaries(v: unknown): SessionSummary[] {
+  return objects(v)
+    .filter((w) => typeof w.session_id === "string" && w.session_id !== "")
+    .map(toSummary);
 }
 
 export function toDevice(w: Loose): Device {
@@ -241,7 +250,7 @@ export class HttpApi implements Api {
 
   async listSessions(): Promise<SessionSummary[]> {
     const r = await this.get<{ sessions?: Loose[] }>("/v1/sessions?limit=50");
-    return objects(r.sessions).map(toSummary);
+    return toSummaries(r.sessions);
   }
 
   async getSession(id: string): Promise<SessionDetail> {

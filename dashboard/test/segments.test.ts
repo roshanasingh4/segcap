@@ -22,8 +22,8 @@ const seg = (index: number, state: SegmentState, recovered = false): SegmentRow 
 const ev = (kind: string, detail: Record<string, unknown>) => ({ client_event_id: 1, kind, detail, created_at: "2026-12-05T10:00:00Z" });
 
 describe("segment states", () => {
-  it("has a style for every server state, each distinguishable without color", () => {
-    const states: SegmentState[] = ["pending", "uploaded", "verified", "failed", "lost"];
+  it("has a style for every state, each distinguishable without color", () => {
+    const states: SegmentState[] = ["pending", "uploaded", "verified", "failed", "lost", "unknown"];
     const shapes = states.map((s) => {
       const c = CELL_STYLES[s];
       return `${c.fill}|${c.outline}|${c.hatch}|${c.crossed}`;
@@ -39,7 +39,7 @@ describe("segment states", () => {
 
   it("counts in the server's segment_counts shape, with recovered on top", () => {
     const c = countSegments([seg(0, "verified"), seg(1, "verified", true), seg(2, "pending"), seg(3, "uploaded"), seg(4, "lost"), seg(5, "failed")]);
-    expect(c).toEqual({ total: 6, verified: 2, uploaded: 1, pending: 1, failed: 1, lost: 1, recovered: 1 });
+    expect(c).toEqual({ total: 6, verified: 2, uploaded: 1, pending: 1, failed: 1, lost: 1, unknown: 0, recovered: 1 });
   });
 });
 

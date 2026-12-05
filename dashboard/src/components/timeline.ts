@@ -6,7 +6,7 @@
 import { HNS_PER_SEC, type Hns, type InputEvent, type SegmentRow } from "../api/types";
 import { cssVar, h } from "../dom";
 import { appLabel, appTint, bucketDensity, focusRuns, type FocusRun } from "../lib/density";
-import { CELL_STYLES, segmentLabel, type Marker } from "../lib/segments";
+import { CELL_STYLES, segmentLabel, type CellTone, type Marker } from "../lib/segments";
 import { formatClock, formatTimecode, segmentAt } from "../lib/time";
 
 const SEC = HNS_PER_SEC;
@@ -66,6 +66,8 @@ interface Layout {
   input: [number, number];
   app: [number, number];
 }
+
+const toneColor = (P: Palette, tone: CellTone): string => (tone === "cobalt" ? P.cobalt : tone === "faint" ? P.faint : P.ink);
 
 interface Palette {
   ink: string;
@@ -230,6 +232,7 @@ export class Timeline {
       item("waiting", "Not playable yet"),
       item("failed", "Failed verification, re-uploading"),
       item("lost", "Lost"),
+      item("unknown", "Unknown"),
       item("recovered", "Recovered after crash"),
       item("rec", "Recording"),
     );
@@ -471,13 +474,13 @@ export class Timeline {
       }
       if (style.fill > 0) {
         c.globalAlpha = waiting ? 0.42 : 1;
-        c.fillStyle = style.tone === "cobalt" ? P.cobalt : P.ink;
+        c.fillStyle = toneColor(P, style.tone);
         const fh = Math.round(hgt * style.fill);
         c.fillRect(cx, y1 - fh, cw, fh);
         c.globalAlpha = 1;
       }
       if (style.outline && cw >= 3) {
-        c.strokeStyle = style.tone === "cobalt" ? P.cobalt : P.ink;
+        c.strokeStyle = toneColor(P, style.tone);
         c.lineWidth = 1;
         c.strokeRect(cx + 0.5, y0 + 0.5, cw - 1, hgt - 1);
       }

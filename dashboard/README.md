@@ -54,8 +54,9 @@ The playlist lists stable API URLs, `/v1/sessions/{id}/segments/{index}/media`,
 which answer `302` to a freshly presigned storage URL. hls.js sends the bearer
 token only to API-origin `/v1/` URLs (playlist and media); browsers drop the
 `Authorization` header on the cross-origin redirect, so storage never sees it.
-Dropping the header there is Fetch behaviour from 2022 onwards, so a current
-browser is required.
+Only browsers released from late 2023 (Safari 16.1, Firefox 111, Chrome 119)
+strip `Authorization` on a cross-origin redirect, so a current browser is
+required.
 Storage must allow CORS (including `Range`) from the dashboard's origin.
 
 `HlsPlayer.onHlsError` (`src/components/player.ts`):

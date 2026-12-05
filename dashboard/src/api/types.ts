@@ -15,8 +15,10 @@ export type SessionState = "recording" | "stopped" | "interrupted";
 /**
  * Server-side segment state. `pending`: upload started. `failed`: verification
  * failed; the client re-uploads. `lost`: tombstone from a `segment_lost` event.
+ * `unknown` is never sent by the server: `client.ts` maps any state this
+ * build does not recognise to it, and it is drawn as a neutral cell.
  */
-export type SegmentState = "pending" | "uploaded" | "verified" | "failed" | "lost";
+export type SegmentState = "pending" | "uploaded" | "verified" | "failed" | "lost" | "unknown";
 
 export type VideoCodec = "h264" | "hevc" | "av1";
 

@@ -1,6 +1,6 @@
 import type { ClientEvent, Hns, SegmentCounts, SegmentRow, SegmentState, SessionState } from "../api/types";
 
-export type CellTone = "cobalt" | "ink" | "none";
+export type CellTone = "cobalt" | "ink" | "faint" | "none";
 
 /** How a segment cell is drawn. Every state differs in shape, not only color. */
 export interface CellStyle {
@@ -19,6 +19,9 @@ export const CELL_STYLES: Record<SegmentState, CellStyle> = {
   pending: { label: "Uploading", tone: "cobalt", fill: 0.3, outline: true, hatch: false, crossed: false },
   failed: { label: "Failed verification, re-uploading", tone: "ink", fill: 0, outline: true, hatch: false, crossed: true },
   lost: { label: "Lost", tone: "none", fill: 0, outline: false, hatch: true, crossed: false },
+  // A state this build does not recognise: an empty, faint outline that
+  // claims nothing about upload or verification.
+  unknown: { label: "Unknown", tone: "faint", fill: 0, outline: true, hatch: false, crossed: false },
 };
 
 export const RECOVERED_LABEL = "Recovered after crash";
@@ -29,9 +32,9 @@ export function segmentLabel(seg: Pick<SegmentRow, "state" | "recovered">): stri
   return seg.recovered ? `${base}, recovered after crash` : base;
 }
 
-/** Per-state counts in the server's `segment_counts` shape, plus recovered segments. */
-export function countSegments(segments: readonly SegmentRow[]): SegmentCounts & { recovered: number } {
-  const c = { total: 0, pending: 0, uploaded: 0, verified: 0, failed: 0, lost: 0, recovered: 0 };
+/** Per-state counts in the server's `segment_counts` shape, plus unknown-state and recovered segments. */
+export function countSegments(segments: readonly SegmentRow[]): SegmentCounts & { unknown: number; recovered: number } {
+  const c = { total: 0, pending: 0, uploaded: 0, verified: 0, failed: 0, lost: 0, unknown: 0, recovered: 0 };
   for (const s of segments) {
     c.total++;
     c[s.state]++;

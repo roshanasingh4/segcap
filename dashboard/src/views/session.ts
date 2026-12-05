@@ -4,7 +4,7 @@ import { Timeline } from "../components/timeline";
 import { h, replace } from "../dom";
 import { formatAgo, formatBytes, formatDateTime, formatEventTime, formatPercent } from "../lib/format";
 import { CELL_STYLES, countSegments, eventLabel, eventSegment, markers, segmentsEnd } from "../lib/segments";
-import { buildMediaMap, formatClock, formatDuration, formatTimecode, normalizeSegments, resolveSeek, type MediaMap } from "../lib/time";
+import { buildMediaMap, formatClock, formatDuration, formatTimecode, liveElapsed, normalizeSegments, resolveSeek, type MediaMap } from "../lib/time";
 import type { Cleanup, Ctx } from "../main";
 import { failure, loading, poll, stateTag } from "./common";
 
@@ -101,10 +101,14 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
   };
 
   let fatalShown = false;
-  const fatal = (message: string) => {
+  // Permanent: once shown, no later status write replaces it. `reload` is
+  // false when reloading cannot help (the browser cannot play at all).
+  const fatal = (message: string, reload = true) => {
+    if (fatalShown) return;
     fatalShown = true;
     status.setAttribute("role", "alert");
-    replace(status, message, " ", h("button", { class: "key", type: "button", onclick: () => location.reload() }, "Reload"));
+    if (reload) replace(status, message, " ", h("button", { class: "key", type: "button", onclick: () => location.reload() }, "Reload"));
+    else replace(status, message);
   };
 
   const syncButtons = () => {
@@ -126,11 +130,11 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
           url,
           token: () => ctx.api.token(),
           audio: d.meta.audio,
-          live: () => detail?.state === "recording",
           onError: (m) => {
             if (!fatalShown) status.textContent = m;
           },
-          onFatal: fatal,
+          onFatal: (m) => fatal(m),
+          onUnsupported: (m) => fatal(m, false),
         })
       : new DemoPlayer(fps, (t) => timeline!.appAt(t));
     let atEnd = false;
@@ -198,8 +202,7 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
     // A live session's tail is what the wall clock says has been recorded, but
     // never more than two segments past the last known one: a session stuck
     // in "recording" (recorder gone) must not grow forever.
-    const wall = (Date.now() - new Date(d.meta.started_at).getTime()) * 10_000;
-    const elapsed = live ? Math.max(known, Math.min(wall, known + 2 * target)) : known;
+    const elapsed = live ? liveElapsed(d.meta.started_at, Date.now(), known, target) : known;
 
     titleEl.textContent = d.meta.device_name;
     replace(
@@ -268,6 +271,7 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
           countRow("pending", "Uploading", c.pending),
           countRow("failed", "Failed, re-uploading", c.failed),
           countRow("lost", "Lost", c.lost),
+          countRow("unknown", CELL_STYLES.unknown.label, c.unknown),
           countRow("recovered", "Recovered", c.recovered),
           fact("Stored", formatBytes(size), "num"),
           fact("Playable to", formatTimecode(map.playableEnd, m.fps), "tc"),
