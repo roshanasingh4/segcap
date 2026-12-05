@@ -45,6 +45,7 @@ use segcap_capture::{Recorder, RecorderConfig, RecorderHandle, RecorderStats, St
 use segcap_core::instance::{InstanceLock, InstanceLockError};
 use segcap_core::journal::{Journal, SegmentRow, JOURNAL_FILE_NAME};
 use segcap_core::model::{SegmentIndex, SegmentState, SessionId, HNS_PER_SEC};
+use segcap_core::redaction::RedactionRules;
 use segcap_core::segmenter::SealedSegment;
 use segcap_uploader::{
     ApiError, CancellationToken, HostMetrics, Uploader, UploaderConfig, UploaderHandle,
@@ -79,6 +80,9 @@ pub trait ActiveRecorder: Send {
     /// True once the pipeline hit an unrecoverable error.
     fn is_failed(&self) -> bool;
     fn set_input_logging(&self, enabled: bool);
+    /// Replace the rules for what is never recorded; they apply to
+    /// whatever is in front right now.
+    fn set_redaction_rules(&self, _rules: &RedactionRules) {}
     /// Seal the last segment and mark the session stopped.
     fn stop(self: Box<Self>) -> anyhow::Result<StopOutcome>;
 }
@@ -131,6 +135,11 @@ impl ActiveRecorder for RecorderHandle {
     }
     fn set_input_logging(&self, enabled: bool) {
         RecorderHandle::set_input_logging(self, enabled)
+    }
+    fn set_redaction_rules(&self, rules: &RedactionRules) {
+        // Only rules that do not validate are refused, and the engine
+        // validated these before it stored them.
+        let _ = RecorderHandle::set_redaction_rules(self, rules.clone());
     }
     fn stop(self: Box<Self>) -> anyhow::Result<StopOutcome> {
         let summary = RecorderHandle::stop(*self)?;
@@ -773,6 +782,7 @@ pub fn recorder_config(data_dir: &Path, journal: Journal, s: &Settings) -> Recor
     cfg.input_events = true;
     cfg.input_logging_paused = !s.input_logging;
     cfg.capture_window_titles = s.record_window_titles;
+    cfg.redaction = s.redaction.clone();
     cfg
 }
 
@@ -1434,7 +1444,14 @@ impl Inner {
     /// current choice agree, the recorder is paused). So the recorder is
     /// always told the current choice.
     fn go_live(&self, rec: &mut Rec, active: Box<dyn ActiveRecorder>, view: SessionView) {
-        active.set_input_logging(lock(&self.settings).input_logging);
+        // The same goes for the programs that are never recorded: the
+        // list may have changed while the recorder was starting.
+        let (logging, rules) = {
+            let settings = lock(&self.settings);
+            (settings.input_logging, settings.redaction.clone())
+        };
+        active.set_redaction_rules(&rules);
+        active.set_input_logging(logging);
         rec.view = Some(view);
         rec.active = Some(active);
         rec.state = RecorderState::Recording;
@@ -1815,6 +1832,11 @@ impl Inner {
         let previous = lock(&self.settings).clone();
         let (next, decided) = change(&previous)?;
         self.store_settings(next.clone());
+        // Before input logging: a program blocked in the same change is
+        // blocked before any key is logged again.
+        if next.redaction != previous.redaction {
+            self.apply_redaction(&next.redaction);
+        }
         self.apply_input_logging(next.input_logging);
         match store::save_settings(&self.config_dir, &next) {
             Ok(()) => {
@@ -1827,7 +1849,12 @@ impl Inner {
                     // settings, and must not see the undone value after
                     // the live one was told the old one.
                     let logging = previous.input_logging;
+                    let rules =
+                        (next.redaction != previous.redaction).then(|| previous.redaction.clone());
                     self.store_settings(previous);
+                    if let Some(rules) = rules {
+                        self.apply_redaction(&rules);
+                    }
                     self.apply_input_logging(logging);
                 }
                 Ok(Err(e))
@@ -2273,6 +2300,14 @@ impl Inner {
             active.set_input_logging(enabled);
         }
     }
+
+    /// Tells the live recorder, if there is one. One that is still
+    /// starting is told when it goes live.
+    fn apply_redaction(&self, rules: &RedactionRules) {
+        if let Some(active) = lock(&self.rec).active.as_ref() {
+            active.set_redaction_rules(rules);
+        }
+    }
 }
 
 impl Engine for RealEngine {
@@ -2306,6 +2341,7 @@ impl Engine for RealEngine {
                 }
                 if rec.state == RecorderState::Recording {
                     st.current_segment = Some(v.current);
+                    st.redaction = v.stats.redaction.filter(|_| v.live);
                 }
             }
         }
@@ -2428,7 +2464,9 @@ impl Engine for RealEngine {
     ) -> EngineResult<Settings> {
         let inner = &self.inner;
         settings.data_dir = settings.data_dir.trim().to_string();
-        // Input logging applies to a running session now. Frame rate,
+        settings.redaction = settings.redaction.normalized();
+        // Input logging and the programs that are never recorded apply
+        // to a running session now. Frame rate,
         // bitrate, encoder, capture method, audio and window titles apply
         // from the next session; the data folder from the next start.
         let mut came_back = false;

@@ -12,6 +12,7 @@
 //! while recording, so engines do not need to push it.
 
 use segcap_core::model::{Hns, SegmentIndex, SegmentState, SessionState, HNS_PER_SEC};
+use segcap_core::redaction::{RedactionReason, RedactionRules};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -68,6 +69,10 @@ pub struct Status {
     pub encoder_name: String,
     pub hardware_encoder: bool,
     pub input_logging: bool,
+    /// Why the recording is being redacted right now, while it is:
+    /// `password_field` and `unknown_focus` leave out keys only, every
+    /// other reason also blacks the video and silences the audio.
+    pub redaction: Option<RedactionReason>,
     pub backlog_segments: u32,
     pub backlog_bytes: u64,
     pub upload_rate_bps: u64,
@@ -134,6 +139,7 @@ impl Status {
             encoder_name: String::new(),
             hardware_encoder: false,
             input_logging: settings.input_logging,
+            redaction: None,
             backlog_segments: 0,
             backlog_bytes: 0,
             upload_rate_bps: 0,
@@ -194,6 +200,10 @@ pub struct Settings {
     pub record_window_titles: bool,
     /// Global shortcut that pauses and resumes input logging.
     pub pause_hotkey: String,
+    /// Programs that are never recorded, and the optional list of the
+    /// only ones that are. Applies to a running recording at once. Keys
+    /// typed into password fields are left out whatever this says.
+    pub redaction: RedactionRules,
 }
 
 impl Default for Settings {
@@ -210,6 +220,7 @@ impl Default for Settings {
             input_logging: true,
             record_window_titles: true,
             pause_hotkey: "Ctrl+Shift+F9".into(),
+            redaction: RedactionRules::default(),
         }
     }
 }
@@ -426,6 +437,8 @@ pub trait Engine: Send + Sync + 'static {
     /// folder change that would leave segments waiting for the server
     /// behind fails with [`EngineFailure::NeedsConfirmation`] unless
     /// `confirm_abandon_backlog` is set; nothing is ever deleted.
+    /// The programs never recorded and the allow list (`redaction`)
+    /// apply to a running recording at once.
     fn save_settings(
         &self,
         settings: Settings,
@@ -763,6 +776,7 @@ impl Engine for MockEngine {
             },
             hardware_encoder: s.settings.encoder != EncoderPreference::Software,
             input_logging: s.settings.input_logging,
+            redaction: None,
             backlog_segments: s.queue.len() as u32,
             backlog_bytes: s.queue.iter().map(|q| q.1 - q.2).sum(),
             upload_rate_bps: s.rate_bps,
@@ -978,6 +992,7 @@ pub fn validate_settings(s: &Settings) -> EngineResult<()> {
             "Set a shortcut for pausing input logging, for example Ctrl+Shift+F9.".into(),
         ));
     }
+    s.redaction.validate().map_err(EngineFailure::Invalid)?;
     Ok(())
 }
 
@@ -1013,6 +1028,12 @@ pub fn repair_settings(s: &mut Settings) -> Vec<&'static str> {
         s.pause_hotkey = d.pause_hotkey.clone();
         reset.push("pause shortcut");
     }
+    if s.redaction.validate().is_err() {
+        // Back to the built-in list of programs that are never recorded,
+        // which is the safe side of a list that cannot be read.
+        s.redaction = d.redaction.clone();
+        reset.push("programs that are not recorded");
+    }
     // Whatever the checks above do not know about yet.
     if validate_settings(s).is_err() {
         *s = d;
@@ -1024,6 +1045,38 @@ pub fn repair_settings(s: &mut Settings) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redaction_rules_are_checked_and_repaired_like_other_settings() {
+        use segcap_core::redaction::AppRule;
+        let mut s = Settings::default();
+        assert!(validate_settings(&s).is_ok());
+        // Out of the box password managers are never recorded.
+        assert!(!s.redaction.blocklist.is_empty());
+        assert!(!s.redaction.allow_only);
+
+        s.redaction.blocklist.push(AppRule::app(""));
+        match validate_settings(&s) {
+            Err(EngineFailure::Invalid(why)) => assert!(why.contains("file name"), "{why}"),
+            other => panic!("an empty rule was accepted: {other:?}"),
+        }
+        // A file that cannot be used falls back to the built-in list,
+        // never to an empty one, and says so.
+        s.redaction.allow_only = true;
+        assert_eq!(
+            repair_settings(&mut s),
+            vec!["programs that are not recorded"]
+        );
+        assert_eq!(s.redaction, RedactionRules::default());
+
+        // Settings written before the rules existed get the built-in list.
+        let old: Settings = serde_json::from_str(r#"{"fps": 24}"#).unwrap();
+        assert_eq!(old.redaction, RedactionRules::default());
+        // An emptied list is the user's choice and stays empty.
+        let emptied: Settings =
+            serde_json::from_str(r#"{"redaction": {"blocklist": []}}"#).unwrap();
+        assert!(emptied.redaction.blocklist.is_empty());
+    }
 
     #[test]
     fn a_new_install_records_next_to_the_program_not_inside_it() {

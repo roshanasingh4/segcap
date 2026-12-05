@@ -12,6 +12,7 @@ use segcap_core::fsutil::sha256_file;
 use segcap_core::model::{
     events_file_name, segment_file_name, SegmentInfo, SessionMeta, SessionState, VideoCodec,
 };
+use segcap_core::redaction::{AppRule, RedactionReason};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::AtomicU32;
@@ -53,6 +54,10 @@ struct FakeSession {
     slept: Mutex<Duration>,
     notices: Mutex<Vec<String>>,
     input_logging: Mutex<Vec<bool>>,
+    /// Every set of redaction rules the engine handed over while live.
+    redaction_rules: Mutex<Vec<RedactionRules>>,
+    /// What the recorder reports as being redacted right now.
+    redacting: Mutex<Option<RedactionReason>>,
 }
 
 impl FakeSession {
@@ -143,6 +148,7 @@ impl ActiveRecorder for FakeRecorder {
             hardware_encoder: Some(false),
             process_cpu_percent: Some(3.5),
             notices: self.0.notices.lock().unwrap().clone(),
+            redaction: *self.0.redacting.lock().unwrap(),
             ..RecorderStats::default()
         }
     }
@@ -151,6 +157,9 @@ impl ActiveRecorder for FakeRecorder {
     }
     fn set_input_logging(&self, enabled: bool) {
         self.0.input_logging.lock().unwrap().push(enabled);
+    }
+    fn set_redaction_rules(&self, rules: &RedactionRules) {
+        self.0.redaction_rules.lock().unwrap().push(rules.clone());
     }
     fn stop(self: Box<Self>) -> anyhow::Result<StopOutcome> {
         let s = &self.0;
@@ -182,6 +191,7 @@ struct SeenConfig {
     titles: bool,
     encoder: segcap_capture::EncoderPreference,
     capture: segcap_capture::CaptureMethod,
+    redaction: RedactionRules,
 }
 
 #[derive(Default)]
@@ -247,6 +257,7 @@ impl RecorderBackend for FakeBackend {
             titles: cfg.capture_window_titles,
             encoder: cfg.encoder_pref,
             capture: cfg.capture_method,
+            redaction: cfg.redaction.clone(),
         });
         *self.0.paused_when_live.lock().unwrap() = Some(cfg.starts_paused());
         let id = SessionId::new();
@@ -266,6 +277,8 @@ impl RecorderBackend for FakeBackend {
             slept: Mutex::new(Duration::ZERO),
             notices: Mutex::new(Vec::new()),
             input_logging: Mutex::new(Vec::new()),
+            redaction_rules: Mutex::new(Vec::new()),
+            redacting: Mutex::new(None),
         });
         session.begin(0);
         *self.0.session.lock().unwrap() = Some(session.clone());
@@ -469,6 +482,8 @@ fn recovery_does_not_count_a_missing_file_as_kept() {
             slept: Mutex::new(Duration::ZERO),
             notices: Mutex::new(Vec::new()),
             input_logging: Mutex::new(Vec::new()),
+            redaction_rules: Mutex::new(Vec::new()),
+            redacting: Mutex::new(None),
         };
         for i in 0..3 {
             crashed.begin(i);
@@ -522,6 +537,8 @@ fn recovery_tells_storage_that_is_away_from_a_missing_file() {
             slept: Mutex::new(Duration::ZERO),
             notices: Mutex::new(Vec::new()),
             input_logging: Mutex::new(Vec::new()),
+            redaction_rules: Mutex::new(Vec::new()),
+            redacting: Mutex::new(None),
         };
         for i in 0..2 {
             crashed.begin(i);
@@ -621,6 +638,8 @@ fn recovery_is_surfaced_at_startup() {
             slept: Mutex::new(Duration::ZERO),
             notices: Mutex::new(Vec::new()),
             input_logging: Mutex::new(Vec::new()),
+            redaction_rules: Mutex::new(Vec::new()),
+            redacting: Mutex::new(None),
         };
         crashed.begin(0);
         crashed.write_and_seal(0);
@@ -694,6 +713,7 @@ fn records_seals_and_stops() {
             titles: false,
             encoder: segcap_capture::EncoderPreference::Software,
             capture: segcap_capture::CaptureMethod::DxgiDuplication,
+            redaction: RedactionRules::default(),
         }
     );
 
@@ -897,6 +917,81 @@ fn input_logging_toggles_the_live_recorder_and_persists() {
     // With nothing recording the choice is still stored.
     e.set_input_logging(false).unwrap();
     assert!(!e.settings().input_logging);
+}
+
+#[test]
+fn redaction_rules_reach_the_recorder_at_start_and_while_recording() {
+    let h = Harness::new();
+    let e = h.engine();
+    // Out of the box: the built-in list, and no allow list.
+    assert_eq!(e.settings().redaction, RedactionRules::default());
+    assert!(!e.settings().redaction.blocklist.is_empty());
+
+    e.start_recording().unwrap();
+    let cfg = h.fake.config.lock().unwrap().clone().unwrap();
+    assert_eq!(cfg.redaction, RedactionRules::default());
+    let told = || h.session().redaction_rules.lock().unwrap().clone();
+    // Told once more when the session went live, like input logging.
+    assert_eq!(told(), [RedactionRules::default()]);
+
+    // A change while recording reaches the recorder with the save.
+    let mut s = e.settings();
+    s.redaction.blocklist.push(AppRule::app("  Notepad.exe "));
+    s.redaction.blocklist.push(AppRule::app("notepad.exe"));
+    s.redaction.allow_only = true;
+    s.redaction.allowlist = vec![AppRule::window("code.exe", "segcap")];
+    let saved = e.save_settings(s, false).unwrap();
+    // Stored tidy: trimmed, and the repeat dropped.
+    assert_eq!(
+        saved.redaction.blocklist.len(),
+        RedactionRules::default().blocklist.len() + 1
+    );
+    assert_eq!(
+        saved.redaction.blocklist.last(),
+        Some(&AppRule::app("Notepad.exe"))
+    );
+    assert_eq!(told().len(), 2);
+    assert_eq!(told()[1], saved.redaction);
+    assert!(h.settings_file().contains(r#""allow_only": true"#));
+
+    // A save that leaves the rules alone does not bother the recorder.
+    let mut s = e.settings();
+    s.fps = 24;
+    e.save_settings(s, false).unwrap();
+    assert_eq!(told().len(), 2);
+
+    // Rules that cannot be used are refused whole; the old ones stay.
+    let mut bad = e.settings();
+    bad.redaction
+        .blocklist
+        .push(AppRule::app("C:\\Program Files\\x.exe"));
+    assert!(matches!(
+        e.save_settings(bad, false),
+        Err(EngineFailure::Invalid(_))
+    ));
+    assert_eq!(e.settings().redaction, saved.redaction);
+    assert_eq!(told().len(), 2);
+
+    // What the recorder is leaving out right now shows in the status.
+    assert_eq!(e.status().redaction, None);
+    *h.session().redacting.lock().unwrap() = Some(RedactionReason::BlockedApp);
+    wait_for("the redaction to show", || {
+        e.status().redaction == Some(RedactionReason::BlockedApp)
+    });
+    e.stop_recording().unwrap();
+    assert_eq!(e.status().redaction, None);
+    drop(e);
+
+    // The next session starts with the saved rules.
+    wait_for("the lock to be released", || {
+        InstanceLock::acquire(&h.data_dir()).is_ok()
+    });
+    let e = h.engine();
+    assert_eq!(e.settings().redaction, saved.redaction);
+    e.start_recording().unwrap();
+    let cfg = h.fake.config.lock().unwrap().clone().unwrap();
+    assert_eq!(cfg.redaction, saved.redaction);
+    e.stop_recording().unwrap();
 }
 
 #[test]

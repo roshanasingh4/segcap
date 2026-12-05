@@ -2,6 +2,7 @@
 //! so they are tested without the window toolkit.
 
 use crate::engine::{Engine, EngineFailure, EngineResult, RecorderState, Status};
+use segcap_core::redaction::RedactionScope;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -414,6 +415,17 @@ pub fn tray_tooltip(status: &Status) -> String {
         ),
         RecorderState::Idle => "segcap: not recording".into(),
     };
+    // What is being left out right now, in a few words.
+    let tip = match status
+        .redaction
+        .filter(|_| status.state == RecorderState::Recording)
+    {
+        Some(reason) if reason.scope() == RedactionScope::Keys => {
+            format!("{tip}, leaving out keys")
+        }
+        Some(_) => format!("{tip}, not recording this window"),
+        None => tip,
+    };
     if status.simulated {
         format!("{tip} (simulated)")
     } else {
@@ -638,6 +650,30 @@ mod tests {
         assert_eq!(tray_tooltip(&st), "segcap: resuming after sleep");
         st.resuming = None;
         assert_eq!(tray_tooltip(&st), "segcap: restarting the recording");
+    }
+
+    #[test]
+    fn tray_says_when_something_is_left_out() {
+        use segcap_core::redaction::RedactionReason;
+        let mut st = Status::idle(&Settings::default());
+        st.state = RecorderState::Recording;
+        st.elapsed_hns = 75 * 10_000_000;
+        let plain = tray_tooltip(&st);
+        st.redaction = Some(RedactionReason::BlockedApp);
+        assert_eq!(
+            tray_tooltip(&st),
+            format!("{plain}, not recording this window")
+        );
+        st.redaction = Some(RedactionReason::SecureDesktop);
+        assert_eq!(
+            tray_tooltip(&st),
+            format!("{plain}, not recording this window")
+        );
+        st.redaction = Some(RedactionReason::PasswordField);
+        assert_eq!(tray_tooltip(&st), format!("{plain}, leaving out keys"));
+        // Nothing is redacted when nothing records.
+        st.state = RecorderState::Idle;
+        assert_eq!(tray_tooltip(&st), "segcap: not recording");
     }
 
     #[test]
