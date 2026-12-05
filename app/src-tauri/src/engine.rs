@@ -273,6 +273,25 @@ pub enum EngineFailure {
     Network(String),
     #[error("{0}")]
     Internal(String),
+    /// The action would leave segments behind that have not been uploaded.
+    /// It is refused until the user confirms it, and only the user can:
+    /// the same call with `confirm_abandon_backlog` set.
+    #[error("{message}")]
+    NeedsConfirmation {
+        message: String,
+        backlog: BacklogAtRisk,
+    },
+}
+
+/// The segments an action would leave behind, for the confirmation step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BacklogAtRisk {
+    pub pending_segments: u32,
+    pub pending_bytes: u64,
+    /// The server they were recorded for.
+    pub old_server: String,
+    /// The data folder they stay in.
+    pub folder: String,
 }
 
 pub type EngineResult<T> = Result<T, EngineFailure>;
@@ -291,10 +310,25 @@ pub trait Engine: Send + Sync + 'static {
     fn set_input_logging(&self, enabled: bool) -> EngineResult<()>;
     fn settings(&self) -> Settings;
     /// Validate and persist. Capture settings apply from the next session.
-    /// `server_url` is kept as it is: only `enroll` changes it.
-    fn save_settings(&self, settings: Settings) -> EngineResult<Settings>;
+    /// `server_url` is kept as it is: only `enroll` changes it. A data
+    /// folder change that would leave segments waiting for the server
+    /// behind fails with [`EngineFailure::NeedsConfirmation`] unless
+    /// `confirm_abandon_backlog` is set; nothing is ever deleted.
+    fn save_settings(
+        &self,
+        settings: Settings,
+        confirm_abandon_backlog: bool,
+    ) -> EngineResult<Settings>;
     /// `POST /v1/devices` with the enrollment key; stores the device token.
-    fn enroll(&self, server_url: &str, enroll_key: &str) -> EngineResult<Enrollment>;
+    /// Moving to a different server while segments wait for the current one
+    /// fails with [`EngineFailure::NeedsConfirmation`] unless
+    /// `confirm_abandon_backlog` is set.
+    fn enroll(
+        &self,
+        server_url: &str,
+        enroll_key: &str,
+        confirm_abandon_backlog: bool,
+    ) -> EngineResult<Enrollment>;
     fn recent_sessions(&self) -> Vec<RecentSession>;
     /// Clear the recovery banner.
     fn dismiss_recovery(&self);
@@ -701,7 +735,7 @@ impl Engine for MockEngine {
         self.state.lock().unwrap().settings.clone()
     }
 
-    fn save_settings(&self, mut settings: Settings) -> EngineResult<Settings> {
+    fn save_settings(&self, mut settings: Settings, _confirm: bool) -> EngineResult<Settings> {
         let mut s = self.state.lock().unwrap();
         settings.server_url = s.settings.server_url.clone();
         validate_settings(&settings)?;
@@ -709,7 +743,12 @@ impl Engine for MockEngine {
         Ok(s.settings.clone())
     }
 
-    fn enroll(&self, server_url: &str, enroll_key: &str) -> EngineResult<Enrollment> {
+    fn enroll(
+        &self,
+        server_url: &str,
+        enroll_key: &str,
+        _confirm: bool,
+    ) -> EngineResult<Enrollment> {
         let url = normalize_server_url(server_url)?;
         if enroll_key.trim().len() < 8 {
             return Err(EngineFailure::Invalid("The enrollment key is too short. Copy SEGCAP_ENROLL_KEY from the server's environment.".into()));
@@ -957,7 +996,7 @@ mod tests {
         let mut s = e.settings();
         s.server_url = "https://elsewhere.example".into();
         s.fps = 60;
-        let saved = e.save_settings(s).unwrap();
+        let saved = e.save_settings(s, false).unwrap();
         assert_eq!(saved.server_url, "https://capture.example.com");
         assert_eq!(saved.fps, 60);
     }

@@ -1,5 +1,5 @@
 import { h } from "../dom";
-import { errorMessage, type App, type View } from "../main";
+import { abandonConfirmation, backlogAtRisk, errorMessage, type App, type View } from "../main";
 
 /** First-run (and re-) enrollment against a segcap server. */
 export function enrollView(app: App): View {
@@ -7,6 +7,8 @@ export function enrollView(app: App): View {
   const key = h("input", { id: "enroll-key", class: "field", type: "password", autocomplete: "off", required: true, "aria-describedby": "key-help" });
   const submit = h("button", { class: "key primary wide", type: "submit" }, "Enroll this device");
   const error = h("p", { class: "form-error", role: "alert", hidden: true });
+  // Holds the confirmation step when moving servers would leave segments behind.
+  const confirm = h("div", { hidden: true });
   const first = !app.status.enrolled;
 
   const steps = h(
@@ -24,6 +26,7 @@ export function enrollView(app: App): View {
     first ? steps : h("p", { class: "help" }, "Enrolling again issues a new token. Sessions already uploaded stay on the old server."),
     h("div", { class: "field-row" }, h("label", { class: "lbl", for: "server-url" }, "Server address"), url),
     h("div", { class: "field-row" }, h("label", { class: "lbl", for: "enroll-key" }, "Enrollment key"), key, h("p", { id: "key-help", class: "help" }, "SEGCAP_ENROLL_KEY on the server. It is not stored on this computer.")),
+    confirm,
     error,
     submit,
     first && !app.status.simulated
@@ -36,17 +39,37 @@ export function enrollView(app: App): View {
       : null,
   );
 
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault();
+  const closeConfirm = () => {
+    confirm.hidden = true;
+    confirm.replaceChildren();
+  };
+  // A different server is a different question: ask again.
+  url.addEventListener("input", closeConfirm);
+
+  // `confirmed` is true only when the user pressed the confirmation button.
+  const enroll = async (confirmed: boolean) => {
     error.hidden = true;
+    closeConfirm();
     submit.disabled = true;
     submit.textContent = "Enrolling";
     try {
-      const r = await app.backend.invoke("enroll", { serverUrl: url.value, enrollKey: key.value });
+      const args = { serverUrl: url.value, enrollKey: key.value };
+      const r = await app.backend.invoke("enroll", confirmed ? { ...args, confirmAbandonBacklog: true } : args);
       await app.refresh();
-      app.say(`Enrolled as ${r.device_name}. Press Record to start.`);
+      app.say(confirmed ? `Enrolled as ${r.device_name}. Restart segcap to record for the new server.` : `Enrolled as ${r.device_name}. Press Record to start.`);
       app.go("recorder");
     } catch (err) {
+      const backlog = backlogAtRisk(err);
+      if (backlog && !confirmed) {
+        const step = abandonConfirmation(backlog, "The new server gets a new data folder, used after segcap restarts.", "Leave them and connect", () => void enroll(true), () => {
+          closeConfirm();
+          url.focus();
+        });
+        confirm.replaceChildren(step.el);
+        confirm.hidden = false;
+        step.focus.focus();
+        return;
+      }
       error.textContent = errorMessage(err);
       error.hidden = false;
       url.setAttribute("aria-invalid", /address|https/i.test(error.textContent) ? "true" : "false");
@@ -55,6 +78,10 @@ export function enrollView(app: App): View {
       submit.disabled = false;
       submit.textContent = "Enroll this device";
     }
+  };
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    void enroll(false);
   });
 
   return { el: h("div", { class: "page" }, form), focus: url };

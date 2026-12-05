@@ -110,9 +110,20 @@ export interface EngineError {
   message: string;
 }
 
+/** Segments a command would leave behind; sent with code "needs_confirmation". */
+export interface BacklogAtRisk {
+  pending_segments: number;
+  pending_bytes: number;
+  /** The server they were recorded for. */
+  old_server: string;
+  /** The data folder they stay in. */
+  folder: string;
+}
+
 export interface CommandError {
   code: string;
   message: string;
+  backlog?: BacklogAtRisk;
 }
 
 export interface Events {
@@ -129,8 +140,9 @@ export interface Commands {
   stop_recording: { args: undefined; result: Status };
   set_input_logging: { args: { enabled: boolean }; result: Status };
   get_settings: { args: undefined; result: Settings };
-  save_settings: { args: { settings: Settings }; result: Settings };
-  enroll: { args: { serverUrl: string; enrollKey: string }; result: Enrollment };
+  /** confirmAbandonBacklog is sent only from the confirmation step. */
+  save_settings: { args: { settings: Settings; confirmAbandonBacklog?: boolean }; result: Settings };
+  enroll: { args: { serverUrl: string; enrollKey: string; confirmAbandonBacklog?: boolean }; result: Enrollment };
   list_recent_sessions: { args: undefined; result: RecentSession[] };
   dismiss_recovery: { args: undefined; result: null };
   open_dashboard: { args: { sessionId: string | null }; result: null };

@@ -176,11 +176,19 @@ Types are defined in `src-tauri/src/engine.rs` and mirrored in
   values that cannot be used are replaced by defaults and
   `Status.last_error` says which.
 - **Data folder and server changes.** Segments are only uploaded from the
-  open data folder, to the server they were recorded for. A different data
-  folder is refused while a recording runs or segments wait to upload, and
-  recording needs a restart once the folder was changed. Enrolling with a
-  different server is refused while segments recorded for the current one
-  are still waiting.
+  open data folder, to the server they were recorded for. Neither can
+  change while a recording runs, and recording needs a restart once the
+  folder was changed. Without a server the folder changes freely. When
+  enrolled and segments are still waiting, a different folder or a
+  different server fails with code `needs_confirmation` and a `backlog`
+  object (`pending_segments`, `pending_bytes`, `old_server`, `folder`); the
+  window then states what stays where and repeats the call with
+  `confirmAbandonBacklog: true` only if the user agrees. A confirmed change
+  deletes nothing: the old folder and journal stay as they are, a
+  `backlog_abandoned` event is written to that journal and
+  `Status.last_error` says what was left. A confirmed server change also
+  moves the data folder setting to a new sibling folder and stops uploads
+  until the restart, so nothing recorded for one server reaches another.
 - **Quit** waits up to 15 seconds for a recording that is starting, running
   or stopping to be sealed; after that crash recovery repairs it on the
   next launch.

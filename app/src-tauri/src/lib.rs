@@ -6,8 +6,8 @@ pub mod real;
 pub mod store;
 
 use engine::{
-    Engine, EngineEvent, EngineFailure, Enrollment, EventSink, MockEngine, MockOptions,
-    RecentSession, RecorderState, Settings, Status,
+    BacklogAtRisk, Engine, EngineEvent, EngineFailure, Enrollment, EventSink, MockEngine,
+    MockOptions, RecentSession, RecorderState, Settings, Status,
 };
 use real::RealEngine;
 use serde::Serialize;
@@ -50,6 +50,9 @@ struct TrayHandles {
 pub struct CommandError {
     code: &'static str,
     message: String,
+    /// With code `needs_confirmation`: what the action would leave behind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backlog: Option<BacklogAtRisk>,
 }
 
 impl From<EngineFailure> for CommandError {
@@ -59,10 +62,17 @@ impl From<EngineFailure> for CommandError {
             EngineFailure::Busy(_) => "busy",
             EngineFailure::Network(_) => "network",
             EngineFailure::Internal(_) => "internal",
+            EngineFailure::NeedsConfirmation { .. } => "needs_confirmation",
+        };
+        let message = e.to_string();
+        let backlog = match e {
+            EngineFailure::NeedsConfirmation { backlog, .. } => Some(backlog),
+            _ => None,
         };
         Self {
             code,
-            message: e.to_string(),
+            message,
+            backlog,
         }
     }
 }
@@ -73,6 +83,7 @@ fn internal(e: impl std::fmt::Display) -> CommandError {
     CommandError {
         code: "internal",
         message: e.to_string(),
+        backlog: None,
     }
 }
 
@@ -133,14 +144,24 @@ fn get_settings(state: State<'_, AppState>) -> Settings {
 /// released only after the new one works and the settings are stored, so a
 /// failure at any step leaves the previous shortcut working.
 #[tauri::command]
-async fn save_settings(app: AppHandle, settings: Settings) -> CmdResult<Settings> {
+async fn save_settings(
+    app: AppHandle,
+    settings: Settings,
+    confirm_abandon_backlog: Option<bool>,
+) -> CmdResult<Settings> {
+    // Only an explicit `true` from the confirmation step confirms.
+    let confirm = confirm_abandon_backlog == Some(true);
     // Registers a shortcut with the OS and writes a file: off the main thread.
-    tauri::async_runtime::spawn_blocking(move || save_settings_blocking(&app, settings))
+    tauri::async_runtime::spawn_blocking(move || save_settings_blocking(&app, settings, confirm))
         .await
         .map_err(internal)?
 }
 
-fn save_settings_blocking(app: &AppHandle, mut settings: Settings) -> CmdResult<Settings> {
+fn save_settings_blocking(
+    app: &AppHandle,
+    mut settings: Settings,
+    confirm: bool,
+) -> CmdResult<Settings> {
     let state = app.state::<AppState>();
     let current = state.engine.settings();
     // Only `enroll` changes the server.
@@ -157,7 +178,7 @@ fn save_settings_blocking(app: &AppHandle, mut settings: Settings) -> CmdResult<
         }
         Err(e) => return Err(e),
     };
-    match state.engine.save_settings(settings) {
+    match state.engine.save_settings(settings, confirm) {
         Ok(saved) => {
             commit_hotkey(app, swap);
             let _ = app.emit("status", &state.status());
@@ -175,9 +196,12 @@ async fn enroll(
     state: State<'_, AppState>,
     server_url: String,
     enroll_key: String,
+    confirm_abandon_backlog: Option<bool>,
 ) -> CmdResult<Enrollment> {
     let engine = state.engine.clone();
-    blocking(move || engine.enroll(&server_url, &enroll_key)).await
+    // Only an explicit `true` from the confirmation step confirms.
+    let confirm = confirm_abandon_backlog == Some(true);
+    blocking(move || engine.enroll(&server_url, &enroll_key, confirm)).await
 }
 
 #[tauri::command]
@@ -202,6 +226,7 @@ fn open_dashboard(
         return Err(CommandError {
             code: "invalid",
             message: "Enroll this device with a server first.".into(),
+            backlog: None,
         });
     }
     let url = match session_id {
@@ -460,6 +485,7 @@ fn register_hotkey(app: &AppHandle, accelerator: &str) -> CmdResult<HotkeySwap> 
         message: format!(
             "The shortcut {accelerator} could not be registered ({e}). Another app may already use it; choose a different one."
         ),
+        backlog: None,
     })?;
     Ok(HotkeySwap::Registered {
         old: current,

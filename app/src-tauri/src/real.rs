@@ -22,10 +22,10 @@
 //! tested on any platform with a fake that seals real journal rows.
 
 use crate::engine::{
-    normalize_server_url, now_rfc3339, repair_settings, validate_settings, CaptureMethod,
-    EncoderPreference, Engine, EngineError, EngineEvent, EngineFailure, EngineResult, Enrollment,
-    EventSink, RecentSession, RecorderState, RecoveryReport, SegmentSealed, SegmentTile, Settings,
-    Status,
+    normalize_server_url, now_rfc3339, repair_settings, validate_settings, BacklogAtRisk,
+    CaptureMethod, EncoderPreference, Engine, EngineError, EngineEvent, EngineFailure,
+    EngineResult, Enrollment, EventSink, RecentSession, RecorderState, RecoveryReport,
+    SegmentSealed, SegmentTile, Settings, Status,
 };
 use crate::store::{self, TokenStore};
 use segcap_capture::{Recorder, RecorderConfig, RecorderHandle, RecorderStats};
@@ -330,6 +330,36 @@ fn data_dir_of(raw: &str) -> PathBuf {
     } else {
         PathBuf::from(raw)
     }
+}
+
+/// A backlog the user confirmed leaving behind.
+struct Abandoned {
+    backlog: BacklogAtRisk,
+    /// The newest session with a segment in it; carries the journal event.
+    session: SessionId,
+    reason: &'static str,
+    /// Where recording continues after the restart.
+    new_folder: PathBuf,
+}
+
+fn segments(n: u32) -> String {
+    if n == 1 {
+        "1 segment".into()
+    } else {
+        format!("{n} segments")
+    }
+}
+
+/// A folder next to `dir` that does not exist yet: `segcap-2`, `segcap-3`...
+fn fresh_sibling(dir: &Path) -> PathBuf {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "segcap".into());
+    (2u32..)
+        .map(|n| dir.with_file_name(format!("{name}-{n}")))
+        .find(|candidate| !candidate.exists())
+        .unwrap_or_else(|| dir.with_file_name(format!("{name}-new")))
 }
 
 fn open_core(settings: &Settings) -> Result<Core, String> {
@@ -879,15 +909,6 @@ impl Inner {
         )
     }
 
-    /// Segments in the open data folder that are not on a server yet, read
-    /// from the journal now.
-    fn pending_segments(&self) -> usize {
-        self.core
-            .as_ref()
-            .and_then(|core| core.reads.pending_uploads().ok())
-            .map_or(0, |rows| rows.len())
-    }
-
     /// Changes the settings in memory, applies a changed input logging
     /// choice to the live recorder, then writes the file, all under
     /// `settings_io`. `change` may refuse; nothing is touched then. With
@@ -915,18 +936,45 @@ impl Inner {
         }
     }
 
+    /// Segments in the open data folder that wait for `server`, as the
+    /// confirmation step shows them. `None` when nothing waits.
+    fn backlog_at_risk(&self, server: &str) -> Option<(BacklogAtRisk, SessionId)> {
+        let core = self.core.as_ref()?;
+        let rows = core.reads.pending_uploads().ok()?;
+        // Oldest first: the event goes to the newest session affected.
+        let newest = rows.last()?.session_id;
+        let backlog = BacklogAtRisk {
+            pending_segments: rows.len().min(u32::MAX as usize) as u32,
+            pending_bytes: rows
+                .iter()
+                .filter_map(|r| r.info.as_ref())
+                .map(|i| i.size_bytes)
+                .sum(),
+            old_server: server.to_string(),
+            folder: core.data_dir.display().to_string(),
+        };
+        Some((backlog, newest))
+    }
+
     /// Segments are only ever uploaded from the open data folder, so a
-    /// change that would leave some behind, or pull the folder from under a
-    /// recording, is refused.
-    fn check_data_dir_change(&self, current: &Settings, wanted: &Settings) -> EngineResult<()> {
+    /// change that would pull the folder from under a recording is refused,
+    /// and one that would leave segments waiting for the server behind
+    /// needs the user's confirmation. Returns what a confirmed change
+    /// leaves behind.
+    fn check_data_dir_change(
+        &self,
+        current: &Settings,
+        wanted: &Settings,
+        confirmed: bool,
+    ) -> EngineResult<Option<Abandoned>> {
         // With no usable folder there is nothing to strand, and choosing
         // another one is the way out.
         let Some(core) = &self.core else {
-            return Ok(());
+            return Ok(None);
         };
         let target = data_dir_of(&wanted.data_dir);
         if target == data_dir_of(&current.data_dir) || target == core.data_dir {
-            return Ok(());
+            return Ok(None);
         }
         let folder = core.data_dir.display();
         if lock(&self.rec).state != RecorderState::Idle {
@@ -934,33 +982,122 @@ impl Inner {
                 "Stop the recording before changing the data folder. It is being written to {folder}."
             )));
         }
-        match self.pending_segments() {
-            0 => Ok(()),
-            n => Err(EngineFailure::Invalid(format!(
-                "{n} segment(s) in {folder} have not been uploaded yet, and segcap only uploads from the current data folder. Let them upload (connect a server first if none is connected) before changing the data folder."
-            ))),
+        // No server: nothing here is waiting to go anywhere.
+        if lock(&self.enrollment).is_none() {
+            return Ok(None);
         }
+        // The open folder is already being left (an earlier change waits
+        // for the restart); nothing has been recorded into it since.
+        if data_dir_of(&current.data_dir) != core.data_dir {
+            return Ok(None);
+        }
+        let Some((backlog, session)) = self.backlog_at_risk(&current.server_url) else {
+            return Ok(None);
+        };
+        if !confirmed {
+            return Err(EngineFailure::NeedsConfirmation {
+                message: format!(
+                    "{} in {folder} have not been uploaded to {} yet. Let them finish, or confirm leaving them there, before changing the data folder.",
+                    segments(backlog.pending_segments),
+                    backlog.old_server
+                ),
+                backlog,
+            });
+        }
+        Ok(Some(Abandoned {
+            backlog,
+            session,
+            reason: "data_folder_changed",
+            new_folder: target,
+        }))
     }
 
     /// A device token is for one server, and so is everything recorded while
-    /// enrolled there: a backlog is never sent to a different server.
-    fn check_server_change(&self, url: &str) -> EngineResult<()> {
-        let previous = lock(&self.settings).server_url.clone();
+    /// enrolled there: a backlog is never sent to a different server. With
+    /// the user's confirmation the backlog stays where it is and the new
+    /// server gets a fresh data folder; that is what is returned.
+    fn check_server_change(&self, url: &str, confirmed: bool) -> EngineResult<Option<Abandoned>> {
+        let current = lock(&self.settings).clone();
+        let previous = &current.server_url;
         if previous.is_empty() || previous == url {
-            return Ok(());
-        }
-        let pending = self.pending_segments();
-        if pending > 0 {
-            return Err(EngineFailure::Invalid(format!(
-                "{pending} segments recorded for {previous} are still waiting. Let them upload, or choose a new data folder, before connecting to a different server."
-            )));
+            return Ok(None);
         }
         if lock(&self.rec).state != RecorderState::Idle {
             return Err(EngineFailure::Invalid(format!(
-                "A recording for {previous} is in progress. Stop it and let it upload before connecting to a different server."
+                "A recording for {previous} is in progress. Stop it before connecting to a different server."
             )));
         }
-        Ok(())
+        let (Some(core), Some((backlog, session))) = (&self.core, self.backlog_at_risk(previous))
+        else {
+            return Ok(None);
+        };
+        if !confirmed {
+            return Err(EngineFailure::NeedsConfirmation {
+                message: format!(
+                    "{} recorded for {previous} are still waiting to upload. Let them finish, or confirm leaving them in {}, before connecting to a different server.",
+                    segments(backlog.pending_segments),
+                    backlog.folder
+                ),
+                backlog,
+            });
+        }
+        // A folder change that already waits for the restart is kept.
+        let pending_move = data_dir_of(&current.data_dir);
+        let new_folder = if pending_move != core.data_dir {
+            pending_move
+        } else {
+            fresh_sibling(&core.data_dir)
+        };
+        Ok(Some(Abandoned {
+            backlog,
+            session,
+            reason: "server_changed",
+            new_folder,
+        }))
+    }
+
+    /// Writes down that a backlog was knowingly left behind: an event in
+    /// the journal of the folder it stays in, and a notice in status.
+    /// Nothing is deleted or changed in that folder otherwise.
+    fn record_abandoned(&self, left: &Abandoned, new_server: Option<&str>) {
+        let b = &left.backlog;
+        if let Some(core) = &self.core {
+            let _ = core.journal.log_event(
+                left.session,
+                "backlog_abandoned",
+                &serde_json::json!({
+                    "reason": left.reason,
+                    "pending_segments": b.pending_segments,
+                    "pending_bytes": b.pending_bytes,
+                    "server": b.old_server,
+                    "folder": b.folder,
+                    "new_folder": left.new_folder.display().to_string(),
+                    "new_server": new_server,
+                    "at": now_rfc3339(),
+                }),
+            );
+        }
+        let next = match new_server {
+            Some(server) => format!(
+                "Restart segcap to record into {} for {server}.",
+                left.new_folder.display()
+            ),
+            None => format!(
+                "Restart segcap to record into {}.",
+                left.new_folder.display()
+            ),
+        };
+        let message = format!(
+            "{} for {} were left un-uploaded in {}. Nothing was deleted. {next}",
+            segments(b.pending_segments),
+            b.old_server,
+            b.folder
+        );
+        let mut notice = lock(&self.notice);
+        *notice = Some(match notice.take() {
+            Some(n) => format!("{n} {message}"),
+            None => message,
+        });
     }
 
     /// Tells the live recorder, if there is one. A recorder that is still
@@ -1178,24 +1315,40 @@ impl Engine for RealEngine {
         lock(&self.inner.settings).clone()
     }
 
-    fn save_settings(&self, mut settings: Settings) -> EngineResult<Settings> {
+    fn save_settings(
+        &self,
+        mut settings: Settings,
+        confirm_abandon_backlog: bool,
+    ) -> EngineResult<Settings> {
         let inner = &self.inner;
         settings.data_dir = settings.data_dir.trim().to_string();
         // Input logging applies to a running session now. Frame rate,
         // bitrate, encoder, capture method, audio and window titles apply
         // from the next session; the data folder from the next start.
+        let mut left_behind = None;
         let saved = inner.update_settings(false, |current| {
             // Only `enroll` changes the server.
             settings.server_url = current.server_url.clone();
             validate_settings(&settings)?;
-            inner.check_data_dir_change(current, &settings)?;
+            left_behind =
+                inner.check_data_dir_change(current, &settings, confirm_abandon_backlog)?;
             Ok(settings)
         })?;
-        saved
-            .map_err(|e| EngineFailure::Internal(format!("The settings could not be saved: {e:#}")))
+        let saved = saved.map_err(|e| {
+            EngineFailure::Internal(format!("The settings could not be saved: {e:#}"))
+        })?;
+        if let Some(left) = left_behind {
+            inner.record_abandoned(&left, None);
+        }
+        Ok(saved)
     }
 
-    fn enroll(&self, server_url: &str, enroll_key: &str) -> EngineResult<Enrollment> {
+    fn enroll(
+        &self,
+        server_url: &str,
+        enroll_key: &str,
+        confirm_abandon_backlog: bool,
+    ) -> EngineResult<Enrollment> {
         let inner = &self.inner;
         let url = normalize_server_url(server_url)?;
         let key = enroll_key.trim().to_string();
@@ -1205,7 +1358,7 @@ impl Engine for RealEngine {
                     .into(),
             ));
         }
-        inner.check_server_change(&url)?;
+        let left_behind = inner.check_server_change(&url, confirm_abandon_backlog)?;
         let rt = inner.runtime.as_ref().ok_or_else(|| {
             EngineFailure::Internal("Uploads are unavailable in this session.".into())
         })?;
@@ -1240,10 +1393,14 @@ impl Engine for RealEngine {
         {
             let _io = lock(&inner.settings_io);
             let previous = lock(&inner.settings).clone();
-            let next = Settings {
+            let mut next = Settings {
                 server_url: url.clone(),
                 ..previous.clone()
             };
+            if let Some(left) = &left_behind {
+                // The new server starts in a folder of its own.
+                next.data_dir = left.new_folder.to_string_lossy().into_owned();
+            }
             *lock(&inner.settings) = next.clone();
             let saved = store::save_settings(&inner.config_dir, &next)
                 .and_then(|()| store::save_enrollment(&inner.config_dir, &enrollment));
@@ -1258,6 +1415,19 @@ impl Engine for RealEngine {
             }
         }
         *lock(&inner.enrollment) = Some(enrollment.clone());
+        if let Some(left) = left_behind {
+            // The open folder holds what was recorded for the old server:
+            // no uploader for the new one may run on it. Uploads to the new
+            // server start with the new folder, after the restart.
+            {
+                let _swap = lock(&inner.uploader_swap);
+                inner.stop_uploader();
+            }
+            inner.record_abandoned(&left, Some(&url));
+            inner.refresh_local_backlog();
+            inner.emit(EngineEvent::StateChanged);
+            return Ok(enrollment);
+        }
         inner.start_uploader(&url, &issued.token).map_err(|e| {
             EngineFailure::Internal(format!(
                 "Enrolled, but uploads could not start: {e:#}. Restart segcap."

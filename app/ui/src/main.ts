@@ -5,7 +5,8 @@ import "./styles.css";
 
 import { connect, type Backend } from "./backend";
 import { h, replace, svg } from "./dom";
-import type { CommandError, Status } from "./types";
+import { bytes } from "./format";
+import type { BacklogAtRisk, CommandError, Status } from "./types";
 import { enrollView } from "./views/enroll";
 import { recorderView } from "./views/recorder";
 import { sessionsView } from "./views/sessions";
@@ -36,6 +37,31 @@ const MARK = `<svg class="mark" viewBox="0 0 64 64" aria-hidden="true" focusable
 export function errorMessage(err: unknown): string {
   if (err && typeof err === "object" && "message" in err) return String((err as CommandError).message);
   return String(err);
+}
+
+/** What a refused command would leave behind, when it asks the user to confirm. */
+export function backlogAtRisk(err: unknown): BacklogAtRisk | null {
+  const e = err as CommandError | null;
+  return e && typeof e === "object" && e.code === "needs_confirmation" && e.backlog ? e.backlog : null;
+}
+
+/**
+ * The confirmation step before segments are left behind: what stays where,
+ * what follows, and two buttons. Nothing is sent until the user confirms.
+ */
+export function abandonConfirmation(b: BacklogAtRisk, consequence: string, confirmLabel: string, onConfirm: () => void, onCancel: () => void): { el: HTMLElement; focus: HTMLElement } {
+  const n = b.pending_segments;
+  const size = bytes(b.pending_bytes);
+  const stays = n === 1 ? `This 1 segment (${size}) will stay in ${b.folder} and will not be uploaded.` : `These ${n} segments (${size}) will stay in ${b.folder} and will not be uploaded.`;
+  const cancel = h("button", { class: "key quiet", type: "button", onclick: onCancel }, "Cancel");
+  const el = h(
+    "section",
+    { class: "banner", role: "alert", "aria-label": "Confirm leaving segments behind" },
+    h("p", null, stays),
+    h("p", null, `${n === 1 ? "It was" : "They were"} recorded for ${b.old_server}. Nothing is deleted. ${consequence}`),
+    h("div", { class: "banner-actions" }, h("button", { class: "key quiet", type: "button", onclick: onConfirm }, confirmLabel), cancel),
+  );
+  return { el, focus: cancel };
 }
 
 async function boot() {

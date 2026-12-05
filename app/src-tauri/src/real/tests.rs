@@ -594,14 +594,14 @@ fn settings_round_trip_through_the_file() {
     s.pause_hotkey = "Ctrl+Alt+P".into();
     // Only enrolling changes the server.
     s.server_url = "https://elsewhere.example".into();
-    let saved = e.save_settings(s).unwrap();
+    let saved = e.save_settings(s, false).unwrap();
     assert_eq!(saved.server_url, "");
     assert_eq!((saved.fps, saved.segment_seconds), (24, 6));
 
     let mut bad = e.settings();
     bad.fps = 31;
     assert!(matches!(
-        e.save_settings(bad),
+        e.save_settings(bad, false),
         Err(EngineFailure::Invalid(_))
     ));
     assert_eq!(e.settings().fps, 24);
@@ -639,7 +639,7 @@ fn input_logging_toggles_the_live_recorder_and_persists() {
     // Saving settings with a different choice reaches the recorder too.
     let mut s = e.settings();
     s.input_logging = true;
-    e.save_settings(s).unwrap();
+    e.save_settings(s, false).unwrap();
     assert_eq!(
         *h.session().input_logging.lock().unwrap(),
         [true, false, true]
@@ -668,18 +668,18 @@ fn enrollment_stores_the_token_outside_settings() {
     ] {
         assert!(
             matches!(
-                e.enroll(bad, "good-key-123"),
+                e.enroll(bad, "good-key-123", false),
                 Err(EngineFailure::Invalid(_))
             ),
             "{bad} should be refused"
         );
     }
     assert!(matches!(
-        e.enroll(&server, "  "),
+        e.enroll(&server, "  ", false),
         Err(EngineFailure::Invalid(_))
     ));
     // A wrong key is the user's to fix; nothing is stored.
-    match e.enroll(&server, "wrong-key-123") {
+    match e.enroll(&server, "wrong-key-123", false) {
         Err(EngineFailure::Invalid(m)) => assert!(m.contains("enrollment key"), "{m}"),
         other => panic!("expected the key to be refused, got {other:?}"),
     }
@@ -691,11 +691,13 @@ fn enrollment_stores_the_token_outside_settings() {
         format!("http://{}", l.local_addr().unwrap())
     };
     assert!(matches!(
-        e.enroll(&dead, "good-key-123"),
+        e.enroll(&dead, "good-key-123", false),
         Err(EngineFailure::Network(_))
     ));
 
-    let enrolled = e.enroll(&format!(" {server}/ "), "good-key-123").unwrap();
+    let enrolled = e
+        .enroll(&format!(" {server}/ "), "good-key-123", false)
+        .unwrap();
     assert_eq!(enrolled.device_id, "dev-1");
     assert_eq!(enrolled.server_url, server);
     let st = e.status();
@@ -785,7 +787,7 @@ fn a_busy_data_folder_fails_softly() {
     // Settings do not need the data folder.
     let mut s = e.settings();
     s.fps = 60;
-    assert_eq!(e.save_settings(s).unwrap().fps, 60);
+    assert_eq!(e.save_settings(s, false).unwrap().fps, 60);
 }
 
 /* ------------------------------------------------------------------ */
@@ -974,7 +976,7 @@ fn a_settings_save_during_start_reaches_the_recorder() {
     assert!(e.status().recent_segments.is_empty());
     let mut s = e.settings();
     s.input_logging = false;
-    e.save_settings(s).unwrap();
+    e.save_settings(s, false).unwrap();
     gate.open();
     starter.join().unwrap().unwrap();
     assert_eq!(
@@ -1162,23 +1164,35 @@ fn a_backlog_is_never_sent_to_a_different_server() {
     assert_eq!(e.status().backlog_segments, 2);
 
     // The first enrollment takes the local backlog with it.
-    e.enroll(&first, "good-key-123").unwrap();
+    e.enroll(&first, "good-key-123", false).unwrap();
     wait_for("the uploader to see the local backlog", || {
         e.status().enrolled && e.status().backlog_segments == 2
     });
 
-    // A different server is refused while those segments wait.
-    match e.enroll(&second, "good-key-123") {
-        Err(EngineFailure::Invalid(m)) => {
-            assert!(
-                m.starts_with(&format!(
-                    "2 segments recorded for {first} are still waiting."
-                )),
-                "{m}"
+    // A different server is refused while those segments wait, with what
+    // is at stake spelled out for the confirmation step.
+    match e.enroll(&second, "good-key-123", false) {
+        Err(EngineFailure::NeedsConfirmation { message, backlog }) => {
+            assert_eq!(
+                backlog,
+                BacklogAtRisk {
+                    pending_segments: 2,
+                    pending_bytes: 2001,
+                    old_server: first.clone(),
+                    folder: h.data_dir().display().to_string(),
+                }
             );
-            assert!(m.contains("before connecting to a different server"), "{m}");
+            assert!(
+                message.starts_with(&format!(
+                    "2 segments recorded for {first} are still waiting to upload."
+                )),
+                "{message}"
+            );
+            // The way out it names is the confirmation, nothing refused.
+            assert!(message.contains("confirm leaving them in"), "{message}");
+            assert!(!message.contains("new data folder"), "{message}");
         }
-        other => panic!("expected the server change to be refused, got {other:?}"),
+        other => panic!("expected a confirmation to be asked for, got {other:?}"),
     }
     assert_eq!(e.settings().server_url, first);
     assert!(h.settings_file().contains(&first));
@@ -1186,8 +1200,116 @@ fn a_backlog_is_never_sent_to_a_different_server() {
     assert!(e.status().enrolled);
 
     // Enrolling again with the same server is fine.
-    e.enroll(&first, "good-key-123").unwrap();
+    e.enroll(&first, "good-key-123", false).unwrap();
     assert_eq!(e.settings().server_url, first);
+    e.shutdown();
+}
+
+/// Every file under `dir`, with its size.
+fn files_in(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                todo.push(entry.path());
+            } else {
+                found.push((entry.path(), meta.len()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn abandon_events(e: &RealEngine, id: SessionId) -> Vec<serde_json::Value> {
+    let core = e.inner.core.as_ref().unwrap();
+    core.reads
+        .events(id)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, kind, _)| kind == "backlog_abandoned")
+        .map(|(_, _, detail)| detail)
+        .collect()
+}
+
+#[test]
+fn a_confirmed_server_change_leaves_the_backlog_in_its_folder() {
+    let h = Harness::new();
+    let first = fake_server("sct_first_server_token_0123456789");
+    let second = fake_server("sct_second_server_token_012345678");
+    let e = h.engine();
+    e.enroll(&first, "good-key-123", false).unwrap();
+    e.start_recording().unwrap();
+    let id = h.session().id;
+    h.session().seal();
+
+    // A recording in progress is refused, confirmed or not.
+    for confirm in [false, true] {
+        match e.enroll(&second, "good-key-123", confirm) {
+            Err(EngineFailure::Invalid(m)) => assert!(m.contains("in progress"), "{m}"),
+            other => panic!("expected the change to be refused, got {other:?}"),
+        }
+    }
+    e.stop_recording().unwrap();
+    assert!(matches!(
+        e.enroll(&second, "good-key-123", false),
+        Err(EngineFailure::NeedsConfirmation { .. })
+    ));
+    assert!(abandon_events(&e, id).is_empty());
+    let segments_before = files_in(&h.data_dir().join("sessions"));
+    assert_eq!(segments_before.len(), 4);
+
+    // Confirmed: the device moves, the backlog stays, nothing is deleted.
+    e.enroll(&second, "good-key-123", true).unwrap();
+    let new_folder = h.dir.path().join("data-2");
+    let s = e.settings();
+    assert_eq!(s.server_url, second);
+    assert_eq!(PathBuf::from(&s.data_dir), new_folder);
+    assert_eq!(files_in(&h.data_dir().join("sessions")), segments_before);
+    let core = e.inner.core.as_ref().unwrap();
+    assert_eq!(core.reads.pending_uploads().unwrap().len(), 2);
+    // No uploader for the new server runs on the old folder.
+    let st = e.status();
+    assert!(!st.enrolled);
+    let notice = st.last_error.expect("a notice in status");
+    assert!(
+        notice.contains(&format!(
+            "2 segments for {first} were left un-uploaded in {}",
+            h.data_dir().display()
+        )),
+        "{notice}"
+    );
+    assert!(notice.contains("Nothing was deleted"), "{notice}");
+    let events = abandon_events(&e, id);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["reason"], "server_changed");
+    assert_eq!(events[0]["pending_segments"], 2);
+    assert_eq!(events[0]["pending_bytes"], 2001);
+    assert_eq!(events[0]["server"], first.as_str());
+    assert_eq!(events[0]["new_server"], second.as_str());
+    // Recording waits for the restart, like any folder change.
+    match e.start_recording() {
+        Err(EngineFailure::Busy(m)) => assert!(m.contains("Restart segcap"), "{m}"),
+        other => panic!("expected the start to be refused, got {other:?}"),
+    }
+    e.shutdown();
+    drop(e);
+
+    // After the restart: the new server, the new folder, an empty backlog.
+    wait_for("the lock to be released", || {
+        InstanceLock::acquire(&h.data_dir()).is_ok()
+    });
+    let e = h.engine();
+    let st = e.status();
+    assert!(st.enrolled && st.last_error.is_none());
+    assert_eq!(st.backlog_segments, 0);
+    assert_eq!(e.inner.core.as_ref().unwrap().data_dir, new_folder);
+    assert_eq!(files_in(&h.data_dir().join("sessions")), segments_before);
+    e.start_recording().unwrap();
+    e.stop_recording().unwrap();
     e.shutdown();
 }
 
@@ -1197,15 +1319,15 @@ fn a_different_server_is_refused_while_recording_and_allowed_when_clear() {
     let first = fake_server("sct_first_server_token_0123456789");
     let second = fake_server("sct_second_server_token_012345678");
     let e = h.engine();
-    e.enroll(&first, "good-key-123").unwrap();
+    e.enroll(&first, "good-key-123", false).unwrap();
 
     // Nothing recorded for the first server: moving is allowed.
-    e.enroll(&second, "good-key-123").unwrap();
+    e.enroll(&second, "good-key-123", false).unwrap();
     assert_eq!(e.settings().server_url, second);
 
     e.start_recording().unwrap();
     assert!(matches!(
-        e.enroll(&first, "good-key-123"),
+        e.enroll(&first, "good-key-123", false),
         Err(EngineFailure::Invalid(_))
     ));
     assert_eq!(e.settings().server_url, second);
@@ -1220,7 +1342,7 @@ fn a_failed_enrollment_save_keeps_the_previous_server() {
     let e = h.engine();
     // The enrollment record cannot be replaced: a directory is in its place.
     std::fs::create_dir_all(h.config_dir().join(store::ENROLLMENT_FILE)).unwrap();
-    match e.enroll(&server, "good-key-123") {
+    match e.enroll(&server, "good-key-123", false) {
         Err(EngineFailure::Internal(m)) => assert!(m.contains("could not be saved"), "{m}"),
         other => panic!("expected the save to fail, got {other:?}"),
     }
@@ -1245,7 +1367,7 @@ fn concurrent_saves_keep_the_settings_file_whole() {
                         s.fps = [15, 24, 30, 60][((n + i) % 4) as usize];
                         // What a stale window would send.
                         s.server_url = String::new();
-                        e.save_settings(s).unwrap();
+                        e.save_settings(s, false).unwrap();
                     } else {
                         e.set_input_logging(i % 3 == 0).unwrap();
                     }
@@ -1286,12 +1408,12 @@ fn saving_settings_during_enrollment_keeps_the_new_server() {
                 // Read, then save: the read can predate the enrollment.
                 let mut s = e.settings();
                 s.fps = [15, 24, 30, 60][i % 4];
-                e.save_settings(s).unwrap();
+                e.save_settings(s, false).unwrap();
                 i += 1;
             }
         })
     };
-    e.enroll(&server, "good-key-123").unwrap();
+    e.enroll(&server, "good-key-123", false).unwrap();
     thread::sleep(Duration::from_millis(50));
     done.store(true, Ordering::SeqCst);
     saver.join().unwrap();
@@ -1303,7 +1425,7 @@ fn saving_settings_during_enrollment_keeps_the_new_server() {
 }
 
 #[test]
-fn the_data_folder_cannot_change_under_a_backlog_or_a_recording() {
+fn without_a_server_the_data_folder_changes_freely_when_idle() {
     let h = Harness::new();
     let e = h.engine();
     let elsewhere = h
@@ -1317,25 +1439,119 @@ fn the_data_folder_cannot_change_under_a_backlog_or_a_recording() {
         ..e.settings()
     };
 
+    // Never under a recording, confirmed or not.
     e.start_recording().unwrap();
-    match e.save_settings(moved(&e)) {
+    for confirm in [false, true] {
+        match e.save_settings(moved(&e), confirm) {
+            Err(EngineFailure::Invalid(m)) => assert!(m.contains("Stop the recording"), "{m}"),
+            other => panic!("expected the change to be refused, got {other:?}"),
+        }
+    }
+    assert_eq!(PathBuf::from(e.settings().data_dir), h.data_dir());
+    e.stop_recording().unwrap();
+    assert_eq!(e.status().backlog_segments, 1);
+
+    // Idle and no server: the segments here wait for nothing, so the folder
+    // may change without a confirmation. They stay where they are.
+    let before = files_in(&h.data_dir().join("sessions"));
+    assert_eq!(
+        e.save_settings(moved(&e), false).unwrap().data_dir,
+        elsewhere
+    );
+    assert!(h.settings_file().contains("elsewhere"));
+    assert_eq!(files_in(&h.data_dir().join("sessions")), before);
+    assert!(e.status().last_error.is_none());
+    match e.start_recording() {
+        Err(EngineFailure::Busy(m)) => assert!(m.contains("Restart segcap"), "{m}"),
+        other => panic!("expected the start to be refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_enrolled_data_folder_change_needs_confirmation() {
+    let h = Harness::new();
+    let server = fake_server("sct_SECRET_TOKEN_VALUE_0123456789");
+    let e = h.engine();
+    e.enroll(&server, "good-key-123", false).unwrap();
+    let elsewhere = h
+        .dir
+        .path()
+        .join("elsewhere")
+        .to_string_lossy()
+        .into_owned();
+    let moved = |e: &RealEngine| Settings {
+        data_dir: elsewhere.clone(),
+        ..e.settings()
+    };
+
+    e.start_recording().unwrap();
+    let id = h.session().id;
+    h.session().seal();
+    h.session().seal();
+    // A recording in progress is refused even when confirmed.
+    match e.save_settings(moved(&e), true) {
         Err(EngineFailure::Invalid(m)) => assert!(m.contains("Stop the recording"), "{m}"),
         other => panic!("expected the change to be refused, got {other:?}"),
     }
     e.stop_recording().unwrap();
-    match e.save_settings(moved(&e)) {
-        Err(EngineFailure::Invalid(m)) => {
-            assert!(m.starts_with("1 segment(s) in "), "{m}");
-            assert!(m.contains("have not been uploaded"), "{m}");
+
+    // Unconfirmed: a typed refusal that says what would be left behind.
+    match e.save_settings(moved(&e), false) {
+        Err(EngineFailure::NeedsConfirmation { message, backlog }) => {
+            assert_eq!(
+                backlog,
+                BacklogAtRisk {
+                    pending_segments: 3,
+                    pending_bytes: 3003,
+                    old_server: server.clone(),
+                    folder: h.data_dir().display().to_string(),
+                }
+            );
+            assert!(message.starts_with("3 segments in "), "{message}");
         }
-        other => panic!("expected the change to be refused, got {other:?}"),
+        other => panic!("expected a confirmation to be asked for, got {other:?}"),
     }
     assert_eq!(PathBuf::from(e.settings().data_dir), h.data_dir());
     assert!(!h.settings_file().contains("elsewhere"));
+    assert!(abandon_events(&e, id).is_empty());
     // Other settings still save while the folder stays.
     let mut s = e.settings();
     s.fps = 60;
-    assert_eq!(e.save_settings(s).unwrap().fps, 60);
+    assert_eq!(e.save_settings(s, false).unwrap().fps, 60);
+
+    // Confirmed: the setting changes, the old folder is left as it is.
+    let before = files_in(&h.data_dir().join("sessions"));
+    assert_eq!(before.len(), 6);
+    assert_eq!(
+        e.save_settings(moved(&e), true).unwrap().data_dir,
+        elsewhere
+    );
+    assert!(h.settings_file().contains("elsewhere"));
+    assert_eq!(files_in(&h.data_dir().join("sessions")), before);
+    let core = e.inner.core.as_ref().unwrap();
+    assert_eq!(core.reads.pending_uploads().unwrap().len(), 3);
+    let events = abandon_events(&e, id);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["reason"], "data_folder_changed");
+    assert_eq!(events[0]["pending_segments"], 3);
+    assert_eq!(events[0]["pending_bytes"], 3003);
+    assert_eq!(events[0]["server"], server.as_str());
+    assert_eq!(events[0]["folder"], h.data_dir().display().to_string());
+    assert_eq!(events[0]["new_folder"], elsewhere.as_str());
+    let notice = e.status().last_error.expect("a notice in status");
+    assert!(
+        notice.contains(&format!(
+            "3 segments for {server} were left un-uploaded in {}",
+            h.data_dir().display()
+        )),
+        "{notice}"
+    );
+    // Saving again does not ask or record a second time.
+    let mut s = e.settings();
+    s.fps = 24;
+    e.save_settings(s, false).unwrap();
+    assert_eq!(abandon_events(&e, id).len(), 1);
+    e.shutdown();
 }
 
 #[test]
@@ -1353,7 +1569,7 @@ fn a_changed_data_folder_needs_a_restart_before_recording() {
     // Nothing recorded, nothing waiting: the folder may change.
     let mut s = e.settings();
     s.data_dir = elsewhere.clone();
-    assert_eq!(e.save_settings(s).unwrap().data_dir, elsewhere);
+    assert_eq!(e.save_settings(s, false).unwrap().data_dir, elsewhere);
     // Recording into the old folder now would strand it at the next start.
     match e.start_recording() {
         Err(EngineFailure::Busy(m)) => assert!(m.contains("Restart segcap"), "{m}"),
@@ -1365,7 +1581,7 @@ fn a_changed_data_folder_needs_a_restart_before_recording() {
     // Changing back to the open folder needs no restart.
     let mut s = e.settings();
     s.data_dir = here;
-    e.save_settings(s).unwrap();
+    e.save_settings(s, false).unwrap();
     e.start_recording().unwrap();
     e.stop_recording().unwrap();
 }

@@ -1,5 +1,5 @@
 import { h } from "../dom";
-import type { App, View } from "../main";
+import { abandonConfirmation, backlogAtRisk, type App, type View } from "../main";
 import type { CaptureMethod, EncoderPreference, Settings } from "../types";
 
 let uid = 0;
@@ -51,6 +51,8 @@ export function settingsView(app: App): View {
   const el = h("div", { class: "page" }, h("h1", { class: "page-title", tabindex: "-1" }, "Settings"), form);
   const save = h("button", { class: "key primary", type: "submit" }, "Save settings");
   const error = h("p", { class: "form-error", role: "alert", hidden: true });
+  // Holds the confirmation step when a save would leave segments behind.
+  const confirm = h("div", { hidden: true });
 
   void (async () => {
     let s: Settings;
@@ -133,14 +135,23 @@ export function settingsView(app: App): View {
             ? "Works from any app. Focus the field and press the new keys."
             : `${s.pause_hotkey} is not working: another app may already use it. Press different keys and save.`,
         ), titles.row),
-      h("fieldset", null, h("legend", null, "Storage"), field("Data folder", dataDir, "Segments and the journal stay here until the server has verified them. The folder can be changed only while nothing is recording and no segments are waiting to upload; restart segcap to record into the new folder.")),
+      h("fieldset", null, h("legend", null, "Storage"), field("Data folder", dataDir, "Segments and the journal stay here until the server has verified them. The folder can be changed only while nothing is recording; restart segcap to record into the new folder. Segments still waiting to upload stay in the old folder, and segcap asks before leaving them there.")),
+      confirm,
       error,
       h("div", { class: "form-actions" }, save, h("button", { class: "key quiet", type: "button", onclick: () => app.go("recorder") }, "Cancel")),
     );
 
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
+    const closeConfirm = () => {
+      confirm.hidden = true;
+      confirm.replaceChildren();
+    };
+    // A different folder is a different question: ask again.
+    dataDir.addEventListener("input", closeConfirm);
+
+    // `confirmed` is true only when the user pressed the confirmation button.
+    const submit = async (confirmed: boolean) => {
       error.hidden = true;
+      closeConfirm();
       save.disabled = true;
       const next: Settings = {
         ...s,
@@ -156,16 +167,31 @@ export function settingsView(app: App): View {
         data_dir: dataDir.value.trim(),
       };
       try {
-        s = await app.backend.invoke("save_settings", { settings: next });
+        s = await app.backend.invoke("save_settings", confirmed ? { settings: next, confirmAbandonBacklog: true } : { settings: next });
         app.say(app.status.state === "recording" ? "Settings saved. Capture changes apply to the next session." : "Settings saved.");
         await app.refresh();
         app.go("recorder");
       } catch (err) {
-        error.textContent = (err as { message?: string }).message ?? String(err);
-        error.hidden = false;
+        const backlog = backlogAtRisk(err);
+        if (backlog && !confirmed) {
+          const step = abandonConfirmation(backlog, "Uploads from this folder stop when segcap restarts with the new one.", "Leave them and change the folder", () => void submit(true), () => {
+            closeConfirm();
+            dataDir.focus();
+          });
+          confirm.replaceChildren(step.el);
+          confirm.hidden = false;
+          step.focus.focus();
+        } else {
+          error.textContent = (err as { message?: string }).message ?? String(err);
+          error.hidden = false;
+        }
       } finally {
         save.disabled = false;
       }
+    };
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      void submit(false);
     });
   })();
 
