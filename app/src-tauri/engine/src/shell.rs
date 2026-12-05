@@ -3,7 +3,7 @@
 
 use crate::engine::{Engine, EngineFailure, RecorderState, Status};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Why no recording may start right now.
@@ -130,6 +130,92 @@ impl ExitGate {
             std::thread::sleep(Duration::from_millis(10));
         }
         true
+    }
+}
+
+/// Pushes the current status to whoever shows it (the window and the
+/// tray), from any thread, so that what they show ends up current.
+///
+/// A push is a request, not a value: the status is read when it is
+/// delivered, and deliveries happen one at a time. Two threads that push at
+/// the same moment can therefore not deliver in the wrong order, and the
+/// last delivery is always of a status read after the last request. A
+/// status equal to the one delivered last is not delivered again (a stop is
+/// reported by the engine and again by the command that asked for it).
+///
+/// No lock is held while a status is read or delivered. Delivering talks
+/// to the tray, which waits for the main thread, and the main thread may
+/// itself be asking for a push: that request is noted and returns at once,
+/// and the thread that is delivering picks it up when it is done.
+#[derive(Debug, Default)]
+pub struct StatusPusher {
+    state: Mutex<PushState>,
+}
+
+#[derive(Debug, Default)]
+struct PushState {
+    /// What was delivered last.
+    last: Option<serde_json::Value>,
+    /// A push was asked for since the status was last read.
+    wanted: bool,
+    /// A thread is reading and delivering right now.
+    delivering: bool,
+}
+
+impl StatusPusher {
+    fn state(&self) -> std::sync::MutexGuard<'_, PushState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Asks for the current status to be delivered. `read` takes it,
+    /// `deliver` hands it on. Either runs on this thread, or the request
+    /// is left to the thread that is delivering at this moment, which
+    /// reads the status again after this call.
+    pub fn push<S: serde::Serialize>(&self, read: impl Fn() -> S, deliver: impl Fn(&S)) {
+        {
+            let mut state = self.state();
+            state.wanted = true;
+            if state.delivering {
+                return;
+            }
+            state.delivering = true;
+        }
+        // If `read` or `deliver` panics, the next push must not find a
+        // delivery under way that nobody is making.
+        struct Delivering<'a>(&'a StatusPusher);
+        impl Drop for Delivering<'_> {
+            fn drop(&mut self) {
+                self.0.state().delivering = false;
+            }
+        }
+        let delivering = Delivering(self);
+        loop {
+            {
+                let mut state = self.state();
+                if !state.wanted {
+                    // Under the same lock that a request is noted with:
+                    // none can slip in between this check and the end.
+                    state.delivering = false;
+                    // Another thread may be delivering from here on: the
+                    // flag is no longer this thread's to clear.
+                    std::mem::forget(delivering);
+                    return;
+                }
+                state.wanted = false;
+            }
+            let status = read();
+            let Ok(value) = serde_json::to_value(&status) else {
+                continue;
+            };
+            {
+                let mut state = self.state();
+                if state.last.as_ref() == Some(&value) {
+                    continue;
+                }
+                state.last = Some(value);
+            }
+            deliver(&status);
+        }
     }
 }
 
@@ -265,7 +351,7 @@ mod tests {
     use crate::engine::{
         EngineResult, Enrollment, MockEngine, MockOptions, RecentSession, Settings,
     };
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     #[test]
     fn no_recording_starts_once_the_app_is_quitting() {
@@ -352,6 +438,121 @@ mod tests {
         // A pending restart is said instead of anything about uploads.
         st.restart_required = Some("Restart segcap to record into D:\\segcap-2.".into());
         assert_eq!(tray_tooltip(&st), "segcap: restart needed before recording");
+    }
+
+    #[test]
+    fn the_same_status_is_not_pushed_twice_in_a_row() {
+        let pusher = StatusPusher::default();
+        let now = AtomicU64::new(1);
+        let seen = Mutex::new(Vec::new());
+        let push = || {
+            pusher.push(
+                || now.load(Ordering::SeqCst),
+                |s| seen.lock().unwrap().push(*s),
+            )
+        };
+        push();
+        push();
+        now.store(2, Ordering::SeqCst);
+        push();
+        push();
+        // Back to an earlier status is a change like any other.
+        now.store(1, Ordering::SeqCst);
+        push();
+        assert_eq!(*seen.lock().unwrap(), [1, 2, 1]);
+    }
+
+    #[test]
+    fn a_push_during_a_delivery_is_delivered_after_it_never_before() {
+        let pusher = Arc::new(StatusPusher::default());
+        let now = Arc::new(AtomicU64::new(1));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel::<()>();
+        // The first push is held inside its delivery, as a tray call that
+        // waits for the main thread is.
+        let first = {
+            let (pusher, now, seen) = (pusher.clone(), now.clone(), seen.clone());
+            std::thread::spawn(move || {
+                pusher.push(
+                    || now.load(Ordering::SeqCst),
+                    |s| {
+                        if *s == 1 {
+                            entered_tx.send(()).unwrap();
+                            release.recv().unwrap();
+                        }
+                        seen.lock().unwrap().push(*s);
+                    },
+                )
+            })
+        };
+        entered.recv().unwrap();
+        // The status changes and is pushed from another thread meanwhile.
+        // That push does not deliver past the one under way, and it does
+        // not wait for it either.
+        now.store(2, Ordering::SeqCst);
+        pusher.push(
+            || now.load(Ordering::SeqCst),
+            |_| panic!("delivered out of turn"),
+        );
+        assert!(seen.lock().unwrap().is_empty());
+        release_tx.send(()).unwrap();
+        first.join().unwrap();
+        // The newer status went out second, so it is what is shown.
+        assert_eq!(*seen.lock().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn pushes_from_many_threads_end_on_the_current_status() {
+        for _ in 0..20 {
+            let pusher = Arc::new(StatusPusher::default());
+            let now = Arc::new(AtomicU64::new(0));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let inside = Arc::new(AtomicBool::new(false));
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let (pusher, now, seen, inside) =
+                        (pusher.clone(), now.clone(), seen.clone(), inside.clone());
+                    std::thread::spawn(move || {
+                        for _ in 0..50 {
+                            now.fetch_add(1, Ordering::SeqCst);
+                            pusher.push(
+                                || now.load(Ordering::SeqCst),
+                                |s| {
+                                    assert!(
+                                        !inside.swap(true, Ordering::SeqCst),
+                                        "two deliveries at once"
+                                    );
+                                    std::thread::yield_now();
+                                    seen.lock().unwrap().push(*s);
+                                    inside.store(false, Ordering::SeqCst);
+                                },
+                            );
+                        }
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            let seen = seen.lock().unwrap();
+            // The status only ever grows here, so anything delivered out
+            // of order shows as a step back.
+            assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+            assert_eq!(seen.last(), Some(&400), "the last one shown is stale");
+        }
+    }
+
+    #[test]
+    fn a_delivery_that_panics_does_not_block_later_pushes() {
+        let pusher = StatusPusher::default();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pusher.push(|| 1u64, |_| panic!("the tray is gone"))
+        }));
+        assert!(failed.is_err());
+        let seen = Mutex::new(Vec::new());
+        pusher.push(|| 2u64, |s| seen.lock().unwrap().push(*s));
+        assert_eq!(*seen.lock().unwrap(), [2]);
     }
 
     /// Records, and never comes back from a stop.

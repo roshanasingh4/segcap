@@ -11,7 +11,7 @@ use segcap_app_engine::engine::{
     MockOptions, RecentSession, RecorderState, Settings, Status,
 };
 use segcap_app_engine::real::RealEngine;
-use segcap_app_engine::shell::{seal_before_quit, tray_tooltip, ExitGate};
+use segcap_app_engine::shell::{seal_before_quit, tray_tooltip, ExitGate, StatusPusher};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,10 +38,9 @@ struct AppState {
     /// the attempt is given up. A quit clicked during an install waits
     /// here and then runs.
     exit: Mutex<()>,
-    /// The status last pushed to the window and the tray, so the same
-    /// status is not pushed twice in a row (a stop is reported by the
-    /// engine and again by the command that asked for it).
-    pushed: Mutex<Option<serde_json::Value>>,
+    /// Every status the window and the tray are sent goes through here:
+    /// one at a time, read when it is sent, and not twice in a row.
+    pushed: StatusPusher,
 }
 
 impl AppState {
@@ -134,7 +133,7 @@ async fn start_recording(app: AppHandle, state: State<'_, AppState>) -> CmdResul
         engine.start_recording()
     })
     .await?;
-    after_state_change(&app);
+    push_status(&app);
     Ok(state.status())
 }
 
@@ -144,7 +143,7 @@ async fn stop_recording(app: AppHandle, state: State<'_, AppState>) -> CmdResult
     let stopped = blocking(move || engine.stop_recording()).await;
     // A stop that ends with an error has still stopped: the tray and the
     // window follow the state either way.
-    after_state_change(&app);
+    push_status(&app);
     stopped?;
     Ok(state.status())
 }
@@ -158,9 +157,8 @@ async fn set_input_logging(
     // Persists the choice (a file write), so off the main thread.
     let engine = state.engine.clone();
     blocking(move || engine.set_input_logging(enabled)).await?;
-    let status = state.status();
-    push_status(&app, &status);
-    Ok(status)
+    push_status(&app);
+    Ok(state.status())
 }
 
 #[tauri::command]
@@ -209,7 +207,7 @@ fn save_settings_blocking(
     match state.engine.save_settings(settings, confirm) {
         Ok(saved) => {
             commit_hotkey(app, swap);
-            push_status(app, &state.status());
+            push_status(app);
             Ok(saved)
         }
         Err(e) => {
@@ -310,28 +308,20 @@ fn refresh_tray(app: &AppHandle, status: &Status) {
         .set_enabled(!busy && (recording || status.enrolled || !status.simulated));
 }
 
-/// Pushes `status` to the tray and the window, unless it is exactly what
-/// was pushed last. Every push goes through here, so "last" is what the
-/// window has.
-fn push_status(app: &AppHandle, status: &Status) {
-    let Ok(value) = serde_json::to_value(status) else {
-        return;
-    };
-    {
-        let state = app.state::<AppState>();
-        let mut pushed = state.pushed.lock().unwrap_or_else(|e| e.into_inner());
-        if pushed.as_ref() == Some(&value) {
-            return;
-        }
-        *pushed = Some(value);
-    }
-    refresh_tray(app, status);
-    let _ = app.emit("status", status);
-}
-
-fn after_state_change(app: &AppHandle) {
-    let status = app.state::<AppState>().status();
-    push_status(app, &status);
+/// Pushes the current status to the tray and the window, unless it is
+/// exactly what they were sent last. Every push goes through here, and
+/// `StatusPusher` sends them one at a time, each read at the moment it is
+/// sent: pushes from two threads cannot arrive in the wrong order and
+/// leave the window on a status that is no longer true.
+fn push_status(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.pushed.push(
+        || state.status(),
+        |status| {
+            refresh_tray(app, status);
+            let _ = app.emit("status", status);
+        },
+    );
 }
 
 fn toggle_recording(app: &AppHandle) {
@@ -363,7 +353,7 @@ fn toggle_recording(app: &AppHandle) {
             );
             show_main(&app);
         }
-        after_state_change(&app);
+        push_status(&app);
     });
 }
 
@@ -456,7 +446,7 @@ fn on_pause_hotkey(app: &AppHandle, _shortcut: &Shortcut, event: ShortcutEvent) 
                 },
             );
         }
-        after_state_change(&app);
+        push_status(&app);
     });
 }
 
@@ -523,7 +513,7 @@ fn spawn_status_loop(app: AppHandle) {
                 let status = app.state::<AppState>().status();
                 let busy = status.state != RecorderState::Idle || status.backlog_segments > 0;
                 if busy || was_busy {
-                    push_status(&app, &status);
+                    push_status(&app);
                 }
                 was_busy = busy;
             }
@@ -541,7 +531,7 @@ fn event_sink(app: AppHandle) -> EventSink {
             EngineEvent::RecoveryReport(p) => app.emit("recovery_report", p),
             EngineEvent::Error(p) => app.emit("error", p),
             EngineEvent::StateChanged => {
-                after_state_change(&app);
+                push_status(&app);
                 Ok(())
             }
         };
@@ -592,7 +582,7 @@ pub fn run() {
                 hotkey: Mutex::new(None),
                 gate,
                 exit: Mutex::new(()),
-                pushed: Mutex::new(None),
+                pushed: StatusPusher::default(),
             });
             app.manage(updater::Updates::new(
                 &app.package_info().version.to_string(),

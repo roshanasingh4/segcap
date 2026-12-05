@@ -90,6 +90,12 @@ About section shows).
   with no server, `segcap: not recording, 3 segments on this PC`.
   Tray handles are cloned out of their lock before any tray call, so a tray
   update from the status thread cannot deadlock with the main thread.
+- **One status at a time.** Every status the window and the tray are sent
+  goes through `shell::StatusPusher`: sends happen one after another, each
+  status is read at the moment it is sent, and one equal to the last is
+  skipped. Two threads that report a change at the same moment therefore
+  cannot leave the window on the older status. No lock is held during a
+  send.
 - **Input logging pause.** A global shortcut (default `Ctrl+Shift+F9`,
   `tauri-plugin-global-shortcut`) pauses and resumes input logging from any
   app. Video keeps recording while input logging is paused. The window says
