@@ -88,6 +88,32 @@ impl DeviceCursor {
     }
 }
 
+/// The order of the device list: its paging key, newest first. The index
+/// `devices_created` is on exactly this.
+const DEVICES_ORDER: &str = "d.created_at DESC, d.id DESC";
+
+/// The statement that cuts one page of devices. With a cursor its
+/// parameters are the cursor's `created_at` and `id` and then the row
+/// limit; without one, the row limit alone.
+///
+/// These are two statements on purpose. The cursor is a row comparison
+/// on the columns of `devices_created` with nothing else around it, so
+/// the planner turns it into the index condition and the scan starts at
+/// the cursor: a page costs the same wherever in the fleet it is. Folded
+/// into one statement behind a flag (`NOT $1 OR (...) < (...)`) it is
+/// only a filter, and every page reads the index from its start. The
+/// plan is checked in `tests/bounded_reads_and_verification.rs`.
+pub fn devices_page_sql(with_cursor: bool) -> String {
+    if with_cursor {
+        format!(
+            "SELECT * FROM devices d WHERE (d.created_at, d.id) < ($1, $2)
+              ORDER BY {DEVICES_ORDER} LIMIT $3"
+        )
+    } else {
+        format!("SELECT * FROM devices d ORDER BY {DEVICES_ORDER} LIMIT $1")
+    }
+}
+
 /// `GET /v1/devices`: most recently enrolled first, paged.
 ///
 /// The list is ordered and paged on `(created_at, id)`, which never
@@ -130,24 +156,17 @@ pub async fn list_devices(
         #[sqlx(flatten)]
         wm: DeviceWatermarkRow,
     }
-    const ORDER: &str = "d.created_at DESC, d.id DESC";
-    let page = format!(
-        "(SELECT * FROM devices d
-           WHERE NOT $1 OR (d.created_at, d.id) < ($2, $3)
-           ORDER BY {ORDER} LIMIT $4) d"
-    );
-    let mut rows: Vec<Row> = sqlx::query_as(&format!(
+    let sql = format!(
         "SELECT d.id AS device_id, d.name, d.os_version, d.created_at, d.last_seen_at,
                 d.last_heartbeat, {}
-          ORDER BY {ORDER}",
-        device_watermark_sql(&page)
-    ))
-    .bind(cursor.is_some())
-    .bind(cursor.map(|c| c.created_at).unwrap_or_default())
-    .bind(cursor.map(|c| c.id).unwrap_or_default())
-    .bind(limit + 1)
-    .fetch_all(&state.db)
-    .await?;
+          ORDER BY {DEVICES_ORDER}",
+        device_watermark_sql(&format!("({}) d", devices_page_sql(cursor.is_some())))
+    );
+    let mut query = sqlx::query_as(&sql);
+    if let Some(c) = &cursor {
+        query = query.bind(c.created_at).bind(c.id);
+    }
+    let mut rows: Vec<Row> = query.bind(limit + 1).fetch_all(&state.db).await?;
     let more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
     let next_after = rows.last().filter(|_| more).map(|r| {

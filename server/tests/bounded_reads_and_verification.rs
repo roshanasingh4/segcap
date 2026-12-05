@@ -116,6 +116,68 @@ async fn session_detail_and_events_are_bounded() {
 
 /// The device list and a session's segment rows are paged: no response
 /// grows with the fleet or with the length of a session.
+/// A page of devices behind a cursor starts its index scan at the cursor
+/// instead of reading the index from the top and skipping: the cursor is
+/// the index condition on `devices_created`, not a filter.
+#[tokio::test]
+async fn a_device_page_behind_a_cursor_starts_at_the_cursor() {
+    let Some(srv) = no_workers().await else {
+        return;
+    };
+    for i in 0..5 {
+        srv.enroll(&format!("D{i}")).await;
+    }
+    let mut tx = srv.state.db.begin().await.unwrap();
+    // Five rows fit in one heap page, where any plan is as good as any
+    // other. Ask for the plan the planner picks for a table of size.
+    for off in ["enable_seqscan", "enable_sort", "enable_bitmapscan"] {
+        sqlx::query(&format!("SET LOCAL {off} = off"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    let explain = |with_cursor: bool| {
+        format!(
+            "EXPLAIN {}",
+            segcap_server::api::read::devices_page_sql(with_cursor)
+        )
+    };
+    let behind: Vec<(String,)> = sqlx::query_as(&explain(true))
+        .bind(chrono::Utc::now())
+        .bind(uuid::Uuid::now_v7())
+        .bind(3i64)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    let plan = behind
+        .iter()
+        .map(|l| l.0.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan.contains("devices_created"), "{plan}");
+    let cond = plan
+        .lines()
+        .find(|l| l.contains("Index Cond:"))
+        .unwrap_or_else(|| panic!("the cursor is not an index condition:\n{plan}"));
+    assert!(cond.contains("ROW(created_at, id) <"), "{plan}");
+    assert!(!plan.contains("Filter:"), "{plan}");
+
+    let first: Vec<(String,)> = sqlx::query_as(&explain(false))
+        .bind(3i64)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    let plan = first
+        .iter()
+        .map(|l| l.0.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan.contains("devices_created"), "{plan}");
+    assert!(!plan.contains("Sort"), "{plan}");
+    tx.rollback().await.unwrap();
+    srv.stop().await;
+}
+
 #[tokio::test]
 async fn devices_and_segment_rows_are_paged() {
     let Some(srv) = no_workers().await else {
