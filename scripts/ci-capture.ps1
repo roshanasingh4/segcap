@@ -147,7 +147,15 @@ if ($injectedSent) {
     $keys = @(Read-Events "$Out\logs\crash.jsonl" | Where-Object event -eq "segment_sealed" | ForEach-Object {
         Read-Events ($_.events_path) | Where-Object { $_.type -eq "key" -and $_.vk -eq 126 }
     })
-    if ($keys.Count -eq 0) {
+    $redacted = @(Read-Events "$Out\logs\crash.jsonl" | Where-Object event -eq "segment_sealed" | ForEach-Object {
+        Read-Events ($_.events_path) | Where-Object type -eq "redaction_started"
+    })
+    if ($keys.Count -eq 0 -and $redacted.Count -gt 0) {
+        # Nothing was in front that the recorder could name, so it recorded
+        # no keys at all (docs/privacy.md). scripts/ci-redaction.ps1 checks
+        # the injected flag with a window of its own in front.
+        "injected input: the key press was redacted ($(@($redacted | ForEach-Object reason | Sort-Object -Unique) -join ', ')); not checked here"
+    } elseif ($keys.Count -eq 0) {
         "injected input: the synthetic key press did not reach the recorder (no input desktop?); not checked"
     } else {
         $unflagged = @($keys | Where-Object { -not $_.injected })
