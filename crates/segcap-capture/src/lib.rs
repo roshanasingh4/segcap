@@ -32,6 +32,7 @@ pub mod pacing;
 pub mod pcm;
 pub mod pipeline;
 pub mod probe;
+pub mod redaction;
 pub mod stall;
 pub mod stats;
 pub mod stop;
