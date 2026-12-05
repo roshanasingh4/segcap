@@ -2421,8 +2421,11 @@ fn readme_python_example_runs() {
     };
     assert!(done.status.success(), "{done:?}");
     // The click at 1 s: frame 30 starts on that tick, so 29 is before it.
+    // Python's print ends lines with CRLF on Windows.
     assert_eq!(
-        String::from_utf8(done.stdout).unwrap(),
+        String::from_utf8(done.stdout)
+            .unwrap()
+            .replace("\r\n", "\n"),
         "click at (100, 100) at 1.0000 s in editor.exe\n\
          frame before it: frame 29 of video/clip_0000.mp4, on screen from 0.9667 s\n\
          that is 0.9667 s into the clip file\n"

@@ -550,6 +550,8 @@ fn recorder_failure_returns_to_idle() {
     let st = e.status();
     let shown = st.last_error.expect("the failure in status");
     assert!(shown.contains("encoder: device removed"), "{shown}");
+    // The event is emitted after the state lock is released.
+    wait_for("the error event", || !h.errors().is_empty());
     let errors = h.errors();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].code, "recorder_failed");
@@ -2155,6 +2157,9 @@ fn the_monitor_survives_a_panicking_pass() {
     wait_for("the monitor to stop the recording", || {
         e.status().state == RecorderState::Idle
     });
+    // Events are emitted after the state lock is released, so the error
+    // event can trail the idle state by a moment.
+    wait_for("the error event", || !h.errors().is_empty());
     let errors = h.errors();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].code, "recorder_failed");
