@@ -80,17 +80,30 @@
 //! - The events sidecar, when the journal recorded at seal that it held
 //!   events: the video is uploaded with an empty events file declared
 //!   `missing`, and one `events_lost` event tells the server what was
-//!   sealed, once the server has agreed to take the segment that way
-//!   (if it turns out to hold the segment already, with events, nothing
-//!   was lost and the segment is simply `Uploaded`). A lost sidecar costs the events of one segment, never the
-//!   video or the rest of the session. The seal-time record stays in the
-//!   journal, so the pruner never deletes this segment's video (the
-//!   server does not hold its events), nor an events file that turns up
-//!   later. See [`Inner::sealed_events`], which also covers sidecars the
-//!   journal knows no events of and rows older than the seal-time record.
+//!   sealed, once the server has agreed to take the segment that way.
+//!   A lost sidecar costs the events of one segment, never the video or
+//!   the rest of the session. The seal-time record stays in the journal,
+//!   so the pruner never deletes this segment's video (the server does
+//!   not hold its events), nor an events file that turns up later. See
+//!   [`Inner::sealed_events`], which also covers sidecars the journal
+//!   knows no events of and rows older than the seal-time record.
 //!
 //! A video file that is there with other bytes than were sealed is not a
 //! case for waiting: the segment is `Lost` at once.
+//!
+//! The server may turn out to hold a segment already, from an upload
+//! whose completion never reached the journal, with another events file
+//! than the one offered now. Uploaded events are never replaced, so the
+//! segment ends as `Uploaded` by what the server holds: the sealed
+//! events (nothing was lost), an empty file (the events are lost, and
+//! said so), or anything else (one `events_mismatch` event). See
+//! [`Inner::settle_with_server_copy`].
+//!
+//! A file found again in the place of a lost segment's video is taken
+//! for the sealed one only by its checksum, and for another file only
+//! when it cannot be a copy in progress: see [`judge_returned`]. While
+//! that is open the tombstone is held back, for at most the grace
+//! period in all, counted in the journal like the waits above.
 //!
 //! Verification is followed per session, not per segment: one long poll
 //! of the session's processed watermark tells the uploader that every
@@ -286,10 +299,11 @@ pub struct UploaderConfig {
     /// the uploader did not look (it was not running, the machine was
     /// off or asleep, the clock was set forward) is not part of it. So
     /// it is never shorter than this on the clock, and can be longer. A
-    /// file that is
-    /// back within it is uploaded as if nothing had happened. Storage
-    /// that cannot be seen at all (an unplugged volume) is never given
-    /// up, whatever this is. Default: an hour.
+    /// file that is back within it is uploaded as if nothing had
+    /// happened. Storage that cannot be seen at all (an unplugged
+    /// volume) is never given up, whatever this is. It is also the
+    /// longest a `segment_lost` event is held back over a file that is
+    /// back but is not (yet) the sealed one. Default: an hour.
     pub absence_grace: Duration,
     /// How often a segment that waits for a file is looked at again, and
     /// how often lost segments are checked for a file that came back.
@@ -845,8 +859,10 @@ enum Returned {
     /// Some other bytes.
     Other,
     /// It cannot be told yet: the file is shorter than the one that was
-    /// sealed (it may still be being copied back), or it could not be
-    /// read (it may be open elsewhere). Looked at again on every look.
+    /// sealed (it may still be being copied back), it could not be read
+    /// (it may be open elsewhere), or it has the sealed size and other
+    /// bytes and was written to lately (a copy into a file that was
+    /// given its full size first). Looked at again on every look.
     Undecided,
     /// The file that was sealed, and the server holds the segment as
     /// lost: kept, and not asked about again while the file is the same.
@@ -858,21 +874,34 @@ struct ReturnedFile {
     /// The file's size and modification time when it was hashed.
     stamp: (u64, Option<SystemTime>),
     verdict: Returned,
-    /// When the file was first seen as it is now.
-    since: Instant,
+    /// Looks in a row, this one included, that found the file with
+    /// this size and modification time.
+    looks: u32,
 }
+
+/// A file of the sealed size with other bytes is another file once
+/// this many looks in a row have found it unchanged. Before that it may
+/// be a copy in progress into a file that was given its full size first.
+const RETURNED_STABLE_LOOKS: u32 = 3;
 
 /// What a file found in the place of a lost segment's video is, from
 /// its size and, only if the size is the sealed one, from reading it.
+/// `stable`: enough looks have found the file as it is now that nobody
+/// can be writing to it.
 ///
-/// Only bytes that were read and are different, or a file that is
-/// longer than the sealed one, are another file. A file that is shorter
-/// may be the sealed one on its way back (a copy in progress), and one
-/// that cannot be read may be the sealed one held open by whatever is
-/// putting it back: neither says the segment is lost.
+/// Only a file that is longer than the sealed one, or one of the sealed
+/// size whose bytes are different and have stopped changing, is another
+/// file. Everything else that is not the sealed file may be the sealed
+/// file on its way back: a shorter file (a copy in progress), a file of
+/// the sealed size with other bytes that was written to lately (a copy
+/// into a file that was given its full size first), a file that cannot
+/// be read (held open by whatever is putting it back). None of those
+/// says the segment is lost. How long that doubt may last is not
+/// decided here: see [`Journal::note_returned_undecided`].
 fn judge_returned(
     size_on_disk: u64,
     sealed: &segcap_core::model::SegmentInfo,
+    stable: bool,
     read: impl FnOnce() -> std::io::Result<(u64, String)>,
 ) -> Returned {
     match size_on_disk.cmp(&sealed.size_bytes) {
@@ -884,8 +913,8 @@ fn judge_returned(
             }
             // It changed size while it was read: still being written.
             Ok((size, _)) if size != sealed.size_bytes => Returned::Undecided,
-            Ok(_) => Returned::Other,
-            Err(_) => Returned::Undecided,
+            Ok(_) if stable => Returned::Other,
+            Ok(_) | Err(_) => Returned::Undecided,
         },
     }
 }
@@ -1444,12 +1473,20 @@ impl Uploader {
     ///
     /// A file that is back with other bytes is left alone; it is read
     /// again only when its size or modification time changes. A file
-    /// that is shorter than the sealed one, or that cannot be read, is
-    /// neither: it is looked at again on every look, and its tombstone
-    /// is held back meanwhile (see [`Uploader::sync_events`]), because
-    /// that is what a file looks like while it is being copied back.
-    /// Not for ever, though: a file that stays that way, unchanged, for
-    /// [`UploaderConfig::absence_grace`] is taken for other bytes.
+    /// that may still become the sealed one (see [`judge_returned`]:
+    /// shorter, unreadable, or of the sealed size with bytes that were
+    /// written lately) is neither: it is looked at again on every look,
+    /// and its tombstone is held back meanwhile (see
+    /// [`Uploader::sync_events`]), because that is what a file looks
+    /// like while it is being copied back.
+    ///
+    /// Not for ever, though. The journal counts for how long a
+    /// segment's tombstone has been held back this way
+    /// ([`Journal::note_returned_undecided`]): across restarts, and
+    /// whatever the file does in the meantime (grow, be touched, go and
+    /// come back). Once that reaches [`UploaderConfig::absence_grace`],
+    /// a file that is not the sealed one is taken for other bytes and
+    /// the tombstone is sent.
     async fn look_for_returned_files(
         &self,
         sessions: &Sessions,
@@ -1504,35 +1541,44 @@ impl Uploader {
             let verdict = match before {
                 Some(seen) if seen.verdict != Returned::Undecided => seen.verdict,
                 _ => {
-                    let since = before.map_or_else(Instant::now, |seen| seen.since);
+                    let looks = before.map_or(0, |seen| seen.looks) + 1;
+                    let stable = looks >= RETURNED_STABLE_LOOKS;
                     let mut verdict = if stamp.0 == info.size_bytes {
                         let path = row.path.clone();
                         let read = tokio::task::spawn_blocking(move || digest_file(&path)).await?;
-                        judge_returned(stamp.0, info, || read)
+                        judge_returned(stamp.0, info, stable, || read)
                     } else {
                         // Not the sealed size: decided without reading.
-                        judge_returned(stamp.0, info, || Err(std::io::Error::other("not read")))
+                        judge_returned(stamp.0, info, stable, || {
+                            Err(std::io::Error::other("not read"))
+                        })
                     };
-                    if verdict == Returned::Undecided && since.elapsed() >= inner.absence_grace {
-                        tracing::warn!(session = %id, index = idx, size = stamp.0, sealed_size = info.size_bytes, "a file in the place of a lost segment stayed incomplete or unreadable for the whole grace period; left alone");
-                        verdict = Returned::Other;
-                    } else if before.is_none() {
-                        match verdict {
-                            Returned::Other => {
-                                tracing::warn!(session = %id, index = idx, "a file is back in the place of a lost segment, but it is not the file that was sealed; left alone")
+                    let known = returned.seen.get(&key).map(|seen| seen.verdict);
+                    if verdict == Returned::Undecided {
+                        // The doubt is timed in the journal, so that
+                        // neither a restart nor a file that keeps
+                        // changing can hold the tombstone back for ever.
+                        let gap = inner.look_gap();
+                        let held = inner
+                            .j(move |j| j.note_returned_undecided(id, idx, gap))
+                            .await?;
+                        if segcap_core::journal::grace_left(inner.absence_grace, held).is_none() {
+                            if known != Some(Returned::Other) {
+                                tracing::warn!(session = %id, index = idx, size = stamp.0, sealed_size = info.size_bytes, held_ms = held, "a file in the place of a lost segment did not become the sealed file within the grace period; left alone, and the loss stands");
                             }
-                            Returned::Undecided => {
-                                tracing::info!(session = %id, index = idx, size = stamp.0, sealed_size = info.size_bytes, "a file is back in the place of a lost segment, but it is incomplete or cannot be read yet; looking again")
-                            }
-                            _ => {}
+                            verdict = Returned::Other;
+                        } else if known != Some(Returned::Undecided) {
+                            tracing::info!(session = %id, index = idx, size = stamp.0, sealed_size = info.size_bytes, "a file is back in the place of a lost segment, but it is incomplete, unreadable or still being written; looking again");
                         }
+                    } else if verdict == Returned::Other && known != Some(Returned::Other) {
+                        tracing::warn!(session = %id, index = idx, "a file is back in the place of a lost segment, but it is not the file that was sealed; left alone");
                     }
                     returned.seen.insert(
                         key,
                         ReturnedFile {
                             stamp,
                             verdict,
-                            since,
+                            looks,
                         },
                     );
                     verdict
@@ -2460,8 +2506,9 @@ fn handle_done(
             s.asked_at = None;
         }
         Outcome::Hold(wait, why) => {
-            tracing::warn!(session = %key.0, index = key.1, wait = ?wait, %why, "segment waits for a file");
-            inner.note_error(why);
+            // Not an error: the stats count the segment among those that
+            // wait for a file (`waiting_for_files_segments`).
+            tracing::info!(session = %key.0, index = key.1, wait = ?wait, %why, "segment waits for a file");
             s.failures = 0;
             s.not_before = Some(now + wait);
         }
@@ -2594,13 +2641,6 @@ impl Sidecar {
             _ => Bytes::new(),
         }
     }
-}
-
-/// How much of a grace period of `grace` is left after `waited_ms`
-/// milliseconds of it (as the journal counts them). `None`: it is over.
-fn grace_left(grace: Duration, waited_ms: i64) -> Option<Duration> {
-    let waited = Duration::from_millis(u64::try_from(waited_ms).unwrap_or(0));
-    grace.checked_sub(waited).filter(|left| !left.is_zero())
 }
 
 enum StepError {
@@ -2912,7 +2952,7 @@ impl Inner {
     ) -> anyhow::Result<Option<Duration>> {
         let gap = self.look_gap();
         let wait = self.j(move |j| j.note_gone(id, idx, file, gap)).await?;
-        Ok(grace_left(self.absence_grace, wait.waited_ms))
+        Ok(wait.left(self.absence_grace))
     }
 
     /// The segment waits for a file that is certainly not there: write
@@ -3117,6 +3157,101 @@ impl Inner {
         }
     }
 
+    /// The server holds this segment's video, uploaded or verified, with
+    /// an events file that is not the one offered (see the conflict in
+    /// [`Inner::upload`]). Nothing can be sent any more. The segment
+    /// becomes `Uploaded`, and what the journal says about its events
+    /// follows from the events file the server names:
+    ///
+    /// - The one the journal sealed (same SHA-256 and size): all is
+    ///   well. If the sidecar had been given up, that is taken back and
+    ///   an `events_found` event says so.
+    /// - The empty file, while the journal sealed events: the server
+    ///   has the video without its events, as after a sidecar that was
+    ///   given up. The segment is flagged and one `events_lost` event
+    ///   logged, if that was not done already. An events file on disk
+    ///   stays there: the pruner keeps it with the video.
+    /// - Anything else, or the server does not say: the server holds
+    ///   events that are neither. One `events_mismatch` event with
+    ///   detail `{"index", "reason", "server_events_sha256",
+    ///   "server_events_size", "sealed_events_sha256", "local_events"}`
+    ///   says so. Nothing is flagged as lost or found. Where the
+    ///   journal has a seal-time record, the pruner never deletes this
+    ///   segment's files: the server does not hold those events.
+    async fn settle_with_server_copy(
+        &self,
+        row: &SegmentRow,
+        record: &AbsenceRecord,
+        sidecar: &Sidecar,
+        remote: &RemoteSegment,
+    ) -> anyhow::Result<Outcome> {
+        let (id, idx) = (row.session_id, row.index);
+        let sealed = self.j(move |j| j.events_digest(id, idx)).await?;
+        let held = match (&remote.events_sha256, remote.events_size) {
+            (Some(sha), Some(size)) => Some((sha.to_ascii_lowercase(), size)),
+            _ => None,
+        };
+        let empty = segcap_core::events::digest_bytes(&[]).0.sha256;
+        let holds_sealed = matches!((&held, &sealed), (Some((sha, size)), Some(d))
+            if d.sha256.eq_ignore_ascii_case(sha) && d.size_bytes == *size);
+        let holds_empty = matches!(&held, Some((sha, 0)) if *sha == empty);
+        let sealed_had_events = sealed.as_ref().is_some_and(|d| d.size_bytes > 0);
+        // The wait for the events file is over either way: there is
+        // nothing left to wait for.
+        if record.events_gone_ms.is_some() && !record.events_lost {
+            self.j(move |j| j.clear_gone(id, idx, SegmentFile::Events))
+                .await?;
+        }
+        if holds_sealed {
+            tracing::warn!(
+                session = %id, index = idx, server_state = %remote.state,
+                "the server already holds this segment with the events that were sealed; nothing to upload"
+            );
+            self.uploaded(id, idx, record.events_lost).await?;
+        } else if holds_empty && sealed_had_events {
+            tracing::warn!(
+                session = %id, index = idx, server_state = %remote.state,
+                "the server already holds this segment with an empty events file; nothing to upload"
+            );
+            if !record.events_lost {
+                self.give_up_events(id, idx).await?;
+            }
+            self.uploaded(id, idx, false).await?;
+        } else {
+            let local_events = match sidecar {
+                Sidecar::Present(_) => "present",
+                _ => "missing",
+            };
+            let reason = "the server already holds this video with an events file that is neither the one sealed here nor an empty one; it cannot be replaced";
+            tracing::error!(
+                session = %id, index = idx, server_state = %remote.state,
+                server_events_sha256 = ?remote.events_sha256, server_events_size = ?remote.events_size,
+                local_events, "{reason}"
+            );
+            self.note_error(format!("segment {id}/{idx}: {reason}"));
+            let detail = serde_json::json!({
+                "index": idx,
+                "reason": reason,
+                "server_events_sha256": remote.events_sha256,
+                "server_events_size": remote.events_size,
+                "sealed_events_sha256": sealed.as_ref().map(|d| d.sha256.clone()),
+                "local_events": local_events,
+            });
+            self.j(move |j| {
+                let known = j
+                    .events(id)?
+                    .iter()
+                    .any(|(_, kind, detail)| kind == "events_mismatch" && detail["index"] == idx);
+                if !known {
+                    j.log_event(id, "events_mismatch", &detail)?;
+                }
+                j.mark_uploaded(id, idx)
+            })
+            .await?;
+        }
+        Ok(Outcome::AwaitVerify)
+    }
+
     /// The events file of a segment was gone for the whole grace period
     /// and the server has agreed to take the video with an empty events
     /// file: flag the segment and log the `events_lost` event
@@ -3212,7 +3347,7 @@ impl Inner {
                 }
             }
         }
-        let mut sidecar = match self.sealed_events(row, &record).await? {
+        let sidecar = match self.sealed_events(row, &record).await? {
             Sidecar::Wait(left, why) => return Ok(self.hold(row, left, &why).await),
             other => other,
         };
@@ -3233,22 +3368,19 @@ impl Inner {
             }
             Ok(_) => {}
         }
-        let (mut events_sha, mut decl) = self.describe_events(id, idx, &sidecar).await?;
-        let mut events = sidecar.bytes();
+        let (events_sha, decl) = self.describe_events(id, idx, &sidecar).await?;
+        let events = sidecar.bytes();
         let sealed_events = self.j(move |j| j.events_digest(id, idx)).await?;
-        let is_sealed_events = |sha: Option<&str>| match (&sealed_events, sha) {
-            (Some(sealed), Some(sha)) => sealed.sha256.eq_ignore_ascii_case(sha),
-            _ => false,
-        };
-        // The events file had been given up and a file is there after
-        // all: it goes up. (Unless the server already holds this video
-        // with the empty events file it was sent then: see the conflict
-        // below.)
-        let mut came_back = record.events_lost && matches!(sidecar, Sidecar::Present(_));
-        // And if it is, by its checksum, the file that was sealed, the
-        // journal takes the verdict back with the upload. Any other
-        // file goes up as it is and changes nothing about the loss.
-        let mut found_again = came_back && is_sealed_events(Some(&events_sha));
+        // The events file had been given up and is there after all: it
+        // goes up, and if it is, by its checksum, the file that was
+        // sealed, the journal takes the verdict back with the upload.
+        // Any other file goes up as it is and changes nothing about the
+        // loss.
+        let found_again = record.events_lost
+            && matches!(sidecar, Sidecar::Present(_))
+            && sealed_events
+                .as_ref()
+                .is_some_and(|sealed| sealed.sha256.eq_ignore_ascii_case(&events_sha));
 
         let mut refreshes = 0;
         loop {
@@ -3264,62 +3396,23 @@ impl Inner {
                 .await
             {
                 Ok(s) => s,
-                Err(e) if e.code() == Some("conflict") && came_back => {
-                    // The server may hold this very video with the empty
-                    // events file from when the sidecar was given up (a
-                    // crash between that upload and its journal entry).
-                    // Offer exactly that again; the file that came back
-                    // stays on disk, and the pruner keeps it.
-                    came_back = false;
-                    found_again = false;
-                    let status = self.api.segment_status(id, idx).await?;
-                    if !matches!(status.state.as_str(), "uploaded" | "verified") {
-                        return self.after_conflict(row, &e).await;
-                    }
-                    sidecar = Sidecar::Lost;
-                    (events_sha, decl) = self.describe_events(id, idx, &sidecar).await?;
-                    events = sidecar.bytes();
-                    continue;
-                }
-                Err(e)
-                    if e.code() == Some("conflict")
-                        && matches!(sidecar, Sidecar::Lost | Sidecar::Absent) =>
-                {
-                    // The mirror case: there is no events file here to
-                    // send, an empty one was offered, and the server
-                    // will not have it. If what the server holds is
-                    // this very video, uploaded or verified, then it
-                    // has the segment, with an events file from an
-                    // upload this journal never got to write down (a
-                    // crash or a lost answer between the upload's
-                    // completion and its journal entry, and the sidecar
-                    // deleted since). Nothing is left to send, and
-                    // offering the empty file again would be refused
-                    // for ever: the segment is `Uploaded`.
+                Err(e) if e.code() == Some("conflict") => {
+                    // The server holds something else for this index
+                    // than what was offered. If it is this very video,
+                    // uploaded or verified, then it has the segment
+                    // from an upload this journal never got to write
+                    // down (a crash or a lost answer between the
+                    // upload's completion and its journal entry), with
+                    // another events file than the one offered now.
+                    // Uploaded events are never replaced, so offering
+                    // again would be refused for ever: what the server
+                    // holds decides how the segment ends.
                     let Some(remote) = self.server_holds_video(row).await? else {
                         return self.after_conflict(row, &e).await;
                     };
-                    // A sidecar that an earlier run had given up, and
-                    // the server has the sealed events after all: the
-                    // journal takes that back and says so.
-                    let found =
-                        record.events_lost && is_sealed_events(remote.events_sha256.as_deref());
-                    tracing::warn!(
-                        session = %id, index = idx, server_state = %remote.state,
-                        events_status = ?remote.events_status,
-                        "the server already holds this segment with an events file; nothing to upload"
-                    );
-                    if record.events_gone_ms.is_some() && !record.events_lost {
-                        // The wait for the events file is over: there
-                        // is nothing left to wait for.
-                        self.j(move |j| j.clear_gone(id, idx, SegmentFile::Events))
-                            .await?;
-                    }
-                    self.uploaded(id, idx, found).await?;
-                    return Ok(Outcome::AwaitVerify);
-                }
-                Err(e) if e.code() == Some("conflict") => {
-                    return self.after_conflict(row, &e).await;
+                    return self
+                        .settle_with_server_copy(row, &record, &sidecar, &remote)
+                        .await;
                 }
                 Err(e) => return Err(e.into()),
             };
@@ -3772,18 +3865,6 @@ mod tests {
     }
 
     #[test]
-    fn the_grace_period_is_what_was_waited_not_what_the_clock_says() {
-        let grace = Duration::from_secs(3600);
-        assert_eq!(grace_left(grace, 0), Some(grace));
-        assert_eq!(grace_left(grace, 3_599_000), Some(Duration::from_secs(1)));
-        assert_eq!(grace_left(grace, 3_600_000), None);
-        assert_eq!(grace_left(grace, i64::MAX), None);
-        // A count that makes no sense takes nothing off the wait.
-        assert_eq!(grace_left(grace, -5), Some(grace));
-        assert_eq!(grace_left(Duration::ZERO, 0), None);
-    }
-
-    #[test]
     fn a_returned_file_is_another_file_only_when_its_bytes_say_so() {
         let id = SessionId::new();
         let sealed = segcap_core::model::SegmentInfo {
@@ -3797,31 +3878,46 @@ mod tests {
         };
         let never = || -> std::io::Result<(u64, String)> { panic!("read without need") };
         // Shorter: a copy in progress. Decided without reading.
-        assert_eq!(judge_returned(0, &sealed, never), Returned::Undecided);
-        assert_eq!(judge_returned(99, &sealed, never), Returned::Undecided);
-        // Longer: never the sealed file.
-        assert_eq!(judge_returned(101, &sealed, never), Returned::Other);
-        // The sealed size: its bytes decide.
+        for stable in [false, true] {
+            assert_eq!(
+                judge_returned(0, &sealed, stable, never),
+                Returned::Undecided
+            );
+            assert_eq!(
+                judge_returned(99, &sealed, stable, never),
+                Returned::Undecided
+            );
+            // Longer: never the sealed file.
+            assert_eq!(judge_returned(101, &sealed, stable, never), Returned::Other);
+            // The sealed size and the sealed bytes.
+            assert_eq!(
+                judge_returned(100, &sealed, stable, || Ok((100, "aa".repeat(32)))),
+                Returned::Sealed
+            );
+            // It cannot be read (open elsewhere, a sharing violation),
+            // or it changed under the read: not decided, so its
+            // tombstone stays held back.
+            assert_eq!(
+                judge_returned(100, &sealed, stable, || Err(std::io::Error::from(
+                    std::io::ErrorKind::PermissionDenied
+                ))),
+                Returned::Undecided
+            );
+            assert_eq!(
+                judge_returned(100, &sealed, stable, || Ok((60, "cc".repeat(32)))),
+                Returned::Undecided
+            );
+        }
+        // The sealed size and other bytes: what a copy into a file that
+        // was given its full size first looks like while it runs. It is
+        // another file only once it has stopped changing.
         assert_eq!(
-            judge_returned(100, &sealed, || Ok((100, "aa".repeat(32)))),
-            Returned::Sealed
+            judge_returned(100, &sealed, false, || Ok((100, "bb".repeat(32)))),
+            Returned::Undecided
         );
         assert_eq!(
-            judge_returned(100, &sealed, || Ok((100, "bb".repeat(32)))),
+            judge_returned(100, &sealed, true, || Ok((100, "bb".repeat(32)))),
             Returned::Other
-        );
-        // It cannot be read (open elsewhere, a sharing violation), or it
-        // changed under the read: not decided, so its tombstone stays
-        // held back.
-        assert_eq!(
-            judge_returned(100, &sealed, || Err(std::io::Error::from(
-                std::io::ErrorKind::PermissionDenied
-            ))),
-            Returned::Undecided
-        );
-        assert_eq!(
-            judge_returned(100, &sealed, || Ok((60, "cc".repeat(32)))),
-            Returned::Undecided
         );
     }
 
