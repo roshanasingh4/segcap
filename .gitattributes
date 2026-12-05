@@ -2,3 +2,6 @@
 *.h264 binary
 *.aac binary
 *.mp4 binary
+
+# Embedded into exports: one byte sequence on every platform.
+crates/segcap-core/src/export_readme.md text eol=lf

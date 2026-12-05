@@ -2166,7 +2166,7 @@ fn build(
         primary_app.as_deref(),
         &mut totals,
     )?);
-    files.push(write_small(root, README_FILE, README.as_bytes())?);
+    files.push(write_small(root, README_FILE, readme().as_bytes())?);
     totals.clips = clips.len() as u32;
     totals.gaps = gaps.len() as u32;
     totals.frames = frames;
@@ -2299,8 +2299,9 @@ const KEYFRAME_TYPES: [&str; 6] = [
 ];
 
 /// Distinct frames decoded by one ffmpeg run. It keeps the command line
-/// (which lists them) a few kilobytes long.
-const KEYFRAMES_PER_RUN: usize = 200;
+/// (which lists them) a few kilobytes long and the selection expression
+/// shallow (see `select_expr`).
+const KEYFRAMES_PER_RUN: usize = 128;
 
 /// A keyframe to write: action `action` wants frame `clip_frame` of clip
 /// `clip`, which is session frame `frame`.
@@ -2309,6 +2310,31 @@ struct Keyframe {
     frame: u64,
     clip: usize,
     clip_frame: u64,
+}
+
+/// Append the `select` filter expression that is true for exactly the
+/// frame indices in `wanted`, which must not be empty.
+///
+/// The terms are summed as a balanced tree of parenthesised pairs, not as
+/// one flat chain: ffmpeg limits how deep an expression may nest, and a
+/// chain of N terms is N levels deep while the tree is about log2(N).
+/// The commas are escaped for the filter graph parser.
+fn select_expr(wanted: &[u64], out: &mut String) {
+    use std::fmt::Write as _;
+    match wanted {
+        [] => out.push('0'),
+        [k] => {
+            let _ = write!(out, "eq(n\\,{k})");
+        }
+        _ => {
+            let (left, right) = wanted.split_at(wanted.len() / 2);
+            out.push('(');
+            select_expr(left, out);
+            out.push_str(")+(");
+            select_expr(right, out);
+            out.push(')');
+        }
+    }
 }
 
 /// Decode the frames `wanted` (ascending, distinct indices into the video
@@ -2328,11 +2354,7 @@ struct Keyframe {
 fn decode_frames(root: &Path, clip_file: &str, wanted: &[u64]) -> anyhow::Result<Vec<String>> {
     use std::process::{Command, Stdio};
     let mut select = String::from("select=");
-    for (n, k) in wanted.iter().enumerate() {
-        use std::fmt::Write as _;
-        let plus = if n == 0 { "" } else { "+" };
-        let _ = write!(select, "{plus}eq(n\\,{k})");
-    }
+    select_expr(wanted, &mut select);
     // The selected frames are restamped one second apart and written at
     // one frame per second, so that ffmpeg's frame rate conversion has
     // nothing to duplicate or drop, whatever its defaults are.
@@ -2487,6 +2509,13 @@ fn extract_keyframes(root: &Path, clips: &[Clip], max: u32) -> anyhow::Result<()
 
 /// The README written into every export.
 const README: &str = include_str!("export_readme.md");
+
+/// The README text with Unix line ends, whatever line ends the source
+/// file had when this crate was built (a Windows checkout may convert
+/// them), so that an export is the same bytes from every build.
+fn readme() -> String {
+    README.replace("\r\n", "\n")
+}
 
 /// A value from outside (an application name, a caller's label) made
 /// safe to sit in a Markdown table cell.
@@ -2687,6 +2716,43 @@ const CARD_LIMITATIONS: &str = "## Known limitations
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn select_expression_is_a_shallow_tree_over_every_frame() {
+        let mut one = String::new();
+        select_expr(&[7], &mut one);
+        assert_eq!(one, "eq(n\\,7)");
+        let mut three = String::new();
+        select_expr(&[1, 2, 3], &mut three);
+        assert_eq!(three, "(eq(n\\,1))+((eq(n\\,2))+(eq(n\\,3)))");
+
+        let wanted: Vec<u64> = (0..KEYFRAMES_PER_RUN as u64).map(|k| k * 3).collect();
+        let mut expr = String::new();
+        select_expr(&wanted, &mut expr);
+        for k in &wanted {
+            assert_eq!(expr.matches(&format!("eq(n\\,{k})")).count(), 1);
+        }
+        let (mut depth, mut deepest) = (0usize, 0usize);
+        for c in expr.chars() {
+            match c {
+                '(' => {
+                    depth += 1;
+                    deepest = deepest.max(depth);
+                }
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        assert_eq!(depth, 0);
+        // log2(128) pair levels, plus the parenthesis of `eq(...)`.
+        assert!(deepest <= 8, "nesting depth {deepest}");
+    }
+
+    #[test]
+    fn readme_has_unix_line_ends() {
+        assert!(!readme().contains('\r'));
+        assert!(readme().contains('\n'));
+    }
+
     use super::*;
 
     #[test]

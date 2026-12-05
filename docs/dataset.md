@@ -697,7 +697,7 @@ are picked by their index in the clip's video stream (a `select` filter
 on the frame count), never by seeking to a time, for the reason given
 under Clips; each picture is therefore exactly frame `clip_frame` of its
 clip, whatever the audio track looks like and whichever ffmpeg version
-is installed. One ffmpeg run decodes up to 200 distinct frames of one
+is installed. One ffmpeg run decodes up to 128 distinct frames of one
 clip, and actions that share a frame share the decode. A run decodes
 its clip from the start up to the last frame it wants, so the cost
 grows with how far into a long clip the keyframes reach. ffmpeg is
