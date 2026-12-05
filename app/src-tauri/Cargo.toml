@@ -1,0 +1,38 @@
+[package]
+name = "segcap-app"
+description = "segcap recorder: Windows tray app around the capture and upload engine"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/roshanasingh4/segcap"
+publish = false
+
+# Not part of the root workspace (see the root Cargo.toml `exclude`): it needs
+# WebView system libraries that the core crates and CI jobs do not.
+[workspace]
+
+[lib]
+name = "segcap_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[dependencies]
+tauri = { version = "2.13.0", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2.5.5"
+tauri-plugin-opener = "2.7.3"
+tauri-plugin-global-shortcut = "2.4.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v7"] }
+segcap-core = { path = "../../crates/segcap-core" }
+segcap-capture = { path = "../../crates/segcap-capture" }
+segcap-uploader = { path = "../../crates/segcap-uploader" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

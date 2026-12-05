@@ -1,0 +1,120 @@
+/** Mirrors app/src-tauri/src/engine.rs (serde snake_case). */
+
+export type RecorderState = "idle" | "starting" | "recording" | "stopping";
+/** Client-side segment lifecycle, segcap_core::model::SegmentState. */
+export type SegmentState = "recording" | "sealed" | "uploading" | "uploaded" | "verified" | "lost";
+
+export interface SegmentTile {
+  index: number;
+  state: SegmentState;
+  recovered: boolean;
+  duration_hns: number;
+  size_bytes: number;
+}
+
+export interface RecoveryReport {
+  session_id: string;
+  kept_segments: number;
+  repaired_segments: number;
+  lost_segments: number;
+  recovered_at: string;
+}
+
+export interface Status {
+  state: RecorderState;
+  session_id: string | null;
+  elapsed_hns: number;
+  fps: number;
+  current_segment: number | null;
+  recent_segments: SegmentTile[];
+  cpu_percent: number;
+  gpu_percent: number;
+  encoder_name: string;
+  hardware_encoder: boolean;
+  input_logging: boolean;
+  backlog_segments: number;
+  backlog_bytes: number;
+  upload_rate_bps: number;
+  enrolled: boolean;
+  device_name: string;
+  recovery: RecoveryReport | null;
+}
+
+export type EncoderPreference = "auto" | "hardware" | "software";
+export type CaptureMethod = "auto" | "graphics_capture" | "desktop_duplication";
+
+export interface Settings {
+  server_url: string;
+  fps: number;
+  encoder: EncoderPreference;
+  capture_method: CaptureMethod;
+  audio: boolean;
+  data_dir: string;
+  input_logging: boolean;
+  record_window_titles: boolean;
+  pause_hotkey: string;
+}
+
+export interface Enrollment {
+  device_id: string;
+  device_name: string;
+  server_url: string;
+}
+
+export interface RecentSession {
+  session_id: string;
+  started_at: string;
+  duration_hns: number;
+  state: "recording" | "stopped" | "interrupted";
+  segments: number;
+  verified_segments: number;
+  lost_segments: number;
+}
+
+export interface SegmentSealed {
+  index: number;
+  duration_hns: number;
+  size_bytes: number;
+  recovered: boolean;
+}
+
+export interface UploadProgress {
+  index: number;
+  state: SegmentState;
+  bytes_sent: number;
+  bytes_total: number;
+  backlog_segments: number;
+  backlog_bytes: number;
+  rate_bps: number;
+}
+
+export interface EngineError {
+  code: string;
+  message: string;
+}
+
+export interface CommandError {
+  code: string;
+  message: string;
+}
+
+export interface Events {
+  status: Status;
+  segment_sealed: SegmentSealed;
+  upload_progress: UploadProgress;
+  recovery_report: RecoveryReport;
+  error: EngineError;
+}
+
+export interface Commands {
+  get_status: { args: undefined; result: Status };
+  start_recording: { args: undefined; result: Status };
+  stop_recording: { args: undefined; result: Status };
+  set_input_logging: { args: { enabled: boolean }; result: Status };
+  get_settings: { args: undefined; result: Settings };
+  save_settings: { args: { settings: Settings }; result: Settings };
+  enroll: { args: { serverUrl: string; enrollKey: string }; result: Enrollment };
+  list_recent_sessions: { args: undefined; result: RecentSession[] };
+  dismiss_recovery: { args: undefined; result: null };
+  open_dashboard: { args: { sessionId: string | null }; result: null };
+}

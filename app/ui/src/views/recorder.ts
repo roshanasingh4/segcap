@@ -1,0 +1,239 @@
+import { h, replace } from "../dom";
+import { bytes, plural, rate, timecode } from "../format";
+import type { App, View } from "../main";
+import type { SegmentState, Status } from "../types";
+
+const TILE_LABEL: Record<SegmentState, string> = {
+  recording: "Recording",
+  sealed: "Waiting to upload",
+  uploading: "Uploading",
+  uploaded: "Uploaded, verifying",
+  verified: "Verified",
+  lost: "Lost",
+};
+
+const METER_CELLS = 24;
+/** Percent per meter cell: 24 cells span 0 to 24 %, enough for a recorder. */
+const METER_STEP = 1;
+
+function meter(label: string) {
+  const cells = h("span", { class: "meter", "aria-hidden": "true" });
+  for (let i = 0; i < METER_CELLS; i++) cells.append(h("span"));
+  const value = h("span", { class: "meter-value num" });
+  const row = h("div", { class: "meter-row", role: "meter", "aria-label": `${label} overhead`, "aria-valuemin": "0", "aria-valuemax": "100" }, h("span", { class: "lbl" }, label), cells, value);
+  const peaks: { t: number; v: number }[] = [];
+  return {
+    row,
+    set(pct: number) {
+      const now = performance.now();
+      peaks.push({ t: now, v: pct });
+      while (peaks.length && now - peaks[0].t > 3000) peaks.shift();
+      const hold = Math.max(...peaks.map((p) => p.v));
+      const lit = Math.min(METER_CELLS, Math.round(pct / METER_STEP));
+      const holdCell = Math.min(METER_CELLS, Math.round(hold / METER_STEP)) - 1;
+      cells.childNodes.forEach((c, i) => {
+        const el = c as HTMLElement;
+        el.className = i < lit ? (i >= 18 ? "on hot" : "on") : i === holdCell ? "hold" : "";
+      });
+      value.textContent = `${pct.toFixed(1)} %`;
+      row.setAttribute("aria-valuenow", pct.toFixed(1));
+    },
+  };
+}
+
+export function recorderView(app: App): View {
+  /* Recovery banner */
+  const banner = h("section", { class: "banner", hidden: true, "aria-label": "Crash recovery" });
+
+  /* Transport */
+  const recLabel = h("span", { class: "rec-label" }, "Record");
+  const recKey = h("button", { class: "rec-key", type: "button", "aria-pressed": "false" }, h("span", { class: "rec-lamp", "aria-hidden": "true" }), recLabel);
+  const tc = h("div", { class: "tc big", "aria-hidden": "true" }, "00:00:00:00");
+  const tcLive = h("span", { class: "visually-hidden", role: "timer", "aria-live": "off" });
+  const sub = h("p", { class: "sub" });
+  const transport = h("section", { class: "unit transport", "aria-label": "Recording" }, recKey, h("div", { class: "readout" }, tc, tcLive, sub));
+
+  /* Overhead */
+  const cpu = meter("CPU");
+  const gpu = meter("GPU");
+  const encoderName = h("span", { class: "enc-name" });
+  const encoderBadge = h("span", { class: "badge" });
+  const overhead = h(
+    "section",
+    { class: "unit", "aria-label": "Overhead" },
+    h("h2", { class: "unit-title" }, "Overhead"),
+    cpu.row,
+    gpu.row,
+    h("div", { class: "enc" }, h("span", { class: "lbl" }, "Encoder"), h("span", { class: "enc-value" }, encoderName, " ", encoderBadge)),
+  );
+
+  /* Segments */
+  const strip = h("ol", { class: "strip", "aria-label": "Last 12 segments" });
+  const segTitle = h("span", { class: "unit-aside num" });
+  const backlog = h("span", { class: "num" });
+  const upRate = h("span", { class: "num" });
+  const segments = h(
+    "section",
+    { class: "unit", "aria-label": "Segments" },
+    h("div", { class: "unit-head" }, h("h2", { class: "unit-title" }, "Segments"), segTitle),
+    strip,
+    h("dl", { class: "pairs" }, h("dt", null, "Backlog"), h("dd", null, backlog, upRate)),
+  );
+
+  /* Input logging */
+  const privState = h("p", { class: "priv-state" });
+  const pauseKey = h("button", { class: "key wide pause", type: "button", "aria-pressed": "false" });
+  const privacy = h(
+    "section",
+    { class: "unit privacy", "aria-label": "Input logging" },
+    h("h2", { class: "unit-title" }, "Input logging"),
+    privState,
+    h("p", { class: "priv-line" }, "Logs key codes and clicks with the video. Pause before typing anything private."),
+    pauseKey,
+  );
+
+  /* Footer */
+  const footer = h(
+    "nav",
+    { class: "foot", "aria-label": "More" },
+    h("button", { class: "key quiet", type: "button", onclick: () => app.go("sessions") }, "Recent sessions"),
+    h("button", { class: "key quiet", type: "button", onclick: () => app.backend.invoke("open_dashboard", { sessionId: app.status.session_id }).catch(app.fail) }, "Open dashboard"),
+  );
+
+  const el = h("div", { class: "recorder" }, banner, transport, overhead, segments, privacy, footer);
+
+  let busy = false;
+  recKey.addEventListener("click", async () => {
+    if (busy) return;
+    busy = true;
+    recKey.disabled = true;
+    try {
+      const recording = app.status.state === "recording";
+      app.status = await app.backend.invoke(recording ? "stop_recording" : "start_recording");
+      app.say(recording ? "Recording stopped. Remaining segments keep uploading in the background." : "Recording started.");
+      update(app.status);
+    } catch (e) {
+      app.fail(e);
+    } finally {
+      busy = false;
+      recKey.disabled = false;
+    }
+  });
+
+  pauseKey.addEventListener("click", async () => {
+    try {
+      app.status = await app.backend.invoke("set_input_logging", { enabled: !app.status.input_logging });
+      update(app.status);
+    } catch (e) {
+      app.fail(e);
+    }
+  });
+
+  let hotkey = "Ctrl+Shift+F9";
+  void app.backend.invoke("get_settings").then((s) => {
+    hotkey = s.pause_hotkey;
+    update(app.status);
+  });
+
+  /* Timecode runs locally between 500 ms status pushes. */
+  let base = { elapsed: 0, at: performance.now(), recording: false, fps: 30 };
+  let raf = 0;
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)");
+  let lastPaint = 0;
+  const frame = (now: number) => {
+    raf = requestAnimationFrame(frame);
+    if (reduce.matches && now - lastPaint < 500) return;
+    lastPaint = now;
+    const e = base.recording ? base.elapsed + (now - base.at) * 10_000 : base.elapsed;
+    tc.textContent = timecode(e, base.fps);
+  };
+  raf = requestAnimationFrame(frame);
+
+  let lastAnnounced = -1;
+
+  const renderBanner = (s: Status) => {
+    const r = s.recovery;
+    banner.hidden = !r;
+    if (!r) return;
+    const parts = [`${plural(r.kept_segments, "segment")} kept`];
+    if (r.repaired_segments) parts.push(`${plural(r.repaired_segments, "partial segment")} repaired`);
+    if (r.lost_segments) parts.push(`${plural(r.lost_segments, "segment")} lost`);
+    replace(
+      banner,
+      h("p", null, `Recovered after an unexpected shutdown: ${parts.join(", ")}.`),
+      h(
+        "div",
+        { class: "banner-actions" },
+        h("button", { class: "key quiet", type: "button", onclick: () => app.backend.invoke("open_dashboard", { sessionId: r.session_id }).catch(app.fail) }, "Review in dashboard"),
+        h(
+          "button",
+          {
+            class: "key quiet",
+            type: "button",
+            onclick: async () => {
+              await app.backend.invoke("dismiss_recovery");
+              await app.refresh();
+            },
+          },
+          "Dismiss",
+        ),
+      ),
+    );
+  };
+
+  const update = (s: Status) => {
+    const recording = s.state === "recording";
+    base = { elapsed: s.elapsed_hns, at: performance.now(), recording, fps: s.fps };
+    const secs = Math.floor(s.elapsed_hns / 10_000_000);
+    if (recording && secs % 60 === 0 && secs !== lastAnnounced) {
+      lastAnnounced = secs;
+      tcLive.textContent = timecode(s.elapsed_hns, s.fps).slice(0, 8);
+    }
+
+    if (!banner.hidden !== !!s.recovery || (s.recovery && !banner.childElementCount)) renderBanner(s);
+
+    transport.classList.toggle("on-air", recording);
+    recKey.setAttribute("aria-pressed", String(recording));
+    recLabel.textContent = recording ? "Stop" : s.state === "starting" ? "Starting" : s.state === "stopping" ? "Stopping" : "Record";
+    recKey.setAttribute("aria-label", recording ? "Stop recording" : "Start recording");
+    sub.textContent = recording
+      ? `Writing segment ${s.current_segment ?? 0}. Closing this window keeps recording in the tray.`
+      : s.enrolled
+        ? "Ready to record. Start and stop here or from the tray icon."
+        : "Enroll this device in Settings before recording.";
+
+    cpu.set(s.cpu_percent);
+    gpu.set(s.gpu_percent);
+    encoderName.textContent = s.encoder_name;
+    encoderBadge.textContent = s.hardware_encoder ? "Hardware" : "Software";
+    encoderBadge.className = `badge ${s.hardware_encoder ? "badge-hw" : "badge-sw"}`;
+
+    const tiles = s.recent_segments;
+    const cells: HTMLElement[] = [];
+    for (let i = 0; i < 12 - tiles.length; i++) cells.push(h("li", { class: "tile tile-empty", "aria-hidden": "true" }));
+    for (const t of tiles) {
+      const label = `Segment ${t.index}: ${TILE_LABEL[t.state]}${t.recovered ? ", recovered after crash" : ""}`;
+      cells.push(h("li", { class: `tile tile-${t.state}${t.recovered ? " tile-recovered" : ""}`, title: label, "aria-label": label }));
+    }
+    replace(strip, cells);
+    segTitle.textContent = s.current_segment !== null ? `Segment ${s.current_segment}` : tiles.length ? `Last ${tiles[tiles.length - 1].index}` : "None yet";
+    backlog.textContent = s.backlog_segments ? `${plural(s.backlog_segments, "segment")}, ${bytes(s.backlog_bytes)}` : "Empty. Every sealed segment is uploaded.";
+    upRate.textContent = s.backlog_segments && s.upload_rate_bps ? `, uploading at ${rate(s.upload_rate_bps)}` : "";
+
+    privacy.classList.toggle("paused", !s.input_logging);
+    privState.textContent = s.input_logging
+      ? recording
+        ? "On. Key codes and clicks are being saved."
+        : "On. Key codes and clicks are saved while recording."
+      : "Paused. Video still records; keys and clicks are not saved.";
+    pauseKey.setAttribute("aria-pressed", String(!s.input_logging));
+    replace(pauseKey, s.input_logging ? "Pause input logging" : "Resume input logging", h("kbd", null, hotkey));
+  };
+
+  return {
+    el,
+    focus: recKey,
+    update,
+    destroy: () => cancelAnimationFrame(raf),
+  };
+}

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The main window may call segcap's own commands and listen to its events. Opening URLs and global shortcuts are done from Rust, not from the webview.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

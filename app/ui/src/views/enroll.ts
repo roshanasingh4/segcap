@@ -1,0 +1,53 @@
+import { h } from "../dom";
+import { errorMessage, type App, type View } from "../main";
+
+/** First-run (and re-) enrollment against a segcap server. */
+export function enrollView(app: App): View {
+  const url = h("input", { id: "server-url", class: "field", type: "url", placeholder: "https://capture.example.com", autocomplete: "url", spellcheck: false, required: true });
+  const key = h("input", { id: "enroll-key", class: "field", type: "password", autocomplete: "off", required: true, "aria-describedby": "key-help" });
+  const submit = h("button", { class: "key primary wide", type: "submit" }, "Enroll this device");
+  const error = h("p", { class: "form-error", role: "alert", hidden: true });
+  const first = !app.status.enrolled;
+
+  const steps = h(
+    "ol",
+    { class: "steps" },
+    h("li", null, "Ask whoever runs your segcap server for its address and the enrollment key."),
+    h("li", null, "Enter both below. The key is used once to issue this computer its own upload token."),
+    h("li", null, "Press Record. Segments upload in the background and survive crashes."),
+  );
+
+  const form = h(
+    "form",
+    { class: "enroll", novalidate: true },
+    h("h1", { class: "page-title" }, first ? "Connect to a segcap server" : "Enroll again"),
+    first ? steps : h("p", { class: "help" }, "Enrolling again issues a new token. Sessions already uploaded stay on the old server."),
+    h("div", { class: "field-row" }, h("label", { class: "lbl", for: "server-url" }, "Server address"), url),
+    h("div", { class: "field-row" }, h("label", { class: "lbl", for: "enroll-key" }, "Enrollment key"), key, h("p", { id: "key-help", class: "help" }, "SEGCAP_ENROLL_KEY on the server. It is not stored on this computer.")),
+    error,
+    submit,
+  );
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    error.hidden = true;
+    submit.disabled = true;
+    submit.textContent = "Enrolling";
+    try {
+      const r = await app.backend.invoke("enroll", { serverUrl: url.value, enrollKey: key.value });
+      await app.refresh();
+      app.say(`Enrolled as ${r.device_name}. Press Record to start.`);
+      app.go("recorder");
+    } catch (err) {
+      error.textContent = errorMessage(err);
+      error.hidden = false;
+      url.setAttribute("aria-invalid", /address|https/i.test(error.textContent) ? "true" : "false");
+      key.setAttribute("aria-invalid", /key/i.test(error.textContent) ? "true" : "false");
+    } finally {
+      submit.disabled = false;
+      submit.textContent = "Enroll this device";
+    }
+  });
+
+  return { el: h("div", { class: "page" }, form), focus: url };
+}

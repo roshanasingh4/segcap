@@ -1,0 +1,25 @@
+{
+  "name": "segcap-app",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite ui",
+    "build": "tsc -p ui && vite build ui",
+    "typecheck": "tsc -p ui",
+    "preview": "vite preview ui",
+    "tauri": "tauri",
+    "icons": "tauri icon src-tauri/icons/mark.svg -o src-tauri/icons"
+  },
+  "dependencies": {
+    "@fontsource-variable/archivo": "5.3.0",
+    "@fontsource-variable/martian-mono": "5.3.0",
+    "@tauri-apps/api": "2.13.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0",
+    "@types/node": "22.20.7",
+    "typescript": "5.9.3",
+    "vite": "8.4.1"
+  }
+}

@@ -6,6 +6,8 @@ members = [
     "crates/segcap-uploader",
     "server",
 ]
+# The Tauri app needs WebView system libraries; it is built on its own.
+exclude = ["app/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
