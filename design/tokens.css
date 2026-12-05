@@ -1,0 +1,111 @@
+/*
+ * segcap design tokens. Shared by dashboard/ and app/ui/.
+ * Rationale and the full palette table live in docs/design.md.
+ */
+
+:root {
+  color-scheme: light dark;
+
+  /* Palette (light) */
+  --rack: #e6e8ea;
+  --panel: #f4f5f6;
+  --panel-sunk: #dde0e3;
+  --ink: #1b2129;
+  --cobalt: #2350c8;
+  --amber: #b86e00;
+  --tally: #d42a20;
+
+  /* Derived */
+  --ink-muted: rgb(27 33 41 / 0.66);
+  --ink-faint: rgb(27 33 41 / 0.45);
+  --rule: rgb(27 33 41 / 0.14);
+  --rule-strong: rgb(27 33 41 / 0.28);
+  --hatch: rgb(27 33 41 / 0.32);
+  --cobalt-soft: rgb(35 80 200 / 0.12);
+  --amber-soft: rgb(184 110 0 / 0.12);
+  --tally-soft: rgb(212 42 32 / 0.1);
+  --on-cobalt: #ffffff;
+  --focus: var(--cobalt);
+
+  /* Focused-app band tints: equal lightness, low chroma */
+  --app-1: #c9d4f2;
+  --app-2: #ead8bb;
+  --app-3: #c4e0dc;
+  --app-4: #e3cbe0;
+  --app-5: #d6dcc2;
+  --app-6: #d2cdeb;
+  --app-ink: #1b2129;
+
+  /* Type */
+  --font-ui: "Archivo Variable", "Archivo", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-tc: "Martian Mono Variable", "Martian Mono", "Cascadia Mono", Consolas, monospace;
+  --step-xs: 12px;
+  --step-s: 13px;
+  --step-m: 15px;
+  --step-l: 18px;
+  --step-xl: 22px;
+  --step-2xl: 28px;
+  --step-3xl: 40px;
+
+  /* Label voice: condensed silkscreen */
+  --label-stretch: 78%;
+  --label-weight: 560;
+  --title-stretch: 118%;
+  --title-weight: 760;
+
+  /* Radius follows hierarchy */
+  --r-tape: 0;
+  --r-key: 3px;
+  --r-lamp: 999px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --rack: #1a1f27;
+    --panel: #232a34;
+    --panel-sunk: #151a21;
+    --ink: #dce2ea;
+    --cobalt: #7fa2f7;
+    --amber: #f0b03c;
+    --tally: #ff5a4e;
+
+    --ink-muted: rgb(220 226 234 / 0.68);
+    --ink-faint: rgb(220 226 234 / 0.46);
+    --rule: rgb(220 226 234 / 0.13);
+    --rule-strong: rgb(220 226 234 / 0.26);
+    --hatch: rgb(220 226 234 / 0.3);
+    --cobalt-soft: rgb(127 162 247 / 0.16);
+    --amber-soft: rgb(240 176 60 / 0.14);
+    --tally-soft: rgb(255 90 78 / 0.14);
+    --on-cobalt: #10172a;
+
+    --app-1: #34426a;
+    --app-2: #5a4a2f;
+    --app-3: #2f5752;
+    --app-4: #563f56;
+    --app-5: #4a5236;
+    --app-6: #443f69;
+    --app-ink: #e8edf3;
+  }
+}
+
+@keyframes tally-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
