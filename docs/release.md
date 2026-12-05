@@ -6,16 +6,16 @@ and verified. The workflows are `.github/workflows/release.yml` and
 `scripts/release/`; the app side is `app/src-tauri/engine/src/update.rs`
 (decisions, tested) and `app/src-tauri/src/updater.rs` (glue).
 
-Until the secrets under [Secrets and variables](#secrets-and-variables)
+Until the keys under [Secrets and variables](#secrets-and-variables)
 exist, every run still builds and smoke-tests an installer and keeps it as
-a workflow artifact, but publishes nothing.
+a workflow artifact, but signs and publishes nothing.
 
 ## Channels
 
 | Channel | Built from | Version | Files | Who gets it |
 | --- | --- | --- | --- | --- |
 | canary | every push to `main`, after the checks pass | `X.Y.Z-canary.N` | rolling pre-release `canary` | every canary install |
-| dev | tags `vX.Y.Z-dev.N`, or a manual run with channel `dev` | `X.Y.Z-dev.N` | pre-release `vX.Y.Z-dev.N` | every dev install |
+| dev | tags `vX.Y.Z-dev.N`, or a manual run on `main` with channel `dev` | `X.Y.Z-dev.N` | pre-release `vX.Y.Z-dev.N` | every dev install |
 | stable | tags `vX.Y.Z` | `X.Y.Z` | release `vX.Y.Z`, created as a draft | staged, from 10 % |
 
 A build belongs to exactly one channel. The channel is baked into the
@@ -102,8 +102,8 @@ Two things to know about the numbers:
 ## How a run works
 
 ```
-plan -> checks -> build -> smoke -> attest -> publish
-                                              promote   (stable only, when the draft is published)
+plan -> checks -> build -> smoke -> sign -> verify -> attest -> publish
+                                                                promote   (stable only, when the draft is published)
 ```
 
 - **plan** decides channel, version and release tag, and first runs the
@@ -111,24 +111,34 @@ plan -> checks -> build -> smoke -> attest -> publish
 - **checks** is `ci.yml`, called as a reusable workflow. A release is
   gated on the checks of exactly the commit it is built from, in the same
   run, for pushes, tags and manual runs alike. The alternative, starting
-  from `workflow_run` when the separate CI run finishes, cannot gate tags
+  from `workflow_run` when a separate CI run finishes, cannot gate tags
   (no CI run exists for a tag), runs with the workflow file of the default
   branch instead of the commit being released, and needs careful filtering
-  because pull request runs from forks also raise it. The price of the
-  chosen design is that a push to `main` runs the checks twice, once in
-  `ci` and once in `release`.
-- **build** (Windows) compiles with `tauri build --no-bundle`, then
-  bundles and signs with `tauri bundle`. The signing keys exist only in
-  the bundle step, so npm packages and cargo build scripts never see them.
-  It then verifies the update signature with the public key it baked into
-  the program (`segcap-verify-update`): a key pair that does not match
-  would ship a program that can never update again.
+  because pull request runs from forks also raise it.
+- **build** (Windows) compiles the app and bundles the NSIS installer
+  with `tauri build`, unsigned. This is where third-party code runs: npm
+  packages, cargo build scripts, the bundler and the installer compiler it
+  downloads. The job is given no secret and does not reference the
+  environment that holds the keys. It hands on two artifacts: the
+  installer (`segcap-installer-unsigned`) with its SHA-256 as a job
+  output, and the signature checking tool for the verify job.
 - **smoke** (a second, clean Windows machine) runs
-  `scripts/release/smoke.py`: silent install, version in the uninstall
-  entry and in the program's version resource, `segcap-app --version`,
-  start the program and require it to still be running after ten seconds,
-  silent uninstall, nothing left behind. Nothing is attested or published
-  if it fails.
+  `scripts/release/smoke.py` on that installer: silent install, version in
+  the uninstall entry and in the program's version resource,
+  `segcap-app --version`, start the program and require it to still be
+  running after ten seconds, silent uninstall, nothing left behind.
+  Nothing is signed, attested or published if it fails, so no valid update
+  signature ever exists for a build that failed it.
+- **sign** (a third Windows machine, environment `release`) is the only
+  job that holds signing keys. See [The sign job](#the-sign-job).
+- **verify** (a fourth machine, no secrets) checks the result the way the
+  app will: `segcap-verify-update`, built by the build job, verifies the
+  signed installer against the public key that was baked into this very
+  build, and that the signature binds this version. A key pair that does
+  not match would ship a program that can never update again. Without
+  code signing it also requires the installer to be byte for byte the one
+  the smoke test ran; with code signing it requires a valid Authenticode
+  signature instead.
 - **attest** records build provenance for the installer.
 - **publish** uploads the files and, for canary and dev, moves the channel
   manifest. For stable it creates a draft release with generated notes
@@ -143,10 +153,90 @@ ends with a notice and publishes nothing; for dev and stable the same
 situation is an error, because it means a tag was mistyped.
 
 Permissions are granted per job: only `publish` and `promote` can write
-releases, only `attest` can mint attestations, `build` and `smoke` can
-only read the repository. There is no `pull_request_target` trigger, and
-text that people write (tag names, workflow inputs, release notes) reaches
-scripts only through environment variables.
+releases, only `attest` can mint attestations, only `sign` sees signing
+keys, and `build`, `smoke` and `verify` can at most read the repository.
+There is no `pull_request_target` trigger, and text that people write (tag
+names, workflow inputs, release notes) reaches scripts only through
+environment variables. Actions are pinned to full commit ids, with the
+version in a comment; checkouts do not leave the workflow token in the
+git configuration.
+
+### Checks on main
+
+`release.yml` is the only workflow that runs on a push to `main`. `ci.yml`
+has no push trigger of its own: it runs for pull requests, by hand, and as
+the `checks` job of every release run. So a commit on `main` is checked
+once, and a canary is built only if the checks pass.
+
+A failing check on `main` shows as a failed run of the **release**
+workflow, with the failing job named `checks / <job>` (for example
+`checks / rust (windows-latest)`); `build` and everything after it are
+skipped. There is no separate "ci" run on `main` to look for, and a
+status badge for `main` has to point at `release.yml`, not `ci.yml`.
+
+### Two pushes close together
+
+Each push to `main` starts its own release run with its own checks. Runs
+do not cancel each other and do not wait for each other: only pull
+request runs of `ci.yml` cancel an earlier run of the same pull request.
+(The concurrency group of the checks is made of the workflow, the ref, the
+channel and, outside pull requests, the run id, so a manual dev run on
+`main` and a canary of the same commit do not collide either.)
+
+Both runs build, test and sign. They meet at **publish**, which runs one
+at a time per channel:
+
+- If the older run publishes first, the newer one publishes after it and
+  the channel ends on the newer build.
+- If the newer run publishes first, the older one finds the channel
+  already ahead and ends green with the notice "Superseded" without
+  publishing.
+- GitHub keeps at most one job waiting per concurrency group. With three
+  or more runs waiting to publish at once, an older waiting publish job is
+  cancelled in favour of the newest, and that run shows as cancelled. For
+  canary that changes nothing: the newest build is the one that counts.
+  For dev it means a tag pushed in a burst may need "Re-run failed jobs"
+  once the others are through.
+
+Canary version numbers follow the run number, so "newer" always means the
+later push.
+
+### The sign job
+
+Signing is a job of its own so that nothing that ran during the build can
+reach a key. The build job could not leak or misuse a key even if a
+dependency were malicious, because it never has one. What the sign job
+does, and does not do:
+
+- It runs on a fresh machine and checks out only `scripts/release` (the
+  helpers, standard-library Python, and one lockfile).
+- It installs one tool: the Tauri CLI, at the exact version and checksums
+  in `scripts/release/signer/package-lock.json`, with
+  `npm ci --ignore-scripts`. The CLI's packages are prebuilt programs. It
+  does not run `npm ci` for the app and does not compile this repository.
+  (With Azure Trusted Signing it also compiles `trusted-signing-cli`, at a
+  pinned version with its own lockfile, before any secret is in reach.)
+- It downloads the installer and checks it against the SHA-256 the build
+  job reported, and that the artifact holds nothing else. The installer
+  is data here: it is signed, never started.
+- If code signing is configured, it puts the Authenticode signature on
+  the installer first. That changes the file.
+- Then it writes the updater signature over the final bytes:
+  `tauri signer sign --app-version <version> <installer>`. `--app-version`
+  puts the version into the signature's trusted comment
+  (`timestamp:<t>`, `file:<name>`, `version:<version>`, tab separated),
+  which the signature covers. It is what `tauri bundle` writes when the
+  bundler signs.
+- It checks that the fresh signature names this file and this version
+  (`release.py signed`) and uploads installer and signature as
+  `segcap-installer`.
+
+What this does not protect against: a compromised build job can still
+produce a malicious installer, and the sign job would sign it. Isolation
+keeps the *keys* from third-party code; it does not vouch for the bytes.
+That is what the checks, the lockfiles (`npm ci`, `cargo --locked`) and
+the provenance attestation are for. And the code signing step covers the
+installer only, see [SmartScreen and code signing](#smartscreen-and-code-signing).
 
 ## Cutting a release
 
@@ -158,6 +248,18 @@ holds the newest build and the one before it.
 A canary can also be rebuilt by hand: Actions, release, Run workflow, on
 `main`, channel `canary`.
 
+The `canary` tag is moved to the commit of each published build with a
+forced update of the tag. That fails if the repository protects tags (a
+tag ruleset or tag protection that covers `canary`) or uses immutable
+releases. The step then only warns: the build is still published and
+installs still update, but the tag, and the commit the release page shows
+for it, stay at an older commit. The commit a canary was really built from
+is always in its manifest (`commit`), in its release notes and in its
+attestation. If you protect tags, leave `canary` and `channel-*` out of
+the rule (protect `v*`), and do not turn on immutable releases: the
+rolling `canary` release and the three `channel-*` releases are rewritten
+by design.
+
 ### Dev
 
 Either tag a commit whose base version matches:
@@ -167,8 +269,10 @@ git tag v0.2.0-dev.1 <commit>
 git push origin v0.2.0-dev.1
 ```
 
-or run the workflow by hand on any branch with channel `dev`; it then
-numbers the build itself and creates the tag `v<base>-dev.<run number>`.
+or run the workflow by hand on `main` with channel `dev`; it then numbers
+the build itself and creates the tag `v<base>-dev.<run number>`. A manual
+run on any other branch is refused in the plan job, before anything is
+built: to make a dev release of a commit that is not on `main`, tag it.
 
 ### Stable
 
@@ -278,6 +382,16 @@ What a halt does and does not do:
   after launch and then every four to five hours. An install that has
   already downloaded the update but not yet installed it drops the
   download when it sees the halt.
+- A downloaded update is never installed on the strength of an old
+  answer. Immediately before the installer runs, on "Install and restart"
+  and on quit alike, the app asks the channel again and installs only if
+  the manifest still offers exactly that version to it: not halted, still
+  inside the rollout percentage (or below `min_supported`), not replaced.
+  If the channel cannot be reached in ten seconds, nothing is installed:
+  the app is safe rather than current. On "Install and restart" the
+  download is kept and the window says why; on quit the app just quits
+  and the download happens again after the next launch. So a halt also
+  holds for installs that were offline when it was set.
 - It does not remove a version that is already installed. See Rollback.
 - The halt does not wait behind a running release. Instead the workflow
   reads the manifest back after 20 seconds. If a release replaced it in
@@ -322,29 +436,74 @@ current version again.
 Names only; values never belong in the repository, in an issue or in a
 workflow log.
 
-| Name | Kind | Needed for | What it is |
-| --- | --- | --- | --- |
-| `TAURI_SIGNING_PRIVATE_KEY` | secret | publishing anything | Updater private key, as the Tauri CLI writes it |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | secret | if the key has a password | Its password |
-| `SEGCAP_UPDATER_PUBKEY` | variable | publishing anything | The matching public key; baked into every build |
-| `WINDOWS_CERTIFICATE` | secret | code signing, option 1 | Code signing certificate with private key, PFX, base64 |
-| `WINDOWS_CERTIFICATE_PASSWORD` | secret | code signing, option 1 | Password of the PFX |
-| `WINDOWS_TIMESTAMP_URL` | variable | optional | Timestamp server; default `http://timestamp.digicert.com` |
-| `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | secrets | code signing, option 2 | App registration allowed to sign with Azure Trusted Signing |
-| `AZURE_TRUSTED_SIGNING_ENDPOINT`, `AZURE_TRUSTED_SIGNING_ACCOUNT`, `AZURE_TRUSTED_SIGNING_PROFILE` | variables | code signing, option 2 | Endpoint address, account name, certificate profile name |
-| `STABLE_INITIAL_ROLLOUT` | variable | optional | First stable rollout step in percent; default 10 |
+Secrets go into the **environment `release`**, not into the repository's
+secrets. Variables stay repository variables: they are not secret, and the
+build job, which does not reference the environment, has to read the
+public key.
 
-What happens when they are absent:
+| Name | Kind | Where | Needed for | What it is |
+| --- | --- | --- | --- | --- |
+| `TAURI_SIGNING_PRIVATE_KEY` | secret | environment `release` | publishing anything | Updater private key, as the Tauri CLI writes it |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | secret | environment `release` | if the key has a password | Its password |
+| `SEGCAP_UPDATER_PUBKEY` | variable | repository | publishing anything | The matching public key; baked into every build |
+| `WINDOWS_CERTIFICATE` | secret | environment `release` | code signing, option 1 | Code signing certificate with private key, PFX, base64 |
+| `WINDOWS_CERTIFICATE_PASSWORD` | secret | environment `release` | code signing, option 1 | Password of the PFX |
+| `WINDOWS_TIMESTAMP_URL` | variable | repository | optional | RFC 3161 timestamp server; default `http://timestamp.digicert.com` |
+| `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | secrets | environment `release` | code signing, option 2 | App registration allowed to sign with Azure Trusted Signing |
+| `AZURE_TRUSTED_SIGNING_ENDPOINT`, `AZURE_TRUSTED_SIGNING_ACCOUNT`, `AZURE_TRUSTED_SIGNING_PROFILE` | variables | repository | code signing, option 2 | Endpoint address, account name, certificate profile name |
+| `STABLE_INITIAL_ROLLOUT` | variable | repository | optional | First stable rollout step in percent; default 10 |
 
-- **No updater key, or no public key variable** (a fork, or this
-  repository before the key is added): the installer is built with updates
-  switched off, smoke-tested and kept as the workflow artifact
-  `segcap-installer` for 14 days. No release, no manifest and no
-  attestation are made, and the run is green with a notice that says so.
-  An unsigned update manifest is never published: the helper that writes
-  manifests refuses to write one without a signature.
+### The release environment
+
+Only the `sign` job names the environment, so only that job can read its
+secrets. Set it up once, before adding the key (Settings, Environments,
+New environment, name `release`):
+
+1. Under **Deployment branches and tags** choose "Selected branches and
+   tags" and add the branch `main` and the tag pattern `v*`. A workflow
+   run on any other ref then cannot start the sign job at all, whatever
+   its workflow file says. This is the point of the environment: a
+   repository secret can be read by a workflow on any branch that someone
+   with write access pushes, an environment secret only from the refs
+   listed here.
+2. Add the secrets from the table to this environment, and remove any of
+   the same name from the repository's own secrets. (A repository secret
+   of the same name still works, because jobs in an environment see both,
+   but it is then readable from every branch again.)
+3. Optional: required reviewers. Every run that signs then waits for an
+   approval, canaries included, so this suits a repository where
+   releases are rare.
+
+What the restriction means for each kind of run: canaries run on `main`;
+dev and stable tags match `v*`; manual runs are refused by the plan job
+unless they are on `main`. The `canary` tag and the `channel-*` tags never
+start a run.
+
+If the environment does not exist when the sign job first runs, GitHub
+creates it, empty and unrestricted. That is harmless (it holds nothing)
+but do restrict it before adding secrets.
+
+What happens when things are absent:
+
+- **No public key variable** (a fork, or this repository before the key
+  is added): the installer is built with updates switched off,
+  smoke-tested and kept as the workflow artifact
+  `segcap-installer-unsigned` for 14 days. The sign job is skipped, so the
+  environment is not touched, and no release, no manifest and no
+  attestation are made. The run is green with a notice that says so.
+- **Public key variable set, private key not visible to the sign job**
+  (not added yet, or added somewhere the job cannot read): the sign job
+  warns and signs nothing, and nothing after it runs. The run is green.
+  The unsigned artifact of such a run is built with updates on; it can
+  only ever take updates signed with the matching private key.
+- **A run on a ref the environment does not allow**: the sign job fails
+  with GitHub's message that the ref is not allowed to deploy to
+  `release`. Nothing is signed or published.
 - **No code signing certificate**: everything is published, with the
   updater signature but without Authenticode. See SmartScreen below.
+
+An unsigned update manifest is never published: the helper that writes
+manifests refuses to write one without a signature.
 
 ### Creating the updater key
 
@@ -362,10 +521,13 @@ The command asks for a password (use one) and writes two files:
 `~/.tauri/segcap-updater.key.pub` (public). Then:
 
 ```sh
-gh secret set TAURI_SIGNING_PRIVATE_KEY --repo roshanasingh4/segcap < ~/.tauri/segcap-updater.key
-gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD --repo roshanasingh4/segcap    # asks for the value
+gh secret set TAURI_SIGNING_PRIVATE_KEY --env release --repo roshanasingh4/segcap < ~/.tauri/segcap-updater.key
+gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD --env release --repo roshanasingh4/segcap    # asks for the value
 gh variable set SEGCAP_UPDATER_PUBKEY --repo roshanasingh4/segcap < ~/.tauri/segcap-updater.key.pub
 ```
+
+Create and restrict the environment first, see
+[The release environment](#the-release-environment).
 
 Keep a copy of the private key and its password somewhere safe and
 offline (a password manager, a hardware-encrypted drive).
@@ -378,9 +540,9 @@ offline (a password manager, a hardware-encrypted drive).
   public key, then switch the secret. Installs that skip that bridging
   update need a manual install.
 
-The first build after the secrets exist proves the pair: the build fails
+The first run after the key exists proves the pair: the verify job fails
 at "Verify update signature with the baked key" if the public and private
-keys do not belong together.
+keys do not belong together, and nothing is published.
 
 ## Verifying a download
 
@@ -442,26 +604,38 @@ wording; SmartScreen reputation still builds with downloads over time for
 standard certificates.
 
 Two ways to sign, both optional and both skipped cleanly when their
-secrets are absent:
+secrets are absent. Both run in the sign job and nowhere else:
 
 1. **A certificate file.** Set `WINDOWS_CERTIFICATE` to the base64 of a
-   PFX (`base64 -w0 codesign.pfx | gh secret set WINDOWS_CERTIFICATE`) and
-   `WINDOWS_CERTIFICATE_PASSWORD`. The build imports it into the runner's
-   certificate store for the bundle step only and removes it afterwards.
-   Note that certificate authorities now issue code signing keys on
-   hardware tokens or in cloud key stores, so a PFX is mostly an option
-   for existing certificates.
+   PFX (`base64 -w0 codesign.pfx | gh secret set WINDOWS_CERTIFICATE --env release`)
+   and `WINDOWS_CERTIFICATE_PASSWORD`. The sign job imports it into its
+   runner's certificate store, signs the installer with `signtool`
+   (SHA-256, RFC 3161 timestamp) and removes the certificate again. Note
+   that certificate authorities now issue code signing keys on hardware
+   tokens or in cloud key stores, so a PFX is mostly an option for
+   existing certificates.
 2. **Azure Trusted Signing.** Set the three `AZURE_*` secrets and the
-   three `AZURE_TRUSTED_SIGNING_*` variables. The build installs
-   `trusted-signing-cli` and Tauri calls it for every file.
+   three `AZURE_TRUSTED_SIGNING_*` variables. The sign job installs
+   `trusted-signing-cli` at a pinned version and calls it for the
+   installer.
 
-Either way Tauri signs the program, the uninstaller and the installer
-during bundling and only then writes the updater signature over the
-finished installer. Signing the installer in a later step would change the
-file and invalidate the updater signature; do not add such a step.
+Order matters and is fixed in the workflow: Authenticode first, because
+it changes the file, then the updater signature over the final bytes.
+Signing the installer again after the updater signature would invalidate
+it; do not add such a step.
 
-When code signing is configured the build fails unless the installer's
-Authenticode signature is valid.
+What is and is not signed. Only the **installer** carries the Authenticode
+signature. The program inside it (`segcap-app.exe`) and the uninstaller
+are packed into the installer by the build job, which has no certificate,
+so once installed they are unsigned files. That is the price of keeping
+the certificate out of the job that runs third-party code. It covers the
+SmartScreen prompt on the downloaded installer; it does not give the
+installed program a publisher name in Windows dialogs or in security
+software. Signing the inner files as well would need a second isolated
+step between compiling and bundling, and is not done today.
+
+When code signing is configured, the sign job and the verify job both
+fail unless the installer's Authenticode signature is valid.
 
 ## Trust model
 
@@ -469,13 +643,17 @@ What protects what, said plainly.
 
 - **The bundle is signed; the manifest is not.** The installer carries a
   minisign signature made with the private key that only exists as a
-  repository secret (and in the owner's backup). The public key is baked
-  into the program. The app installs nothing that does not verify against
-  it. The manifest is plain JSON served over HTTPS from GitHub.
-- **The signature covers the version.** The Tauri CLI writes the version
-  into the signature's trusted comment, and the app is configured to
-  require it (`requireSignedVersion`). A manifest therefore cannot present
-  an old bundle under a new version number.
+  secret of the `release` environment (and in the owner's backup). The
+  public key is baked into the program. The app installs nothing that
+  does not verify against it. The manifest is plain JSON served over
+  HTTPS from GitHub.
+- **The signature covers the version.** The sign job writes the version
+  into the signature's trusted comment, and the app requires it twice:
+  the updater plugin through `requireSignedVersion` in tauri.conf.json,
+  and the engine's own check of every downloaded bundle
+  (`update::check_download`), which has no switch. A manifest therefore
+  cannot present an old bundle under a new version number, and removing
+  the setting from the configuration does not quietly change that.
 - **The app refuses to go backwards or sideways.** It never installs a
   version that is not newer than itself, and never one whose version
   belongs to another channel. Together with the previous point: whatever a
@@ -492,11 +670,25 @@ What protects what, said plainly.
   release management, not a security boundary.
 - **What someone with the private key can do.** Sign anything. Combined
   with the ability to change a manifest, that is code execution on every
-  install of that channel. The key is the root of trust; the build keeps
-  it away from third-party code by only exposing it to the bundle step.
-- **Canary builds are signed by the same key** and built from every merge
-  to `main`. Who can merge to `main` can ship code to canary installs.
-  Dev and stable need someone who can push a tag.
+  install of that channel. The key is the root of trust. The pipeline
+  keeps it away from third-party code by giving it to one job that
+  installs a single pinned tool and runs nothing the build produced
+  ([The sign job](#the-sign-job)), and away from other branches by
+  keeping it in an environment restricted to `main` and `v*` tags.
+- **What the build job can do.** It holds no key, but it decides the
+  bytes that get signed. Code that runs there (a dependency's build
+  script, an npm package) could alter the installer, and the sign job
+  would sign the result. Lockfiles, the checks and the attestation limit
+  and expose that; the isolation of the sign job does not prevent it.
+- **Who can ship to which channel.** All three channels are signed by the
+  same key. Who can merge to `main` can ship code to canary installs, and
+  can start a manual dev run on `main`. A dev or stable release of any
+  commit needs someone who can push a `v*` tag; protect those tags if that
+  should be fewer people than can push branches. With the environment
+  restricted as described, pushing a branch (and editing the workflow on
+  it) is not enough to reach the key. Until the environment is restricted,
+  it is: anyone with write access could run a changed workflow from a
+  branch and read an unrestricted secret.
 - **Attestations and Authenticode** are for people and for Windows. The
   app does not check them.
 - **Rollout percentages are applied by the client.** An install that
@@ -524,26 +716,52 @@ on recorders.
 
 The release workflow has not run on GitHub at the time of writing. The
 helper scripts, the manifest logic, the publish, promote and rollout
-steps (against a stand-in for the GitHub CLI), the compile and bundle
-commands (on Linux, without signing) and the app's update decisions were
-exercised locally. Still unproven until the first real run:
+steps (against a stand-in for the GitHub CLI), the build command (on
+Linux) and the app's update decisions were exercised locally. The sign
+job's central step was also run locally, with a throwaway key: the CLI
+from `scripts/release/signer`, installed with `npm ci --ignore-scripts`,
+signed a file with `tauri signer sign --app-version`, and
+`segcap-verify-update` accepted the result for that version and refused
+it for another version, for changed bytes and for a signature made
+without `--app-version`. Still unproven until the first real run:
 
-- the Windows build with updater signing and the name of the produced
-  installer;
+- the Windows build and the name of the produced installer;
+- the hand-over between jobs: artifact names, the SHA-256 comparison, the
+  sign job being skipped or warning when keys are absent, and the
+  `release` environment with its branch and tag restriction;
+- the Tauri CLI from the signer lockfile on a Windows runner;
 - the smoke test's assumptions about the installer: the uninstall entry
   under `HKCU\...\Uninstall\segcap`, output of `--version` from a program
   without a console, and a clean folder after uninstall;
-- both code signing options, the Trusted Signing one in particular;
+- both code signing options: finding `signtool` on the runner image and
+  its timestamp options for the certificate, and everything about Trusted
+  Signing;
+- that checks called from `release.yml` report a failure on `main` the
+  way [Checks on main](#checks-on-main) describes;
 - attestation and release permissions as configured in the repository
   settings;
-- an update end to end on Windows: download, signature check, passive
-  install, restart.
+- an update end to end on Windows: download, signature check, the recheck
+  before installing, passive install, restart, and the restart of the app
+  when the installer cannot be started.
 
 The first canary after the key is added is the test of all of these. Its
 installer can be installed by hand; the second canary then shows whether
 the first one updates itself.
 
-One existing detail to keep in mind when testing uninstall: the default
-data folder (`%LOCALAPPDATA%\segcap`) is also where the installer puts the
-program for a per-user install. The uninstaller removes the program and
-leaves recordings alone, so the folder stays when it holds data.
+## Program folder and data folder
+
+The installer puts the program into `%LOCALAPPDATA%\segcap` (a per-user
+install). Recordings go, by default, into `%LOCALAPPDATA%\segcap-data`,
+a separate folder, so installing, updating and uninstalling never touch
+them and the uninstaller leaves an empty program folder behind.
+
+Versions before this separation used `%LOCALAPPDATA%\segcap` for both.
+An install that already has a journal or a server binding marker there
+keeps recording into it: nothing is moved and nothing is deleted. On such
+a PC the program folder still holds recordings, the uninstaller removes
+the program and leaves them alone, and the folder stays. A data folder
+chosen in Settings is used as it is, wherever it is.
+
+The smoke test starts the app with `APPDATA` and `LOCALAPPDATA` pointed at
+a scratch folder. It fails if the app creates a `segcap` folder there,
+the name that is reserved for the program under the real `LOCALAPPDATA`.
