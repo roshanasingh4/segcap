@@ -7,14 +7,26 @@
 //! file and these are muxed A+V). The server serves them in HLS with
 //! EXT-X-MAP and EXT-X-BYTERANGE, using `ProbeReport::fragment_ranges`.
 //!
-//! CONTRACT (used by segmenter, recovery and the server's verifier):
+//! CONTRACT (used by segmenter, recovery and the server's verifier): the
+//! public items of this module are stable; extend, do not change.
+//!
+//! Durability: [`Fmp4Writer::write_fragment`] writes the whole fragment with
+//! one `write_all` and then `sync_data`s the file, so after a process kill
+//! or a power loss the file is "init + K whole fragments + possibly one torn
+//! or zero-filled fragment", where K includes every fragment whose write
+//! returned. [`salvage`] finds the end of the K-th fragment and truncates
+//! there; at most the GOP being written is lost.
+//!
+//! Hostile input: [`probe`] is run by the server on uploaded files. Every
+//! size, count and offset read from the file is bounds-checked with checked
+//! arithmetic and capped, so a crafted file can end the scan early but can
+//! never panic, spin or allocate without bound.
 //!
 //! Implementation notes
 //! - Box references are ISO/IEC 14496-12 (ISOBMFF) and 14496-15 (avcC).
-//! - Every fragment is assembled in memory and handed to the OS with a single
-//!   `write_all`, so after a crash the file is "init + K whole fragments +
-//!   possibly one torn fragment". [`probe`] finds the end of the K-th
-//!   fragment and [`salvage`] truncates there.
+//! - The video sample entry carries a `colr` (nclx) box declaring BT.709
+//!   primaries, transfer and matrix with limited range, which is what the
+//!   capture pipeline produces.
 //! - Timestamps are converted from HNS to track ticks from the absolute
 //!   decode time of each sample, never by accumulating rounded durations,
 //!   so long recordings cannot drift.
@@ -309,6 +321,14 @@ fn avc1(b: &mut Vec<u8>, v: &VideoTrackConfig, avcc: &[u8]) {
         u16be(b, 0x0018); // depth
         u16be(b, 0xffff); // pre_defined = -1
         bx(b, b"avcC", |b| b.extend_from_slice(avcc));
+        // nclx: BT.709 primaries (1), transfer (1), matrix (1), limited range.
+        bx(b, b"colr", |b| {
+            b.extend_from_slice(b"nclx");
+            u16be(b, 1);
+            u16be(b, 1);
+            u16be(b, 1);
+            b.push(0); // full_range_flag = 0, reserved = 0
+        });
     });
 }
 
@@ -324,7 +344,10 @@ fn build_avcc(v: &VideoTrackConfig) -> anyhow::Result<Vec<u8>> {
         v.width > 0 && v.height > 0 && v.width <= 0xffff && v.height <= 0xffff,
         "bad video size"
     );
-    ensure!(v.fps > 0, "fps must be positive");
+    ensure!(
+        v.fps > 0 && v.fps <= VIDEO_TIMESCALE,
+        "fps must be in 1..={VIDEO_TIMESCALE}"
+    );
     let mut b = vec![
         1,        // configurationVersion
         v.sps[1], // AVCProfileIndication
@@ -444,6 +467,8 @@ struct TrunEntry {
 struct TrackRun<'a> {
     track_id: u32,
     base_decode_time: u64,
+    /// Tick just past the last sample (base + sum of durations).
+    end_ticks: u64,
     entries: Vec<TrunEntry>,
     samples: Vec<&'a EncodedSample>,
     has_cto: bool,
@@ -451,21 +476,32 @@ struct TrackRun<'a> {
 
 /// Build the run for one track. Each sample's duration runs to the next
 /// sample's dts; the last sample uses its own `duration`, or `nominal_ticks`
-/// if that is 0.
+/// if that is not positive. Every duration must come out as at least one
+/// tick, and the first dts must be after `prev_last_dts_ticks` (the last
+/// sample of this track in the previous fragment).
 fn plan_track<'a>(
     track_id: u32,
     timescale: u32,
     samples: Vec<&'a EncodedSample>,
     nominal_ticks: u32,
     is_video: bool,
+    prev_last_dts_ticks: Option<i64>,
 ) -> anyhow::Result<TrackRun<'a>> {
     let mut entries = Vec::with_capacity(samples.len());
     let mut has_cto = false;
     let mut base = 0u64;
+    let mut end = 0u64;
     for (i, s) in samples.iter().enumerate() {
         ensure!(s.dts >= 0, "negative dts {} on track {track_id}", s.dts);
         let t = hns_to_ticks(s.dts, timescale);
         if i == 0 {
+            if let Some(prev) = prev_last_dts_ticks {
+                ensure!(
+                    t > prev,
+                    "dts goes backwards across fragments on track {track_id} \
+                     ({t} ticks after {prev})"
+                );
+            }
             base = t as u64;
         }
         let duration = match samples.get(i + 1) {
@@ -478,9 +514,20 @@ fn plan_track<'a>(
                 );
                 hns_to_ticks(next.dts, timescale) - t
             }
-            None if s.duration > 0 => hns_to_ticks(s.dts + s.duration, timescale) - t,
+            None if s.duration > 0 => {
+                let end_hns = s
+                    .dts
+                    .checked_add(s.duration)
+                    .context("dts + duration overflows")?;
+                hns_to_ticks(end_hns, timescale) - t
+            }
             None => i64::from(nominal_ticks),
         };
+        ensure!(
+            duration > 0,
+            "sample at dts {} on track {track_id} lasts less than one tick of 1/{timescale} s",
+            s.dts
+        );
         let cto = hns_to_ticks(s.pts, timescale) - t;
         has_cto |= cto != 0;
         let flags = if !is_video || s.keyframe {
@@ -488,8 +535,12 @@ fn plan_track<'a>(
         } else {
             FLAGS_NON_SYNC
         };
+        let duration = u32::try_from(duration).context("sample duration out of range")?;
+        end = (t as u64)
+            .checked_add(u64::from(duration))
+            .context("decode time overflows")?;
         entries.push(TrunEntry {
-            duration: u32::try_from(duration).context("sample duration out of range")?,
+            duration,
             size: u32::try_from(s.data.len()).context("sample too large")?,
             flags,
             cto: i32::try_from(cto).context("composition offset out of range")?,
@@ -498,6 +549,7 @@ fn plan_track<'a>(
     Ok(TrackRun {
         track_id,
         base_decode_time: base,
+        end_ticks: end,
         entries,
         samples,
         has_cto,
@@ -575,22 +627,47 @@ fn build_fragment(sequence: u32, runs: &[TrackRun<'_>]) -> anyhow::Result<Vec<u8
     Ok(out)
 }
 
+/// Per-track state the writer keeps across fragments.
+#[derive(Debug, Clone, Copy, Default)]
+struct TrackState {
+    /// dts (ticks) of the last sample written.
+    last_dts: Option<i64>,
+    /// First sample's dts and the end of the last sample, in ticks.
+    first_ticks: Option<u64>,
+    end_ticks: u64,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InjectFailure {
+    /// Write half the fragment, then fail; rollback works.
+    PartialWrite,
+    /// Write half the fragment, then fail, and the rollback fails too.
+    PartialWriteNoRollback,
+}
+
 /// Writes one segment file. Not thread-safe; owned by the segmenter.
 pub struct Fmp4Writer {
     file: File,
     path: PathBuf,
     hasher: Sha256,
-    /// Bytes durably handed to the OS so far (init + whole fragments).
+    /// Bytes written and synced so far (init + whole fragments).
     len: u64,
     sequence: u32,
     nominal_video_ticks: u32,
     audio_rate: Option<u32>,
+    video: TrackState,
+    audio: TrackState,
     /// Set if a failed write could not be rolled back; the file then has a
     /// torn tail and further appends would be unreachable by `probe`.
     poisoned: bool,
+    #[cfg(test)]
+    inject: Option<InjectFailure>,
 }
 
 impl Fmp4Writer {
+    /// Create the file (failing if it already exists: a path collision must
+    /// never wipe an earlier segment) and write the init segment.
     pub fn create(
         path: &Path,
         video: &VideoTrackConfig,
@@ -599,13 +676,13 @@ impl Fmp4Writer {
         let init = build_init(video, audio)?;
         let mut file = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(path)
             .with_context(|| format!("create {}", path.display()))?;
         file.write_all(&init)
             .with_context(|| format!("write init segment to {}", path.display()))?;
-        file.flush()?;
+        file.sync_data()
+            .with_context(|| format!("fsync {}", path.display()))?;
         let mut hasher = Sha256::new();
         hasher.update(&init);
         Ok(Self {
@@ -616,17 +693,23 @@ impl Fmp4Writer {
             sequence: 0,
             nominal_video_ticks: (VIDEO_TIMESCALE / video.fps).max(1),
             audio_rate: audio.map(|a| a.sample_rate),
+            video: TrackState::default(),
+            audio: TrackState::default(),
             poisoned: false,
+            #[cfg(test)]
+            inject: None,
         })
     }
 
-    /// Write one fragment containing these samples (video GOP + overlapping audio).
-    /// Flushes to the OS before returning.
+    /// Write one fragment containing these samples (video GOP + overlapping
+    /// audio) and `sync_data` the file before returning, so the fragment
+    /// survives a process kill and a power loss.
     ///
-    /// Within each track samples must have strictly increasing dts. Each
-    /// sample lasts until the next one; the last sample of a track uses its
-    /// `duration`, or the nominal frame duration (video) or 1024 samples
-    /// (AAC) when that is 0.
+    /// Within each track samples must have strictly increasing dts, also
+    /// across fragments. Each sample lasts until the next one; the last
+    /// sample of a track uses its `duration`, or the nominal frame duration
+    /// (video) or 1024 samples (AAC) when that is not positive. Every
+    /// duration must be at least one tick. Rejected input writes nothing.
     pub fn write_fragment(&mut self, samples: &[EncodedSample]) -> anyhow::Result<()> {
         ensure!(
             !self.poisoned,
@@ -650,6 +733,7 @@ impl Fmp4Writer {
                 video,
                 self.nominal_video_ticks,
                 true,
+                self.video.last_dts,
             )?);
         }
         if !audio.is_empty() {
@@ -662,22 +746,64 @@ impl Fmp4Writer {
                 audio,
                 AAC_FRAME_SAMPLES,
                 false,
+                self.audio.last_dts,
             )?);
         }
         let sequence = self.sequence + 1;
         let frag = build_fragment(sequence, &runs)?;
 
-        if let Err(e) = self.file.write_all(&frag).and_then(|()| self.file.flush()) {
+        if let Err(e) = self.write_and_sync(&frag) {
             // Roll back a partial write so the next fragment lands on a box
             // boundary. If even that fails, refuse further writes.
-            let rolled_back = self.file.set_len(self.len).is_ok()
-                && self.file.seek(SeekFrom::Start(self.len)).is_ok();
+            let rolled_back = self.rollback().is_ok();
             self.poisoned = !rolled_back;
             return Err(e).with_context(|| format!("write fragment to {}", self.path.display()));
         }
         self.hasher.update(&frag);
         self.len += frag.len() as u64;
         self.sequence = sequence;
+        for r in &runs {
+            let st = if r.track_id == VIDEO_TRACK_ID {
+                &mut self.video
+            } else {
+                &mut self.audio
+            };
+            st.first_ticks.get_or_insert(r.base_decode_time);
+            st.end_ticks = r.end_ticks;
+            st.last_dts = r.samples.last().map(|s| {
+                hns_to_ticks(
+                    s.dts,
+                    if r.track_id == VIDEO_TRACK_ID {
+                        VIDEO_TIMESCALE
+                    } else {
+                        self.audio_rate.unwrap_or(1)
+                    },
+                )
+            });
+        }
+        Ok(())
+    }
+
+    fn write_and_sync(&mut self, frag: &[u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(inject) = self.inject {
+            let _ = inject;
+            self.file.write_all(&frag[..frag.len() / 2])?;
+            return Err(std::io::Error::other("injected write failure"));
+        }
+        self.file.write_all(frag)?;
+        // One fdatasync per fragment (about one per second): the fragment is
+        // on stable storage before the caller is told it was written.
+        self.file.sync_data()
+    }
+
+    fn rollback(&mut self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.inject == Some(InjectFailure::PartialWriteNoRollback) {
+            return Err(std::io::Error::other("injected rollback failure"));
+        }
+        self.file.set_len(self.len)?;
+        self.file.seek(SeekFrom::Start(self.len))?;
         Ok(())
     }
 
@@ -694,6 +820,16 @@ impl Fmp4Writer {
     /// Number of fragments written so far.
     pub fn fragments(&self) -> u32 {
         self.sequence
+    }
+
+    /// Video span written so far, in HNS converted from ticks: (start, end).
+    /// Matches what [`probe`] reports for the file, exactly.
+    pub fn video_span_hns(&self) -> Option<(i64, i64)> {
+        let first = self.video.first_ticks?;
+        Some((
+            ticks_to_hns(first as i64, VIDEO_TIMESCALE),
+            ticks_to_hns(self.video.end_ticks as i64, VIDEO_TIMESCALE),
+        ))
     }
 
     /// fsync and close. Returns file size.
@@ -902,6 +1038,15 @@ fn parse_moov(p: &[u8]) -> Result<Vec<TrackInfo>, FormatError> {
     Ok(tracks)
 }
 
+/// Hostile-input limits. The server runs [`probe`] on uploaded files, so no
+/// field may make it allocate, loop or compute without bound.
+const MAX_SAMPLES_PER_TRUN: u32 = 1_000_000;
+/// Upper bound on fragments scanned per file (a 60 s segment has 60).
+const MAX_FRAGMENTS: u32 = if cfg!(test) { 64 } else { 100_000 };
+/// Upper bound on the boxes read into memory.
+const MAX_MOOV: u64 = 4 * 1024 * 1024;
+const MAX_MOOF: u64 = 16 * 1024 * 1024;
+
 /// What one traf contributes.
 #[derive(Debug)]
 struct TrafInfo {
@@ -909,16 +1054,25 @@ struct TrafInfo {
     base_decode_time: Option<u64>,
     samples: u32,
     duration_ticks: u64,
-    /// Absolute byte ranges [start, end) of the sample data.
+    /// Absolute byte ranges [start, end) of each trun's sample data.
     data: Vec<(u64, u64)>,
+    /// Absolute (offset, size) of every sample; filled only on request.
+    sample_ranges: Vec<(u64, u32)>,
+}
+
+fn add(a: u64, b: u64) -> Result<u64, FormatError> {
+    a.checked_add(b)
+        .ok_or_else(|| malformed("arithmetic overflow"))
 }
 
 fn parse_moof(
     p: &[u8],
     moof_start: u64,
     tracks: &[TrackInfo],
+    collect_samples: bool,
 ) -> Result<Vec<TrafInfo>, FormatError> {
     let mut out = Vec::new();
+    let mut total_samples = 0u32;
     for (t, traf) in children(p)? {
         if &t != b"traf" {
             continue;
@@ -960,6 +1114,7 @@ fn parse_moof(
             samples: 0,
             duration_ticks: 0,
             data: Vec::new(),
+            sample_ranges: Vec::new(),
         };
         let mut cursor = base;
         for (t, body) in children(traf)? {
@@ -967,11 +1122,15 @@ fn parse_moof(
                 b"tfdt" => {
                     let mut r = Rd::new(body);
                     let (v, _) = r.full()?;
-                    info.base_decode_time = Some(if v == 1 {
+                    let tfdt = if v == 1 {
                         r.u64()?
                     } else {
                         u64::from(r.u32()?)
-                    });
+                    };
+                    if tfdt > i64::MAX as u64 {
+                        return Err(malformed("tfdt out of range"));
+                    }
+                    info.base_decode_time = Some(tfdt);
                 }
                 b"trun" => {
                     let mut r = Rd::new(body);
@@ -986,43 +1145,74 @@ fn parse_moof(
                     if tf & TRUN_FIRST_SAMPLE_FLAGS != 0 {
                         r.u32()?;
                     }
-                    let per_sample = [TRUN_DURATION, TRUN_SIZE, TRUN_FLAGS, TRUN_CTO]
+                    let per_sample = 4 * [TRUN_DURATION, TRUN_SIZE, TRUN_FLAGS, TRUN_CTO]
                         .iter()
                         .filter(|&&f| tf & f != 0)
                         .count();
-                    // Reject counts the payload cannot possibly hold before looping.
-                    if (count as usize).saturating_mul(per_sample * 4) > body.len() {
-                        return Err(malformed("trun sample count exceeds box"));
+                    // Bound the count before looping: by what the payload can
+                    // hold, or by a fixed cap when no per-sample fields exist.
+                    let remaining = body.len() - r.p;
+                    let cap = remaining
+                        .checked_div(per_sample)
+                        .map_or(MAX_SAMPLES_PER_TRUN as usize, |c| {
+                            c.min(MAX_SAMPLES_PER_TRUN as usize)
+                        });
+                    if count as usize > cap {
+                        return Err(malformed("trun sample count too large"));
+                    }
+                    if count > 0 && tf & TRUN_SIZE == 0 && def_size == 0 {
+                        return Err(malformed("trun without sample sizes"));
                     }
                     let mut size_sum = 0u64;
-                    for _ in 0..count {
-                        let d = if tf & TRUN_DURATION != 0 {
-                            r.u32()?
-                        } else {
-                            def_dur
-                        };
-                        let s = if tf & TRUN_SIZE != 0 {
-                            r.u32()?
-                        } else {
-                            def_size
-                        };
-                        if tf & TRUN_FLAGS != 0 {
-                            r.u32()?;
+                    let mut dur_sum = 0u64;
+                    if per_sample == 0 && !collect_samples {
+                        // Constant fields: no need to iterate.
+                        size_sum = u64::from(count) * u64::from(def_size);
+                        dur_sum = u64::from(count) * u64::from(def_dur);
+                    } else {
+                        for _ in 0..count {
+                            let d = if tf & TRUN_DURATION != 0 {
+                                r.u32()?
+                            } else {
+                                def_dur
+                            };
+                            let s = if tf & TRUN_SIZE != 0 {
+                                r.u32()?
+                            } else {
+                                def_size
+                            };
+                            if tf & TRUN_FLAGS != 0 {
+                                r.u32()?;
+                            }
+                            if tf & TRUN_CTO != 0 {
+                                r.u32()?; // signed in v1; only skipped here
+                            }
+                            if collect_samples {
+                                info.sample_ranges.push((add(cursor, size_sum)?, s));
+                            }
+                            dur_sum = add(dur_sum, u64::from(d))?;
+                            size_sum = add(size_sum, u64::from(s))?;
                         }
-                        if tf & TRUN_CTO != 0 {
-                            r.u32()?;
-                        }
-                        info.duration_ticks += u64::from(d);
-                        size_sum += u64::from(s);
                     }
-                    info.samples += count;
-                    info.data.push((cursor, cursor + size_sum));
-                    cursor += size_sum;
+                    info.duration_ticks = add(info.duration_ticks, dur_sum)?;
+                    info.samples = info
+                        .samples
+                        .checked_add(count)
+                        .ok_or_else(|| malformed("sample count overflow"))?;
+                    let end = add(cursor, size_sum)?;
+                    info.data.push((cursor, end));
+                    cursor = end;
                 }
                 _ => {}
             }
         }
+        total_samples = total_samples
+            .checked_add(info.samples)
+            .ok_or_else(|| malformed("sample count overflow"))?;
         out.push(info);
+    }
+    if total_samples == 0 {
+        return Err(malformed("moof without samples"));
     }
     Ok(out)
 }
@@ -1038,7 +1228,7 @@ struct BoxHeader {
 /// Read a top-level box header at `pos`. `None` means the header itself is
 /// cut off or nonsensical, which ends the scan.
 fn read_header(f: &mut File, pos: u64, file_len: u64) -> std::io::Result<Option<BoxHeader>> {
-    if pos + 8 > file_len {
+    if file_len.saturating_sub(pos) < 8 {
         return Ok(None);
     }
     let mut h = [0u8; 16];
@@ -1050,7 +1240,7 @@ fn read_header(f: &mut File, pos: u64, file_len: u64) -> std::io::Result<Option<
     let (size, header_len) = match size32 {
         0 => (file_len - pos, 8),
         1 => {
-            if pos + 16 > file_len {
+            if file_len - pos < 16 {
                 return Ok(None);
             }
             f.read_exact(&mut h[8..16])?;
@@ -1063,20 +1253,21 @@ fn read_header(f: &mut File, pos: u64, file_len: u64) -> std::io::Result<Option<
     if size < header_len {
         return Ok(None);
     }
+    let Some(end) = pos.checked_add(size) else {
+        return Ok(None);
+    };
     Ok(Some(BoxHeader {
         typ,
         start: pos,
         header_len,
-        end: pos.saturating_add(size),
+        end,
     }))
 }
 
-/// Upper bound on metadata boxes we read into memory (moov, moof).
-const MAX_META_BOX: u64 = 64 * 1024 * 1024;
-
-fn read_payload(f: &mut File, h: &BoxHeader) -> anyhow::Result<Vec<u8>> {
+/// Read a box payload into memory, refusing anything above `max` bytes.
+fn read_payload(f: &mut File, h: &BoxHeader, max: u64) -> anyhow::Result<Vec<u8>> {
     let len = h.end - h.start - h.header_len;
-    if len > MAX_META_BOX {
+    if len > max {
         return Err(malformed(format!("{} box too large", String::from_utf8_lossy(&h.typ))).into());
     }
     let mut buf = vec![0u8; len as usize];
@@ -1085,146 +1276,284 @@ fn read_payload(f: &mut File, h: &BoxHeader) -> anyhow::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Scan a file. Errors are either `std::io::Error` or [`FormatError`]
-/// (inside `anyhow`); a truncated or garbled tail after the init segment is
-/// not an error, it just ends the scan.
-fn scan(path: &Path) -> anyhow::Result<ProbeReport> {
-    let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let file_len = f.metadata()?.len();
-
-    // Phase 1: ftyp then moov (free/skip/uuid allowed in between).
-    let mut pos = 0u64;
-    let mut seen_ftyp = false;
-    let (tracks, init_len) = loop {
-        let Some(h) = read_header(&mut f, pos, file_len)? else {
-            return Err(malformed("file ends before the init segment is complete").into());
-        };
-        if h.end > file_len {
-            return Err(malformed("file ends before the init segment is complete").into());
-        }
-        match &h.typ {
-            b"ftyp" if pos == 0 => seen_ftyp = true,
-            b"moov" if seen_ftyp => break (parse_moov(&read_payload(&mut f, &h)?)?, h.end),
-            b"free" | b"skip" | b"uuid" if seen_ftyp => {}
-            t => {
-                return Err(malformed(format!(
-                    "unexpected box '{}' at {pos} before moov",
-                    String::from_utf8_lossy(t)
-                ))
-                .into())
-            }
-        }
-        pos = h.end;
-    };
-    let video = tracks
-        .iter()
-        .find(|t| &t.handler == b"vide")
-        .ok_or_else(|| malformed("no video track"))?
-        .clone();
-    let audio = tracks.iter().find(|t| &t.handler == b"soun").cloned();
-
-    // Phase 2: moof + mdat pairs until the first incomplete or unexpected box.
-    let mut rep = ProbeReport {
-        init_len,
-        fragments: 0,
-        fragment_ranges: Vec::new(),
-        video_samples: 0,
-        audio_samples: 0,
-        complete_len: init_len,
-        duration_hns: 0,
-        start_hns: 0,
-        has_audio: audio.is_some(),
-        width: video.width,
-        height: video.height,
-    };
-    let mut video_start: Option<u64> = None;
-    let mut video_end: u64 = 0;
-    pos = init_len;
-    while let Some(h) = read_header(&mut f, pos, file_len)? {
-        if h.end > file_len {
-            break; // torn box
-        }
-        match &h.typ {
-            b"moof" => {
-                let Ok(trafs) = parse_moof(&read_payload(&mut f, &h)?, h.start, &tracks) else {
-                    break;
-                };
-                let Some(mdat) = read_header(&mut f, h.end, file_len)? else {
-                    break;
-                };
-                if &mdat.typ != b"mdat" || mdat.end > file_len {
-                    break;
-                }
-                let payload = (mdat.start + mdat.header_len, mdat.end);
-                let in_mdat = trafs
-                    .iter()
-                    .flat_map(|t| t.data.iter())
-                    .all(|&(s, e)| s >= payload.0 && e <= payload.1);
-                if !in_mdat {
-                    break; // sample data points outside its mdat: corrupt
-                }
-                // Video span of this fragment, in ticks. A fragment without
-                // video (never written by segcap) gets an empty span.
-                let mut frag_span = (video_end, video_end);
-                for t in &trafs {
-                    if t.track_id == video.id {
-                        rep.video_samples += t.samples;
-                        let base = t.base_decode_time.unwrap_or(video_end);
-                        video_start.get_or_insert(base);
-                        frag_span = (base, base + t.duration_ticks);
-                        video_end = video_end.max(base + t.duration_ticks);
-                    } else if audio.as_ref().is_some_and(|a| a.id == t.track_id) {
-                        rep.audio_samples += t.samples;
-                    }
-                }
-                let ts = video.timescale;
-                let start_hns = ticks_to_hns(frag_span.0 as i64, ts);
-                rep.fragment_ranges.push(FragmentInfo {
-                    offset: h.start,
-                    len: mdat.end - h.start,
-                    start_hns,
-                    // Difference of converted end points, so consecutive
-                    // fragments tile exactly in HNS.
-                    duration_hns: ticks_to_hns(frag_span.1 as i64, ts) - start_hns,
-                });
-                rep.fragments += 1;
-                rep.complete_len = mdat.end;
-                pos = mdat.end;
-            }
-            // Boxes that may legally sit between fragments.
-            b"free" | b"skip" | b"styp" | b"sidx" | b"prft" | b"emsg" | b"uuid" => pos = h.end,
-            _ => break,
-        }
-    }
-    if let Some(start) = video_start {
-        let ts = video.timescale;
-        let start_hns = ticks_to_hns(start as i64, ts);
-        rep.start_hns = start_hns;
-        rep.duration_hns = ticks_to_hns(video_end as i64, ts) - start_hns;
-    }
-    Ok(rep)
+/// Scan state shared by [`probe`] and [`salvage`].
+struct Scanner {
+    f: File,
+    file_len: u64,
+    tracks: Vec<TrackInfo>,
+    video: TrackInfo,
+    audio: Option<TrackInfo>,
+    init_len: u64,
 }
 
-/// Parse a segment (possibly truncated by a crash) and describe what is complete.
+impl Scanner {
+    /// Open and parse the init segment. Errors are `std::io::Error` or
+    /// [`FormatError`] (inside `anyhow`).
+    fn open(path: &Path) -> anyhow::Result<Self> {
+        let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let file_len = f.metadata()?.len();
+        // ftyp then moov (free/skip/uuid allowed in between).
+        let mut pos = 0u64;
+        let mut seen_ftyp = false;
+        let (tracks, init_len) = loop {
+            let Some(h) = read_header(&mut f, pos, file_len)? else {
+                return Err(malformed("file ends before the init segment is complete").into());
+            };
+            if h.end > file_len {
+                return Err(malformed("file ends before the init segment is complete").into());
+            }
+            match &h.typ {
+                b"ftyp" if pos == 0 => seen_ftyp = true,
+                b"moov" if seen_ftyp => {
+                    break (parse_moov(&read_payload(&mut f, &h, MAX_MOOV)?)?, h.end)
+                }
+                b"free" | b"skip" | b"uuid" if seen_ftyp => {}
+                t => {
+                    return Err(malformed(format!(
+                        "unexpected box '{}' at {pos} before moov",
+                        String::from_utf8_lossy(t)
+                    ))
+                    .into())
+                }
+            }
+            pos = h.end;
+        };
+        let video = tracks
+            .iter()
+            .find(|t| &t.handler == b"vide")
+            .ok_or_else(|| malformed("no video track"))?
+            .clone();
+        let audio = tracks.iter().find(|t| &t.handler == b"soun").cloned();
+        Ok(Self {
+            f,
+            file_len,
+            tracks,
+            video,
+            audio,
+            init_len,
+        })
+    }
+
+    /// Walk moof + mdat pairs from the end of the init segment, stopping at
+    /// the first incomplete, unexpected or invalid box, or at `limit` bytes.
+    /// Only I/O errors are returned; bad bytes simply end the scan.
+    fn scan(&mut self, limit: u64) -> anyhow::Result<ProbeReport> {
+        let file_len = self.file_len.min(limit);
+        let ts = self.video.timescale;
+        let mut rep = ProbeReport {
+            init_len: self.init_len,
+            fragments: 0,
+            fragment_ranges: Vec::new(),
+            video_samples: 0,
+            audio_samples: 0,
+            complete_len: self.init_len,
+            duration_hns: 0,
+            start_hns: 0,
+            has_audio: self.audio.is_some(),
+            width: self.video.width,
+            height: self.video.height,
+        };
+        let mut video_start: Option<u64> = None;
+        let mut video_end: u64 = 0;
+        let mut pos = self.init_len;
+        while rep.fragments < MAX_FRAGMENTS {
+            let Some(h) = read_header(&mut self.f, pos, file_len)? else {
+                break;
+            };
+            if h.end > file_len {
+                break; // torn box
+            }
+            match &h.typ {
+                b"moof" => {
+                    let Some(frag) = self.fragment_at(&h, file_len, video_end, false)? else {
+                        break;
+                    };
+                    let (Some(video_samples), Some(audio_samples)) = (
+                        rep.video_samples.checked_add(frag.video_samples),
+                        rep.audio_samples.checked_add(frag.audio_samples),
+                    ) else {
+                        break;
+                    };
+                    rep.video_samples = video_samples;
+                    rep.audio_samples = audio_samples;
+                    if frag.has_video {
+                        video_start.get_or_insert(frag.span.0);
+                        video_end = video_end.max(frag.span.1);
+                    }
+                    let start_hns = ticks_to_hns(frag.span.0 as i64, ts);
+                    rep.fragment_ranges.push(FragmentInfo {
+                        offset: h.start,
+                        len: frag.end - h.start,
+                        start_hns,
+                        // Difference of converted end points, so consecutive
+                        // fragments tile exactly in HNS.
+                        duration_hns: ticks_to_hns(frag.span.1 as i64, ts) - start_hns,
+                    });
+                    rep.fragments += 1;
+                    rep.complete_len = frag.end;
+                    pos = frag.end;
+                }
+                // Boxes that may legally sit between fragments.
+                b"free" | b"skip" | b"styp" | b"sidx" | b"prft" | b"emsg" | b"uuid" => pos = h.end,
+                _ => break,
+            }
+        }
+        if let Some(start) = video_start {
+            let start_hns = ticks_to_hns(start as i64, ts);
+            rep.start_hns = start_hns;
+            rep.duration_hns = ticks_to_hns(video_end as i64, ts) - start_hns;
+        }
+        Ok(rep)
+    }
+
+    /// Validate the moof at `h` and the mdat after it. `None` if the pair is
+    /// incomplete or invalid (which ends a scan).
+    fn fragment_at(
+        &mut self,
+        h: &BoxHeader,
+        file_len: u64,
+        prev_video_end: u64,
+        collect_samples: bool,
+    ) -> anyhow::Result<Option<Fragment>> {
+        let payload = match read_payload(&mut self.f, h, MAX_MOOF) {
+            Ok(p) => p,
+            Err(e) if is_format_error(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Ok(trafs) = parse_moof(&payload, h.start, &self.tracks, collect_samples) else {
+            return Ok(None);
+        };
+        let Some(mdat) = read_header(&mut self.f, h.end, file_len)? else {
+            return Ok(None);
+        };
+        if &mdat.typ != b"mdat" || mdat.end > file_len {
+            return Ok(None);
+        }
+        let body = (mdat.start + mdat.header_len, mdat.end);
+        let in_mdat = trafs
+            .iter()
+            .flat_map(|t| t.data.iter())
+            .all(|&(s, e)| s >= body.0 && e <= body.1);
+        if !in_mdat {
+            return Ok(None); // sample data points outside its mdat: corrupt
+        }
+        let mut frag = Fragment {
+            end: mdat.end,
+            span: (prev_video_end, prev_video_end),
+            has_video: false,
+            video_samples: 0,
+            audio_samples: 0,
+            video_sample_ranges: Vec::new(),
+        };
+        for t in trafs {
+            if t.track_id == self.video.id {
+                let base = t.base_decode_time.unwrap_or(prev_video_end);
+                let Some(end) = base
+                    .checked_add(t.duration_ticks)
+                    .filter(|&e| e <= i64::MAX as u64)
+                else {
+                    return Ok(None);
+                };
+                frag.span = (base, end);
+                frag.has_video = true;
+                frag.video_samples = frag.video_samples.saturating_add(t.samples);
+                frag.video_sample_ranges.extend(t.sample_ranges);
+            } else if self.audio.as_ref().is_some_and(|a| a.id == t.track_id) {
+                frag.audio_samples = frag.audio_samples.saturating_add(t.samples);
+            }
+        }
+        Ok(Some(frag))
+    }
+
+    /// Check that every video sample of the fragment at `offset` is a walk of
+    /// AVCC length-prefixed NAL units ending exactly at the sample end. A
+    /// zero-filled region (what NTFS can leave after a power loss when the
+    /// file size was extended but the data never written) fails this, since
+    /// a NAL length of 0 is invalid.
+    fn video_payload_plausible(&mut self, offset: u64) -> anyhow::Result<bool> {
+        let Some(h) = read_header(&mut self.f, offset, self.file_len)? else {
+            return Ok(false);
+        };
+        let Some(frag) = self.fragment_at(&h, self.file_len, 0, true)? else {
+            return Ok(false);
+        };
+        let mut buf = Vec::new();
+        for (start, size) in frag.video_sample_ranges {
+            buf.resize(size as usize, 0);
+            self.f.seek(SeekFrom::Start(start))?;
+            self.f.read_exact(&mut buf)?;
+            let mut p = 0usize;
+            while p < buf.len() {
+                if buf.len() - p < 4 {
+                    return Ok(false);
+                }
+                let n = u32::from_be_bytes([buf[p], buf[p + 1], buf[p + 2], buf[p + 3]]) as usize;
+                if n == 0 || n > buf.len() - p - 4 {
+                    return Ok(false);
+                }
+                p += 4 + n;
+            }
+            if buf.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// One validated moof + mdat pair.
+struct Fragment {
+    /// Byte offset just past the mdat.
+    end: u64,
+    /// Video decode span in ticks.
+    span: (u64, u64),
+    has_video: bool,
+    video_samples: u32,
+    audio_samples: u32,
+    video_sample_ranges: Vec<(u64, u32)>,
+}
+
+/// Parse a segment (possibly truncated by a crash) and describe what is
+/// complete. Never panics on hostile input: anything invalid after the init
+/// segment just ends the scan, and the report covers the valid prefix.
 pub fn probe(path: &Path) -> anyhow::Result<ProbeReport> {
-    scan(path)
+    Scanner::open(path)?.scan(u64::MAX)
 }
 
 /// Truncate a crashed segment to its last complete fragment. Returns the
 /// report for the salvaged file, or `None` if not even one fragment survived.
 ///
+/// Beyond [`probe`]'s structural checks, the last fragments' video payloads
+/// must be well-formed AVCC (see `video_payload_plausible`); trailing
+/// fragments that fail are dropped, which catches a zero-filled tail after
+/// power loss.
+///
 /// I/O errors (including a missing file) are returned as errors so the
 /// caller never deletes data it merely failed to read. A file whose init
 /// segment is incomplete or malformed has nothing playable and yields `None`.
 pub fn salvage(path: &Path) -> anyhow::Result<Option<ProbeReport>> {
-    let rep = match scan(path) {
-        Ok(r) => r,
-        Err(e) if e.downcast_ref::<FormatError>().is_some() => return Ok(None),
+    let mut scanner = match Scanner::open(path) {
+        Ok(s) => s,
+        Err(e) if is_format_error(&e) => return Ok(None),
         Err(e) => return Err(e),
     };
+    let mut rep = scanner.scan(u64::MAX)?;
+    while let Some(last) = rep.fragment_ranges.last() {
+        if scanner.video_payload_plausible(last.offset)? {
+            break;
+        }
+        tracing::warn!(
+            path = %path.display(),
+            offset = last.offset,
+            "dropping a fragment whose video payload is not valid AVCC"
+        );
+        let limit = last.offset;
+        rep = scanner.scan(limit)?;
+    }
     if rep.fragments == 0 {
         return Ok(None);
     }
+    drop(scanner);
     let f = OpenOptions::new()
         .write(true)
         .open(path)
@@ -1245,6 +1574,17 @@ pub fn salvage(path: &Path) -> anyhow::Result<Option<ProbeReport>> {
 /// as opposed to an I/O failure.
 pub fn is_format_error(err: &anyhow::Error) -> bool {
     err.downcast_ref::<FormatError>().is_some()
+}
+
+/// A well-formed AVCC payload of exactly `len` bytes (one NAL unit), for
+/// tests across the crate. `len` must be at least 5.
+#[cfg(test)]
+pub(crate) fn test_avcc(len: usize, fill: u8) -> Vec<u8> {
+    assert!(len >= 5);
+    let mut v = ((len - 4) as u32).to_be_bytes().to_vec();
+    v.push(0x41); // non-IDR slice NAL header
+    v.resize(len, fill | 1);
+    v
 }
 
 #[cfg(test)]
@@ -1280,7 +1620,7 @@ mod tests {
             dts,
             duration: 0,
             keyframe: key,
-            data: vec![n as u8; len],
+            data: test_avcc(len.max(5), n as u8),
         }
     }
 
@@ -1351,6 +1691,7 @@ mod tests {
     }
 
     fn write_test_file(path: &Path, gops: i64) -> (u64, Vec<u64>) {
+        let _ = std::fs::remove_file(path);
         let mut w = Fmp4Writer::create(path, &video_cfg(), Some(&audio_cfg())).unwrap();
         let mut ends = Vec::new();
         let mut a = 0i64;
@@ -1488,8 +1829,8 @@ mod tests {
         nk.pts += 333_333; // composition offset of one frame
         let a = asample(0);
         let runs = vec![
-            plan_track(1, 90_000, vec![&v, &nk], 3000, true).unwrap(),
-            plan_track(2, 48_000, vec![&a], 1024, false).unwrap(),
+            plan_track(1, 90_000, vec![&v, &nk], 3000, true, None).unwrap(),
+            plan_track(2, 48_000, vec![&a], 1024, false, None).unwrap(),
         ];
         assert_eq!(runs[0].entries[0].duration, 3000);
         assert_eq!(runs[0].entries[1].duration, 3000);
@@ -1516,7 +1857,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let trafs = parse_moof(top[0].1, 0, &tracks).unwrap();
+        let trafs = parse_moof(top[0].1, 0, &tracks, false).unwrap();
         let mdat_payload = (top[0].1.len() + 8 + 8) as u64;
         assert_eq!(trafs[0].data, vec![(mdat_payload, mdat_payload + 12)]);
         assert_eq!(trafs[1].data, vec![(mdat_payload + 12, mdat_payload + 22)]);
@@ -1524,5 +1865,269 @@ mod tests {
         assert_eq!(trafs[1].duration_ticks, 1024);
         let mfhd = child(top[0].1, b"mfhd").unwrap().unwrap();
         assert_eq!(&mfhd[4..8], &7u32.to_be_bytes());
+    }
+
+    fn find(d: &[u8], pat: &[u8], from: usize) -> usize {
+        (from..d.len()).find(|&i| d[i..].starts_with(pat)).unwrap()
+    }
+
+    /// A 3-fragment file, its bytes and the fragment end offsets.
+    fn sample_file(dir: &Path) -> (PathBuf, Vec<u8>, Vec<u64>) {
+        let p = dir.join("base.mp4");
+        let (_, ends) = write_test_file(&p, 3);
+        let data = std::fs::read(&p).unwrap();
+        (p, data, ends)
+    }
+
+    /// Probe crafted bytes: must not panic and must keep exactly the
+    /// fragments before `bad_from` (the first fragment that was altered).
+    fn probe_crafted(dir: &Path, bytes: &[u8], expect_fragments: u32) -> ProbeReport {
+        let p = dir.join("crafted.mp4");
+        std::fs::write(&p, bytes).unwrap();
+        let r = probe(&p).unwrap();
+        assert_eq!(r.fragments, expect_fragments);
+        assert_eq!(r.fragment_ranges.len() as u32, expect_fragments);
+        r
+    }
+
+    #[test]
+    fn hostile_trun_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, data, ends) = sample_file(dir.path());
+        let m = ends[0] as usize; // second fragment starts here
+                                  // trun with no per-sample fields and sample_count = u32::MAX.
+        let mut d = data.clone();
+        let trun = find(&d, b"trun", m);
+        d[trun + 4..trun + 8].copy_from_slice(&[0, 0, 0, 1]);
+        d[trun + 8..trun + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+        probe_crafted(dir.path(), &d, 1);
+        // Per-sample sizes of u32::MAX: data cannot fit the mdat.
+        let mut d = data.clone();
+        let trun = find(&d, b"trun", m);
+        for i in 0..30 {
+            let o = trun + 16 + i * 12 + 4;
+            d[o..o + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        }
+        probe_crafted(dir.path(), &d, 1);
+        // A moof made only of empty truns with huge counts, then an mdat.
+        let mut traf = Vec::new();
+        traf.extend_from_slice(&16u32.to_be_bytes());
+        traf.extend_from_slice(b"tfhd");
+        traf.extend_from_slice(&[0, 2, 0, 0]);
+        traf.extend_from_slice(&1u32.to_be_bytes());
+        for _ in 0..64 {
+            traf.extend_from_slice(&16u32.to_be_bytes());
+            traf.extend_from_slice(b"trun");
+            traf.extend_from_slice(&[0, 0, 0, 0]);
+            traf.extend_from_slice(&u32::MAX.to_be_bytes());
+        }
+        let mut d = data[..m].to_vec();
+        d.extend_from_slice(&((traf.len() + 16) as u32).to_be_bytes());
+        d.extend_from_slice(b"moof");
+        d.extend_from_slice(&((traf.len() + 8) as u32).to_be_bytes());
+        d.extend_from_slice(b"traf");
+        d.extend_from_slice(&traf);
+        d.extend_from_slice(&8u32.to_be_bytes());
+        d.extend_from_slice(b"mdat");
+        probe_crafted(dir.path(), &d, 1);
+    }
+
+    #[test]
+    fn hostile_tfdt_and_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, data, ends) = sample_file(dir.path());
+        let m = ends[0] as usize;
+        // tfdt = u64::MAX in the second fragment.
+        let mut d = data.clone();
+        let tfdt = find(&d, b"tfdt", m);
+        d[tfdt + 8..tfdt + 16].copy_from_slice(&u64::MAX.to_be_bytes());
+        probe_crafted(dir.path(), &d, 1);
+        // tfdt just below i64::MAX: base + duration would overflow i64.
+        let mut d = data.clone();
+        let tfdt = find(&d, b"tfdt", m);
+        d[tfdt + 8..tfdt + 16].copy_from_slice(&(i64::MAX as u64 - 10).to_be_bytes());
+        probe_crafted(dir.path(), &d, 1);
+        // tfhd with an explicit base_data_offset near 2^64: rebuild the
+        // second moof's first traf with a 24-byte tfhd.
+        let mut d = data.clone();
+        let tfhd = find(&d, b"tfhd", m) - 4;
+        let mut new_tfhd = 24u32.to_be_bytes().to_vec();
+        new_tfhd.extend_from_slice(b"tfhd");
+        new_tfhd.extend_from_slice(&[0, 0, 0, 1]); // base-data-offset present
+        new_tfhd.extend_from_slice(&1u32.to_be_bytes());
+        new_tfhd.extend_from_slice(&(u64::MAX - 8).to_be_bytes());
+        d.splice(tfhd..tfhd + 16, new_tfhd);
+        // Grow the enclosing traf and moof sizes by 8.
+        for name in [&b"traf"[..], &b"moof"[..]] {
+            let at = if name == b"moof" {
+                m
+            } else {
+                find(&d, b"traf", m) - 4
+            };
+            let size = u32::from_be_bytes(d[at..at + 4].try_into().unwrap()) + 8;
+            d[at..at + 4].copy_from_slice(&size.to_be_bytes());
+        }
+        probe_crafted(dir.path(), &d, 1);
+    }
+
+    #[test]
+    fn oversized_or_empty_moof_ends_the_scan_and_salvage_keeps_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, data, ends) = sample_file(dir.path());
+        // A moof claiming 17 MiB (sparse) after three good fragments.
+        let p = dir.path().join("big.mp4");
+        let mut d = data.clone();
+        let big = 17 * 1024 * 1024u32;
+        d.extend_from_slice(&big.to_be_bytes());
+        d.extend_from_slice(b"moof");
+        std::fs::write(&p, &d).unwrap();
+        let f = OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_len(data.len() as u64 + u64::from(big)).unwrap();
+        drop(f);
+        assert_eq!(probe(&p).unwrap().fragments, 3);
+        let s = salvage(&p).unwrap().unwrap();
+        assert_eq!(s.fragments, 3);
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), ends[2]);
+        // Empty moof + mdat pairs end the scan immediately.
+        let mut d = data[..ends[0] as usize].to_vec();
+        for _ in 0..1000 {
+            d.extend_from_slice(&8u32.to_be_bytes());
+            d.extend_from_slice(b"moof");
+            d.extend_from_slice(&8u32.to_be_bytes());
+            d.extend_from_slice(b"mdat");
+        }
+        probe_crafted(dir.path(), &d, 1);
+    }
+
+    #[test]
+    fn fragment_count_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("many.mp4");
+        let mut w = Fmp4Writer::create(&p, &video_cfg(), None).unwrap();
+        for n in 0..(MAX_FRAGMENTS as i64 + 6) {
+            w.write_fragment(&[vsample(n, true, 8)]).unwrap();
+        }
+        w.finish().unwrap();
+        assert_eq!(probe(&p).unwrap().fragments, MAX_FRAGMENTS);
+    }
+
+    #[test]
+    fn salvage_drops_zero_filled_tail_fragment() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, data, ends) = sample_file(dir.path());
+        // Power loss on NTFS: the last fragment's boxes are intact (metadata
+        // was journaled) but its payload reads back as zeros.
+        let mut d = data.clone();
+        let last_mdat = find(&d, b"mdat", ends[1] as usize) + 4;
+        for b in &mut d[last_mdat..] {
+            *b = 0;
+        }
+        std::fs::write(&p, &d).unwrap();
+        assert_eq!(probe(&p).unwrap().fragments, 3); // structure is fine
+        let s = salvage(&p).unwrap().unwrap();
+        assert_eq!(s.fragments, 2);
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), ends[1]);
+        // The kept fragments pass the same check: salvage is now a no-op.
+        assert_eq!(salvage(&p).unwrap().unwrap(), s);
+    }
+
+    #[test]
+    fn signed_composition_offsets_and_large_tfdt() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("cto.mp4");
+        // 20 hours into a session: tfdt above 32 bits at 90 kHz.
+        let base = 20 * 3600 * HNS_PER_SEC;
+        let mut w = Fmp4Writer::create(&p, &video_cfg(), None).unwrap();
+        let samples: Vec<_> = (0..30i64)
+            .map(|i| {
+                let mut s = vsample(i, i == 0, 20);
+                s.dts += base;
+                // pts one frame before dts on odd frames: negative offsets.
+                s.pts = s.dts - if i % 2 == 1 { HNS_PER_SEC / 30 } else { 0 };
+                s
+            })
+            .collect();
+        w.write_fragment(&samples).unwrap();
+        w.finish().unwrap();
+        let data = std::fs::read(&p).unwrap();
+        let trun = find(&data, b"trun", 0);
+        assert_eq!(data[trun + 4], 1, "version 1 trun for signed offsets");
+        // Second entry: duration, size, flags, cto = -3000.
+        let cto = trun + 16 + 16 + 12;
+        assert_eq!(
+            i32::from_be_bytes(data[cto..cto + 4].try_into().unwrap()),
+            -3000
+        );
+        let tfdt = find(&data, b"tfdt", 0);
+        let t = u64::from_be_bytes(data[tfdt + 8..tfdt + 16].try_into().unwrap());
+        assert!(t > u64::from(u32::MAX));
+        let r = probe(&p).unwrap();
+        assert_eq!(r.start_hns, base);
+        assert_eq!(r.duration_hns, HNS_PER_SEC);
+    }
+
+    #[test]
+    fn writer_enforces_its_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("inv.mp4");
+        let mut w = Fmp4Writer::create(&p, &video_cfg(), None).unwrap();
+        w.write_fragment(&[vsample(30, true, 8)]).unwrap();
+        // Backwards (and equal) dts across fragments.
+        assert!(w.write_fragment(&[vsample(29, true, 8)]).is_err());
+        assert!(w.write_fragment(&[vsample(30, true, 8)]).is_err());
+        // Sub-tick spacing gives a zero-tick duration.
+        let mut a = vsample(60, true, 8);
+        let mut b = vsample(60, false, 8);
+        b.dts += 50;
+        b.pts = b.dts;
+        assert!(w.write_fragment(&[a.clone(), b]).is_err());
+        // dts + duration overflow.
+        a.duration = i64::MAX;
+        assert!(w.write_fragment(&[a]).is_err());
+        // Still usable, and the bad attempts wrote nothing.
+        w.write_fragment(&[vsample(31, false, 8)]).unwrap();
+        assert_eq!(w.fragments(), 2);
+        w.finish().unwrap();
+        assert_eq!(probe(&p).unwrap().fragments, 2);
+        // A path collision fails instead of wiping the file.
+        assert!(Fmp4Writer::create(&p, &video_cfg(), None).is_err());
+        assert_eq!(probe(&p).unwrap().fragments, 2);
+        // Frame rates above the timescale are refused.
+        let fast = VideoTrackConfig {
+            fps: VIDEO_TIMESCALE + 1,
+            ..video_cfg()
+        };
+        assert!(Fmp4Writer::create(&dir.path().join("f.mp4"), &fast, None).is_err());
+    }
+
+    #[test]
+    fn write_failure_rolls_back_or_poisons() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("rb.mp4");
+        let mut w = Fmp4Writer::create(&p, &video_cfg(), None).unwrap();
+        w.write_fragment(&[vsample(0, true, 100)]).unwrap();
+        let good = w.len();
+        w.inject = Some(InjectFailure::PartialWrite);
+        assert!(w.write_fragment(&[vsample(1, false, 100)]).is_err());
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), good);
+        w.inject = None;
+        // The same sample can be retried: nothing about it was recorded.
+        w.write_fragment(&[vsample(1, false, 100)]).unwrap();
+        assert_eq!(probe(&p).unwrap().fragments, 2);
+
+        w.inject = Some(InjectFailure::PartialWriteNoRollback);
+        assert!(w.write_fragment(&[vsample(2, false, 100)]).is_err());
+        w.inject = None;
+        assert!(w.write_fragment(&[vsample(3, false, 100)]).is_err());
+        assert!(w.finish().is_err());
+        // The torn tail is still recoverable.
+        assert_eq!(salvage(&p).unwrap().unwrap().fragments, 2);
+    }
+
+    #[test]
+    fn colr_box_declares_bt709_limited() {
+        let init = build_init(&video_cfg(), None).unwrap();
+        let at = find(&init, b"colr", 0);
+        assert_eq!(&init[at + 4..at + 15], b"nclx\0\x01\0\x01\0\x01\0");
     }
 }

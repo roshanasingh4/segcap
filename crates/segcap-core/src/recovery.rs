@@ -395,7 +395,7 @@ mod tests {
                         dts,
                         duration: 0,
                         keyframe: i == 0,
-                        data: vec![7; 40],
+                        data: crate::fmp4::test_avcc(40, 7),
                     }
                 })
                 .collect();
