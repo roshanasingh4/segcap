@@ -1,0 +1,12 @@
+[package]
+name = "segcap-uploader"
+description = "Resumable segment uploader for segcap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+segcap-core.workspace = true

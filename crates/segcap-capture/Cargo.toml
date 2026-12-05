@@ -1,0 +1,12 @@
+[package]
+name = "segcap-capture"
+description = "Native Windows capture pipeline: WGC, D3D11 video processor, Media Foundation encoders, WASAPI loopback, input hooks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+segcap-core.workspace = true

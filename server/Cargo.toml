@@ -1,0 +1,11 @@
+[package]
+name = "segcap-server"
+description = "Ingest API, verification workers and HLS playlists for segcap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+segcap-core.workspace = true

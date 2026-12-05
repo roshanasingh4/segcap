@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/segcap-core",
+    "crates/segcap-capture",
+    "crates/segcap-uploader",
+    "server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/roshanasingh4/segcap"
+rust-version = "1.80"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+sha2 = "0.10"
+hex = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tokio = { version = "1", features = ["full"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3"
+clap = { version = "4", features = ["derive"] }
+segcap-core = { path = "crates/segcap-core" }
+segcap-uploader = { path = "crates/segcap-uploader" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
