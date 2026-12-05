@@ -74,6 +74,20 @@ pub fn sync_dir(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `create_dir_all`, then make every directory entry it created durable
+/// (each new directory and the parent that names it) with [`sync_dir`].
+pub fn create_dir_all_durable(dir: &Path) -> anyhow::Result<()> {
+    let missing: Vec<&Path> = dir.ancestors().take_while(|a| !a.exists()).collect();
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    sync_dir(dir)?;
+    for d in missing {
+        if let Some(parent) = d.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sync_dir(parent)?;
+        }
+    }
+    Ok(())
+}
+
 /// Delete a file, treating "already gone" as success (keeps recovery idempotent).
 pub fn remove_file_if_exists(path: &Path) -> anyhow::Result<bool> {
     match std::fs::remove_file(path) {
@@ -152,5 +166,15 @@ mod tests {
             sha256_file(&p).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn create_dir_all_durable_creates_nested_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("a").join("b").join("c");
+        create_dir_all_durable(&deep).unwrap();
+        assert!(deep.is_dir());
+        // Existing directories are fine too.
+        create_dir_all_durable(&deep).unwrap();
     }
 }
