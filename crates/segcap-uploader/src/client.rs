@@ -1,10 +1,14 @@
 //! Typed client for the segcap HTTP API (`docs/api.md`) and for presigned
 //! storage URLs.
 
+use bytes::Bytes;
+use futures_util::Stream;
 use segcap_core::model::{SegmentIndex, SegmentInfo, SessionId, SessionMeta, SessionState};
 use serde::{Deserialize, Serialize};
-use std::sync::Once;
-use std::time::Duration;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Once};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -15,13 +19,25 @@ pub enum ApiError {
         code: String,
         message: String,
     },
-    /// Object storage rejected a presigned request.
-    #[error("storage returned {status}: {body}")]
-    Storage { status: u16, body: String },
+    /// Object storage rejected a presigned request. `code` is the S3
+    /// error code, when the body had one.
+    #[error("storage returned {status}: {code}")]
+    Storage { status: u16, code: String },
+    /// Network trouble. Never carries the URL: presigned URLs are bearer
+    /// credentials and must not reach logs.
     #[error("network error: {0}")]
-    Transport(#[from] reqwest::Error),
+    Transport(reqwest::Error),
+    /// An upload made no progress for the stall timeout and was abandoned.
+    #[error("upload stalled: no progress for {0:?}")]
+    Stalled(Duration),
     #[error("unexpected response: {0}")]
     Protocol(String),
+}
+
+impl From<reqwest::Error> for ApiError {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Transport(e.without_url())
+    }
 }
 
 impl ApiError {
@@ -36,18 +52,30 @@ impl ApiError {
         match self {
             Self::Server { status, .. } | Self::Storage { status, .. } => Some(*status),
             Self::Transport(e) => e.status().map(|s| s.as_u16()),
-            Self::Protocol(_) => None,
+            Self::Stalled(_) | Self::Protocol(_) => None,
         }
     }
 
-    /// Worth retrying as-is: network trouble, timeouts, 5xx, 429, 408.
+    /// Worth retrying as-is: network trouble, stalls, timeouts, 5xx, 408,
+    /// and 429 rate limiting (but not a 429 quota, see [`Self::is_permanent`]).
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::Transport(_) => true,
+            Self::Transport(_) | Self::Stalled(_) => true,
             Self::Server { status, .. } | Self::Storage { status, .. } => {
-                *status >= 500 || *status == 429 || *status == 408
+                (*status >= 500 || *status == 429 || *status == 408) && !self.is_permanent()
             }
             Self::Protocol(_) => false,
+        }
+    }
+
+    /// The server will never accept this request as it is: validation
+    /// errors, size caps and quotas. Retrying is pointless.
+    pub fn is_permanent(&self) -> bool {
+        match self {
+            Self::Server { status, code, .. } => {
+                matches!(*status, 400 | 413 | 422) || code == "limit_exceeded"
+            }
+            _ => false,
         }
     }
 
@@ -81,6 +109,10 @@ pub struct SegmentStatus {
     pub index: SegmentIndex,
     pub state: String,
     pub error: Option<String>,
+    /// For `failed`: checksum_mismatch, size_mismatch, malformed or
+    /// limit_exceeded.
+    #[serde(default)]
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -94,10 +126,19 @@ pub struct Heartbeat {
     pub app_version: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Enrollment {
     pub device_id: String,
     pub token: String,
+}
+
+// Hand-written so the token never ends up in logs.
+impl std::fmt::Debug for Enrollment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Enrollment")
+            .field("device_id", &self.device_id)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Deserialize)]
@@ -121,11 +162,12 @@ pub fn http_client() -> reqwest::Client {
         let provider = rustls::crypto::ring::default_provider();
         let _ = provider.install_default();
     });
+    // No read or total timeout here: a part on a slow or throttled link can
+    // legitimately take many minutes. API calls set a per-request timeout;
+    // uploads use progress-based stall detection instead (see
+    // `ApiClient::put_presigned`).
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        // Per read, not per request: a large part on a slow link may take
-        // minutes, but a stalled connection is detected quickly.
-        .read_timeout(Duration::from_secs(60))
         .user_agent(concat!("segcap-uploader/", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("build HTTP client")
@@ -172,11 +214,15 @@ pub async fn enroll(
     Ok(resp.json().await?)
 }
 
+/// Default for [`ApiClient::with_stall_timeout`].
+pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Clone)]
 pub struct ApiClient {
     http: reqwest::Client,
     base: String,
     token: String,
+    stall_timeout: Duration,
 }
 
 impl std::fmt::Debug for ApiClient {
@@ -193,7 +239,15 @@ impl ApiClient {
             http: http_client(),
             base: server_url.trim_end_matches('/').to_owned(),
             token: device_token.to_owned(),
+            stall_timeout: DEFAULT_STALL_TIMEOUT,
         }
+    }
+
+    /// Abandon an upload when storage has not taken a byte for this long
+    /// (or has not answered this long after the last byte).
+    pub fn with_stall_timeout(mut self, t: Duration) -> Self {
+        self.stall_timeout = t;
+        self
     }
 
     fn req(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
@@ -227,13 +281,21 @@ impl ApiClient {
         Ok(r.created)
     }
 
-    pub async fn set_session_state(&self, id: SessionId, state: SessionState) -> ApiResult<()> {
+    /// `segment_count`: with a final state, how many segments the session
+    /// produced, so the server knows when its playlist is complete.
+    pub async fn set_session_state(
+        &self,
+        id: SessionId,
+        state: SessionState,
+        segment_count: Option<u32>,
+    ) -> ApiResult<()> {
         let path = format!("/v1/sessions/{id}/state");
-        self.send(
-            self.req(reqwest::Method::POST, &path)
-                .json(&serde_json::json!({"state": state})),
-        )
-        .await?;
+        let mut body = serde_json::json!({ "state": state });
+        if let Some(n) = segment_count {
+            body["segment_count"] = n.into();
+        }
+        self.send(self.req(reqwest::Method::POST, &path).json(&body))
+            .await?;
         Ok(())
     }
 
@@ -333,29 +395,66 @@ impl ApiClient {
         Ok(())
     }
 
-    /// PUT a body to a presigned URL; returns the ETag (quotes included,
-    /// as storage sent it).
-    pub async fn put_presigned(
-        &self,
-        url: &str,
-        body: reqwest::Body,
-        len: u64,
-    ) -> ApiResult<String> {
+    /// PUT `len` bytes from `body` to a presigned URL; returns the ETag
+    /// (quotes included, as storage sent it).
+    ///
+    /// There is no overall deadline, so slow links and bandwidth limits are
+    /// fine. Instead the upload is abandoned with [`ApiError::Stalled`] when
+    /// storage stops making progress: the connection was handed a chunk
+    /// and has not asked for the next one within the stall timeout. Time
+    /// the body itself spends waiting (for the bandwidth limiter or the
+    /// disk) does not count. After the last chunk, socket buffers may still
+    /// hold a lot of data, so the wait for the answer may additionally take
+    /// as long as the upload took so far (at most [`MAX_DRAIN_GRACE`]).
+    pub async fn put_presigned<S>(&self, url: &str, body: S, len: u64) -> ApiResult<String>
+    where
+        S: Stream<Item = std::io::Result<Bytes>> + Send + 'static,
+    {
+        let progress = Arc::new(Mutex::new(Progress {
+            started: Instant::now(),
+            owed_since: Some(Instant::now()),
+            left: len,
+            ended: false,
+        }));
+        let watched = Watched {
+            inner: Box::pin(body),
+            progress: progress.clone(),
+        };
         // Presigned PUTs must not use chunked transfer encoding: S3 and R2
-        // require Content-Length.
-        let resp = self
+        // require Content-Length, and it is signed into the URL.
+        let send = self
             .http
             .put(url)
             .header(reqwest::header::CONTENT_LENGTH, len)
-            .body(body)
-            .send()
-            .await?;
+            .body(reqwest::Body::wrap_stream(watched))
+            .send();
+        let stall = self.stall_timeout;
+        let watchdog = async {
+            let tick = (stall / 4).max(Duration::from_millis(10));
+            loop {
+                tokio::time::sleep(tick).await;
+                let p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(since) = p.owed_since else { continue };
+                let grace = if p.ended {
+                    since.duration_since(p.started).min(MAX_DRAIN_GRACE)
+                } else {
+                    Duration::ZERO
+                };
+                if since.elapsed() >= stall + grace {
+                    return;
+                }
+            }
+        };
+        let resp = tokio::select! {
+            r = send => r?,
+            _ = watchdog => return Err(ApiError::Stalled(stall)),
+        };
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             return Err(ApiError::Storage {
                 status: status.as_u16(),
-                body: body.chars().take(500).collect(),
+                code: storage_error_code(&body),
             });
         }
         Ok(resp
@@ -364,6 +463,64 @@ impl ApiClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_owned())
+    }
+
+    /// [`Self::put_presigned`] for a small in-memory body.
+    pub async fn put_presigned_bytes(&self, url: &str, data: Bytes) -> ApiResult<String> {
+        let len = data.len() as u64;
+        let body = futures_util::stream::iter([Ok::<_, std::io::Error>(data)]);
+        self.put_presigned(url, body, len).await
+    }
+}
+
+/// The `<Code>` of an S3 error body. The rest of the body is dropped: it
+/// can echo the request, including the credential scope.
+fn storage_error_code(body: &str) -> String {
+    body.split_once("<Code>")
+        .and_then(|(_, rest)| rest.split_once("</Code>"))
+        .map(|(code, _)| code.chars().take(64).collect())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// Longest extra wait for storage's answer after the last byte was handed
+/// to the connection (see [`ApiClient::put_presigned`]).
+pub const MAX_DRAIN_GRACE: Duration = Duration::from_secs(600);
+
+struct Progress {
+    started: Instant,
+    /// `Some(t)`: a chunk (or the end of the body) was handed to the
+    /// connection at `t`, and it has not come back since. `None`: the
+    /// connection is waiting on the body.
+    owed_since: Option<Instant>,
+    /// Bytes still to hand over.
+    left: u64,
+    /// The whole body has been handed over. The connection stops polling
+    /// once it has `Content-Length` bytes, so this is set by counting
+    /// rather than by waiting for the end of the stream.
+    ended: bool,
+}
+
+/// Body wrapper that records whether the connection owes us a poll.
+struct Watched {
+    inner: Pin<Box<dyn Stream<Item = std::io::Result<Bytes>> + Send>>,
+    progress: Arc<Mutex<Progress>>,
+}
+
+impl Stream for Watched {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let r = self.inner.as_mut().poll_next(cx);
+        let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        p.owed_since = match &r {
+            Poll::Ready(_) => Some(Instant::now()),
+            Poll::Pending => None,
+        };
+        if let Poll::Ready(Some(Ok(chunk))) = &r {
+            p.left = p.left.saturating_sub(chunk.len() as u64);
+        }
+        p.ended |= p.left == 0 || matches!(r, Poll::Ready(None));
+        r
     }
 }
 
@@ -384,10 +541,43 @@ mod tests {
         assert!(!s(404).is_transient());
         let st = ApiError::Storage {
             status: 403,
-            body: String::new(),
+            code: String::new(),
         };
         assert!(st.is_expired_url());
         assert!(!st.is_transient());
         assert_eq!(s(404).code(), Some("x"));
+        assert!(ApiError::Stalled(Duration::from_secs(1)).is_transient());
+
+        let quota = ApiError::Server {
+            status: 429,
+            code: "limit_exceeded".into(),
+            message: String::new(),
+        };
+        assert!(quota.is_permanent());
+        assert!(!quota.is_transient());
+        let limited = ApiError::Server {
+            status: 429,
+            code: "rate_limited".into(),
+            message: String::new(),
+        };
+        assert!(limited.is_transient());
+        assert!(s(400).is_permanent());
+        assert!(!s(409).is_permanent());
+    }
+
+    #[test]
+    fn storage_codes_only() {
+        let body = r#"<?xml version="1.0"?><Error><Code>SignatureDoesNotMatch</Code><StringToSign>AWS4-HMAC-SHA256 scope</StringToSign></Error>"#;
+        assert_eq!(storage_error_code(body), "SignatureDoesNotMatch");
+        assert_eq!(storage_error_code("garbage"), "unknown");
+    }
+
+    #[test]
+    fn enrollment_debug_hides_the_token() {
+        let e = Enrollment {
+            device_id: "d".into(),
+            token: "sct_secret".into(),
+        };
+        assert!(!format!("{e:?}").contains("sct_secret"));
     }
 }

@@ -53,7 +53,7 @@ async fn enroll_register_upload_verify() {
     let sid = SessionId::new();
     assert!(api.register_session(&meta(sid)).await.unwrap());
     assert!(!api.register_session(&meta(sid)).await.unwrap());
-    api.set_session_state(sid, SessionState::Recording)
+    api.set_session_state(sid, SessionState::Recording, None)
         .await
         .unwrap();
     api.post_event(sid, "crash_recovered", &serde_json::json!({}), 1)
@@ -90,19 +90,12 @@ async fn enroll_register_upload_verify() {
     let mut parts = Vec::new();
     for p in &start.video_parts {
         let chunk = data[p.offset as usize..(p.offset + p.size) as usize].to_vec();
-        let etag = api
-            .put_presigned(&p.url, reqwest::Body::from(chunk), p.size)
-            .await
-            .unwrap();
+        let etag = api.put_presigned_bytes(&p.url, chunk.into()).await.unwrap();
         parts.push((p.part_number, etag));
     }
-    api.put_presigned(
-        &start.events_url,
-        reqwest::Body::from(events.clone()),
-        events.len() as u64,
-    )
-    .await
-    .unwrap();
+    api.put_presigned_bytes(&start.events_url, events.clone().into())
+        .await
+        .unwrap();
 
     // A bogus upload id is the documented "start over" signal.
     let err = api
@@ -133,10 +126,13 @@ async fn enroll_register_upload_verify() {
     bad[pos] = if bad[pos] == b'0' { b'1' } else { b'0' };
     let bad = String::from_utf8(bad).unwrap();
     let err = api
-        .put_presigned(&bad, reqwest::Body::from(vec![1u8]), 1)
+        .put_presigned_bytes(&bad, vec![1u8; events.len()].into())
         .await
         .unwrap_err();
     assert!(err.is_expired_url(), "{err}");
+    // Errors never echo the presigned URL or the storage response body.
+    let shown = format!("{err} {err:?}");
+    assert!(!shown.contains("X-Amz"), "{shown}");
 }
 
 #[test]

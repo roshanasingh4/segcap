@@ -202,6 +202,8 @@ async fn uploads_and_verifies_sealed_segments() {
     assert_eq!(detail["state"], "stopped");
     assert_eq!(detail["events"][0]["kind"], "crash_recovered");
     assert_eq!(detail["segment_counts"]["verified"], 2);
+    // The final state carries the number of segments the session produced.
+    assert_eq!(detail["segment_count"], 2);
     assert!(fx.journal.unsent_events().unwrap().is_empty());
     assert!(fx.journal.session(fx.session).unwrap().unwrap().registered);
 
@@ -248,11 +250,7 @@ async fn resumes_from_journaled_parts() {
         .unwrap();
     let p1 = &start.video_parts[0];
     let etag = api
-        .put_presigned(
-            &p1.url,
-            reqwest::Body::from(data[..p1.size as usize].to_vec()),
-            p1.size,
-        )
+        .put_presigned_bytes(&p1.url, data[..p1.size as usize].to_vec().into())
         .await
         .unwrap();
     fx.journal
@@ -415,19 +413,15 @@ async fn recorder_to_playlist() {
 
     let rows = journal.segments(id).unwrap();
     assert_eq!(rows.len(), 3);
-    let j = journal.clone();
-    wait_for("all segments verified", || {
-        j.segments(id)
-            .unwrap()
-            .iter()
-            .all(|r| r.state == SegmentState::Verified)
-    })
-    .await;
 
-    // The finished session's playlist lists all three files.
-    let mut text = String::new();
-    for _ in 0..100 {
-        text = reqwest::Client::new()
+    // Poll the playlist while the uploads land. Every rendering extends
+    // the previous one; only the end marker is ever added at the tail.
+    let viewer = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let fetch = || async {
+        viewer
             .get(srv.url(&format!("/v1/sessions/{id}/playlist.m3u8")))
             .bearer_auth(VIEWER_TOKEN)
             .send()
@@ -435,17 +429,195 @@ async fn recorder_to_playlist() {
             .unwrap()
             .text()
             .await
-            .unwrap();
+            .unwrap()
+    };
+    let mut prev = String::new();
+    let mut text = String::new();
+    for _ in 0..600 {
+        text = fetch().await;
+        if text.contains("\"not_found\"") {
+            // The uploader has not registered the session yet.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        }
+        let body = text.trim_end_matches("#EXT-X-ENDLIST\n");
+        assert!(
+            body.starts_with(prev.trim_end_matches("#EXT-X-ENDLIST\n")),
+            "playlist rewrote history:\n--- before\n{prev}\n--- after\n{text}"
+        );
+        prev = text.clone();
         if text.ends_with("#EXT-X-ENDLIST\n") {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(text.ends_with("#EXT-X-ENDLIST\n"), "{text}");
+    assert_eq!(fetch().await, text, "settled playlist must be stable");
+    // The journal learns of verification by polling, so it may lag.
+    let j = journal.clone();
+    wait_for("journal shows all verified", || {
+        j.segments(id)
+            .unwrap()
+            .iter()
+            .all(|r| r.state == SegmentState::Verified)
+    })
+    .await;
     assert_eq!(text.matches("#EXT-X-MAP:").count(), 3, "{text}");
     assert_eq!(text.matches("#EXT-X-DISCONTINUITY").count(), 2);
     // 1 s GOPs: one fragment per second of video.
     assert_eq!(text.matches("#EXTINF:").count(), 10, "{text}");
+
+    // Decode it. The media URIs answer with a redirect to storage; resolve
+    // them once and hand ffmpeg a local copy.
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok()
+    {
+        let mut local = text.clone();
+        for i in 0..3 {
+            let uri = format!("segments/{i}/media");
+            let resp = viewer
+                .get(srv.url(&format!("/v1/sessions/{id}/{uri}")))
+                .bearer_auth(VIEWER_TOKEN)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+            assert_eq!(resp.headers()["cache-control"], "no-store");
+            let location = resp.headers()["location"].to_str().unwrap().to_owned();
+            local = local.replace(&format!("\"{uri}\""), &format!("\"{location}\""));
+            local = local.replace(&format!("\n{uri}\n"), &format!("\n{location}\n"));
+        }
+        assert!(!local.contains("/media"), "{local}");
+        let m3u8 = tmp.path().join("local.m3u8");
+        std::fs::write(&m3u8, &local).unwrap();
+        // Off the runtime thread: storage is served by this same runtime.
+        let out = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-protocol_whitelist", "file,http,tcp"])
+                .arg("-i")
+                .arg(&m3u8)
+                .args(["-f", "null", "-"])
+                .output()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "ffmpeg: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// Uploads `data` as segment `index` of `session` through the API, the way
+/// another client would.
+async fn upload_directly(api: &ApiClient, session: SessionId, index: u32, data: &[u8]) {
+    let r = scan(&mut Cursor::new(data)).unwrap();
+    let info = SegmentInfo {
+        session_id: session,
+        index,
+        start_hns: r.fragments[0].start_hns,
+        duration_hns: r.duration_hns(),
+        size_bytes: data.len() as u64,
+        sha256: hex::encode(Sha256::digest(data)),
+        recovered: false,
+    };
+    let events = b"{\"t_hns\":0,\"type\":\"key_down\"}\n";
+    let start = api
+        .start_upload(
+            &info,
+            events.len() as u64,
+            &hex::encode(Sha256::digest(events)),
+            5 * MIB,
+        )
+        .await
+        .unwrap();
+    let mut parts = Vec::new();
+    for p in &start.video_parts {
+        let chunk = &data[p.offset as usize..(p.offset + p.size) as usize];
+        let etag = api
+            .put_presigned_bytes(&p.url, chunk.to_vec().into())
+            .await
+            .unwrap();
+        parts.push((p.part_number, etag));
+    }
+    api.put_presigned_bytes(&start.events_url, events.to_vec().into())
+        .await
+        .unwrap();
+    api.complete_upload(session, index, &start.upload_id, &parts)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn conflict_is_retried_not_lost() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    // Someone already uploaded a different file for index 0.
+    let api = ApiClient::new(&srv.base_url, &token);
+    api.register_session(&meta(fx.session)).await.unwrap();
+    let other = synth::simple_segment(2, 60, 1234, 0);
+    upload_directly(&api, fx.session, 0, &other).await;
+
+    fx.seal(0, 1000);
+    fx.seal(1, 1000);
+    // max_retries 0: a single rejection would lose the segment.
+    let (stop, task, _handle) = start_uploader(&srv, &token, &fx.journal, 0);
+    wait_for("segment 1 verified", || {
+        fx.state(1) == SegmentState::Verified
+    })
+    .await;
+    // Give segment 0 time to hit the conflict (and retry) a few times.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_ne!(fx.state(0), SegmentState::Lost);
+    assert_ne!(fx.state(0), SegmentState::Verified);
+    let st = api.segment_status(fx.session, 0).await.unwrap();
+    assert!(
+        matches!(st.state.as_str(), "uploaded" | "verified"),
+        "{st:?}"
+    );
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn segment_lost_on_the_server_is_lost_locally() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    let api = ApiClient::new(&srv.base_url, &token);
+    api.register_session(&meta(fx.session)).await.unwrap();
+    api.post_event(
+        fx.session,
+        "segment_lost",
+        &serde_json::json!({"index": 0, "reason": "disk wiped"}),
+        1_000_000,
+    )
+    .await
+    .unwrap();
+
+    fx.seal(0, 1000);
+    fx.seal(1, 1000);
+    let (stop, task, _handle) = start_uploader(&srv, &token, &fx.journal, 3);
+    wait_for("segment 0 lost, 1 verified", || {
+        fx.state(0) == SegmentState::Lost && fx.state(1) == SegmentState::Verified
+    })
+    .await;
+    let row = fx.journal.segment(fx.session, 0).unwrap().unwrap();
+    assert!(
+        format!("{row:?}").contains("disk wiped"),
+        "server's reason is kept: {row:?}"
+    );
     stop.cancel();
     task.await.unwrap().unwrap();
 }

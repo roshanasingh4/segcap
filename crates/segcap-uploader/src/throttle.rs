@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 /// Token bucket shared by all concurrent uploads. Callers ask for `n`
 /// bytes before sending them and are delayed so the long-run rate stays at
-/// or below the limit. Burst is one second's worth.
+/// or below the limit. Burst is one second's worth. A limit of 0 means
+/// unlimited.
 pub struct Throttle {
     rate: f64,
     state: Mutex<(f64, Instant)>,
@@ -14,7 +15,7 @@ pub struct Throttle {
 
 impl Throttle {
     pub fn new(bytes_per_sec: u64) -> Self {
-        let rate = bytes_per_sec.max(1) as f64;
+        let rate = bytes_per_sec as f64;
         Self {
             rate,
             state: Mutex::new((rate, Instant::now())),
@@ -23,6 +24,9 @@ impl Throttle {
 
     /// How long to wait before `n` bytes may be sent, reserving them.
     fn reserve(&self, n: u64, now: Instant) -> Duration {
+        if self.rate == 0.0 {
+            return Duration::ZERO;
+        }
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (tokens, at) = &mut *s;
         *tokens =
@@ -103,6 +107,15 @@ mod tests {
         // Half a second later the debt is paid; another 500 waits 0.5 s.
         let w = t.reserve(500, t0 + Duration::from_millis(500));
         assert!((w.as_secs_f64() - 0.5).abs() < 1e-6, "{w:?}");
+    }
+
+    #[test]
+    fn zero_is_unlimited() {
+        let t = Throttle::new(0);
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            assert_eq!(t.reserve(u64::MAX / 16, t0), Duration::ZERO);
+        }
     }
 
     #[test]

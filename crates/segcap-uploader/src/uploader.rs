@@ -14,20 +14,27 @@
 //!
 //! Each part's ETag is written to the journal the moment storage accepts
 //! it, so a crash costs at most the parts in flight.
+//!
+//! A segment is only given up (tombstoned) for reasons that no retry can
+//! fix: its file is gone or changed, the server reports it `lost`, or the
+//! server's verifier returned a definite verdict (`failed`) on
+//! `max_retries + 1` uploads in a row. Everything else (network trouble,
+//! conflicts, rejected or expired uploads) is retried with backoff, forever.
 
 use crate::client::{ApiClient, ApiError, Heartbeat, PartUrl, StartUpload};
 use crate::throttle::{RateMeter, Throttle};
 use bytes::Bytes;
 use futures_util::FutureExt;
-use segcap_core::journal::{Journal, PartRow, SegmentRow};
+use segcap_core::journal::{Journal, PartRow, SegmentRow, SessionRow};
 use segcap_core::model::{SegmentIndex, SegmentState, SessionId, SessionState};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -38,19 +45,33 @@ pub const MIN_PART_SIZE: u64 = 5 * 1024 * 1024;
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(15);
 const IDLE_WAKE: Duration = Duration::from_secs(10);
 const STREAM_CHUNK: usize = 64 * 1024;
+/// Fresh-URL requests in a row without any part getting through.
 const MAX_URL_REFRESHES: u32 = 3;
+/// Sessions registered or updated per pass of the loop, so a journal full
+/// of old sessions cannot monopolize it after a restart.
+const SESSION_SYNC_BATCH: usize = 16;
+/// Ceiling for API backoff (session sync, events, heartbeats).
+const MAX_API_BACKOFF: Duration = Duration::from_secs(300);
 
 pub struct UploaderConfig {
     pub server_url: String,
     pub device_token: String,
+    /// The uploader opens its own connection to this journal
+    /// ([`Journal::open_additional`]), so it never waits on the recorder's.
     pub journal: Journal,
-    /// Multipart part size; at least 5 MiB.
+    /// Multipart part size; at least 5 MiB. Independent of the bandwidth
+    /// limit: uploads are cut off for lack of progress, never for taking
+    /// long, so a large part on a slow or throttled link is fine.
     pub part_size: u64,
     pub max_concurrent_segments: usize,
-    /// Retries per request (parts, API calls) and re-uploads per segment
-    /// after the server fails verification.
+    /// Retries per request (parts, API calls), and re-uploads per segment
+    /// after the server's verifier rejects it.
     pub max_retries: u32,
+    /// Shared upload bandwidth limit. `None` or `Some(0)`: unlimited.
     pub bandwidth_limit_bytes_per_sec: Option<u64>,
+    /// An upload that makes no progress for this long is abandoned and
+    /// retried.
+    pub stall_timeout: Duration,
 }
 
 impl UploaderConfig {
@@ -67,7 +88,26 @@ impl UploaderConfig {
             max_concurrent_segments: 2,
             max_retries: 5,
             bandwidth_limit_bytes_per_sec: None,
+            stall_timeout: crate::client::DEFAULT_STALL_TIMEOUT,
         }
+    }
+}
+
+// Hand-written so the device token never ends up in logs.
+impl std::fmt::Debug for UploaderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploaderConfig")
+            .field("server_url", &self.server_url)
+            .field("journal", &self.journal.path())
+            .field("part_size", &self.part_size)
+            .field("max_concurrent_segments", &self.max_concurrent_segments)
+            .field("max_retries", &self.max_retries)
+            .field(
+                "bandwidth_limit_bytes_per_sec",
+                &self.bandwidth_limit_bytes_per_sec,
+            )
+            .field("stall_timeout", &self.stall_timeout)
+            .finish_non_exhaustive()
     }
 }
 
@@ -149,9 +189,9 @@ enum Outcome {
     Progress,
     /// Uploaded, waiting for the server to verify.
     AwaitVerify,
-    /// Server rejected the upload after verification; re-upload scheduled.
+    /// The verifier rejected the upload; re-upload scheduled.
     Rejected,
-    /// Something transient went wrong; back off.
+    /// Something went wrong that a later try may fix; back off.
     Retry(String),
     Cancelled,
 }
@@ -161,9 +201,12 @@ struct Sched {
     not_before: Option<Instant>,
     failures: u32,
     polls: u32,
+    /// Definite verifier verdicts in a row. In memory on purpose: the
+    /// journal's `attempts` also counts transient errors.
     rejections: u32,
 }
 
+/// Exponential backoff with jitter for a request or segment.
 fn backoff(attempt: u32) -> Duration {
     let base = 0.5 * 2f64.powi(attempt.min(10) as i32);
     let capped = base.min(300.0);
@@ -175,6 +218,35 @@ fn poll_delay(polls: u32) -> Duration {
     Duration::from_millis((250u64 << polls.min(7)).min(30_000))
 }
 
+/// Backoff state for a recurring API task (session sync, heartbeats).
+#[derive(Default)]
+struct Gate {
+    failures: u32,
+    not_before: Option<Instant>,
+}
+
+impl Gate {
+    fn ready(&self, now: Instant) -> bool {
+        self.not_before.is_none_or(|t| t <= now)
+    }
+    fn ok(&mut self) {
+        self.failures = 0;
+        self.not_before = None;
+    }
+    fn fail(&mut self, now: Instant) {
+        let d = backoff(self.failures).min(MAX_API_BACKOFF);
+        self.not_before = Some(now + d);
+        self.failures += 1;
+    }
+}
+
+/// What the server last acknowledged for a session. In memory only: the
+/// journal has no column for it, so after a restart every session's state
+/// is sent once more (idempotent on the server, and bounded per pass by
+/// [`SESSION_SYNC_BATCH`]). A `state_acked` column in the journal's
+/// sessions table would remove even that.
+type Acked = HashMap<SessionId, (SessionState, Option<u32>)>;
+
 impl Uploader {
     pub fn new(cfg: UploaderConfig) -> anyhow::Result<Self> {
         anyhow::ensure!(
@@ -182,16 +254,19 @@ impl Uploader {
             "part_size must be at least {MIN_PART_SIZE} bytes"
         );
         anyhow::ensure!(!cfg.device_token.is_empty(), "device token is empty");
+        let journal = cfg.journal.open_additional()?;
         let (stats_tx, stats_rx) = watch::channel(UploaderStats::default());
         let (metrics_tx, _) = watch::channel(HostMetrics::default());
         Ok(Self {
             inner: Arc::new(Inner {
-                api: ApiClient::new(&cfg.server_url, &cfg.device_token),
-                journal: cfg.journal,
+                api: ApiClient::new(&cfg.server_url, &cfg.device_token)
+                    .with_stall_timeout(cfg.stall_timeout),
+                journal,
                 part_size: cfg.part_size,
                 max_retries: cfg.max_retries,
                 throttle: cfg
                     .bandwidth_limit_bytes_per_sec
+                    .filter(|&b| b > 0)
                     .map(|b| Arc::new(Throttle::new(b))),
                 meter: Arc::new(RateMeter::default()),
                 verified: AtomicU64::new(0),
@@ -223,7 +298,10 @@ impl Uploader {
         let mut tasks: JoinSet<(Key, Outcome)> = JoinSet::new();
         let mut inflight: HashSet<Key> = HashSet::new();
         let mut sched: HashMap<Key, Sched> = HashMap::new();
-        let mut sent_states: HashMap<SessionId, SessionState> = HashMap::new();
+        let mut acked: Acked = HashMap::new();
+        let mut registered: HashSet<SessionId> = HashSet::new();
+        let mut api_gate = Gate::default();
+        let mut hb_gate = Gate::default();
         let mut last_heartbeat: Option<Instant> = None;
         let mut backlog = (0u64, 0u64);
 
@@ -235,19 +313,32 @@ impl Uploader {
         let metrics_rx = self.metrics_tx.subscribe();
 
         while !shutdown.is_cancelled() {
-            let registered = match self.sync_sessions(&mut sent_states).await {
-                Ok(r) => r,
-                Err(e) => {
-                    inner.note_error(format!("session sync: {e:#}"));
-                    HashMap::new()
+            let now = Instant::now();
+            let mut next_wake = now + IDLE_WAKE;
+
+            // Sessions and events. Backs off as a whole while the server
+            // is unreachable, and gives way to shutdown at any point.
+            if api_gate.ready(now) {
+                let sync = async {
+                    self.sync_sessions(&mut acked, &mut registered).await?;
+                    self.sync_events(&registered).await
+                };
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    r = sync => match r {
+                        Ok(()) => api_gate.ok(),
+                        Err(e) => {
+                            inner.note_error(format!("sync: {e:#}"));
+                            api_gate.fail(Instant::now());
+                        }
+                    },
                 }
-            };
-            if let Err(e) = self.sync_events(&registered).await {
-                inner.note_error(format!("event sync: {e:#}"));
+            }
+            if let Some(t) = api_gate.not_before {
+                next_wake = next_wake.min(t);
             }
 
             // Schedule segment work.
-            let mut next_wake = Instant::now() + IDLE_WAKE;
             match inner.j(|j| j.pending_uploads()).await {
                 Ok(rows) => {
                     backlog = (
@@ -256,12 +347,14 @@ impl Uploader {
                             .filter_map(|r| r.info.as_ref().map(|i| i.size_bytes))
                             .sum(),
                     );
+                    // Forget segments that are done (verified or lost).
+                    let live: HashSet<Key> = rows.iter().map(|r| (r.session_id, r.index)).collect();
+                    sched.retain(|k, _| live.contains(k) || inflight.contains(k));
+
                     let now = Instant::now();
                     for row in rows {
                         let key = (row.session_id, row.index);
-                        if inflight.contains(&key)
-                            || !registered.get(&row.session_id).copied().unwrap_or(false)
-                        {
+                        if inflight.contains(&key) || !registered.contains(&row.session_id) {
                             continue;
                         }
                         let s = sched.entry(key).or_default();
@@ -299,10 +392,11 @@ impl Uploader {
                 Err(e) => inner.note_error(format!("journal: {e:#}")),
             }
 
-            // Heartbeat.
+            // Heartbeat: every HEARTBEAT_EVERY, backing off on failure.
+            let now = Instant::now();
             let hb_due = last_heartbeat.is_none_or(|t| t.elapsed() >= HEARTBEAT_EVERY);
-            if hb_due {
-                last_heartbeat = Some(Instant::now());
+            if hb_due && hb_gate.ready(now) {
+                last_heartbeat = Some(now);
                 let m = metrics_rx.borrow().clone();
                 let current = self.current_session().await;
                 let hb = Heartbeat {
@@ -314,12 +408,20 @@ impl Uploader {
                     encoder: m.encoder,
                     app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                 };
-                if let Err(e) = inner.api.heartbeat(&hb).await {
-                    inner.note_error(format!("heartbeat: {e}"));
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    r = inner.api.heartbeat(&hb) => match r {
+                        Ok(()) => hb_gate.ok(),
+                        Err(e) => {
+                            inner.note_error(format!("heartbeat: {e}"));
+                            hb_gate.fail(Instant::now());
+                        }
+                    },
                 }
             }
             if let Some(t) = last_heartbeat {
-                next_wake = next_wake.min(t + HEARTBEAT_EVERY);
+                let due = (t + HEARTBEAT_EVERY).max(hb_gate.not_before.unwrap_or(t));
+                next_wake = next_wake.min(due);
             }
             inner.publish_backlog(&self.stats_tx, backlog);
 
@@ -348,46 +450,92 @@ impl Uploader {
         Ok(())
     }
 
-    /// Register new sessions and forward state changes. Returns
-    /// session id -> registered.
+    /// Register new sessions and forward state changes, at most
+    /// [`SESSION_SYNC_BATCH`] requests per call, newest sessions first.
+    /// `Err` only for trouble worth backing off for (journal errors, or
+    /// the server being unreachable).
     async fn sync_sessions(
         &self,
-        sent: &mut HashMap<SessionId, SessionState>,
-    ) -> anyhow::Result<HashMap<SessionId, bool>> {
+        acked: &mut Acked,
+        registered: &mut HashSet<SessionId>,
+    ) -> anyhow::Result<()> {
         let inner = &self.inner;
-        let sessions = inner.j(|j| j.sessions()).await?;
-        let mut registered = HashMap::new();
+        let mut sessions = inner.j(|j| j.sessions()).await?;
+        sessions.sort_by(|a, b| b.meta.started_at.cmp(&a.meta.started_at));
+        let mut budget = SESSION_SYNC_BATCH;
         for s in sessions {
             let id = s.meta.session_id;
-            let mut ok = s.registered;
-            if !ok {
+            if s.registered {
+                registered.insert(id);
+            }
+            if registered.contains(&id) {
+                // Settled: the acknowledged state is current, and a final
+                // one already carried the segment count.
+                let settled = acked.get(&id).is_some_and(|(st, count)| {
+                    *st == s.state && (s.state == SessionState::Recording || count.is_some())
+                });
+                if settled {
+                    continue;
+                }
+            }
+            let want = (s.state, self.final_segment_count(&s).await?);
+            if registered.contains(&id) && acked.get(&id) == Some(&want) {
+                continue;
+            }
+            if budget == 0 {
+                continue; // next pass
+            }
+            budget -= 1;
+            if !registered.contains(&id) {
                 match inner.api.register_session(&s.meta).await {
                     Ok(_) => {
                         inner.j(move |j| j.mark_session_registered(id)).await?;
                         tracing::info!(session = %id, "session registered");
-                        ok = true;
+                        registered.insert(id);
                     }
-                    Err(e) => inner.note_error(format!("register session {id}: {e}")),
+                    Err(e) if e.is_transient() => return Err(e.into()),
+                    Err(e) => {
+                        inner.note_error(format!("register session {id}: {e}"));
+                        continue;
+                    }
                 }
             }
-            if ok && sent.get(&id) != Some(&s.state) {
-                match inner.api.set_session_state(id, s.state).await {
-                    Ok(()) => {
-                        sent.insert(id, s.state);
-                    }
-                    Err(e) => inner.note_error(format!("session {id} state: {e}")),
+            match inner.api.set_session_state(id, want.0, want.1).await {
+                Ok(()) => {
+                    acked.insert(id, want);
+                }
+                Err(e) if e.is_transient() => return Err(e.into()),
+                Err(e) => {
+                    // Not retried until the journal state changes: the
+                    // server's answer would not either.
+                    inner.note_error(format!("session {id} state: {e}"));
+                    acked.insert(id, want);
                 }
             }
-            registered.insert(id, ok);
         }
-        Ok(registered)
+        Ok(())
     }
 
-    async fn sync_events(&self, registered: &HashMap<SessionId, bool>) -> anyhow::Result<()> {
+    /// For a session in a final state whose segments are all sealed: how
+    /// many segments it has. Sent with the final state so the server knows
+    /// when its playlist is complete.
+    async fn final_segment_count(&self, s: &SessionRow) -> anyhow::Result<Option<u32>> {
+        if s.state == SessionState::Recording {
+            return Ok(None);
+        }
+        let id = s.meta.session_id;
+        let segs = self.inner.j(move |j| j.segments(id)).await?;
+        if segs.iter().any(|r| r.state == SegmentState::Recording) {
+            return Ok(None);
+        }
+        Ok(Some(segs.iter().map(|r| r.index + 1).max().unwrap_or(0)))
+    }
+
+    async fn sync_events(&self, registered: &HashSet<SessionId>) -> anyhow::Result<()> {
         let inner = &self.inner;
         let events = inner.j(|j| j.unsent_events()).await?;
         for (event_id, session, kind, detail) in events {
-            if !registered.get(&session).copied().unwrap_or(false) {
+            if !registered.contains(&session) {
                 continue;
             }
             match inner
@@ -396,12 +544,15 @@ impl Uploader {
                 .await
             {
                 Ok(()) => inner.j(move |j| j.mark_event_sent(event_id)).await?,
-                Err(e) => {
-                    inner.note_error(format!("event {event_id}: {e}"));
-                    if e.is_transient() {
-                        break; // server unreachable; try the rest later
-                    }
+                Err(e) if e.is_permanent() => {
+                    // The server will never take it (too large, over the
+                    // quota, ...): drop it rather than retry forever.
+                    tracing::error!(event_id, %kind, error = %e, "event rejected by the server; dropped");
+                    inner.note_error(format!("event {event_id} dropped: {e}"));
+                    inner.j(move |j| j.mark_event_sent(event_id)).await?;
                 }
+                Err(e) if e.is_transient() => return Err(e.into()),
+                Err(e) => inner.note_error(format!("event {event_id}: {e}")),
             }
         }
         Ok(())
@@ -413,8 +564,8 @@ impl Uploader {
         sessions
             .into_iter()
             .filter(|s| s.state == SessionState::Recording)
+            .max_by(|a, b| a.meta.started_at.cmp(&b.meta.started_at))
             .map(|s| s.meta.session_id)
-            .max()
     }
 }
 
@@ -510,14 +661,6 @@ fn digest_file(path: &Path) -> std::io::Result<(u64, String)> {
     Ok((total, hex::encode(h.finalize())))
 }
 
-fn read_range(path: &Path, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
-    let mut f = std::fs::File::open(path)?;
-    f.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; len as usize];
-    f.read_exact(&mut buf)?;
-    Ok(buf)
-}
-
 /// Parts already uploaded for this layout: part number -> ETag. Entries
 /// whose size does not match the layout are ignored (re-uploaded).
 pub fn completed_parts(layout: &[PartUrl], done: &[PartRow]) -> HashMap<u32, String> {
@@ -535,6 +678,57 @@ enum StepError {
     /// Presigned URLs were refused: fetch fresh ones and continue.
     RefreshUrls,
     Fail(String),
+}
+
+/// Body of one part: `size` bytes of `path` from `offset`, read from disk
+/// in [`STREAM_CHUNK`] pieces as the connection asks for them, through the
+/// bandwidth limiter and the rate meter.
+fn part_body(
+    path: PathBuf,
+    offset: u64,
+    size: u64,
+    throttle: Option<Arc<Throttle>>,
+    meter: Arc<RateMeter>,
+) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> + Send + 'static {
+    struct St {
+        file: Option<tokio::fs::File>,
+        path: PathBuf,
+        offset: u64,
+        left: u64,
+        throttle: Option<Arc<Throttle>>,
+        meter: Arc<RateMeter>,
+    }
+    let st = St {
+        file: None,
+        path,
+        offset,
+        left: size,
+        throttle,
+        meter,
+    };
+    futures_util::stream::try_unfold(st, |mut st| async move {
+        if st.left == 0 {
+            return Ok(None);
+        }
+        if st.file.is_none() {
+            let mut f = tokio::fs::File::open(&st.path).await?;
+            f.seek(std::io::SeekFrom::Start(st.offset)).await?;
+            st.file = Some(f);
+        }
+        let n = st.left.min(STREAM_CHUNK as u64) as usize;
+        let mut buf = vec![0u8; n];
+        st.file
+            .as_mut()
+            .expect("opened above")
+            .read_exact(&mut buf)
+            .await?;
+        if let Some(t) = &st.throttle {
+            t.acquire(n as u64).await;
+        }
+        st.meter.add(n as u64);
+        st.left -= n as u64;
+        Ok(Some((Bytes::from(buf), st)))
+    })
 }
 
 impl Inner {
@@ -590,6 +784,26 @@ impl Inner {
         Ok(Outcome::Progress)
     }
 
+    /// After a 409: the server's view decides. A segment the server holds
+    /// as `lost` is lost here too (the server already knows, so no event);
+    /// anything else is retried later.
+    async fn after_conflict(&self, row: &SegmentRow, e: &ApiError) -> anyhow::Result<Outcome> {
+        let (id, idx) = (row.session_id, row.index);
+        let status = self.api.segment_status(id, idx).await?;
+        if status.state == "lost" {
+            let reason = status
+                .error
+                .unwrap_or_else(|| "marked lost on the server".into());
+            tracing::warn!(session = %id, index = idx, %reason, "server reports the segment lost");
+            self.j(move |j| j.mark_lost(id, idx, &reason)).await?;
+            return Ok(Outcome::Progress);
+        }
+        Ok(Outcome::Retry(format!(
+            "segment {id}/{idx}: server conflict while {}: {e}",
+            status.state
+        )))
+    }
+
     async fn upload(&self, row: &SegmentRow) -> anyhow::Result<Outcome> {
         let Some(info) = row.info.clone() else {
             anyhow::bail!("sealed segment has no info in the journal");
@@ -617,8 +831,9 @@ impl Inner {
                 Ok(_) => {}
             }
         }
-        let events = read_events(&row.events_path).await?;
+        let events = Bytes::from(read_events(&row.events_path).await?);
         let events_sha = hex::encode(Sha256::digest(&events));
+        let (id, idx) = (row.session_id, row.index);
 
         let mut refreshes = 0;
         loop {
@@ -629,13 +844,10 @@ impl Inner {
             {
                 Ok(s) => s,
                 Err(e) if e.code() == Some("conflict") => {
-                    // Lost on the server, or the server holds a different
-                    // file for this index: nothing we can upload fixes it.
-                    return self.lose(row, format!("server refused upload: {e}")).await;
+                    return self.after_conflict(row, &e).await;
                 }
                 Err(e) => return Err(e.into()),
             };
-            let (id, idx) = (row.session_id, row.index);
 
             if start.already_uploaded {
                 self.j(move |j| j.mark_uploaded(id, idx)).await?;
@@ -659,14 +871,23 @@ impl Inner {
                 (other, _) => anyhow::bail!("unexpected journal state {other:?} during upload"),
             }
 
-            match self.send_all(row, &start).await {
+            let before = self.j(move |j| j.parts(id, idx)).await?.len();
+            match self.send_all(row, &start, &events).await {
                 Ok(()) => {}
-                Err(StepError::RefreshUrls) if refreshes < MAX_URL_REFRESHES => {
+                Err(StepError::RefreshUrls) => {
+                    // Only refusals in a row count: a part that got
+                    // through proves fresh URLs help.
+                    let after = self.j(move |j| j.parts(id, idx)).await?.len();
+                    if after > before {
+                        refreshes = 0;
+                    }
                     refreshes += 1;
+                    if refreshes > MAX_URL_REFRESHES {
+                        anyhow::bail!("storage keeps refusing fresh URLs");
+                    }
                     tracing::info!(session = %id, index = idx, "presigned URLs refused; refreshing");
                     continue;
                 }
-                Err(StepError::RefreshUrls) => anyhow::bail!("storage keeps refusing fresh URLs"),
                 Err(StepError::Fail(e)) => anyhow::bail!(e),
             }
 
@@ -682,22 +903,26 @@ impl Inner {
                     Ok(Outcome::AwaitVerify)
                 }
                 Err(e) if matches!(e.code(), Some("upload_expired" | "invalid")) => {
+                    // Start over with a fresh upload, after a backoff: if
+                    // the server keeps refusing, this must not spin.
                     let m = format!("complete rejected: {e}");
-                    self.j(move |j| j.reset_upload(id, idx, &m)).await?;
-                    Ok(Outcome::Progress)
+                    let m2 = m.clone();
+                    self.j(move |j| j.reset_upload(id, idx, &m2)).await?;
+                    Ok(Outcome::Retry(format!("segment {id}/{idx}: {m}")))
                 }
-                Err(e) if e.code() == Some("conflict") => {
-                    // Server state moved on (failed or lost); let poll decide.
-                    self.j(move |j| j.mark_uploaded(id, idx)).await?;
-                    Ok(Outcome::Progress)
-                }
+                Err(e) if e.code() == Some("conflict") => self.after_conflict(row, &e).await,
                 Err(e) => Err(e.into()),
             };
         }
     }
 
     /// Upload missing parts and the events file.
-    async fn send_all(&self, row: &SegmentRow, start: &StartUpload) -> Result<(), StepError> {
+    async fn send_all(
+        &self,
+        row: &SegmentRow,
+        start: &StartUpload,
+        events: &Bytes,
+    ) -> Result<(), StepError> {
         let (id, idx) = (row.session_id, row.index);
         let done = self
             .j(move |j| j.parts(id, idx))
@@ -718,63 +943,31 @@ impl Inner {
                 .await
                 .map_err(|e| StepError::Fail(format!("{e:#}")))?;
         }
-        let events = read_events(&row.events_path)
-            .await
-            .map_err(|e| StepError::Fail(format!("read events: {e}")))?;
-        let len = events.len() as u64;
-        let data = Bytes::from(events);
         self.with_retries("events PUT", || {
             self.api
-                .put_presigned(&start.events_url, reqwest::Body::from(data.clone()), len)
+                .put_presigned_bytes(&start.events_url, events.clone())
         })
         .await?;
         Ok(())
     }
 
     async fn put_part(&self, path: &Path, part: &PartUrl) -> Result<String, StepError> {
-        let p: PathBuf = path.to_owned();
-        let (offset, size) = (part.offset, part.size);
-        let data = tokio::task::spawn_blocking(move || read_range(&p, offset, size))
-            .await
-            .map_err(|e| StepError::Fail(e.to_string()))?
-            .map_err(|e| StepError::Fail(format!("read part {}: {e}", part.part_number)))?;
-        let data = Bytes::from(data);
         let etag = self
             .with_retries("part PUT", || {
-                self.api
-                    .put_presigned(&part.url, self.metered_body(data.clone()), size)
+                let body = part_body(
+                    path.to_owned(),
+                    part.offset,
+                    part.size,
+                    self.throttle.clone(),
+                    self.meter.clone(),
+                );
+                self.api.put_presigned(&part.url, body, part.size)
             })
             .await?;
         if etag.is_empty() {
             return Err(StepError::Fail("storage returned no ETag".into()));
         }
         Ok(etag)
-    }
-
-    /// Stream `data` in chunks through the bandwidth limiter and rate meter.
-    fn metered_body(&self, data: Bytes) -> reqwest::Body {
-        let throttle = self.throttle.clone();
-        let meter = self.meter.clone();
-        let stream = futures_util::stream::unfold((data, 0usize), move |(data, off)| {
-            let throttle = throttle.clone();
-            let meter = meter.clone();
-            async move {
-                if off >= data.len() {
-                    return None;
-                }
-                let end = (off + STREAM_CHUNK).min(data.len());
-                let n = (end - off) as u64;
-                if let Some(t) = &throttle {
-                    t.acquire(n).await;
-                }
-                meter.add(n);
-                Some((
-                    Ok::<Bytes, std::io::Error>(data.slice(off..end)),
-                    (data, end),
-                ))
-            }
-        });
-        reqwest::Body::wrap_stream(stream)
     }
 
     async fn with_retries<T, F, Fut>(&self, what: &str, mut f: F) -> Result<T, StepError>
@@ -816,25 +1009,26 @@ impl Inner {
                 tracing::info!(session = %id, index = idx, "segment verified");
                 Ok(Outcome::Progress)
             }
+            // Still queued, or the verifier is retrying a transient error.
             "uploaded" => Ok(Outcome::AwaitVerify),
+            // `failed` is always a definite verdict about the bytes
+            // (`error_code` says which); the server never uses it for its
+            // own trouble.
             "failed" => {
+                let code = status.error_code.as_deref().unwrap_or("unknown");
                 let reason = status.error.unwrap_or_else(|| "verification failed".into());
-                // Counted in memory: the journal's `attempts` also counts
-                // transient network errors, which must not use up the
-                // re-upload budget.
-                let tries = rejections;
-                if tries >= self.max_retries {
+                if rejections >= self.max_retries {
                     self.lose(
                         row,
                         format!(
-                            "server rejected the segment {} times; last: {reason}",
-                            tries + 1
+                            "server rejected the segment {} times; last: {code}: {reason}",
+                            rejections + 1
                         ),
                     )
                     .await
                 } else {
-                    tracing::warn!(session = %id, index = idx, %reason, "server failed verification; re-uploading");
-                    let m = format!("server verification failed: {reason}");
+                    tracing::warn!(session = %id, index = idx, %code, %reason, "server failed verification; re-uploading");
+                    let m = format!("server verification failed: {code}: {reason}");
                     self.j(move |j| j.reset_upload(id, idx, &m)).await?;
                     Ok(Outcome::Rejected)
                 }
@@ -843,7 +1037,6 @@ impl Inner {
                 let reason = status
                     .error
                     .unwrap_or_else(|| "marked lost on the server".into());
-                let (id, idx) = (row.session_id, row.index);
                 self.j(move |j| j.mark_lost(id, idx, &reason)).await?;
                 Ok(Outcome::Progress)
             }
@@ -864,5 +1057,26 @@ async fn read_events(path: &Path) -> std::io::Result<Vec<u8>> {
         // Input logging off or nothing captured: an empty events file.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_backs_off_and_recovers() {
+        let mut g = Gate::default();
+        let t0 = Instant::now();
+        assert!(g.ready(t0));
+        g.fail(t0);
+        assert!(!g.ready(t0));
+        assert!(g.ready(t0 + MAX_API_BACKOFF));
+        for _ in 0..30 {
+            g.fail(t0);
+        }
+        assert!(g.not_before.unwrap() <= t0 + MAX_API_BACKOFF);
+        g.ok();
+        assert!(g.ready(t0));
     }
 }
