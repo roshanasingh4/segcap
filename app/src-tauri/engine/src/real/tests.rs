@@ -46,6 +46,8 @@ struct FakeSession {
     failed: AtomicBool,
     error: Mutex<Option<String>>,
     reason: Mutex<StopReason>,
+    /// The sleep the recorder reports having seen when it is stopped.
+    slept: Mutex<Duration>,
     notices: Mutex<Vec<String>>,
     input_logging: Mutex<Vec<bool>>,
 }
@@ -113,6 +115,16 @@ impl FakeSession {
         *self.reason.lock().unwrap() = reason;
         self.failed.store(true, Ordering::SeqCst);
     }
+
+    /// The pipeline ends itself after the machine slept for `secs`: the
+    /// capture loop found the sleep on its clocks once it ran again.
+    fn fail_after_sleeping(&self, secs: u64) {
+        *self.slept.lock().unwrap() = Duration::from_secs(secs);
+        self.fail_with(
+            StopReason::Suspend,
+            "the system was suspended; ending the recording at the last frame before the suspend",
+        );
+    }
 }
 
 struct FakeRecorder(Arc<FakeSession>);
@@ -150,6 +162,7 @@ impl ActiveRecorder for FakeRecorder {
         Ok(StopOutcome {
             reason: *s.reason.lock().unwrap(),
             error: s.error.lock().unwrap().clone(),
+            slept: *s.slept.lock().unwrap(),
         })
     }
 }
@@ -247,6 +260,7 @@ impl RecorderBackend for FakeBackend {
             failed: AtomicBool::new(false),
             error: Mutex::new(None),
             reason: Mutex::new(StopReason::Requested),
+            slept: Mutex::new(Duration::ZERO),
             notices: Mutex::new(Vec::new()),
             input_logging: Mutex::new(Vec::new()),
         });
@@ -599,6 +613,7 @@ fn recovery_is_surfaced_at_startup() {
             failed: AtomicBool::new(false),
             error: Mutex::new(None),
             reason: Mutex::new(StopReason::Requested),
+            slept: Mutex::new(Duration::ZERO),
             notices: Mutex::new(Vec::new()),
             input_logging: Mutex::new(Vec::new()),
         };
@@ -2856,6 +2871,75 @@ fn sleeping_and_resuming_never_uses_up_the_restart_budget() {
     h.session()
         .fail_with(StopReason::DeviceLost, "the graphics device was reset");
     wait_state(&e, RecorderState::Resuming);
+    e.stop_recording().unwrap();
+}
+
+#[test]
+fn a_sleep_noticed_after_resume_restarts_soon_and_is_not_charged() {
+    let h = Harness::new();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    // The lid is closed and opened eight times in a few awake minutes.
+    // Each time the recorder only finds out after the machine is back:
+    // by then the clocks run together again and show no sleep.
+    for restart in 1..=8u32 {
+        h.fake.asleep_for(600);
+        h.session().fail_after_sleeping(600);
+        wait_state(&e, RecorderState::Resuming);
+        // Still settling: nothing starts in the first seconds.
+        h.fake.awake_for(2);
+        e.tick_now();
+        thread::sleep(TICK * 2);
+        assert_eq!(h.fake.starts(), restart);
+        // Back for three seconds: the new session starts. It does not
+        // wait the twenty seconds of a suspend that never happened.
+        h.fake.awake_for(1);
+        wait_state(&e, RecorderState::Recording);
+        assert_eq!(h.fake.starts(), 1 + restart);
+    }
+    assert!(h.errors().is_empty());
+    // The budget is untouched: five failures of another kind still
+    // restart.
+    for _ in 0..5 {
+        h.session()
+            .fail_with(StopReason::DeviceLost, "the graphics device was reset");
+        wait_state(&e, RecorderState::Resuming);
+        h.fake.awake_for(2);
+        wait_state(&e, RecorderState::Recording);
+    }
+    assert!(h.errors().is_empty());
+    e.stop_recording().unwrap();
+}
+
+#[test]
+fn a_machine_that_sleeps_during_the_seal_is_seen_to_have_slept() {
+    let h = Harness::new();
+    // The suspend is announced, the monitor begins to seal, and the
+    // machine is asleep before the seal returns: the recorder's stop
+    // comes back an hour later, after the resume.
+    let fake = h.fake.clone();
+    let e = h.hooked_engine(Hooks {
+        stop: Box::new(move || {
+            fake.asleep_for(3600);
+            fake.awake_for(1);
+        }),
+        ..Hooks::default()
+    });
+    e.start_recording().unwrap();
+    for restart in 1..=8u32 {
+        h.session()
+            .fail_with(StopReason::Suspend, "the system is suspending");
+        wait_state(&e, RecorderState::Resuming);
+        // No sleep from here on: only the reading from before the seal
+        // can show it.
+        h.fake.awake_for(1);
+        e.tick_now();
+        h.fake.awake_for(3);
+        wait_state(&e, RecorderState::Recording);
+        assert_eq!(h.fake.starts(), 1 + restart);
+    }
+    assert!(h.errors().is_empty());
+    assert_eq!(lock(&e.inner.rec).budget.used(), 0);
     e.stop_recording().unwrap();
 }
 

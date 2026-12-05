@@ -1,8 +1,9 @@
 //! Live counters shared between the pipeline threads and the handle.
 
 use crate::stop::StopReason;
+use segcap_core::model::Hns;
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 
 /// Lock-free counters updated by the pipeline threads.
@@ -37,6 +38,12 @@ pub struct Counters {
     /// A suspend or resume notification arrived and no capture loop has
     /// looked at it yet. Read with [`Counters::take_suspend_notice`].
     pub suspend_seen: AtomicBool,
+    /// Time asleep that a capture loop measured on its clocks when it
+    /// found that the machine had slept, in HNS. See [`Counters::slept`].
+    pub slept_noticed: AtomicI64,
+    /// Both clocks (wall, awake; see [`clock_pair`]) at the moment the
+    /// stop reason was set.
+    pub stopped_at: Mutex<Option<(Hns, Hns)>>,
     pub failed: AtomicBool,
     /// The segmenter thread sealed (or gave up on) the last segment.
     pub segmenter_done: AtomicBool,
@@ -72,6 +79,7 @@ impl Counters {
         let first = r.is_none();
         if first {
             *r = Some(reason);
+            *self.stopped_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(clock_pair());
             let mut g = self.error.lock().unwrap_or_else(|p| p.into_inner());
             if g.is_none() {
                 *g = Some(message);
@@ -84,6 +92,40 @@ impl Counters {
 
     pub fn stop_reason(&self) -> Option<StopReason> {
         *self.stop_reason.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A capture loop found on its clocks that the machine slept for about
+    /// `asleep` before the loop ran again.
+    pub fn note_sleep(&self, asleep: Hns) {
+        self.slept_noticed.fetch_add(asleep.max(0), Relaxed);
+    }
+
+    /// How long the machine is known to have slept around the end of the
+    /// session, in HNS, at least: what a capture loop measured when it
+    /// noticed the sleep after the fact, or the sleep since the pipeline
+    /// began to stop on its own (a suspend is announced a moment before
+    /// the machine sleeps, and the caller may only get to `stop()` after
+    /// it is back), whichever is longer. The two can be the same sleep,
+    /// seen both ways, so they are not added. Zero for a session that is
+    /// healthy or ended without a sleep.
+    ///
+    /// Whoever restarts the recording needs this: by the time it looks at
+    /// the clocks itself, the sleep is over and they show none.
+    pub fn slept(&self) -> Hns {
+        self.slept_as_of(clock_pair())
+    }
+
+    /// [`Counters::slept`] with the clocks reading `now` (wall, awake).
+    pub fn slept_as_of(&self, now: (Hns, Hns)) -> Hns {
+        let since_stop = match *self.stopped_at.lock().unwrap_or_else(|p| p.into_inner()) {
+            Some((wall, awake)) => {
+                let wall = now.0.saturating_sub(wall);
+                let awake = now.1.saturating_sub(awake).max(0);
+                wall.saturating_sub(awake).max(0)
+            }
+            None => 0,
+        };
+        self.slept_noticed.load(Relaxed).max(since_stop)
     }
 
     /// Whether the system reported a suspend or resume since the last call.
@@ -171,6 +213,18 @@ impl Counters {
             error: self.error.lock().unwrap_or_else(|p| p.into_inner()).clone(),
         }
     }
+}
+
+/// One reading of both clocks in HNS, each from its own origin: the wall
+/// clock, which keeps counting while the machine sleeps, and the awake
+/// clock, which stands still. Their difference over an interval is the
+/// time spent asleep (see [`crate::stall`]).
+pub fn clock_pair() -> (Hns, Hns) {
+    let (ticks, freq) = crate::clock::raw_now();
+    (
+        crate::clock::ticks_to_hns(ticks, freq),
+        crate::clock::awake_now(),
+    )
 }
 
 /// Point-in-time view of the recorder, serialisable for the CLI.
@@ -282,6 +336,48 @@ mod tests {
         assert!(s.restartable);
         assert_eq!(s.error.as_deref(), Some("system is suspending"));
         assert!(c.failed.load(Relaxed));
+    }
+
+    #[test]
+    fn sleep_around_the_stop_is_reported_however_it_was_noticed() {
+        use segcap_core::model::HNS_PER_SEC as S;
+        // A healthy session has not slept.
+        let c = Counters::default();
+        assert_eq!(c.slept_as_of((500 * S, 400 * S)), 0);
+
+        // The suspend was announced, the reason set, and then the machine
+        // slept for an hour before anyone called stop().
+        let c = Counters::default();
+        assert!(c.set_stop(StopReason::Suspend, "system is suspending".into()));
+        *c.stopped_at.lock().unwrap() = Some((100 * S, 50 * S));
+        assert_eq!(c.slept_as_of((100 * S, 50 * S)), 0);
+        assert_eq!(c.slept_as_of((3702 * S, 52 * S)), 3600 * S);
+        // Time awake since then is not sleep.
+        assert_eq!(c.slept_as_of((3760 * S, 110 * S)), 3600 * S);
+
+        // No announcement: the loop found the sleep on its clocks after
+        // resume and only then set the reason. Nothing sleeps after that.
+        let c = Counters::default();
+        c.note_sleep(1200 * S);
+        assert!(c.set_stop(StopReason::Suspend, "the system was suspended".into()));
+        *c.stopped_at.lock().unwrap() = Some((5000 * S, 900 * S));
+        assert_eq!(c.slept_as_of((5003 * S, 903 * S)), 1200 * S);
+
+        // Announced and also found on the clocks after resume: one sleep,
+        // not two.
+        let c = Counters::default();
+        assert!(c.set_stop(StopReason::Suspend, "system is suspending".into()));
+        *c.stopped_at.lock().unwrap() = Some((100 * S, 50 * S));
+        c.note_sleep(3599 * S);
+        assert_eq!(c.slept_as_of((3702 * S, 52 * S)), 3600 * S);
+
+        // An interruption with no sleep anywhere reports none.
+        let c = Counters::default();
+        assert!(c.set_stop(StopReason::DisplayLost, "the monitor is gone".into()));
+        *c.stopped_at.lock().unwrap() = Some((10 * S, 10 * S));
+        assert_eq!(c.slept_as_of((40 * S, 40 * S)), 0);
+        // The real clocks, read a moment apart, show none either.
+        assert!(Counters::default().slept() < S);
     }
 
     #[test]

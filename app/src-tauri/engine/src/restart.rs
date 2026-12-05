@@ -134,6 +134,9 @@ pub struct PendingRestart {
     pub previous: SessionId,
     /// When the interruption was noticed.
     since: Clocks,
+    /// Sleep that was already over when the interruption was noticed: the
+    /// recorder saw it, these clocks never will. See [`Self::slept_before`].
+    slept_before: Duration,
     /// Wall time before which no attempt is made.
     not_before: Duration,
     /// Sleep seen since the interruption, and the wall time it last grew.
@@ -167,6 +170,7 @@ impl PendingRestart {
             reason,
             previous,
             since: now,
+            slept_before: Duration::ZERO,
             not_before: now.wall + first_delay,
             asleep: Duration::ZERO,
             asleep_changed: now.wall,
@@ -177,12 +181,33 @@ impl PendingRestart {
         }
     }
 
+    /// The recorder reports that the machine slept for `slept` around the
+    /// end of the recording, before `now` was read in [`Self::new`].
+    ///
+    /// An interruption is often only noticed after the sleep: the capture
+    /// loop finds the step on its clocks once the machine is back, or the
+    /// suspend was announced and the machine was asleep before anyone got
+    /// to seal the recording. From `now` on the clocks then show no sleep
+    /// at all, and without this the restart would look like a suspend
+    /// that never happened: it would wait out `suspend_fallback` and be
+    /// charged to the budget.
+    pub fn slept_before(mut self, slept: Duration) -> Self {
+        self.slept_before = slept;
+        self
+    }
+
+    /// The machine slept, before the interruption was noticed or since.
+    fn slept(&self) -> bool {
+        self.slept_before >= SLEEP_EVIDENCE || self.asleep >= SLEEP_EVIDENCE
+    }
+
     /// Whether the budget must be charged before the first attempt: the
     /// restart was not charged when it was created (a suspend) and the
-    /// machine has not been seen asleep since, so this is not the
-    /// expected sleep and resume. Ask after `ready` returned true.
+    /// machine was not seen asleep, by the recorder before the
+    /// interruption was noticed or on the clocks since, so this is not
+    /// the expected sleep and resume. Ask after `ready` returned true.
     pub fn owes_budget(&self) -> bool {
-        !self.charged && self.asleep < SLEEP_EVIDENCE
+        !self.charged && !self.slept()
     }
 
     /// The budget question is settled for this restart.
@@ -207,11 +232,13 @@ impl PendingRestart {
         if self.reason != StopReason::Suspend || self.failures > 0 {
             return true;
         }
-        let resumed = self.asleep >= SLEEP_EVIDENCE
-            && now.wall.saturating_sub(self.asleep_changed) >= p.resume_settle;
+        // A sleep that was over before the interruption was noticed
+        // settles from the moment it was noticed.
+        let resumed =
+            self.slept() && now.wall.saturating_sub(self.asleep_changed) >= p.resume_settle;
         // No sleep seen at all: the suspend did not happen, or the clocks
         // cannot show it. Do not wait for ever.
-        let never_slept = self.asleep < SLEEP_EVIDENCE && awake >= p.suspend_fallback;
+        let never_slept = !self.slept() && awake >= p.suspend_fallback;
         resumed || never_slept
     }
 
@@ -363,6 +390,47 @@ mod tests {
         let mut r =
             PendingRestart::new(StopReason::DeviceLost, SessionId::new(), at(0, 0), &p, true);
         assert!(r.ready(at(2, 2), &p));
+        assert!(!r.owes_budget());
+    }
+
+    #[test]
+    fn a_sleep_noticed_only_after_resume_is_still_a_sleep() {
+        let p = policy();
+        // The capture loop found the sleep on its clocks after the machine
+        // was back; the restart is created then, at wall 4000 s. From
+        // here on the clocks run together.
+        let mut r = PendingRestart::new(
+            StopReason::Suspend,
+            SessionId::new(),
+            at(4000, 400),
+            &p,
+            false,
+        )
+        .slept_before(S * 3600);
+        // Devices are still coming back.
+        assert!(!r.ready(at(4000, 400), &p));
+        assert!(!r.ready(at(4002, 402), &p));
+        // Settled for three seconds, not the twenty of a suspend that
+        // never happened.
+        assert!(r.ready(at(4003, 403), &p));
+        // And it is the expected kind: free.
+        assert!(!r.owes_budget());
+
+        // Less than a second is not evidence of sleep.
+        let mut r = PendingRestart::new(StopReason::Suspend, SessionId::new(), at(0, 0), &p, false)
+            .slept_before(Duration::from_millis(900));
+        assert!(!r.ready(at(3, 3), &p));
+        assert!(r.ready(at(20, 20), &p));
+        assert!(r.owes_budget());
+
+        // Asleep again right after it was noticed: the settling time
+        // starts over when the machine is back.
+        let mut r = PendingRestart::new(StopReason::Suspend, SessionId::new(), at(0, 0), &p, false)
+            .slept_before(S * 60);
+        assert!(!r.ready(at(1, 1), &p));
+        assert!(!r.ready(at(601, 2), &p));
+        assert!(!r.ready(at(603, 4), &p));
+        assert!(r.ready(at(604, 5), &p));
         assert!(!r.owes_budget());
     }
 

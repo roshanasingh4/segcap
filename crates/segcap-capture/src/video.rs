@@ -588,7 +588,12 @@ impl VideoThread {
             };
             match classify(mark, woke, phase, self.counters.take_suspend_notice()) {
                 Interval::Normal | Interval::Blocked { .. } => {}
-                Interval::Slept { asleep } => return Err(slept(asleep)),
+                Interval::Slept { asleep } => {
+                    // Kept for whoever restarts the recording: by the
+                    // time it looks, the clocks show no sleep any more.
+                    self.counters.note_sleep(asleep);
+                    return Err(slept(asleep));
+                }
                 Interval::Jump { gap } => {
                     return Err(stop_err(
                         StopReason::ClockJump,
@@ -668,7 +673,12 @@ impl VideoThread {
             let done = Stamp::now(&clock);
             match classify(woke, done, Phase::Work, self.counters.take_suspend_notice()) {
                 Interval::Normal => {}
-                Interval::Slept { asleep } => return Err(slept(asleep)),
+                Interval::Slept { asleep } => {
+                    // Kept for whoever restarts the recording: by the
+                    // time it looks, the clocks show no sleep any more.
+                    self.counters.note_sleep(asleep);
+                    return Err(slept(asleep));
+                }
                 // Longer than any call is given: the process was frozen
                 // while it worked. Same answer as a freeze in the sleep.
                 Interval::Jump { gap } => {

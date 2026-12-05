@@ -182,7 +182,13 @@ The tray app answers a restartable stop by starting a new session itself:
 
 - `suspend`: after the machine has been back for 3 seconds (it compares
   the same two clocks). If no sleep is observed within 20 seconds of the
-  notification, the suspend was cancelled and the session starts anyway;
+  notification, the suspend was cancelled and the session starts anyway.
+  The interruption is often only dealt with after the machine is back:
+  the capture loop finds the sleep on its clocks once it runs again, or
+  the suspend was announced and the machine slept before the last segment
+  was sealed. That is still an observed sleep. The stop summary says how
+  long the recorder saw the machine asleep (`slept_secs`), and the app
+  reads its own clocks before it seals, not after;
 - every other restartable reason: after 2 seconds;
 - an attempt that fails (the display is not back yet) is repeated after
   2, 4, 8, 16 and then every 30 seconds, for up to 10 minutes of awake
@@ -230,6 +236,8 @@ time between them (the sleep) is in neither.
 
 `segcap-rec` records one session and exits; a script that wants the same
 behaviour restarts it when the JSON summary says `"restartable": true`.
+The summary's `slept_secs` is above zero when the machine slept around
+the end of the session.
 
 ## Encoder selection and CPU budget
 

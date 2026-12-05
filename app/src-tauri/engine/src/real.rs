@@ -92,6 +92,11 @@ pub struct StopOutcome {
     pub reason: StopReason,
     /// The pipeline's own words for what ended the recording early.
     pub error: Option<String>,
+    /// How long the recorder knows the machine to have slept around the
+    /// end of the recording (zero: no sleep seen). The engine cannot see
+    /// that sleep on its own clocks when it only gets to look after the
+    /// machine is back.
+    pub slept: Duration,
 }
 
 /// Starts recordings. The production one is [`CaptureBackend`].
@@ -132,6 +137,7 @@ impl ActiveRecorder for RecorderHandle {
         Ok(StopOutcome {
             reason: summary.stop_reason,
             error: summary.error,
+            slept: Duration::try_from_secs_f64(summary.slept_secs).unwrap_or_default(),
         })
     }
 }
@@ -1217,7 +1223,10 @@ impl Inner {
     /// A suspend does not use the restart budget here: going to sleep and
     /// coming back is expected, however often it happens. It is charged
     /// later, and only if the machine turns out not to have slept (see
-    /// `tick_pass`).
+    /// `tick_pass`). Whether it slept is taken from two places, because
+    /// the interruption is often only dealt with after the resume: the
+    /// recorder's own account of the sleep it saw (`StopOutcome::slept`),
+    /// and the clocks from before the seal onwards.
     ///
     /// Returns the sentence about what ended the recording, if there is
     /// one; it becomes `last_error` in the same step that sets the next
@@ -1230,11 +1239,18 @@ impl Inner {
         by: StoppedBy,
     ) -> Finished {
         let previous = active.session_id();
+        // Read before the seal, which can take seconds: a suspend is
+        // announced a moment before the machine sleeps, so it may sleep
+        // while the last segment is being written. A reading taken after
+        // the seal would then be from after the resume, and a pending
+        // restart measuring from it would never see that sleep.
+        let now = self.backend.clocks();
         let outcome = match catch_unwind(AssertUnwindSafe(|| active.stop())) {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(e)) => StopOutcome {
                 reason: StopReason::Error,
                 error: Some(format!("{e:#}")),
+                slept: Duration::ZERO,
             },
             Err(payload) => StopOutcome {
                 reason: StopReason::Error,
@@ -1242,11 +1258,14 @@ impl Inner {
                     "{}; anything left unsealed is repaired the next time segcap starts",
                     panic_reason(payload)
                 )),
+                slept: Duration::ZERO,
             },
         };
         let reason = outcome.reason;
         let interrupted = reason.restartable();
-        let now = self.backend.clocks();
+        // Sleep the recorder saw before this point (it noticed the
+        // interruption only after the machine was back).
+        let slept = outcome.slept;
         let policy = &self.restart_policy;
         let mut code = "recorder_failed";
         let message;
@@ -1275,8 +1294,10 @@ impl Inner {
                 (StoppedBy::Monitor, _) if interrupted => {
                     let free = reason == StopReason::Suspend;
                     if free || rec.budget.try_take(now.awake, policy) {
-                        rec.pending =
-                            Some(PendingRestart::new(reason, previous, now, policy, !free));
+                        rec.pending = Some(
+                            PendingRestart::new(reason, previous, now, policy, !free)
+                                .slept_before(slept),
+                        );
                         next = RecorderState::Resuming;
                         None
                     } else {

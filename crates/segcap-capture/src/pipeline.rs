@@ -43,6 +43,14 @@ pub struct RecorderSummary {
     /// display or device lost, encoder changed) that the caller should
     /// answer by starting a new session.
     pub restartable: bool,
+    /// How long the machine is known to have slept around the end of the
+    /// session, in seconds, at least: what the capture loop measured when
+    /// it noticed a sleep after the fact, or the sleep between the moment
+    /// the pipeline began to stop on its own and this `stop()`, whichever
+    /// is longer. Zero when no sleep was seen. A caller that restarts after `suspend` can tell
+    /// from it that the machine really slept, even when it only gets to
+    /// look at the clocks after the resume.
+    pub slept_secs: f64,
     /// The display geometry at the end of the session (see the
     /// `display_geometry` event).
     pub geometry: Option<DisplayGeometry>,
@@ -811,6 +819,7 @@ mod win {
                 duration_secs: self.started.elapsed().as_secs_f64(),
                 stop_reason,
                 restartable: stop_reason.restartable(),
+                slept_secs: self.counters.slept() as f64 / segcap_core::model::HNS_PER_SEC as f64,
                 geometry: self.counters.geometry(),
                 error: stats.error.clone(),
                 stats,
