@@ -18,3 +18,4 @@ pub mod media;
 pub mod model;
 pub mod recovery;
 pub mod segmenter;
+pub mod sim;

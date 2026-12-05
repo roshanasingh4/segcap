@@ -16,6 +16,16 @@ sha2.workspace = true
 hex.workspace = true
 tracing.workspace = true
 rusqlite.workspace = true
+clap = { workspace = true, optional = true }
+
+[features]
+default = ["cli"]
+# The segcap-sim binary. Library users can opt out with default-features = false.
+cli = ["dep:clap"]
+
+[[bin]]
+name = "segcap-sim"
+required-features = ["cli"]
 
 [dev-dependencies]
 tempfile.workspace = true

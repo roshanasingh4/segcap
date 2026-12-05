@@ -1,0 +1,253 @@
+//! segcap-sim: a recorder without capture hardware.
+//!
+//! `record` replays an H.264 (and optional AAC) elementary stream through
+//! the real journal, segmenter and recovery code, printing one JSON line per
+//! sealed segment on stdout. With `--realtime` it paces input like a live
+//! encoder, which lets tests kill it mid-segment. `recover` and `probe`
+//! expose crash recovery and the fMP4 parser.
+
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use segcap_core::fmp4::{self, ProbeReport};
+use segcap_core::journal::Journal;
+use segcap_core::media::TrackKind;
+use segcap_core::model::{
+    InputEvent, InputEventKind, SessionId, SessionMeta, VideoCodec, HNS_PER_SEC,
+};
+use segcap_core::recovery::{self, RecoveryReport};
+use segcap_core::segmenter::{SealedSegment, Segmenter, SegmenterConfig};
+use segcap_core::sim::{rfc3339_now, SimInput};
+use serde_json::json;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[derive(Parser)]
+#[command(name = "segcap-sim", version, about = "Simulated segcap recorder")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run crash recovery, then record a session from elementary streams.
+    Record {
+        /// Directory holding journal.db and sessions/.
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Annex B H.264 stream (with AUDs or one slice per picture).
+        #[arg(long)]
+        h264: PathBuf,
+        /// ADTS AAC stream.
+        #[arg(long)]
+        aac: Option<PathBuf>,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Segment target duration in seconds.
+        #[arg(long, default_value_t = 4.0)]
+        segment_secs: f64,
+        /// Pace input at the stream's own rate, like a live encoder.
+        #[arg(long)]
+        realtime: bool,
+        /// Loop the inputs until this many seconds of video are produced.
+        #[arg(long)]
+        loop_secs: Option<f64>,
+    },
+    /// Run crash recovery and print the report.
+    Recover {
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
+    /// Parse a segment file and print what is complete.
+    Probe { file: PathBuf },
+}
+
+fn main() {
+    if let Err(e) = run(Cli::parse()) {
+        eprintln!("segcap-sim: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> anyhow::Result<()> {
+    match cli.cmd {
+        Cmd::Record {
+            data_dir,
+            h264,
+            aac,
+            fps,
+            segment_secs,
+            realtime,
+            loop_secs,
+        } => record(RecordArgs {
+            data_dir,
+            h264,
+            aac,
+            fps,
+            segment_secs,
+            realtime,
+            loop_secs,
+        }),
+        Cmd::Recover { data_dir } => {
+            let journal = open_journal(&data_dir)?;
+            let report = recovery::recover(&journal)?;
+            print_line(&report_json(&report))
+        }
+        Cmd::Probe { file } => print_line(&probe_json(&fmp4::probe(&file)?)),
+    }
+}
+
+struct RecordArgs {
+    data_dir: PathBuf,
+    h264: PathBuf,
+    aac: Option<PathBuf>,
+    fps: u32,
+    segment_secs: f64,
+    realtime: bool,
+    loop_secs: Option<f64>,
+}
+
+fn record(a: RecordArgs) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        a.segment_secs.is_finite() && a.segment_secs > 0.0,
+        "--segment-secs must be positive"
+    );
+    let journal = open_journal(&a.data_dir)?;
+    // A real recorder always repairs the previous run before starting.
+    let report = recovery::recover(&journal)?;
+    if !report.is_empty() {
+        eprintln!("recovered: {}", report_json(&report));
+    }
+
+    let input = SimInput::load(&a.h264, a.aac.as_deref(), a.fps)?;
+    let frames = match a.loop_secs {
+        Some(s) => {
+            anyhow::ensure!(s.is_finite() && s > 0.0, "--loop-secs must be positive");
+            (s * f64::from(a.fps)).round() as u64
+        }
+        None => input.video_frames() as u64,
+    };
+
+    let session_id = SessionId::new();
+    let dir = a.data_dir.join("sessions").join(session_id.to_string());
+    let segment_target = (a.segment_secs * HNS_PER_SEC as f64).round() as i64;
+    let meta = SessionMeta {
+        session_id,
+        started_at: rfc3339_now(),
+        device_name: std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "segcap-sim".into()),
+        os_version: std::env::consts::OS.into(),
+        width: input.video.width,
+        height: input.video.height,
+        fps: a.fps,
+        video_codec: VideoCodec::H264,
+        encoder_name: "segcap-sim (file replay)".into(),
+        hardware_encoder: false,
+        audio: input.audio.is_some(),
+        input_events: true,
+        segment_target_hns: segment_target,
+    };
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    journal.create_session(&meta, &dir)?;
+    eprintln!("session {session_id} in {}", dir.display());
+
+    let mut seg = Segmenter::new(
+        SegmenterConfig {
+            session_id,
+            dir,
+            segment_target,
+            video: input.video.clone(),
+            audio: input.audio.clone(),
+        },
+        journal.clone(),
+    )?;
+
+    let start = Instant::now();
+    let mut frame = 0u64;
+    let mut next_event_frame = 0u64;
+    for sample in input.samples(frames) {
+        if a.realtime {
+            let due = Duration::from_nanos(sample.dts as u64 * 100);
+            if let Some(wait) = due.checked_sub(start.elapsed()) {
+                std::thread::sleep(wait);
+            }
+        }
+        let video_dts = (sample.track == TrackKind::Video).then_some(sample.dts);
+        if let Some(sealed) = seg.push(sample)? {
+            print_sealed(&journal, session_id, &sealed)?;
+        }
+        if let Some(t_hns) = video_dts {
+            // A synthetic mouse path, one event every third frame, so the
+            // sidecar files carry realistic traffic.
+            if frame == next_event_frame {
+                next_event_frame += 3;
+                let x = (frame * 7 % 1920) as i32;
+                seg.push_event(InputEvent {
+                    t_hns,
+                    kind: InputEventKind::MouseMove { x, y: 540 },
+                })?;
+            }
+            frame += 1;
+        }
+    }
+    if let Some(sealed) = seg.finish()? {
+        print_sealed(&journal, session_id, &sealed)?;
+    }
+    Ok(())
+}
+
+fn open_journal(data_dir: &Path) -> anyhow::Result<Journal> {
+    Journal::open(&data_dir.join("journal.db"))
+}
+
+fn print_sealed(journal: &Journal, id: SessionId, s: &SealedSegment) -> anyhow::Result<()> {
+    let row = journal
+        .segment(id, s.index)?
+        .context("sealed segment missing from journal")?;
+    print_line(&json!({
+        "session_id": id,
+        "index": s.index,
+        "path": s.path,
+        "events_path": s.events_path,
+        "info": row.info,
+    }))
+}
+
+/// One line, flushed, so a parent process sees it even if we are killed next.
+fn print_line(v: &serde_json::Value) -> anyhow::Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{v}")?;
+    out.flush()?;
+    Ok(())
+}
+
+fn report_json(r: &RecoveryReport) -> serde_json::Value {
+    json!({
+        "sessions_interrupted": r.sessions_interrupted,
+        "segments_salvaged": r.segments_salvaged.iter()
+            .map(|(s, i, b)| json!({"session_id": s, "index": i, "bytes_dropped": b}))
+            .collect::<Vec<_>>(),
+        "segments_lost": r.segments_lost.iter()
+            .map(|(s, i)| json!({"session_id": s, "index": i}))
+            .collect::<Vec<_>>(),
+        "orphan_files_removed": r.orphan_files_removed,
+    })
+}
+
+fn probe_json(r: &ProbeReport) -> serde_json::Value {
+    json!({
+        "init_len": r.init_len,
+        "fragments": r.fragments,
+        "fragment_ranges": r.fragment_ranges,
+        "video_samples": r.video_samples,
+        "audio_samples": r.audio_samples,
+        "complete_len": r.complete_len,
+        "duration_hns": r.duration_hns,
+        "start_hns": r.start_hns,
+        "has_audio": r.has_audio,
+        "width": r.width,
+        "height": r.height,
+    })
+}
