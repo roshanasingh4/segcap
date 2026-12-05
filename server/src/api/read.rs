@@ -57,11 +57,12 @@ pub struct DevicesQuery {
     pub after: Option<String>,
 }
 
-/// Position in the device list: the sort key of the last row of a page
-/// (`last_seen_at`, `created_at`, id). Opaque to clients.
+/// Position in the device list: the paging key of the last row of a
+/// page (`created_at`, id). Both are set when the device enrolls and
+/// never change, so a walk through the pages neither repeats nor skips a
+/// device, whatever heartbeats arrive meanwhile. Opaque to clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceCursor {
-    pub last_seen_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub id: Uuid,
 }
@@ -69,37 +70,37 @@ pub struct DeviceCursor {
 impl DeviceCursor {
     pub fn encode(&self) -> String {
         format!(
-            "{}.{}.{}",
-            self.last_seen_at
-                .map_or_else(|| "-".to_owned(), |t| t.timestamp_micros().to_string()),
+            "{}.{}",
             self.created_at.timestamp_micros(),
             self.id.simple()
         )
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        let mut parts = s.split('.');
-        let (seen, created, id) = (parts.next()?, parts.next()?, parts.next()?);
-        if parts.next().is_some() {
+        let (created, id) = s.split_once('.')?;
+        if id.contains('.') {
             return None;
         }
-        let micros = |v: &str| DateTime::from_timestamp_micros(v.parse().ok()?);
         Some(Self {
-            last_seen_at: match seen {
-                "-" => None,
-                v => Some(micros(v)?),
-            },
-            created_at: micros(created)?,
+            created_at: DateTime::from_timestamp_micros(created.parse().ok()?)?,
             id: Uuid::parse_str(id).ok()?,
         })
     }
 }
 
-/// `GET /v1/devices`: most recently seen first, paged.
+/// `GET /v1/devices`: most recently enrolled first, paged.
 ///
-/// The page of devices is cut first, by an index on the sort key, and the
-/// per-device watermark is computed only for the rows of that page, so
-/// the cost of a request does not grow with the fleet.
+/// The list is ordered and paged on `(created_at, id)`, which never
+/// changes for a device. (It used to be ordered on `last_seen_at`, which
+/// every heartbeat moves: a device seen between two page requests jumped
+/// ahead of the cursor and was missing from the walk, or showed twice.)
+/// A device that enrolls during a walk sorts before the first page and
+/// is in the next walk. Clients that want another order for display,
+/// such as most recently seen first, sort the rows they fetched.
+///
+/// The page of devices is cut first, by an index on the paging key, and
+/// the per-device watermark is computed only for the rows of that page,
+/// so the cost of a request does not grow with the fleet.
 pub async fn list_devices(
     _auth: ViewerAuth,
     State(state): State<AppState>,
@@ -129,16 +130,11 @@ pub async fn list_devices(
         #[sqlx(flatten)]
         wm: DeviceWatermarkRow,
     }
-    const ORDER: &str = "d.last_seen_at DESC NULLS LAST, d.created_at DESC, d.id DESC";
+    const ORDER: &str = "d.created_at DESC, d.id DESC";
     let page = format!(
         "(SELECT * FROM devices d
-           WHERE NOT $1
-              OR CASE WHEN $2::TIMESTAMPTZ IS NULL
-                      THEN d.last_seen_at IS NULL AND (d.created_at, d.id) < ($3, $4)
-                      ELSE d.last_seen_at IS NULL
-                           OR (d.last_seen_at, d.created_at, d.id) < ($2, $3, $4)
-                 END
-           ORDER BY {ORDER} LIMIT $5) d"
+           WHERE NOT $1 OR (d.created_at, d.id) < ($2, $3)
+           ORDER BY {ORDER} LIMIT $4) d"
     );
     let mut rows: Vec<Row> = sqlx::query_as(&format!(
         "SELECT d.id AS device_id, d.name, d.os_version, d.created_at, d.last_seen_at,
@@ -147,7 +143,6 @@ pub async fn list_devices(
         device_watermark_sql(&page)
     ))
     .bind(cursor.is_some())
-    .bind(cursor.and_then(|c| c.last_seen_at))
     .bind(cursor.map(|c| c.created_at).unwrap_or_default())
     .bind(cursor.map(|c| c.id).unwrap_or_default())
     .bind(limit + 1)
@@ -157,7 +152,6 @@ pub async fn list_devices(
     rows.truncate(limit as usize);
     let next_after = rows.last().filter(|_| more).map(|r| {
         DeviceCursor {
-            last_seen_at: r.last_seen_at,
             created_at: r.created_at,
             id: r.device_id,
         }
@@ -385,6 +379,13 @@ pub struct SegmentView {
     /// `count_mismatch`; `null` when the client said nothing and the
     /// segment is not verified yet.
     pub events_status: Option<String>,
+    /// SHA-256 (lowercase hex) and size in bytes of the events file the
+    /// row is about: as registered by the client, and, once the segment
+    /// is `verified`, checked by the verifier against the stored bytes.
+    /// A device compares them with its local events file before it
+    /// deletes that file.
+    pub events_sha256: Option<String>,
+    pub events_size: Option<i64>,
 }
 
 /// A segment as the detail view needs it. The fragment list is only
@@ -406,6 +407,8 @@ struct SegmentDbRow {
     verified_at: Option<DateTime<Utc>>,
     events_count: Option<i64>,
     events_status: Option<String>,
+    events_sha256: Option<String>,
+    events_size: Option<i64>,
 }
 
 /// One page of a session's segment rows, by index: `$2` is the first
@@ -414,7 +417,8 @@ const SEGMENTS_SQL: &str = "SELECT idx, state, start_hns, duration_hns, size_byt
         recovered, error, error_code,
         CASE WHEN jsonb_typeof(fragments) = 'array'
              THEN jsonb_array_length(fragments) END AS fragment_count,
-        probe, uploaded_at, verified_at, events_count, events_status
+        probe, uploaded_at, verified_at, events_count, events_status,
+        events_sha256, events_size
    FROM segments WHERE session_id = $1 AND idx >= $2 ORDER BY idx LIMIT $3";
 
 /// Segment rows embedded in the session detail: the first ones.
@@ -486,6 +490,8 @@ impl From<&SegmentDbRow> for SegmentView {
             verified_at: r.verified_at,
             events_count: r.events_count,
             events_status: r.events_status.clone(),
+            events_sha256: r.events_sha256.clone(),
+            events_size: r.events_size,
         }
     }
 }

@@ -154,10 +154,18 @@ async fn devices_and_segment_rows_are_paged() {
             Some(a) => after = Some(a.to_owned()),
             None => break,
         }
+        // Heartbeats that arrive between two page requests move nothing:
+        // no device is listed twice or left out. (Paged on `last_seen_at`,
+        // D0 would jump ahead of the cursor here and never be listed.)
+        if pages == 1 {
+            let late = Api::new(&srv, &tokens[0].1);
+            assert_eq!(late.post("/v1/heartbeat", json!({})).await.0, 204);
+        }
     }
     assert_eq!(pages, 3);
-    // Most recently seen first, then never seen ones, newest first.
-    assert_eq!(names, ["D1", "D3", "D4", "D2", "D0"]);
+    // Most recently enrolled first: the order is on what never changes
+    // for a device, not on when it was last seen.
+    assert_eq!(names, ["D4", "D3", "D2", "D1", "D0"]);
     let (_, v) = viewer.get("/v1/devices").await;
     assert_eq!(v["devices"].as_array().unwrap().len(), 5);
     assert!(v["next_after"].is_null());
@@ -198,6 +206,8 @@ async fn devices_and_segment_rows_are_paged() {
             for s in page {
                 assert_eq!(s["state"], "pending");
                 assert_eq!(s["sha256"], "ab".repeat(32));
+                // No events file registered for these rows.
+                assert!(s["events_sha256"].is_null() && s["events_size"].is_null());
                 seen.push(s["index"].as_u64().unwrap());
             }
             from = v["next_from"].as_u64();
@@ -502,6 +512,20 @@ async fn events_integrity_is_recorded_not_guessed() {
         let v = seg_view(&srv, sid, i).await;
         assert_eq!(v["events_count"], *count, "case {i}: {v}");
         assert_eq!(v["events_status"], *status, "case {i}: {v}");
+        // The row names the very bytes that were verified, in the detail
+        // and in the range read a device confirms its local file with.
+        assert_eq!(v["events_sha256"], sha(events), "case {i}: {v}");
+        assert_eq!(v["events_size"], events.len(), "case {i}: {v}");
+        let (st, page) = dev
+            .get(&format!("/v1/sessions/{sid}/segments?from={i}&limit=1"))
+            .await;
+        assert_eq!(st, 200, "{page}");
+        let row = &page["segments"][0];
+        assert_eq!(row["index"], i);
+        assert_eq!(row["events_sha256"], sha(events), "case {i}: {row}");
+        assert_eq!(row["events_size"], events.len(), "case {i}: {row}");
+        assert_eq!(row["events_status"], *status, "case {i}: {row}");
+        assert_eq!(row["events_count"], *count, "case {i}: {row}");
     }
     // A client cannot claim the verifier's own words.
     for bad in ["invalid:1", "count_mismatch", "fine"] {

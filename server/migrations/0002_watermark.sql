@@ -41,11 +41,15 @@ UPDATE sessions s
            (SELECT max(g.start_hns + g.duration_hns) FROM segments g
              WHERE g.session_id = s.id AND g.idx < pre.ft AND g.state = 'verified'
                AND g.start_hns IS NOT NULL AND g.duration_hns IS NOT NULL), 0),
-       -- Distinct, increasing values in id order.
-       watermark_at = now() - interval '1 second'
-                      + (row_number_by_id.n * interval '1 microsecond')
+       -- Distinct, increasing values in id order, all of them in the
+       -- past however many sessions there are: the last session gets
+       -- one microsecond before the start of this transaction and each
+       -- one before it a microsecond less.
+       watermark_at = now() - ((row_number_by_id.total - row_number_by_id.n + 1)
+                               * interval '1 microsecond')
   FROM pre
-  JOIN (SELECT id, row_number() OVER (ORDER BY id) AS n FROM sessions) row_number_by_id
+  JOIN (SELECT id, row_number() OVER (ORDER BY id) AS n, count(*) OVER () AS total
+          FROM sessions) row_number_by_id
     ON row_number_by_id.id = pre.id
  WHERE s.id = pre.id AND pre.ft > 0;
 
@@ -70,8 +74,8 @@ ALTER TABLE jobs
 DROP INDEX jobs_runnable;
 CREATE INDEX jobs_claim ON jobs (priority, device_id, run_at, id) WHERE dead_at IS NULL;
 
--- The device list is paged on this order.
-CREATE INDEX devices_last_seen ON devices (last_seen_at DESC NULLS LAST, created_at DESC, id DESC);
+-- The device list is paged on this key, which never changes for a device.
+CREATE INDEX devices_created ON devices (created_at DESC, id DESC);
 
 ALTER TABLE segments
     -- JSON Lines count the client declared for the events file, replaced by
