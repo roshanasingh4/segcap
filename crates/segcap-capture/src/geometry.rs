@@ -142,6 +142,25 @@ pub fn software_limit(width: u32, height: u32, fps: u32) -> Option<(u32, u32, u3
     Some((w, h, fps.min(SOFTWARE_MAX_FPS)))
 }
 
+/// The notice for a software limit that was applied: names the limit that
+/// changed something (size, frame rate or both), not the whole rule.
+pub fn software_limit_notice(requested: (u32, u32, u32), applied: (u32, u32, u32)) -> String {
+    let (rw, rh, rfps) = requested;
+    let (aw, ah, afps) = applied;
+    let size = (aw, ah) != (rw, rh);
+    let rate = afps != rfps;
+    let limit = match (size, rate) {
+        (true, true) => {
+            format!("{SOFTWARE_MAX_LONG_SIDE}x{SOFTWARE_MAX_SHORT_SIDE} at {SOFTWARE_MAX_FPS} fps")
+        }
+        (true, false) => format!("{SOFTWARE_MAX_LONG_SIDE}x{SOFTWARE_MAX_SHORT_SIDE}"),
+        _ => format!("{SOFTWARE_MAX_FPS} fps"),
+    };
+    format!(
+        "software encoding is limited to {limit}: recording {aw}x{ah} at {afps} fps instead of {rw}x{rh} at {rfps} fps (allow_heavy_software_encode overrides this)"
+    )
+}
+
 /// Where a captured image of `native` size lands inside the output frame.
 pub fn content_rect(native_w: u32, native_h: u32, out_w: u32, out_h: u32) -> PixelRect {
     let r = fit_rect(native_w, native_h, out_w, out_h);
@@ -406,6 +425,25 @@ mod tests {
         assert_eq!(software_limit(1920, 1080, 30), None);
         assert_eq!(software_limit(1080, 1920, 24), None);
         assert_eq!(software_limit(1920, 1080, 60), Some((1920, 1080, 30)));
+        // The notice names what was limited, nothing else.
+        let n = software_limit_notice((1920, 1080, 60), (1920, 1080, 30));
+        assert!(n.starts_with("software encoding is limited to 30 fps: recording 1920x1080 at 30 fps instead of 1920x1080 at 60 fps"), "{n}");
+        let n = software_limit_notice((2560, 1440, 30), (1920, 1080, 30));
+        assert!(
+            n.starts_with("software encoding is limited to 1920x1080: recording"),
+            "{n}"
+        );
+        let n = software_limit_notice((3840, 2160, 60), (1920, 1080, 30));
+        assert!(
+            n.starts_with("software encoding is limited to 1920x1080 at 30 fps: recording"),
+            "{n}"
+        );
+        // An explicit 4K output size keeps its size; only the rate drops.
+        let n = software_limit_notice((3840, 2160, 60), (3840, 2160, 30));
+        assert!(
+            n.starts_with("software encoding is limited to 30 fps: recording 3840x2160 at 30 fps"),
+            "{n}"
+        );
         assert_eq!(software_limit(3840, 2160, 60), Some((1920, 1080, 30)));
         assert_eq!(software_limit(2560, 1440, 30), Some((1920, 1080, 30)));
         assert_eq!(software_limit(1920, 1200, 30), Some((1728, 1080, 30)));

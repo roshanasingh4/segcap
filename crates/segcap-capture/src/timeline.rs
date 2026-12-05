@@ -97,7 +97,8 @@ impl AudioTimeline {
     /// [`AudioTimeline::fill_to`], refusing gaps larger than `max_gap`: the
     /// timeline is left untouched and the gap is returned, so the caller
     /// never produces silence in proportion to a clock jump (hours of sleep
-    /// would otherwise become hundreds of megabytes of PCM).
+    /// would otherwise become hundreds of megabytes of PCM). A caller that
+    /// wants to cross a large gap uses [`AudioTimeline::fill_toward`].
     pub fn try_fill_to(&mut self, t: Hns, max_gap: Hns) -> Result<u64, Discontinuity> {
         let gap = self.gap_to(t);
         if gap > max_gap {
@@ -121,6 +122,18 @@ impl AudioTimeline {
             }
         }
         Ok(self.place(start, frames))
+    }
+
+    /// Move the timeline towards session time `t` by at most `max_frames`
+    /// of silence. Returns the frames to write (zero when the timeline is
+    /// already there). Calling it repeatedly catches up with any backlog in
+    /// bounded steps, so the caller can encode each step before producing
+    /// the next and never holds more than one step of PCM.
+    pub fn fill_toward(&mut self, t: Hns, max_frames: u64) -> u64 {
+        let target = hns_to_frames(t.max(0), self.rate);
+        let n = target.saturating_sub(self.written).min(max_frames);
+        self.written += n;
+        n
     }
 
     /// Silence frames needed so the timeline reaches session time `t`
@@ -248,6 +261,42 @@ mod tests {
         assert!(t.try_place(None, 480, MAX).is_ok());
         assert_eq!(t.try_place(Some(0), 480, MAX).unwrap().skip, 480);
         assert_eq!(t.gap_to(t.position() + 7), 7);
+    }
+
+    #[test]
+    fn a_backlog_is_filled_in_bounded_steps() {
+        // An endpoint reopen blocked the loop for 23.5 s.
+        let mut t = AudioTimeline::new(R, AudioTimeline::DEFAULT_TOLERANCE);
+        assert_eq!(t.fill_to(HNS_PER_SEC), 48_000);
+        let target = t.position() + 23 * HNS_PER_SEC + HNS_PER_SEC / 2;
+        let step = 48_000;
+        let mut steps = Vec::new();
+        loop {
+            let n = t.fill_toward(target, step);
+            if n == 0 {
+                break;
+            }
+            assert!(n <= step);
+            steps.push(n);
+        }
+        // 23 whole seconds and the half, never more than one step at once.
+        assert_eq!(steps.len(), 24);
+        assert_eq!(steps.iter().sum::<u64>(), 23 * 48_000 + 24_000);
+        assert_eq!(t.position(), target);
+        // Already there, or a target in the past: nothing, and no rewind.
+        assert_eq!(t.fill_toward(target, step), 0);
+        assert_eq!(t.fill_toward(0, step), 0);
+        assert_eq!(t.position(), target);
+        // A packet stamped far ahead of a lagging timeline is refused (the
+        // caller drops it and keeps filling); one within a step is placed.
+        let far = t.position() + 3 * HNS_PER_SEC;
+        assert!(t.try_place(Some(far), 480, HNS_PER_SEC).is_err());
+        assert_eq!(t.fill_toward(far, step), step);
+        assert_eq!(t.fill_toward(far, step), step);
+        let p = t.try_place(Some(far), 480, HNS_PER_SEC).unwrap();
+        assert_eq!(p.silence_before, 48_000);
+        // Hours of backlog cost one step per call, whatever the distance.
+        assert_eq!(t.fill_toward(i64::MAX, step), step);
     }
 
     #[test]

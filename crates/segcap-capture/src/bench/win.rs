@@ -565,6 +565,10 @@ impl LoadChild {
 impl Drop for LoadChild {
     fn drop(&mut self) {
         // Closing stdin asks the child to leave; kill it if it does not.
+        // Its exit code is not looked at: 0 when its window loop returned,
+        // `load::FORCED_EXIT_CODE` when its own watchdog had to end it (it
+        // says so on stderr, which it shares with us). Either way it is
+        // gone, which is all that matters here.
         drop(self.child.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {

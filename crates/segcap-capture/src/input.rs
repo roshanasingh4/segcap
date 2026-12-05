@@ -20,7 +20,10 @@
 //! - while the secure desktop is active (UAC prompt, Ctrl+Alt+Del, lock
 //!   screen password entry) low-level hooks are not called at all, so
 //!   nothing typed there can ever be logged. This is an OS guarantee, not
-//!   something this module has to enforce.
+//!   something this module has to enforce. What the stream does show is
+//!   that it happened: the OS still reports input activity, so typing in a
+//!   UAC prompt is logged as an `input_blind` event (no keys, only the
+//!   fact that input was not seen) followed by `input_restored`.
 //!
 //! Health. Low-level hooks can go blind without any error: Windows does not
 //! call them while a window of an elevated process is in the foreground
@@ -39,7 +42,7 @@
 
 use crate::clock::SessionClock;
 use crate::coalesce::{
-    InputWatchdog, ModifierTracker, MouseCoalescer, PointerTracker, WatchdogAction,
+    Deferred, InputWatchdog, ModifierTracker, MouseCoalescer, PointerTracker, WatchdogAction,
 };
 use crate::gate::SinkMsg;
 use crate::geometry::monitor_id_for_name;
@@ -123,6 +126,71 @@ struct HookState {
 
 thread_local! {
     static STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
+    /// Lock and unlock notifications (locked, raw clock ticks) that arrived
+    /// while `STATE` was borrowed: the session window procedure can be
+    /// entered from inside another callback of this thread, when a call
+    /// made there (reading a window title, say) dispatches sent messages.
+    /// Borrowed only for a push or a pop, never across a call.
+    static LOCK_NOTICES: RefCell<Option<Deferred<(bool, i64)>>> = const { RefCell::new(None) };
+}
+
+/// Most lock notifications kept while the state is busy.
+const MAX_LOCK_NOTICES: usize = 16;
+
+fn queue_lock_notice(locked: bool, ticks: i64) {
+    LOCK_NOTICES.with(|q| {
+        if let Ok(mut q) = q.try_borrow_mut() {
+            q.get_or_insert_with(|| Deferred::new(MAX_LOCK_NOTICES))
+                .push((locked, ticks));
+        }
+    });
+}
+
+/// Apply queued lock notifications, oldest first, for as long as the state
+/// is free. Called when one arrives and again from the message loop, so a
+/// notification that found the state borrowed is recorded a moment later
+/// (with the time it arrived at) instead of being lost.
+fn drain_lock_notices() {
+    loop {
+        let next = LOCK_NOTICES.with(|q| {
+            q.try_borrow_mut()
+                .ok()
+                .and_then(|mut q| q.as_mut().and_then(Deferred::take))
+        });
+        let Some((locked, ticks)) = next else {
+            return;
+        };
+        let mut handled = false;
+        with_state(|st| {
+            handled = true;
+            st.locked = locked;
+            st.counters.set_session_locked(locked);
+            tracing::info!(locked, "workstation lock state changed");
+            if !locked {
+                // Win+L locks before the key-ups arrive.
+                st.mods.resync(key_is_down);
+            }
+            let t = st.clock.ticks_to_session(ticks);
+            st.emit_context(InputEvent {
+                t_hns: t,
+                kind: if locked {
+                    InputEventKind::SessionLocked
+                } else {
+                    InputEventKind::SessionUnlocked
+                },
+            });
+        });
+        if !handled {
+            LOCK_NOTICES.with(|q| {
+                if let Ok(mut q) = q.try_borrow_mut() {
+                    if let Some(q) = q.as_mut() {
+                        q.put_back((locked, ticks));
+                    }
+                }
+            });
+            return;
+        }
+    }
 }
 
 fn key_is_down(vk: u32) -> bool {
@@ -499,24 +567,9 @@ unsafe extern "system" fn session_wnd_proc(
             _ => None,
         };
         if let Some(locked) = locked {
-            with_state(|st| {
-                st.locked = locked;
-                st.counters.set_session_locked(locked);
-                tracing::info!(locked, "workstation lock state changed");
-                if !locked {
-                    // Win+L locks before the key-ups arrive.
-                    st.mods.resync(key_is_down);
-                }
-                let t = st.clock.now();
-                st.emit_context(InputEvent {
-                    t_hns: t,
-                    kind: if locked {
-                        InputEventKind::SessionLocked
-                    } else {
-                        InputEventKind::SessionUnlocked
-                    },
-                });
-            });
+            // Queued first, then applied if the state is free right now.
+            queue_lock_notice(locked, now_ticks());
+            drain_lock_notices();
         }
         return LRESULT(0);
     }
@@ -649,6 +702,7 @@ impl InputThread {
     pub fn run(self, clock: SessionClock, ready: crossbeam_channel::Sender<Result<()>>) {
         self.run_inner(clock, &ready);
         STATE.with(|s| *s.borrow_mut() = None);
+        LOCK_NOTICES.with(|q| *q.borrow_mut() = None);
     }
 
     fn run_inner(&self, clock: SessionClock, ready: &crossbeam_channel::Sender<Result<()>>) {
@@ -755,6 +809,7 @@ impl InputThread {
                     break; // WM_QUIT (0) or error (-1)
                 }
                 if msg.message == WM_TIMER && msg.hwnd.is_invalid() {
+                    drain_lock_notices();
                     with_state(|st| {
                         st.refresh_geometry();
                         let now = st.clock.now();
@@ -773,6 +828,8 @@ impl InputThread {
                     continue;
                 }
                 DispatchMessageW(&msg);
+                // Anything that arrived while the state was borrowed.
+                drain_lock_notices();
             }
             with_state(|st| {
                 if let Some(e) = st.coalescer.flush() {

@@ -441,18 +441,11 @@ mod win {
         let seg_counters = counters.clone();
         let seg_stop = stop.clone();
         let seg_journal = journal.clone();
-        // Give way to the capture threads only when a hardware encoder
-        // leaves the CPU mostly idle. The thread shares the journal and the
-        // counters with them, so it never enters background mode (a
-        // background thread holding a shared lock would stall its waiters).
-        let seg_low_priority = vinfo.encoder.hardware;
+        // The segmenter runs at normal priority, like the capture threads.
+        // A lower one would let any busy process on the machine starve it;
+        // the queue would fill and video would be dropped for want of CPU
+        // while the disk sat idle.
         let segmenter = spawn("segcap-segmenter", move || {
-            if seg_low_priority {
-                sysinfo::set_current_thread_priority(
-                    windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-                    "segmenter",
-                );
-            }
             segmenter_thread(
                 rx,
                 seg_journal,
@@ -489,9 +482,17 @@ mod win {
         );
         let (logging, paused_event) = initial_input_logging(cfg.input_events, paused, clock.now());
         let input_enabled = Arc::new(AtomicBool::new(logging));
-        // Before the input thread exists, so nothing can precede it.
+        // Queued before the input thread exists, so no input or focus
+        // event can precede it. Context events from the video and audio
+        // threads, which are already running (the display geometry at
+        // t = 0, the audio endpoint), may; they carry no user input and
+        // are recorded whether logging is paused or not.
         if let Some(e) = paused_event {
-            if tx.try_send(SinkMsg::Event(e)).is_err() {
+            // Worth a short wait: a reader relies on it to know that the
+            // absence of input at the start is a pause, not idleness.
+            let queued =
+                crate::gate::send_within(&tx, SinkMsg::Event(e), Duration::from_millis(250));
+            if queued.is_err() {
                 counters
                     .input_events_dropped
                     .fetch_add(1, Ordering::Relaxed);

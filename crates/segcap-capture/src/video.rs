@@ -8,9 +8,10 @@
 //!
 //! How the thread ends a session (always through a typed
 //! [`StopReason`], see `stop`):
-//! - the session clock jumps by more than the discontinuity threshold
-//!   (suspend, frozen process): `Suspend` or `ClockJump`. Nothing is encoded
-//!   across the gap;
+//! - the machine slept (`Suspend`), or the loop's own sleep took seconds
+//!   longer than asked while the machine was awake (`ClockJump`: the
+//!   process was frozen). Nothing is encoded across such a step. Time
+//!   spent inside our own calls never ends the session: see below;
 //! - the recorded monitor goes away: `DisplayLost`. The session never moves
 //!   to another monitor;
 //! - the graphics device is lost more often than the recovery budget allows
@@ -22,6 +23,17 @@
 //!   init segment, so the session ends and a new one starts clean;
 //! - the disk writer accepts no video for a minute: `SegmenterStall`.
 //!   Shorter stalls drop whole GOPs and are recorded as `video_gap` events.
+//!
+//! A blocked loop is not a clock jump. Capture, conversion, encoding and
+//! the display checks call into drivers, and such a call can take many
+//! seconds (a display hot-plug, a GPU timeout and reset, an encoder
+//! rebuild). The loop reads the clocks before and after its work
+//! (`stall::classify`): when the time went into our own calls and the
+//! machine was awake, the pacer is resynchronised, the slots that passed
+//! are counted as skipped, and the next frame is a forced keyframe.
+//! Whenever more than two seconds lie between two submitted frames, for
+//! this or any other reason, the hole is declared with a `video_gap` event
+//! and the segmenter starts a new segment after it.
 //!
 //! GPU conversion falls back to the CPU path at runtime: if the D3D11 video
 //! processor fails for a reason other than device loss, the converter is
@@ -37,12 +49,15 @@ use crate::encoder::{EncodedFrame, EncoderSettings, VideoEncoder};
 use crate::gate::{self, Delivery, SinkMsg, VideoThrottle};
 use crate::geometry::{
     clamp_output_size, content_rect, default_bitrate, default_output_size, software_limit,
-    topology_change, Rotation, TopologyChange,
+    software_limit_notice, topology_change, Rotation, TopologyChange,
 };
 use crate::pacing::{decide, keyframe_due, FramePacer, SlotAction, Tick};
 use crate::source::{self, CapturedFrame, FrameSource};
+use crate::stall::{classify, Interval, Phase, Stamp};
 use crate::stats::Counters;
-use crate::stop::{reason_of, stop_err, RecoveryBudget, StopReason};
+use crate::stop::{
+    reason_of, retry_rebuild, stop_err, RecoveryBudget, StopReason, REBUILD_RETRY_EVERY,
+};
 use crate::winerr::is_device_lost;
 use crate::EncoderInfo;
 use anyhow::{bail, Context, Result};
@@ -53,6 +68,7 @@ use segcap_core::media::{
 use segcap_core::model::{
     DisplayGeometry, Hns, InputEvent, InputEventKind, MonitorDesc, PixelRect, HNS_PER_SEC,
 };
+use segcap_core::segmenter::MAX_VIDEO_HOLD;
 use std::sync::atomic::{
     AtomicBool,
     Ordering::{Acquire, Relaxed},
@@ -192,10 +208,7 @@ fn build(s: &VideoSettings, fixed: Option<&Fixed>) -> Result<(Stack, VideoReady)
         });
         match limit {
             Some(l) if l != (w, h, fps) && !s.allow_heavy_software => {
-                notices.push(format!(
-                    "software encoding is limited to 1920x1080 at 30 fps: recording {}x{} at {} fps instead of {w}x{h} at {fps} fps (allow_heavy_software_encode overrides this)",
-                    l.0, l.1, l.2
-                ));
+                notices.push(software_limit_notice((w, h, fps), l));
                 // Release the first encoder before creating its replacement.
                 drop(encoder);
                 drop(converter);
@@ -231,7 +244,7 @@ fn build(s: &VideoSettings, fixed: Option<&Fixed>) -> Result<(Stack, VideoReady)
         hdr_active: monitor.info.hdr,
         capture_method: source.name().to_string(),
         cursor_in_video: source.cursor_in_video(),
-        keyboard_layout: crate::sysinfo::keyboard_layout(),
+        keyboard_layout: crate::sysinfo::foreground_input_locale(),
         utc_offset_minutes: crate::sysinfo::utc_offset_minutes(),
         topology,
     };
@@ -292,6 +305,9 @@ struct Session {
     /// Slot of the last frame submitted to the current encoder; `None`
     /// after a (re)build, which forces the next frame to be an IDR.
     last_slot: Option<u64>,
+    /// Slot and presentation time of the last frame handed to an encoder,
+    /// across rebuilds: what a hole in the video is measured from.
+    last_submitted: Option<(u64, Hns)>,
     last_pts: Option<i64>,
     /// Submission instants of frames still inside the encoder.
     submitted: crate::latency::SubmitTracker,
@@ -344,6 +360,7 @@ impl VideoThread {
             clock,
             params: None,
             last_slot: None,
+            last_submitted: None,
             last_pts: None,
             submitted: Default::default(),
             throttle: VideoThrottle::default(),
@@ -484,6 +501,67 @@ impl VideoThread {
         self.publish_geometry(&g, session.clock.now());
     }
 
+    /// Rebuild the stack after device loss. The recorded monitor (or a
+    /// device for it) can be missing for a moment while the display stack
+    /// settles, so this keeps trying for a few seconds before it reports
+    /// the monitor lost.
+    fn rebuild(&self, fixed: &Fixed) -> Result<(Stack, VideoReady)> {
+        let started = Instant::now();
+        let mut attempts = 0u32;
+        loop {
+            std::thread::sleep(if attempts == 0 {
+                Duration::from_millis(500)
+            } else {
+                REBUILD_RETRY_EVERY
+            });
+            attempts += 1;
+            match build(&self.settings, Some(fixed)) {
+                Ok(v) => {
+                    if attempts > 1 {
+                        tracing::info!(attempts, "video pipeline rebuilt after retrying");
+                    }
+                    return Ok(v);
+                }
+                Err(e)
+                    if retry_rebuild(reason_of(&e), started.elapsed())
+                        && !self.stop.load(Acquire) =>
+                {
+                    tracing::debug!(attempts, error = %format!("{e:#}"), "rebuild attempt failed; trying again");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Record a hole in the video: the counter, the event (stamped at the
+    /// resume time so the stream stays in time order) and the journal.
+    fn declare_gap(&self, start: Hns, duration: Hns, dropped_frames: u32, cause: &'static str) {
+        self.counters.video_gaps.fetch_add(1, Relaxed);
+        let event = InputEvent {
+            t_hns: start + duration,
+            kind: InputEventKind::VideoGap {
+                start_hns: start,
+                duration_hns: duration,
+                dropped_frames,
+            },
+        };
+        if !gate::offer(&self.tx, SinkMsg::Event(event)) {
+            self.counters.input_events_dropped.fetch_add(1, Relaxed);
+        }
+        gate::offer(
+            &self.tx,
+            SinkMsg::Notice {
+                kind: "video_gap",
+                detail: serde_json::json!({
+                    "start_hns": start,
+                    "duration_hns": duration,
+                    "dropped_frames": dropped_frames,
+                    "cause": cause,
+                }),
+            },
+        );
+    }
+
     fn capture_loop(&self, mut stack: Stack, fixed: &Fixed, session: &mut Session) -> Result<()> {
         let clock = session.clock;
         let mut pacer = FramePacer::new(session.fps, clock.now());
@@ -494,21 +572,40 @@ impl VideoThread {
         let mut last_topology_poll = Instant::now();
         let first = session.geometry.clone();
         self.publish_geometry(&first, 0);
+        // Taken where the work of one iteration ends and the wait for the
+        // next slot begins.
+        let mut mark = Stamp::now(&clock);
         while !self.stop.load(Acquire) {
-            let wait = pacer.next_deadline() - clock.now();
+            // 1. Wait for the slot. Only a step of the clock across this
+            // short sleep (or real sleep of the machine) ends the session.
+            let wait = pacer.next_deadline() - mark.wall;
             if wait > 0 {
                 std::thread::sleep(Duration::from_nanos(wait as u64 * 100));
-                continue;
             }
-            let tick = pacer.try_tick(clock.now()).map_err(|jump| {
-                stop_err(
-                    self.counters.jump_reason(),
-                    format!(
-                        "the session clock jumped {:.1} s between two frames (system suspend, or the process was frozen); ending the recording at the last frame before the gap",
-                        jump.gap as f64 / HNS_PER_SEC as f64
-                    ),
-                )
-            })?;
+            let woke = Stamp::now(&clock);
+            let phase = Phase::Idle {
+                expected: wait.max(0),
+            };
+            match classify(mark, woke, phase, self.counters.take_suspend_notice()) {
+                Interval::Normal | Interval::Blocked { .. } => {}
+                Interval::Slept { asleep } => return Err(slept(asleep)),
+                Interval::Jump { gap } => {
+                    return Err(stop_err(
+                        StopReason::ClockJump,
+                        format!(
+                            "the capture loop did not run for {:.1} s although the machine was awake (the process was frozen, or the clock jumped); ending the recording at the last frame before that",
+                            gap as f64 / HNS_PER_SEC as f64
+                        ),
+                    ))
+                }
+            }
+            mark = woke;
+            if woke.wall < pacer.next_deadline() {
+                continue; // woke early
+            }
+
+            // 2. The work of this slot. However long it takes, it is ours.
+            let tick = pacer.on_tick(woke.wall);
             if tick.skipped > 0 {
                 self.counters.slots_skipped.fetch_add(tick.skipped, Relaxed);
                 if !behind_logged {
@@ -520,6 +617,9 @@ impl VideoThread {
                 last_topology_poll = Instant::now();
                 self.check_topology(session)?;
             }
+            // Set when the slots that pass during this iteration's work are
+            // not owed: after a rebuild, or when a call blocked.
+            let mut resync = false;
             let step = self.step(&mut stack, &clock, &mut last, tick, session);
             match step {
                 Ok(()) => {}
@@ -537,8 +637,7 @@ impl VideoThread {
                     tracing::warn!(error = %format!("{e:#}"), recent_recoveries = budget.used(), "D3D device lost; rebuilding capture, converter and encoder with identical settings");
                     drop(stack);
                     last = None;
-                    std::thread::sleep(Duration::from_millis(500));
-                    let (s, info) = build(&self.settings, Some(fixed)).map_err(|e| {
+                    let (s, info) = self.rebuild(fixed).map_err(|e| {
                         // The monitor being gone is its own reason; anything
                         // else is the device not coming back.
                         match reason_of(&e) {
@@ -559,12 +658,35 @@ impl VideoThread {
                         .unwrap_or_else(|p| p.into_inner()) = Some(info.encoder);
                     stack = s;
                     session.last_slot = None; // next frame is a forced IDR
-                                              // The rebuild took real time; it is not a clock jump.
-                    let passed = pacer.resync(clock.now());
-                    self.counters.slots_skipped.fetch_add(passed, Relaxed);
+                    resync = true;
                 }
                 Err(e) => return Err(e),
             }
+
+            // 3. Where did the time go? Slots that passed while we were
+            // inside our own calls are not owed, and are no clock jump.
+            let done = Stamp::now(&clock);
+            match classify(woke, done, Phase::Work, self.counters.take_suspend_notice()) {
+                Interval::Normal | Interval::Jump { .. } => {}
+                Interval::Slept { asleep } => return Err(slept(asleep)),
+                Interval::Blocked { took } => {
+                    self.counters.loop_stalls.fetch_add(1, Relaxed);
+                    session.last_slot = None; // next frame is a forced IDR
+                    resync = true;
+                    tracing::warn!(
+                        blocked_ms = took / segcap_core::model::HNS_PER_MS,
+                        "the capture loop was blocked inside a capture, encoder or display call; resynchronising (the hole is recorded as a video_gap)"
+                    );
+                    self.counters.add_notice(
+                        "a graphics or display call blocked for several seconds at some point: the video has a gap there (see video_gap events)".into(),
+                    );
+                }
+            }
+            if resync {
+                let passed = pacer.resync(done.wall);
+                self.counters.slots_skipped.fetch_add(passed, Relaxed);
+            }
+            mark = done;
         }
         // A failed drain loses at most the last few frames; everything
         // before them is already with the segmenter, so finish normally.
@@ -696,13 +818,33 @@ impl VideoThread {
         };
         // A keyframe is due once per second, and at once when the writer
         // has room again after video was dropped under back-pressure.
+        // More than the segmenter holds a frame for since the last one: a
+        // hole. The frame after it must be a keyframe (the segmenter starts
+        // a new segment there), and the hole is declared.
+        let hole = session
+            .last_submitted
+            .filter(|(_, pts)| tick.pts - pts > MAX_VIDEO_HOLD);
         let force = keyframe_due(session.last_slot, tick.slot, session.fps)
+            || hole.is_some()
             || session
                 .throttle
                 .take_keyframe_request(&session.sink, clock.now());
         session.submitted.submit(tick.pts, Instant::now());
         let outs = stack.encoder.encode(&vf, tick.pts, tick.duration, force)?;
         session.last_slot = Some(tick.slot);
+        session.last_submitted = Some((tick.slot, tick.pts));
+        if let Some((slot, pts)) = hole {
+            // From the end of the last frame before it to this frame.
+            let start = pts + tick.duration;
+            let missed = (tick.slot - slot).saturating_sub(1).min(u32::MAX as u64) as u32;
+            tracing::warn!(
+                start_hns = start,
+                duration_ms = (tick.pts - start) / segcap_core::model::HNS_PER_MS,
+                missed_slots = missed,
+                "no video was produced for a while; resuming with a keyframe in a new segment"
+            );
+            self.declare_gap(start, tick.pts - start, missed, "capture_stalled");
+        }
         for o in outs {
             self.deliver(o, &stack.encoder, session)?;
         }
@@ -837,41 +979,33 @@ impl VideoThread {
                 }
             }
             Delivery::Resumed(gap) => {
-                self.counters.video_gaps.fetch_add(1, Relaxed);
                 tracing::warn!(
                     start_hns = gap.start,
                     duration_ms = gap.duration / segcap_core::model::HNS_PER_MS,
                     dropped_frames = gap.dropped_frames,
                     "video resumed at a keyframe after a back-pressure gap"
                 );
-                // Stamped at the resume time so the event stream stays in
-                // time order; the gap itself is described by the payload.
-                let event = InputEvent {
-                    t_hns: gap.start + gap.duration,
-                    kind: InputEventKind::VideoGap {
-                        start_hns: gap.start,
-                        duration_hns: gap.duration,
-                        dropped_frames: gap.dropped_frames,
-                    },
-                };
-                if !gate::offer(&self.tx, SinkMsg::Event(event)) {
-                    self.counters.input_events_dropped.fetch_add(1, Relaxed);
-                }
-                gate::offer(
-                    &self.tx,
-                    SinkMsg::Notice {
-                        kind: "video_gap",
-                        detail: serde_json::json!({
-                            "start_hns": gap.start,
-                            "duration_hns": gap.duration,
-                            "dropped_frames": gap.dropped_frames,
-                        }),
-                    },
+                self.declare_gap(
+                    gap.start,
+                    gap.duration,
+                    gap.dropped_frames,
+                    "writer_backpressure",
                 );
             }
         }
         Ok(())
     }
+}
+
+/// The stop for a suspend the loop found out about from the clocks.
+fn slept(asleep: Hns) -> anyhow::Error {
+    stop_err(
+        StopReason::Suspend,
+        format!(
+            "the system was suspended for about {:.0} s; ending the recording at the last frame before the suspend",
+            asleep as f64 / HNS_PER_SEC as f64
+        ),
+    )
 }
 
 fn params_from_header(header: Option<Vec<u8>>) -> Option<(Vec<u8>, Vec<u8>)> {

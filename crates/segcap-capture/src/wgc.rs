@@ -21,7 +21,7 @@ use crate::source::{CapturedFrame, FrameSource, WgcFrameHold};
 use crate::stop::{stop_err, StopReason};
 use crate::winerr::HrExt;
 use anyhow::{bail, Result};
-use segcap_core::model::{HNS_PER_MS, HNS_PER_SEC};
+use segcap_core::model::HNS_PER_MS;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::{IInspectable, Interface, HSTRING};
@@ -166,9 +166,15 @@ impl WgcSource {
             }
         }
         // Windows 11 24H2 (build 26100) and later: let the compositor skip
-        // updates the session cannot use. One frame period is the natural
-        // limit, kept at 1 ms or more. Older systems deliver every composed
-        // frame and the capture loop drops the surplus.
+        // updates the session cannot use. Half a frame period, kept at 1 ms
+        // or more: with a full period the compositor's interval and the
+        // pacer's slots are two clocks of the same rate with an arbitrary
+        // phase between them, and whenever a delivery lands just after a
+        // slot that slot repeats the old frame and the new one waits a
+        // whole period (a beat that shows as judder). At half a period a
+        // fresh frame is always at most half a slot old. Older systems
+        // deliver every composed frame and the capture loop drops the
+        // surplus.
         //
         // Dirty regions (`DirtyRegionMode`, `Direct3D11CaptureFrame::
         // DirtyRegions`, same builds) are deliberately not used to skip
@@ -178,9 +184,9 @@ impl WgcSource {
         // all while the desktop is idle, which is the case that matters.
         let mut min_interval_ms = None;
         if has_session_property("MinUpdateInterval") {
-            let period = (HNS_PER_SEC / fps.max(1) as i64).max(HNS_PER_MS);
-            match session.SetMinUpdateInterval(TimeSpan { Duration: period }) {
-                Ok(()) => min_interval_ms = Some(period as f64 / HNS_PER_MS as f64),
+            let interval = crate::pacing::min_update_interval(fps);
+            match session.SetMinUpdateInterval(TimeSpan { Duration: interval }) {
+                Ok(()) => min_interval_ms = Some(interval as f64 / HNS_PER_MS as f64),
                 Err(e) => {
                     tracing::debug!(error = %e, "GraphicsCaptureSession::SetMinUpdateInterval not applied")
                 }

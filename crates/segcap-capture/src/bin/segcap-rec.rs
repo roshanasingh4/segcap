@@ -78,8 +78,12 @@ struct RecordArgs {
     /// Do not record system audio (on by default).
     #[arg(long)]
     no_audio: bool,
-    /// Do not log input events. Key code logging (keyboard and mouse) is ON
-    /// by default; this turns it off, along with focus tracking.
+    /// Do not log user input. Key code logging (keyboard and mouse) is ON
+    /// by default; this turns it off, along with focus tracking and window
+    /// titles, and the session is marked `input_events: false`. The event
+    /// file next to each segment is still written and still holds context
+    /// events that carry no user input: display geometry, workstation lock
+    /// and unlock, audio endpoint changes and video gaps.
     #[arg(long)]
     no_input: bool,
     /// Do not capture window titles. Title capture is ON by default; with

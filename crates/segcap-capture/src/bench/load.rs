@@ -9,7 +9,17 @@
 //! `ready`, then every [`REPORT_INTERVAL`] `stat <elapsed_micros>
 //! <ui_frames> <cpu_iterations>` with cumulative counters. The child exits
 //! when its stdin reaches end of file (the parent closed it or died) or
-//! after its `--max-secs` lifetime.
+//! after its `--load-child-max-secs` lifetime.
+//!
+//! Forced exit: the window loop paces itself on the compositor and can
+//! block there for good (a locked or disconnected session). A watchdog
+//! thread therefore ends the process if the loop has not returned
+//! [`WATCHDOG_GRACE`] after the stop request or the time limit. It prints
+//! one line to stderr first and the process ends with exit code
+//! [`FORCED_EXIT_CODE`], so a forced end can be told from a clean one (0)
+//! and from an error (1). On Windows the process is terminated rather
+//! than exited: a normal exit runs DLL detach routines, which can wait
+//! for the very thread that is stuck.
 
 use super::Load;
 use anyhow::Result;
@@ -24,7 +34,35 @@ pub const REPORT_INTERVAL: Duration = Duration::from_millis(250);
 const WATCHDOG_POLL: Duration = Duration::from_millis(100);
 /// How long the window loop gets to return after a stop before the process
 /// ends itself.
-const WATCHDOG_GRACE: Duration = Duration::from_secs(2);
+pub const WATCHDOG_GRACE: Duration = Duration::from_secs(2);
+/// Exit code of a child that its watchdog had to end. Not 0 (clean), not 1
+/// (error); the parent only checks that the child is gone and accepts any.
+pub const FORCED_EXIT_CODE: u32 = 3;
+
+/// The lifetime limit of the child, checked: a NaN or infinite value would
+/// make every `elapsed > max_secs` test false and the child immortal.
+pub fn check_max_secs(max_secs: f64) -> Result<f64> {
+    anyhow::ensure!(
+        max_secs.is_finite() && max_secs > 0.0,
+        "--load-child-max-secs must be a positive, finite number of seconds (got {max_secs})"
+    );
+    Ok(max_secs)
+}
+
+/// End this process now, without running exit handlers.
+fn force_exit() -> ! {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: the pseudo handle of the current process is always valid.
+        // TerminateProcess does not notify DLLs, so a main thread stuck in
+        // DwmFlush cannot hold up the exit the way ExitProcess (what
+        // `std::process::exit` calls) could.
+        let _ = unsafe { TerminateProcess(GetCurrentProcess(), FORCED_EXIT_CODE) };
+    }
+    // Not reached on Windows unless termination failed.
+    std::process::exit(FORCED_EXIT_CODE as i32)
+}
 /// Each worker computes for this long, then sleeps for [`CPU_IDLE`].
 pub const CPU_BUSY: Duration = Duration::from_millis(10);
 pub const CPU_IDLE: Duration = Duration::from_millis(10);
@@ -142,8 +180,13 @@ fn spawn_cpu_workers(
 }
 
 /// Entry point of the child process. Returns when the parent went away,
-/// the window was closed or `max_secs` elapsed.
+/// the window was closed or `max_secs` elapsed. If the window loop does not
+/// return within [`WATCHDOG_GRACE`] of that, this function never returns:
+/// the watchdog prints one line to stderr and ends the process with
+/// [`FORCED_EXIT_CODE`]. A `max_secs` that is not a positive finite number
+/// is refused before anything starts.
 pub fn child_main(load: Load, max_secs: f64) -> Result<()> {
+    let max_secs = check_max_secs(max_secs)?;
     let stop = Arc::new(AtomicBool::new(false));
     let frames = Arc::new(AtomicU64::new(0));
     let iterations = Arc::new(AtomicU64::new(0));
@@ -217,9 +260,13 @@ pub fn child_main(load: Load, max_secs: f64) -> Result<()> {
                 }
                 stop.store(true, Relaxed);
                 std::thread::sleep(WATCHDOG_GRACE);
-                // Still here: the main thread is stuck. Exiting destroys
-                // the window with the process.
-                std::process::exit(0);
+                // Still here: the main thread is stuck. Ending the process
+                // destroys the window with it.
+                eprintln!(
+                    "segcap-bench: load: the window loop did not return within {} s of the stop request; ending the process (exit code {FORCED_EXIT_CODE})",
+                    WATCHDOG_GRACE.as_secs()
+                );
+                force_exit();
             })?;
     }
 
@@ -481,6 +528,20 @@ mod window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lifetime_limit_must_be_finite_and_positive() {
+        assert_eq!(check_max_secs(600.0).unwrap(), 600.0);
+        assert_eq!(check_max_secs(0.5).unwrap(), 0.5);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            let e = check_max_secs(bad).unwrap_err().to_string();
+            assert!(e.contains("--load-child-max-secs"), "{e}");
+            // Refused before any thread or window exists.
+            assert!(child_main(Load::None, bad).is_err());
+        }
+        // Distinct from a clean exit and from an error exit.
+        const { assert!(FORCED_EXIT_CODE != 0 && FORCED_EXIT_CODE != 1) };
+    }
 
     #[test]
     fn stat_lines_round_trip() {

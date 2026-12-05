@@ -106,6 +106,34 @@ pub fn raw_now() -> (i64, i64) {
     )
 }
 
+/// Time the machine has been awake, in HNS from an arbitrary origin: like
+/// the session clock, except that it stands still while the system sleeps
+/// or hibernates (`QueryUnbiasedInterruptTime`). Comparing the two over an
+/// interval tells a suspend from a slow call; see [`crate::stall`].
+#[cfg(windows)]
+pub fn awake_now() -> Hns {
+    use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
+    let mut t = 0u64;
+    // SAFETY: valid out pointer. The value is in 100 ns units already.
+    if unsafe { QueryUnbiasedInterruptTime(&mut t) }.as_bool() {
+        t as Hns
+    } else {
+        // No witness for sleep: fall back to the wall clock, which makes
+        // the difference zero ("never slept").
+        let (ticks, freq) = raw_now();
+        ticks_to_hns(ticks, freq)
+    }
+}
+
+/// See the Windows version. Other hosts (tests and tools only) have no
+/// separate awake clock; the wall clock stands in, so nothing ever looks
+/// like sleep.
+#[cfg(not(windows))]
+pub fn awake_now() -> Hns {
+    let (ticks, freq) = raw_now();
+    ticks_to_hns(ticks, freq)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -20,7 +20,8 @@ use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutNameW;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 /// Physical (not scaled) pixel coordinates everywhere: monitor sizes, hook
 /// mouse positions. Best effort; fails harmlessly if already set (for
@@ -71,13 +72,27 @@ pub fn os_version() -> String {
     )
 }
 
-/// Keyboard layout id (KLID) of the calling thread, e.g. `00000409`.
-pub fn keyboard_layout() -> Option<String> {
-    let mut buf = [0u16; 9];
-    // SAFETY: the buffer has the KL_NAMELENGTH the API requires.
-    unsafe { GetKeyboardLayoutNameW(&mut buf) }.ok()?;
-    let s = crate::winerr::wide_to_string(&buf);
-    (!s.is_empty()).then_some(s)
+/// Input locale of the thread that owns the foreground window, as eight
+/// hex digits (layout handle in the high word, language id in the low
+/// word), e.g. `04090409`. The layout is per thread on Windows, so the
+/// calling thread's own (a capture thread that never receives input) says
+/// nothing about what the user types with. `None` when no window is in the
+/// foreground.
+pub fn foreground_input_locale() -> Option<String> {
+    // SAFETY: plain queries; a null window or thread id yields zero.
+    let hkl = unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        if thread == 0 {
+            return None;
+        }
+        GetKeyboardLayout(thread)
+    };
+    let value = hkl.0 as usize as u32;
+    (value != 0).then(|| format!("{value:08x}"))
 }
 
 /// Local time minus UTC, in minutes, right now.

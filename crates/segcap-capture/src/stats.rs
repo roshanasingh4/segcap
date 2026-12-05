@@ -25,13 +25,17 @@ pub struct Counters {
     /// Video frames dropped because the segmenter could not keep up.
     pub frames_dropped_backpressure: AtomicU64,
     pub video_gaps: AtomicU64,
+    /// Times one of the capture loops was blocked inside its own calls for
+    /// longer than the discontinuity threshold and carried on.
+    pub loop_stalls: AtomicU64,
     /// AAC frames dropped because the segmenter could not keep up.
     pub audio_frames_dropped: AtomicU64,
     /// Times the hooks stopped receiving input the OS was reporting.
     pub input_blind_episodes: AtomicU64,
     /// Workstation lock state: 0 unknown, 1 unlocked, 2 locked.
     pub session_lock: AtomicU32,
-    /// A suspend or resume notification was received during this session.
+    /// A suspend or resume notification arrived and no capture loop has
+    /// looked at it yet. Read with [`Counters::take_suspend_notice`].
     pub suspend_seen: AtomicBool,
     pub failed: AtomicBool,
     /// The segmenter thread sealed (or gave up on) the last segment.
@@ -82,14 +86,11 @@ impl Counters {
         *self.stop_reason.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The reason for a clock discontinuity: a suspend if the system told us
-    /// about one, an unexplained jump otherwise.
-    pub fn jump_reason(&self) -> StopReason {
-        if self.suspend_seen.load(Relaxed) {
-            StopReason::Suspend
-        } else {
-            StopReason::ClockJump
-        }
+    /// Whether the system reported a suspend or resume since the last call.
+    /// Consuming it keeps a notification from explaining a clock step that
+    /// happens hours later for another reason.
+    pub fn take_suspend_notice(&self) -> bool {
+        self.suspend_seen.swap(false, Relaxed)
     }
 
     pub fn add_notice(&self, notice: String) {
@@ -146,6 +147,7 @@ impl Counters {
             device_recoveries: self.device_recoveries.load(Relaxed),
             frames_dropped_backpressure: self.frames_dropped_backpressure.load(Relaxed),
             video_gaps: self.video_gaps.load(Relaxed),
+            loop_stalls: self.loop_stalls.load(Relaxed),
             audio_frames_dropped: self.audio_frames_dropped.load(Relaxed),
             input_blind_episodes: self.input_blind_episodes.load(Relaxed),
             session_locked: match self.session_lock.load(Relaxed) {
@@ -198,9 +200,14 @@ pub struct RecorderStats {
     pub current_segment: u32,
     pub device_recoveries: u32,
     /// Video frames dropped (in whole GOPs) because the disk writer could
-    /// not keep up, and the number of gaps that left in the video.
+    /// not keep up.
     pub frames_dropped_backpressure: u64,
+    /// Declared holes in the video (`video_gap` events): from dropping
+    /// under back-pressure, or from a capture loop that was blocked.
     pub video_gaps: u64,
+    /// Times a capture loop spent more than five seconds inside its own
+    /// calls (a slow driver or device call) and carried on.
+    pub loop_stalls: u64,
     pub audio_frames_dropped: u64,
     /// Times the input hooks went blind (see the `input_blind` event).
     pub input_blind_episodes: u64,
@@ -261,9 +268,11 @@ mod tests {
     fn first_stop_reason_wins_and_marks_restartable() {
         let c = Counters::default();
         assert_eq!(c.snapshot(None).stop_reason, None);
-        assert_eq!(c.jump_reason(), StopReason::ClockJump);
+        // A suspend notice is consumed by the first reader.
+        assert!(!c.take_suspend_notice());
         c.suspend_seen.store(true, Relaxed);
-        assert_eq!(c.jump_reason(), StopReason::Suspend);
+        assert!(c.take_suspend_notice());
+        assert!(!c.take_suspend_notice());
         assert!(c.set_stop(StopReason::Suspend, "system is suspending".into()));
         // Consequences of the stop (a producer finding the segmenter gone)
         // do not replace it.

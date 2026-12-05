@@ -14,22 +14,31 @@
 //! endpoint is recorded as an `audio_endpoint` event, so silence in the
 //! track can be told apart from a missing device.
 //!
-//! Silence is never produced in proportion to a clock jump: a gap larger
-//! than the discontinuity threshold (system suspend) ends the session with a
-//! restartable stop reason instead.
+//! Endpoint events carry a short hash of the device id, never the device's
+//! name: names are personal text, and these events are recorded even while
+//! input logging is paused.
+//!
+//! The audio thread never ends a session because it fell behind. Opening an
+//! endpoint can take many seconds (a Bluetooth device that is slow to
+//! answer), and so can any other call into the audio stack. Afterwards the
+//! timeline is behind the session clock; it catches up with silence in
+//! bounded steps (one second at a time, each encoded before the next is
+//! produced, so memory stays bounded however long the pause was), and
+//! packets stamped beyond the reach of one step are dropped until it has.
+//! Whether the machine slept is the video loop's call (see `stall`): it
+//! ends the session then, and this thread stops with it.
 
 use crate::aac::{aac_lc_asc, asc_from_mf_user_data, priming_frames, AAC_FRAME_SAMPLES};
 use crate::clock::SessionClock;
 use crate::mf::{self, Output};
 use crate::pcm::{downmix_to_stereo, f32_to_i16_bytes, to_f32, SampleFormat, StereoResampler};
-use crate::stop::{reason_of, stop_err, LogThrottle, StopReason, DISCONTINUITY_THRESHOLD};
-use crate::timeline::{frames_to_hns, AudioTimeline, Discontinuity};
+use crate::stall::{audio_reopen_delay, endpoint_tag, AUDIO_CATCH_UP_STEP, AUDIO_CATCH_UP_STEPS};
+use crate::stop::{reason_of, LogThrottle, StopReason, DISCONTINUITY_THRESHOLD};
+use crate::timeline::{frames_to_hns, hns_to_frames, AudioTimeline, Discontinuity};
 use crate::winerr::{hr_error, HrExt};
 use anyhow::{anyhow, bail, Context, Result};
 use segcap_core::media::{AudioTrackConfig, EncodedSample, TrackKind};
-use segcap_core::model::{
-    AudioEndpointState, Hns, InputEvent, InputEventKind, HNS_PER_MS, HNS_PER_SEC,
-};
+use segcap_core::model::{AudioEndpointState, Hns, InputEvent, InputEventKind, HNS_PER_MS};
 use serde::Serialize;
 use windows::core::GUID;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -589,12 +598,14 @@ impl AudioWriter {
     }
 
     /// Place a converted packet on the timeline. A packet that starts more
-    /// than the discontinuity threshold ahead of the timeline is refused.
+    /// than one catch-up step ahead of the timeline is refused: the
+    /// timeline is behind (the loop was blocked), the caller drops the
+    /// packet and lets [`AudioWriter::catch_up_step`] close the distance.
     pub fn packet(&mut self, p: &Packet<'_>) -> Result<(), Discontinuity> {
         let frames = (p.samples.len() / 2) as u64;
         let place = self
             .timeline
-            .try_place(p.start, frames, DISCONTINUITY_THRESHOLD)?;
+            .try_place(p.start, frames, AUDIO_CATCH_UP_STEP)?;
         if place.silence_before > 0 {
             tracing::debug!(
                 frames = place.silence_before,
@@ -608,8 +619,20 @@ impl AudioWriter {
         Ok(())
     }
 
-    /// No audio is flowing: extend the timeline with silence up to `t`,
-    /// refusing a gap larger than the discontinuity threshold.
+    /// No audio is flowing, or the timeline fell behind: extend it with
+    /// silence towards `t`, by one bounded step at most. Returns how far
+    /// the timeline still is from `t` afterwards (zero or less: there).
+    pub fn catch_up_step(&mut self, t: Hns) -> Hns {
+        let step = hns_to_frames(AUDIO_CATCH_UP_STEP, OUT_RATE);
+        let n = self.timeline.fill_toward(t, step);
+        if n > 0 {
+            self.push_silence(n);
+        }
+        self.timeline.gap_to(t)
+    }
+
+    /// Pad to the stop instant, unless that is further away than a final
+    /// flush should synthesise.
     pub fn silence_to(&mut self, t: Hns) -> Result<(), Discontinuity> {
         let n = self.timeline.try_fill_to(t, DISCONTINUITY_THRESHOLD)?;
         if n > 0 {
@@ -650,16 +673,6 @@ pub fn current_default_id() -> Option<String> {
 /// How often a failing reopen of the default endpoint is logged.
 const REOPEN_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
-fn jump_error(counters: &crate::stats::Counters, d: Discontinuity) -> anyhow::Error {
-    stop_err(
-        counters.jump_reason(),
-        format!(
-            "the audio timeline is {:.1} s behind the session clock (system suspend, or the process was frozen); ending the recording instead of inserting that much silence",
-            d.gap as f64 / HNS_PER_SEC as f64
-        ),
-    )
-}
-
 /// Everything the audio thread needs.
 pub struct AudioThread {
     pub tx: crossbeam_channel::Sender<crate::gate::SinkMsg>,
@@ -672,7 +685,7 @@ impl AudioThread {
     /// clock on `go`; then capture until `stop`. Never panics. Only a
     /// missing AAC encoder means "no audio track"; a missing output device
     /// does not. Encoder failures after start end the audio track early with
-    /// a warning (video continues); a clock discontinuity ends the session.
+    /// a warning (video continues). Falling behind never ends anything.
     pub fn run(
         self,
         ready: crossbeam_channel::Sender<Result<String>>,
@@ -720,7 +733,8 @@ impl AudioThread {
                 self.counters
                     .add_notice("audio capture failed; the audio track ends early".into());
             } else {
-                // A clock discontinuity concerns the whole session.
+                // A classified stop (the segmenter is gone or stalled)
+                // concerns the whole session.
                 tracing::warn!(reason = %reason, error = %msg, "recording interrupted (audio)");
                 self.counters.set_stop(reason, msg.clone());
                 self.stop.store(true, std::sync::atomic::Ordering::Release);
@@ -749,7 +763,8 @@ impl AudioThread {
     }
 
     /// Record an endpoint change in the event stream. These are context,
-    /// not user input, so they do not depend on input logging.
+    /// not user input, so they do not depend on input logging; for the same
+    /// reason they carry a hash of the device id instead of its name.
     fn endpoint_event(
         &self,
         clock: &SessionClock,
@@ -760,7 +775,7 @@ impl AudioThread {
             t_hns: clock.now(),
             kind: InputEventKind::AudioEndpoint {
                 state,
-                device: lb.map(|l| l.name.clone()),
+                device: lb.map(|l| endpoint_tag(&l.id)),
                 format: lb.map(Loopback::format_desc),
             },
         };
@@ -793,21 +808,21 @@ impl AudioThread {
         }
         let started = Instant::now();
         let mut reopen_log = LogThrottle::new(REOPEN_LOG_INTERVAL);
+        let mut was_behind = false;
         let mut last_check = Instant::now();
+        let mut reopen_failures = 0u32;
         while !self.stop.load(Acquire) {
             std::thread::sleep(Duration::from_millis(10));
             let mut got = 0;
             let mut lost = None;
+            // A packet the timeline cannot reach in one step was dropped.
+            let mut behind = false;
             if let Some(l) = lb.as_mut() {
-                let mut jump = None;
                 let read = l.read(&clock, |p| {
-                    if jump.is_none() {
-                        jump = writer.packet(&p).err();
+                    if writer.packet(&p).is_err() {
+                        behind = true;
                     }
                 });
-                if let Some(d) = jump {
-                    return Err(jump_error(&self.counters, d));
-                }
                 match read {
                     Ok(n) => got = n,
                     Err(e) => {
@@ -825,13 +840,7 @@ impl AudioThread {
                     self.endpoint_event(&clock, AudioEndpointState::Lost, Some(&l));
                 }
             }
-            if got == 0 {
-                writer
-                    .silence_to(clock.now() - SILENCE_LAG)
-                    .map_err(|d| jump_error(&self.counters, d))?;
-            }
-            if last_check.elapsed() >= Duration::from_secs(1) {
-                last_check = Instant::now();
+            if last_check.elapsed() >= audio_reopen_delay(reopen_failures) {
                 let current = current_default_id();
                 let switched = match (&lb, &current) {
                     (Some(l), Some(id)) => &l.id != id,
@@ -839,15 +848,20 @@ impl AudioThread {
                     _ => false,
                 };
                 if switched {
+                    // Can take seconds (a Bluetooth endpoint). The timeline
+                    // falls behind meanwhile and catches up below.
+                    let opening = Instant::now();
                     match Loopback::open().and_then(|l| l.start().map(|_| l)) {
                         Ok(l) => {
-                            tracing::info!(device = %l.name, "audio endpoint attached; loopback capture (re)started");
+                            tracing::info!(device = %l.name, took_ms = opening.elapsed().as_millis() as u64, "audio endpoint attached; loopback capture (re)started");
                             self.endpoint_event(&clock, AudioEndpointState::Restored, Some(&l));
                             reopen_log.reset();
+                            reopen_failures = 0;
                             lb = Some(l);
                         }
                         Err(e) => {
-                            // Retried every second; say so once a minute.
+                            // Retried with a growing delay; say so once a minute.
+                            reopen_failures = reopen_failures.saturating_add(1);
                             if let Some(suppressed) = reopen_log.check(started.elapsed()) {
                                 tracing::warn!(error = %format!("{e:#}"), suppressed, "could not open the default audio endpoint; filling silence and retrying");
                             }
@@ -856,19 +870,46 @@ impl AudioThread {
                             }
                         }
                     }
+                } else {
+                    reopen_failures = 0;
+                }
+                last_check = Instant::now();
+            }
+            // Keep the timeline at the session clock: silence while nothing
+            // plays, and silence in bounded steps after the loop was held
+            // up, each step encoded and sent before the next is produced.
+            let mut steps = 0;
+            loop {
+                if got == 0 || behind {
+                    let left = writer.catch_up_step(clock.now() - SILENCE_LAG);
+                    behind = left > 0;
+                }
+                self.counters
+                    .audio_silence_frames
+                    .fetch_add(writer.take_silence_count(), Relaxed);
+                let out = writer.flush(false)?;
+                self.send_all(out)?;
+                steps += 1;
+                if !behind || steps >= AUDIO_CATCH_UP_STEPS || self.stop.load(Acquire) {
+                    break;
                 }
             }
-            self.counters
-                .audio_silence_frames
-                .fetch_add(writer.take_silence_count(), Relaxed);
-            let out = writer.flush(false)?;
-            self.send_all(out)?;
+            if behind && !was_behind {
+                // Once per episode: the steps above did not close the
+                // distance in this iteration.
+                self.counters.loop_stalls.fetch_add(1, Relaxed);
+                tracing::warn!(
+                    behind_ms = writer.timeline.gap_to(clock.now()) / HNS_PER_MS,
+                    "the audio timeline is behind the session clock (a slow audio device call); catching up with silence"
+                );
+            }
+            was_behind = behind;
         }
         // Close the timeline at the stop instant so audio covers the video,
         // unless that instant is on the far side of a clock jump.
         if writer.silence_to(clock.now()).is_err() {
             tracing::warn!(
-                "not padding the audio track to the stop time: the session clock jumped"
+                "not padding the audio track to the stop time: it is more than five seconds behind"
             );
         }
         self.counters

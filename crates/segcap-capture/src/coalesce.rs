@@ -255,6 +255,60 @@ impl InputWatchdog {
     }
 }
 
+/// Notifications that arrived while their handler could not run, kept in
+/// order until it can. The input thread's state is borrowed while one of
+/// its callbacks runs, and some Win32 calls made inside a callback dispatch
+/// further messages (a window procedure is re-entered): what arrives then
+/// must wait, not be dropped. Bounded: beyond `cap` the oldest entry goes.
+#[derive(Debug)]
+pub struct Deferred<T> {
+    queue: std::collections::VecDeque<T>,
+    cap: usize,
+    dropped: u64,
+}
+
+impl<T> Deferred<T> {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            queue: std::collections::VecDeque::new(),
+            cap: cap.max(1),
+            dropped: 0,
+        }
+    }
+
+    pub fn push(&mut self, item: T) {
+        if self.queue.len() >= self.cap {
+            self.queue.pop_front();
+            self.dropped += 1;
+        }
+        self.queue.push_back(item);
+    }
+
+    /// The oldest entry, to be handled now. Give it back with
+    /// [`Deferred::put_back`] if the handler still cannot run.
+    pub fn take(&mut self) -> Option<T> {
+        self.queue.pop_front()
+    }
+
+    /// Return an entry obtained from [`Deferred::take`] to the front.
+    pub fn put_back(&mut self, item: T) {
+        self.queue.push_front(item);
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Entries lost to the bound.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,5 +509,28 @@ mod tests {
             }
             assert_eq!(w.on_timer(t + MS, 1000 + k as u32), WatchdogAction::Nothing);
         }
+    }
+
+    #[test]
+    fn deferred_notifications_keep_their_order() {
+        let mut q = Deferred::new(3);
+        // Lock, then unlock, arrive while the handler is busy.
+        q.push("lock");
+        q.push("unlock");
+        // First attempt: still busy, the entry goes back to the front.
+        let first = q.take().unwrap();
+        q.put_back(first);
+        assert_eq!(q.len(), 2);
+        // Later the handler runs: same order as they arrived.
+        assert_eq!(q.take(), Some("lock"));
+        assert_eq!(q.take(), Some("unlock"));
+        assert_eq!(q.take(), None);
+        assert!(q.is_empty());
+        // Bounded: the oldest goes, and that is counted.
+        for n in ["a", "b", "c", "d"] {
+            q.push(n);
+        }
+        assert_eq!(q.dropped(), 1);
+        assert_eq!(q.take(), Some("b"));
     }
 }

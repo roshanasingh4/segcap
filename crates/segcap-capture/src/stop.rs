@@ -13,11 +13,11 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration;
 
-/// A gap in the session clock (between two iterations of the video or audio
-/// loop, or between the audio timeline and a packet) larger than this is a
-/// discontinuity: the machine was suspended, the process was frozen, or the
-/// clock jumped. The recording ends there instead of papering over the gap;
-/// nothing is ever allocated or looped in proportion to it.
+/// A step of the session clock larger than this, between two readings a
+/// capture loop takes, is looked at: [`crate::stall::classify`] decides
+/// whether the machine slept (the session ends, restartable), the process
+/// was frozen (likewise), or one of our own calls was slow (the loop carries
+/// on and declares the gap). Smaller steps are ordinary overload.
 pub const DISCONTINUITY_THRESHOLD: Hns = 5 * HNS_PER_SEC;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -28,8 +28,9 @@ pub enum StopReason {
     /// The system is suspending (or resumed from a suspend we did not see
     /// coming). Start a new session after resume.
     Suspend,
-    /// The session clock jumped by more than [`DISCONTINUITY_THRESHOLD`]
-    /// without a suspend notification (process frozen, debugger, VM pause).
+    /// The video loop slept more than [`DISCONTINUITY_THRESHOLD`] longer
+    /// than it asked to while the machine was awake (process frozen,
+    /// debugger, VM pause). Time spent inside our own calls never counts.
     ClockJump,
     /// The recorded monitor went away (unplugged, disabled, session
     /// disconnected). A new session must pick a monitor again.
@@ -173,6 +174,22 @@ impl RecoveryBudget {
     }
 }
 
+/// How long a rebuild after device loss keeps looking for the recorded
+/// monitor (and for a device that can be created) before giving up. A mode
+/// change, a driver restart or a dock being plugged in makes the monitor
+/// disappear from the enumeration for a moment.
+pub const REBUILD_RETRY_FOR: Duration = Duration::from_secs(3);
+/// Pause between two rebuild attempts.
+pub const REBUILD_RETRY_EVERY: Duration = Duration::from_millis(250);
+
+/// Whether a failed rebuild attempt should be repeated. `reason` classifies
+/// the failure, `elapsed` is the time since the first attempt. A missing
+/// monitor and an unclassified failure (the device is not back yet) are
+/// worth waiting for; anything else has already been decided.
+pub fn retry_rebuild(reason: StopReason, elapsed: Duration) -> bool {
+    matches!(reason, StopReason::DisplayLost | StopReason::Error) && elapsed < REBUILD_RETRY_FOR
+}
+
 /// Lets a repeating condition log its first occurrence and then at most
 /// once per `interval`, counting what was suppressed in between.
 #[derive(Debug, Clone)]
@@ -270,6 +287,29 @@ mod tests {
             assert!(b.try_take(m(60 * h)), "hour {h}");
             assert!(b.used() <= 1);
         }
+    }
+
+    #[test]
+    fn rebuild_waits_a_few_seconds_for_the_monitor() {
+        let ms = Duration::from_millis;
+        // Tried again for three seconds, not once after 500 ms.
+        for t in [0, 500, 1500, 2999] {
+            assert!(retry_rebuild(StopReason::DisplayLost, ms(t)), "{t}");
+            assert!(retry_rebuild(StopReason::Error, ms(t)), "{t}");
+        }
+        assert!(!retry_rebuild(StopReason::DisplayLost, REBUILD_RETRY_FOR));
+        assert!(!retry_rebuild(StopReason::Error, ms(10_000)));
+        // Decided failures are not repeated.
+        for r in [
+            StopReason::EncoderChanged,
+            StopReason::Suspend,
+            StopReason::WriteError,
+            StopReason::SegmenterStall,
+        ] {
+            assert!(!retry_rebuild(r, ms(0)), "{r}");
+        }
+        let attempts = REBUILD_RETRY_FOR.as_millis() / REBUILD_RETRY_EVERY.as_millis();
+        assert!((8..=20).contains(&attempts));
     }
 
     #[test]

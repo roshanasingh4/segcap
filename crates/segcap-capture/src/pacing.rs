@@ -12,19 +12,11 @@
 //! - the loop woke up late by more than a slot (encoder too slow): skip the
 //!   missed slots instead of bursting, so latency stays bounded. The muxer
 //!   derives the previous sample's duration from the next dts, so a skipped
-//!   slot simply makes one frame last longer.
+//!   slot simply makes one frame last longer. A pause of more than two
+//!   seconds is a gap instead: the capture loop declares it (`video_gap`)
+//!   and the segmenter starts a new segment after it.
 
-use crate::stop::DISCONTINUITY_THRESHOLD;
 use segcap_core::model::{Hns, HNS_PER_SEC};
-
-/// The clock is further past the next slot than any overload explains: the
-/// machine was suspended or the clock jumped. See
-/// [`crate::stop::DISCONTINUITY_THRESHOLD`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClockJump {
-    /// How far past the due slot the clock is.
-    pub gap: Hns,
-}
 
 #[derive(Debug, Clone)]
 pub struct FramePacer {
@@ -86,24 +78,11 @@ impl FramePacer {
         self.slot_time(self.next_slot)
     }
 
-    /// Like [`FramePacer::on_tick`], but refuses to skip across a clock
-    /// discontinuity: when `now` is more than the discontinuity threshold
-    /// past the due slot, nothing is emitted, the pacer is left untouched
-    /// and the gap is reported so the caller can end the recording. Without
-    /// this a resume from sleep would stretch one frame over the whole time
-    /// the machine was off.
-    pub fn try_tick(&mut self, now: Hns) -> Result<Tick, ClockJump> {
-        let gap = now - self.next_deadline();
-        if gap > DISCONTINUITY_THRESHOLD {
-            return Err(ClockJump { gap });
-        }
-        Ok(self.on_tick(now))
-    }
-
     /// Restart pacing at the first slot at or after `now`, never moving
-    /// backwards. For a pause the pipeline itself caused and already
-    /// accounts for (rebuilding the capture stack after device loss), so it
-    /// is not mistaken for a clock jump. Returns the slots passed over.
+    /// backwards. For a pause the pipeline itself caused (a call that
+    /// blocked, rebuilding the capture stack after device loss): the slots
+    /// that passed meanwhile are not owed. Returns how many were passed
+    /// over.
     pub fn resync(&mut self, now: Hns) -> u64 {
         let next = self.first_slot_at_or_after(now.max(0)).max(self.next_slot);
         let skipped = next - self.next_slot;
@@ -156,6 +135,15 @@ pub fn keyframe_due(prev_slot: Option<u64>, slot: u64, fps: u32) -> bool {
         None => true,
         Some(prev) => slot / fps as u64 != prev / fps as u64,
     }
+}
+
+/// The shortest interval between two frames worth asking a capture source
+/// for when recording at `fps`: half a frame period, at least 1 ms. A full
+/// period would beat against the pacer's slots (two clocks of the same rate
+/// and an arbitrary phase), repeating a frame whenever a delivery lands
+/// just after a slot.
+pub fn min_update_interval(fps: u32) -> Hns {
+    (HNS_PER_SEC / fps.max(1) as i64 / 2).max(segcap_core::model::HNS_PER_MS)
 }
 
 #[cfg(test)]
@@ -230,33 +218,24 @@ mod tests {
     }
 
     #[test]
-    fn clock_jump_is_reported_not_skipped() {
+    fn any_lateness_skips_slots_and_never_bursts() {
+        // Whether a long pause ends the session is decided by `stall`, from
+        // more than the clock; the pacer only ever skips.
         let mut p = FramePacer::new(30, 0);
         for _ in 0..90 {
             let due = p.next_deadline();
-            p.try_tick(due).unwrap();
+            p.on_tick(due);
         }
         let before = p.next_deadline();
-        // Overload below the threshold still skips slots as before.
-        let t = p.try_tick(before + 2 * HNS_PER_SEC).unwrap();
+        let t = p.on_tick(before + 2 * HNS_PER_SEC);
         assert_eq!(t.skipped, 60);
-        // The machine slept for three hours: the injected clock is far past
-        // the next slot. No tick, no state change, the gap is reported.
         let due = p.next_deadline();
-        let woke = due + 3 * 3600 * HNS_PER_SEC;
-        assert_eq!(
-            p.try_tick(woke),
-            Err(ClockJump {
-                gap: 3 * 3600 * HNS_PER_SEC
-            })
-        );
-        assert_eq!(p.next_deadline(), due);
-        // Exactly at the threshold is still overload, one unit past is not.
-        assert!(p.clone().try_tick(due + DISCONTINUITY_THRESHOLD).is_ok());
-        assert!(p
-            .clone()
-            .try_tick(due + DISCONTINUITY_THRESHOLD + 1)
-            .is_err());
+        // Half a slot of slack: slot times are rounded down to HNS.
+        let t = p.on_tick(due + 40 * HNS_PER_SEC + p.interval() / 2);
+        assert_eq!(t.skipped, 40 * 30);
+        assert_eq!(t.pts, p.slot_time(t.slot));
+        // The next slot follows directly.
+        assert_eq!(p.on_tick(p.next_deadline()).skipped, 0);
     }
 
     #[test]
@@ -267,7 +246,7 @@ mod tests {
         let now = 7 * HNS_PER_SEC + 5;
         assert_eq!(p.resync(now), 210);
         assert!(p.next_deadline() >= now);
-        let t = p.try_tick(p.next_deadline()).unwrap();
+        let t = p.on_tick(p.next_deadline());
         assert_eq!(t.skipped, 0);
         assert_eq!(t.slot, 211);
         // Resync to the past changes nothing.
@@ -283,6 +262,20 @@ mod tests {
         assert_eq!(t.slot, 0);
         let t = p.on_tick(0);
         assert_eq!(t.slot, 1);
+    }
+
+    #[test]
+    fn source_interval_is_half_a_frame_period() {
+        assert_eq!(min_update_interval(30), HNS_PER_SEC / 60);
+        assert_eq!(min_update_interval(60), HNS_PER_SEC / 120);
+        // Never below 1 ms, and a zero rate does not divide by zero.
+        assert_eq!(min_update_interval(5000), 10_000);
+        assert_eq!(min_update_interval(0), HNS_PER_SEC / 2);
+        // Two deliveries fit in every slot.
+        for fps in [15, 24, 30, 60] {
+            let p = FramePacer::new(fps, 0);
+            assert!(2 * min_update_interval(fps) <= p.interval());
+        }
     }
 
     #[test]

@@ -7,6 +7,10 @@
 //! the last segment to be sealed, so the file on disk is complete before the
 //! machine sleeps. The caller starts a new session after resume.
 //!
+//! A suspend the callback did not announce is still caught afterwards: the
+//! video loop compares the session clock with the unbiased interrupt time,
+//! which stands still during sleep (see `stall`).
+//!
 //! The registration uses a callback (no window or message loop needed); the
 //! system calls it on a thread of its own.
 
@@ -87,7 +91,10 @@ unsafe extern "system" fn on_power(
             }
             PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
                 // A resume without a suspend notification (it can be missed)
-                // still explains the clock jump the capture loops will see.
+                // still explains the clock step the video loop is about to
+                // see. The loop consumes the flag on its next iteration
+                // (`Counters::take_suspend_notice`), so it cannot explain
+                // an unrelated step later in the session.
                 ctx.counters.suspend_seen.store(true, Ordering::Relaxed);
                 tracing::info!("system resumed from suspend");
             }
