@@ -4,18 +4,36 @@
 //!   1. journal row inserted (`recording`)  2. file written
 //!   3. file fsynced + hashed               4. journal updated (`sealed`)
 //!
-//! The connection runs with `synchronous=FULL`, so after any crash the journal never points at a segment it thinks is
-//! sealed but whose bytes are not on disk, and never loses a `begin_segment`
-//! row for a file that exists.
+//! The connection runs with `synchronous=FULL`, so after any crash the
+//! journal never points at a segment it thinks is sealed but whose bytes are
+//! not on disk, and never loses a `begin_segment` row for a file that exists.
 //!
-//! CONTRACT (used by segmenter, recovery, uploader, app; keep stable):
+//! CONTRACT (used by segmenter, recovery, uploader, app): the public items of
+//! this module are stable; extend, do not change.
+//!
+//! Paths
+//! - Session dirs and segment paths are stored relative to the directory
+//!   that holds the journal file, and resolved against it when read. Moving
+//!   or renaming the whole data directory (or changing its drive letter)
+//!   therefore keeps every row valid. Paths outside that directory are
+//!   rejected. Rows and arguments always use absolute paths.
+//!
+//! Concurrency
+//! - A `Journal` serializes its own calls through one connection. A second
+//!   component (the uploader) should call [`Journal::open_additional`] to get
+//!   its own connection, so it never waits on the segmenter's mutex. SQLite
+//!   WAL allows one writer at a time; `busy_timeout` makes writers queue, and
+//!   every write transaction here is a handful of statements.
 
 use crate::model::{SegmentIndex, SegmentInfo, SegmentState, SessionId, SessionMeta, SessionState};
 use anyhow::Context;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+/// Conventional file name of the journal inside the data directory.
+pub const JOURNAL_FILE_NAME: &str = "journal.sqlite3";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentRow {
@@ -73,13 +91,25 @@ pub enum JournalError {
     },
     #[error("journal schema version {found} is newer than this build supports ({supported})")]
     SchemaTooNew { found: i64, supported: i64 },
+    #[error("path {path} is outside the journal directory {base}")]
+    PathOutsideJournal { path: PathBuf, base: PathBuf },
+    #[error("segment {session}/{index} is {state:?}, a final state")]
+    TerminalState {
+        session: SessionId,
+        index: SegmentIndex,
+        state: SegmentState,
+    },
 }
+
+/// One schema migration. Gets the journal's base directory so data
+/// migrations can rewrite paths.
+type Migration = fn(&Transaction<'_>, &Path) -> anyhow::Result<()>;
 
 /// Schema migrations, applied in order. `PRAGMA user_version` records how
 /// many have run. Append new entries; never edit an applied one.
-const MIGRATIONS: &[&str] = &[
-    // v1
-    r#"
+const MIGRATIONS: &[Migration] = &[migrate_v1_schema, migrate_v2_relative_paths];
+
+const SCHEMA_V1: &str = r#"
     CREATE TABLE sessions (
         id          TEXT PRIMARY KEY,
         started_at  TEXT NOT NULL,
@@ -127,8 +157,85 @@ const MIGRATIONS: &[&str] = &[
         sent        INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX events_unsent ON events(id) WHERE sent = 0;
-    "#,
-];
+"#;
+
+fn migrate_v1_schema(tx: &Transaction<'_>, _base: &Path) -> anyhow::Result<()> {
+    tx.execute_batch(SCHEMA_V1)?;
+    Ok(())
+}
+
+/// v1 stored absolute paths. Rewrite those under the base directory as
+/// relative ones; anything else is kept verbatim (and still resolves,
+/// because absolute stored paths are returned unchanged).
+fn migrate_v2_relative_paths(tx: &Transaction<'_>, base: &Path) -> anyhow::Result<()> {
+    let rel = |s: String| -> String {
+        let p = Path::new(&s);
+        if p.is_absolute() {
+            stored_form(base, p).unwrap_or(s)
+        } else {
+            s
+        }
+    };
+    let sessions: Vec<(String, String)> = tx
+        .prepare("SELECT id, dir FROM sessions")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (id, dir) in sessions {
+        tx.execute(
+            "UPDATE sessions SET dir = ?2 WHERE id = ?1",
+            params![id, rel(dir)],
+        )?;
+    }
+    let segments: Vec<(String, i64, String, String)> = tx
+        .prepare("SELECT session_id, idx, path, events_path FROM segments")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    for (id, idx, path, events) in segments {
+        tx.execute(
+            "UPDATE segments SET path = ?3, events_path = ?4 WHERE session_id = ?1 AND idx = ?2",
+            params![id, idx, rel(path), rel(events)],
+        )?;
+    }
+    Ok(())
+}
+
+/// Lexically normalize: drop `.`, fold `..` into its parent. Does not touch
+/// the filesystem (so it works for paths that do not exist yet).
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(out.components().next_back(), Some(Component::Normal(_))) || !out.pop()
+                {
+                    out.push(c);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn absolute_normalized(p: &Path) -> anyhow::Result<PathBuf> {
+    let abs = std::path::absolute(p).with_context(|| format!("make {} absolute", p.display()))?;
+    Ok(normalize(&abs))
+}
+
+/// The stored (base-relative, '/'-separated) form of an absolute normalized
+/// path, or `None` if it is outside `base` or not UTF-8.
+fn stored_form(base: &Path, abs: &Path) -> Option<String> {
+    let rel = normalize(abs).strip_prefix(base).ok()?.to_path_buf();
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(n) => parts.push(n.to_str()?.to_owned()),
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
 
 /// Cheaply cloneable handle; internally an `Arc<Mutex<rusqlite::Connection>>`
 /// so the segmenter thread and the uploader task can share one journal.
@@ -139,7 +246,10 @@ const MIGRATIONS: &[&str] = &[
 #[derive(Clone)]
 pub struct Journal {
     conn: Arc<Mutex<Connection>>,
+    /// Absolute, normalized path of the database file.
     path: Arc<PathBuf>,
+    /// Its directory: the root that stored paths are relative to.
+    base: Arc<PathBuf>,
 }
 
 impl std::fmt::Debug for Journal {
@@ -153,13 +263,6 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-/// Paths are stored as UTF-8 text. Refusing non-UTF-8 paths (possible on
-/// Windows and Unix) beats silently storing a lossy name we can never reopen.
-fn path_str(p: &Path) -> anyhow::Result<&str> {
-    p.to_str()
-        .with_context(|| format!("path is not valid UTF-8: {}", p.display()))
 }
 
 fn conversion_err(msg: String) -> rusqlite::Error {
@@ -241,10 +344,13 @@ fn segment_state(
 
 impl Journal {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create {}", parent.display()))?;
-        }
+        let path = absolute_normalized(path)?;
+        let base = path
+            .parent()
+            .context("journal path has no parent directory")?
+            .to_path_buf();
+        std::fs::create_dir_all(&base).with_context(|| format!("create {}", base.display()))?;
+        let path = path.as_path();
         let mut conn =
             Connection::open(path).with_context(|| format!("open journal {}", path.display()))?;
         conn.busy_timeout(Duration::from_secs(10))?;
@@ -258,16 +364,67 @@ impl Journal {
         // let a power loss roll back a committed `sealed` transition.
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        migrate(&mut conn)?;
+        migrate(&mut conn, &base)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Arc::new(path.to_path_buf()),
+            base: Arc::new(base),
         })
     }
 
-    /// Location of the database file.
+    /// A second, independent connection to the same database, for a
+    /// component that should not share this handle's mutex (the uploader).
+    pub fn open_additional(&self) -> anyhow::Result<Journal> {
+        Journal::open(&self.path)
+    }
+
+    /// Location of the database file (absolute).
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Directory that stored paths are relative to (absolute).
+    pub fn base_dir(&self) -> &Path {
+        &self.base
+    }
+
+    /// Stored form of a path we are about to write.
+    fn to_stored(&self, p: &Path) -> anyhow::Result<String> {
+        let abs = absolute_normalized(p)?;
+        if abs.strip_prefix(self.base.as_path()).is_err() {
+            return Err(JournalError::PathOutsideJournal {
+                path: abs,
+                base: self.base.to_path_buf(),
+            }
+            .into());
+        }
+        stored_form(&self.base, &abs)
+            .with_context(|| format!("path is not valid UTF-8: {}", abs.display()))
+    }
+
+    /// Absolute path for a stored one. Legacy absolute values pass through.
+    fn resolve(&self, stored: &Path) -> PathBuf {
+        if stored.is_absolute() {
+            return stored.to_path_buf();
+        }
+        let mut p = self.base.to_path_buf();
+        if let Some(s) = stored.to_str() {
+            for part in s.split('/').filter(|s| !s.is_empty()) {
+                p.push(part);
+            }
+        }
+        p
+    }
+
+    fn resolve_segment(&self, mut r: SegmentRow) -> SegmentRow {
+        r.path = self.resolve(&r.path);
+        r.events_path = self.resolve(&r.events_path);
+        r
+    }
+
+    fn resolve_session(&self, mut r: SessionRow) -> SessionRow {
+        r.dir = self.resolve(&r.dir);
+        r
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -294,9 +451,23 @@ impl Journal {
         to: SegmentState,
         extra: impl FnOnce(&Transaction<'_>, SegmentState) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        self.transition_from(id, index, |_| true, to, extra)
+    }
+
+    /// Like [`Self::transition`], additionally restricting the source states
+    /// to those accepted by `from_ok` (for operations narrower than the
+    /// state machine, such as sealing, which only starts from `Recording`).
+    fn transition_from(
+        &self,
+        id: SessionId,
+        index: SegmentIndex,
+        from_ok: impl FnOnce(SegmentState) -> bool,
+        to: SegmentState,
+        extra: impl FnOnce(&Transaction<'_>, SegmentState) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         self.write(|tx| {
             let from = segment_state(tx, id, index)?;
-            if !from.can_transition_to(to) {
+            if !from.can_transition_to(to) || !from_ok(from) {
                 return Err(JournalError::IllegalTransition {
                     session: id,
                     index,
@@ -315,7 +486,7 @@ impl Journal {
 
     pub fn create_session(&self, meta: &SessionMeta, dir: &Path) -> anyhow::Result<()> {
         let meta_json = serde_json::to_string(meta)?;
-        let dir = path_str(dir)?;
+        let dir = self.to_stored(dir)?;
         self.write(|tx| {
             tx.execute(
                 "INSERT INTO sessions (id, started_at, meta, state, dir, registered, updated_ms)
@@ -384,7 +555,8 @@ impl Journal {
                 params![id.to_string()],
                 session_from_row,
             )
-            .optional()?)
+            .optional()?
+            .map(|r| self.resolve_session(r)))
     }
 
     /// All sessions, oldest first.
@@ -394,7 +566,7 @@ impl Journal {
             "SELECT {SESSION_COLS} FROM sessions ORDER BY started_at, id"
         ))?;
         let rows = st.query_map([], session_from_row)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        rows.map(|r| Ok(self.resolve_session(r?))).collect()
     }
 
     pub fn begin_segment(
@@ -404,7 +576,7 @@ impl Journal {
         path: &Path,
         events_path: &Path,
     ) -> anyhow::Result<()> {
-        let (path, events_path) = (path_str(path)?, path_str(events_path)?);
+        let (path, events_path) = (self.to_stored(path)?, self.to_stored(events_path)?);
         self.write(|tx| {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
@@ -422,11 +594,13 @@ impl Journal {
         })
     }
 
+    /// `Recording -> Sealed` only: a sealed segment's facts never change.
     pub fn seal_segment(&self, info: &SegmentInfo) -> anyhow::Result<()> {
         let size = i64::try_from(info.size_bytes).context("segment size out of range")?;
-        self.transition(
+        self.transition_from(
             info.session_id,
             info.index,
+            |s| s == SegmentState::Recording,
             SegmentState::Sealed,
             |tx, _| {
                 tx.execute(
@@ -584,17 +758,9 @@ impl Journal {
         index: SegmentIndex,
         error: &str,
     ) -> anyhow::Result<()> {
-        self.transition(id, index, SegmentState::Sealed, |tx, from| {
-            // Recording -> Sealed is legal for sealing, never for a reset.
-            if from == SegmentState::Recording {
-                return Err(JournalError::IllegalTransition {
-                    session: id,
-                    index,
-                    from,
-                    to: SegmentState::Sealed,
-                }
-                .into());
-            }
+        // Recording -> Sealed is sealing, never a reset.
+        let not_recording = |s| s != SegmentState::Recording;
+        self.transition_from(id, index, not_recording, SegmentState::Sealed, |tx, _| {
             tx.execute(
                 "UPDATE segments SET upload_id = NULL, attempts = attempts + 1, last_error = ?3
                  WHERE session_id = ?1 AND idx = ?2",
@@ -605,6 +771,7 @@ impl Journal {
     }
 
     /// A retryable failure: bump `attempts`, store the error, keep the state.
+    /// Rejected for segments in a final state (`Lost`, `Verified`).
     pub fn record_attempt_error(
         &self,
         id: SessionId,
@@ -612,6 +779,15 @@ impl Journal {
         error: &str,
     ) -> anyhow::Result<()> {
         self.write(|tx| {
+            let state = segment_state(tx, id, index)?;
+            if matches!(state, SegmentState::Lost | SegmentState::Verified) {
+                return Err(JournalError::TerminalState {
+                    session: id,
+                    index,
+                    state,
+                }
+                .into());
+            }
             let n = tx.execute(
                 "UPDATE segments SET attempts = attempts + 1, last_error = ?3, updated_ms = ?4
                  WHERE session_id = ?1 AND idx = ?2",
@@ -636,7 +812,8 @@ impl Journal {
                 params![id.to_string(), index],
                 segment_from_row,
             )
-            .optional()?)
+            .optional()?
+            .map(|r| self.resolve_segment(r)))
     }
 
     /// All segments of a session, by index.
@@ -646,7 +823,7 @@ impl Journal {
             "SELECT {SEGMENT_COLS} FROM segments g WHERE g.session_id = ?1 ORDER BY g.idx"
         ))?;
         let rows = st.query_map(params![id.to_string()], segment_from_row)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        rows.map(|r| Ok(self.resolve_segment(r?))).collect()
     }
 
     /// Segments in `sealed`, `uploading` or `uploaded`, oldest first, across all sessions.
@@ -658,7 +835,82 @@ impl Journal {
              ORDER BY s.started_at, s.id, g.idx"
         ))?;
         let rows = st.query_map([], segment_from_row)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        rows.map(|r| Ok(self.resolve_segment(r?))).collect()
+    }
+
+    /// Sessions crash recovery must look at: still `recording`, or holding a
+    /// segment in `recording`, `sealed` or `uploading` (whose file must
+    /// exist). Finished, fully uploaded sessions are skipped, so startup cost
+    /// does not grow with history. Oldest first.
+    pub fn sessions_needing_recovery(&self) -> anyhow::Result<Vec<SessionRow>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(&format!(
+            "SELECT {SESSION_COLS} FROM sessions s
+             WHERE s.state = 'recording'
+                OR EXISTS (SELECT 1 FROM segments g WHERE g.session_id = s.id
+                           AND g.state IN ('recording', 'sealed', 'uploading'))
+             ORDER BY s.started_at, s.id"
+        ))?;
+        let rows = st.query_map([], session_from_row)?;
+        rows.map(|r| Ok(self.resolve_session(r?))).collect()
+    }
+
+    /// Delete the rows of finished sessions whose segments are all
+    /// `verified` or `lost` and whose events were all sent, keeping the
+    /// `keep_latest` most recent such sessions. With `delete_files`, their
+    /// segment and sidecar files are removed first (and the session dir if
+    /// it ends up empty), so a crash midway leaves rows without files, never
+    /// files without rows. Returns the pruned session ids.
+    pub fn prune_verified(
+        &self,
+        keep_latest: usize,
+        delete_files: bool,
+    ) -> anyhow::Result<Vec<SessionId>> {
+        let candidates: Vec<SessionRow> = {
+            let conn = self.lock();
+            let mut st = conn.prepare(&format!(
+                "SELECT {SESSION_COLS} FROM sessions s
+                 WHERE s.state IN ('stopped', 'interrupted')
+                   AND NOT EXISTS (SELECT 1 FROM segments g WHERE g.session_id = s.id
+                                   AND g.state NOT IN ('verified', 'lost'))
+                   AND NOT EXISTS (SELECT 1 FROM events e WHERE e.session_id = s.id
+                                   AND e.sent = 0)
+                 ORDER BY s.started_at DESC, s.id DESC"
+            ))?;
+            let rows = st.query_map([], session_from_row)?;
+            rows.map(|r| r.map(|r| self.resolve_session(r)))
+                .collect::<Result<_, _>>()?
+        };
+        let mut pruned = Vec::new();
+        for session in candidates.into_iter().skip(keep_latest) {
+            let id = session.meta.session_id;
+            if delete_files {
+                for seg in self.segments(id)? {
+                    crate::fsutil::remove_file_if_exists(&seg.path)?;
+                    crate::fsutil::remove_file_if_exists(&seg.events_path)?;
+                }
+                // Only succeeds if nothing else lives there.
+                let _ = std::fs::remove_dir(&session.dir);
+            }
+            self.write(|tx| {
+                // Re-check inside the transaction: another connection may
+                // have changed the session since the candidate query.
+                let n = tx.execute(
+                    "DELETE FROM sessions WHERE id = ?1
+                       AND state IN ('stopped', 'interrupted')
+                       AND NOT EXISTS (SELECT 1 FROM segments g WHERE g.session_id = ?1
+                                       AND g.state NOT IN ('verified', 'lost'))
+                       AND NOT EXISTS (SELECT 1 FROM events e WHERE e.session_id = ?1
+                                       AND e.sent = 0)",
+                    params![id.to_string()],
+                )?;
+                if n == 1 {
+                    pruned.push(id);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(pruned)
     }
 
     /// Append a client-side event (crash recovered, encoder fallback, ...) to
@@ -742,7 +994,7 @@ fn delete_parts(tx: &Transaction<'_>, id: SessionId, index: SegmentIndex) -> any
     Ok(())
 }
 
-fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
+fn migrate(conn: &mut Connection, base: &Path) -> anyhow::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let supported = MIGRATIONS.len() as i64;
@@ -753,9 +1005,8 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
         }
         .into());
     }
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(version.max(0) as usize) {
-        tx.execute_batch(sql)
-            .with_context(|| format!("journal migration {}", i + 1))?;
+    for (i, m) in MIGRATIONS.iter().enumerate().skip(version.max(0) as usize) {
+        m(&tx, base).with_context(|| format!("journal migration {}", i + 1))?;
     }
     if version < supported {
         // PRAGMA does not take bound parameters; `supported` is a constant.
@@ -820,8 +1071,8 @@ mod tests {
         j.begin_segment(
             id,
             i,
-            Path::new(&format!("seg{i}.mp4")),
-            Path::new(&format!("seg{i}.jsonl")),
+            &j.base_dir().join(format!("seg{i}.mp4")),
+            &j.base_dir().join(format!("seg{i}.jsonl")),
         )
         .unwrap();
     }
@@ -894,16 +1145,13 @@ mod tests {
     fn segment_lifecycle_and_parts() {
         let (_d, j, id) = setup();
         begin(&j, id, 0);
-        assert!(j
-            .begin_segment(id, 0, Path::new("x"), Path::new("y"))
-            .is_err());
-        assert!(j
-            .begin_segment(SessionId::new(), 0, Path::new("x"), Path::new("y"))
-            .is_err());
+        let (x, y) = (j.base_dir().join("x"), j.base_dir().join("y"));
+        assert!(j.begin_segment(id, 0, &x, &y).is_err());
+        assert!(j.begin_segment(SessionId::new(), 0, &x, &y).is_err());
         let r = j.segment(id, 0).unwrap().unwrap();
         assert_eq!(r.state, SegmentState::Recording);
         assert_eq!(r.info, None);
-        assert_eq!(r.path, PathBuf::from("seg0.mp4"));
+        assert_eq!(r.path, j.base_dir().join("seg0.mp4"));
 
         // Cannot upload, verify or reset before sealing.
         assert!(illegal(j.start_upload(id, 0, "u1")));
@@ -1076,5 +1324,204 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(j.pending_uploads().unwrap().len(), 100);
+    }
+
+    #[test]
+    fn seal_only_from_recording_and_no_errors_on_final_states() {
+        let (_d, j, id) = setup();
+        begin(&j, id, 0);
+        j.seal_segment(&info(id, 0)).unwrap();
+        j.start_upload(id, 0, "u").unwrap();
+        // Uploading -> Sealed is legal for a reset, but sealing must not
+        // overwrite the stored hash and size.
+        let mut other = info(id, 0);
+        other.sha256 = "cd".repeat(32);
+        assert!(illegal(j.seal_segment(&other)));
+        j.mark_uploaded(id, 0).unwrap();
+        assert!(illegal(j.seal_segment(&other)));
+        assert_eq!(j.segment(id, 0).unwrap().unwrap().info, Some(info(id, 0)));
+        j.mark_verified(id, 0).unwrap();
+        let terminal = |r: anyhow::Result<()>| {
+            matches!(
+                r.unwrap_err().downcast_ref::<JournalError>(),
+                Some(JournalError::TerminalState { .. })
+            )
+        };
+        assert!(terminal(j.record_attempt_error(id, 0, "x")));
+        begin(&j, id, 1);
+        j.mark_lost(id, 1, "crash").unwrap();
+        assert!(terminal(j.record_attempt_error(id, 1, "x")));
+    }
+
+    #[test]
+    fn paths_are_relative_to_the_journal_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let (id, seg_path, sdir) = {
+            let j = Journal::open(&data.join(JOURNAL_FILE_NAME)).unwrap();
+            let m = meta("2026-01-01T00:00:00Z");
+            let sdir = data.join("sessions").join(m.session_id.to_string());
+            j.create_session(&m, &sdir).unwrap();
+            // A path with `.` and `..` is normalized before storing.
+            let messy = sdir.join(".").join("x").join("..").join("seg_000000.mp4");
+            j.begin_segment(
+                m.session_id,
+                0,
+                &messy,
+                &sdir.join("seg_000000.events.jsonl"),
+            )
+            .unwrap();
+            let raw: String = j
+                .lock()
+                .query_row("SELECT path FROM segments", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(raw, format!("sessions/{}/seg_000000.mp4", m.session_id));
+            // Outside the journal directory: rejected.
+            let err = j
+                .begin_segment(m.session_id, 1, &root.path().join("a.mp4"), &sdir.join("b"))
+                .unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<JournalError>(),
+                Some(JournalError::PathOutsideJournal { .. })
+            ));
+            let row = j.segment(m.session_id, 0).unwrap().unwrap();
+            assert_eq!(row.path, sdir.join("seg_000000.mp4"));
+            (m.session_id, row.path, sdir)
+        };
+        assert!(seg_path.starts_with(&data));
+        assert!(sdir.starts_with(&data));
+
+        // Move the whole data directory: every row follows it.
+        let moved = root.path().join("moved");
+        std::fs::rename(&data, &moved).unwrap();
+        let j = Journal::open(&moved.join(JOURNAL_FILE_NAME)).unwrap();
+        let s = j.session(id).unwrap().unwrap();
+        assert_eq!(s.dir, moved.join("sessions").join(id.to_string()));
+        let row = j.segment(id, 0).unwrap().unwrap();
+        assert_eq!(row.path, s.dir.join("seg_000000.mp4"));
+        assert_eq!(row.events_path, s.dir.join("seg_000000.events.jsonl"));
+    }
+
+    #[test]
+    fn v1_absolute_paths_are_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("j.db");
+        let base = absolute_normalized(dir.path()).unwrap();
+        {
+            let mut c = Connection::open(&db).unwrap();
+            let tx = c.transaction().unwrap();
+            migrate_v1_schema(&tx, &base).unwrap();
+            tx.execute_batch("PRAGMA user_version = 1").unwrap();
+            let m = meta("2026-01-01T00:00:00Z");
+            let sdir = base.join("sessions").join("s1");
+            tx.execute(
+                "INSERT INTO sessions (id, started_at, meta, state, dir, updated_ms)
+                 VALUES (?1, ?2, ?3, 'recording', ?4, 0)",
+                params![
+                    m.session_id.to_string(),
+                    m.started_at,
+                    serde_json::to_string(&m).unwrap(),
+                    sdir.to_str().unwrap()
+                ],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO segments (session_id, idx, state, path, events_path, updated_ms)
+                 VALUES (?1, 0, 'recording', ?2, '/elsewhere/e.jsonl', 0)",
+                params![
+                    m.session_id.to_string(),
+                    sdir.join("seg_000000.mp4").to_str().unwrap()
+                ],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let j = Journal::open(&db).unwrap();
+        let (dir_raw, path_raw, events_raw): (String, String, String) = j
+            .lock()
+            .query_row(
+                "SELECT s.dir, g.path, g.events_path FROM sessions s JOIN segments g",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(dir_raw, "sessions/s1");
+        assert_eq!(path_raw, "sessions/s1/seg_000000.mp4");
+        // Outside the base: kept verbatim and still returned as stored.
+        assert_eq!(events_raw, "/elsewhere/e.jsonl");
+        let s = &j.sessions().unwrap()[0];
+        assert_eq!(s.dir, base.join("sessions").join("s1"));
+    }
+
+    #[test]
+    fn additional_connection_sees_the_same_data() {
+        let (_d, j, id) = setup();
+        let other = j.open_additional().unwrap();
+        begin(&j, id, 0);
+        j.seal_segment(&info(id, 0)).unwrap();
+        assert_eq!(other.pending_uploads().unwrap().len(), 1);
+        other.start_upload(id, 0, "u").unwrap();
+        assert_eq!(
+            j.segment(id, 0).unwrap().unwrap().state,
+            SegmentState::Uploading
+        );
+    }
+
+    #[test]
+    fn recovery_candidates_and_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = Journal::open(&dir.path().join("j.db")).unwrap();
+        let mk = |day: u32| {
+            let m = meta(&format!("2026-01-{day:02}T00:00:00Z"));
+            let sdir = dir.path().join(m.session_id.to_string());
+            std::fs::create_dir_all(&sdir).unwrap();
+            j.create_session(&m, &sdir).unwrap();
+            (m.session_id, sdir)
+        };
+        let finish = |id: SessionId, sdir: &Path| {
+            let p = sdir.join("seg_000000.mp4");
+            let e = sdir.join("seg_000000.events.jsonl");
+            std::fs::write(&p, b"x").unwrap();
+            std::fs::write(&e, b"").unwrap();
+            j.begin_segment(id, 0, &p, &e).unwrap();
+            j.seal_segment(&info(id, 0)).unwrap();
+            j.mark_uploaded(id, 0).unwrap();
+            j.mark_verified(id, 0).unwrap();
+            j.set_session_state(id, SessionState::Stopped).unwrap();
+        };
+        let (old1, d1) = mk(1);
+        finish(old1, &d1);
+        let (old2, d2) = mk(2);
+        finish(old2, &d2);
+        let (recent, d3) = mk(3);
+        finish(recent, &d3);
+        let (pending, d4) = mk(4); // stopped but not uploaded
+        finish(pending, &d4);
+        begin(&j, pending, 1);
+        j.seal_segment(&info(pending, 1)).unwrap();
+        let (live, _) = mk(5); // still recording
+        let (unsent, d6) = mk(0); // finished but an event is not forwarded yet
+        finish(unsent, &d6);
+        j.log_event(unsent, "crash_recovered", &serde_json::json!({}))
+            .unwrap();
+
+        let ids = |rows: Vec<SessionRow>| -> Vec<SessionId> {
+            rows.into_iter().map(|r| r.meta.session_id).collect()
+        };
+        assert_eq!(
+            ids(j.sessions_needing_recovery().unwrap()),
+            vec![pending, live]
+        );
+
+        let pruned = j.prune_verified(1, true).unwrap();
+        assert_eq!(pruned, vec![old2, old1]);
+        assert!(j.session(old1).unwrap().is_none());
+        assert!(j.segments(old1).unwrap().is_empty());
+        assert!(!d1.exists() && !d2.exists());
+        for kept in [recent, pending, live, unsent] {
+            assert!(j.session(kept).unwrap().is_some());
+        }
+        assert!(d3.join("seg_000000.mp4").exists());
+        assert!(j.prune_verified(1, true).unwrap().is_empty());
     }
 }
