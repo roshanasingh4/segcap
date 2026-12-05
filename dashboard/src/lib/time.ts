@@ -50,8 +50,13 @@ export interface MediaRange {
   sessionStart: Hns;
   mediaStart: Hns;
   duration: Hns;
-  /** Lost: present in the playlist as #EXT-X-GAP, nothing to show. */
+  /**
+   * Present in the playlist as #EXT-X-GAP, nothing to show: a lost
+   * segment, or a verified one whose video retention deleted.
+   */
   gap: boolean;
+  /** The gap is a verified segment whose video retention deleted. */
+  expired?: true;
 }
 
 export interface MediaMap {
@@ -103,7 +108,9 @@ export function normalizeSegments(segments: readonly SegmentRow[], segmentTarget
 /**
  * The server publishes an EVENT playlist, which is append-only. So the
  * playlist covers the longest prefix of segments (in index order) whose state
- * is final: verified segments as media, lost ones as #EXT-X-GAP. A segment
+ * is final: verified segments as media, lost ones and verified ones whose
+ * video retention deleted as #EXT-X-GAP (an expired segment keeps its place
+ * and its length). A segment
  * that is pending, uploaded or failed stops the prefix even if later ones are
  * verified. Pass normalized segments (see `normalizeSegments`).
  */
@@ -118,12 +125,14 @@ export function buildMediaMap(segments: readonly SegmentRow[]): MediaMap {
       firstPending = seg.index !== expected ? expected : seg.index;
       break;
     }
+    const expired = seg.state === "verified" && typeof seg.video_expired_at === "string";
     ranges.push({
       index: seg.index,
       sessionStart: seg.start_hns,
       mediaStart: media,
       duration: seg.duration_hns,
-      gap: seg.state === "lost",
+      gap: seg.state === "lost" || expired,
+      ...(expired ? { expired: true as const } : {}),
     });
     media += seg.duration_hns;
     expected = seg.index + 1;
@@ -192,6 +201,8 @@ export type SeekResult =
   | { kind: "ok"; t: Hns }
   /** Inside a lost segment; `t` is the start of the next playable range, if any. */
   | { kind: "lost"; index: number; t: Hns | null }
+  /** Inside a segment whose video retention deleted; `t` as for `lost`. */
+  | { kind: "expired"; index: number; t: Hns | null }
   /** Between segments where nothing was recorded (e.g. after a crash cut a segment short). */
   | { kind: "hole"; t: Hns | null }
   /** After the playable prefix: the playlist does not reach this time yet. */
@@ -203,7 +214,7 @@ export function resolveSeek(map: MediaMap, t: Hns): SeekResult {
   if (t >= map.playableEnd) return { kind: "pending", index: map.firstPending };
   const r = findRange(map.ranges, t, "sessionStart");
   if (!r || t >= r.sessionStart + r.duration) return { kind: "hole", t: next(t) };
-  if (r.gap) return { kind: "lost", index: r.index, t: next(r.sessionStart + r.duration) };
+  if (r.gap) return { kind: r.expired ? "expired" : "lost", index: r.index, t: next(r.sessionStart + r.duration) };
   return { kind: "ok", t };
 }
 

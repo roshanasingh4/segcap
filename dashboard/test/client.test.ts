@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { ApiFailure, HttpApi, normalizeBase, readPages, toDetail, toDevice, toSummaries, toSummary } from "../src/api/client";
+import { ApiFailure, HttpApi, REREAD_SETTLED_MS, SegmentCache, normalizeBase, readPages, toDetail, toDevice, toSegment, toSummaries, toSummary } from "../src/api/client";
 import { formatDateTime } from "../src/lib/format";
 import { byLastSeen, truncatedNote } from "../src/views/devices";
 import { CELL_STYLES, countSegments, segmentLabel } from "../src/lib/segments";
@@ -218,6 +218,58 @@ describe("paged reads", () => {
         [4, "verified"],
       ]);
       expect(urls.filter((u) => u.includes("/segments?")).map((u) => new URL(u, "http://localhost").searchParams.get("from"))).toEqual(["4"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reads when retention deleted a segment's files", () => {
+    const at = "2026-12-05T10:00:00Z";
+    const s = toSegment({ index: 0, state: "verified", video_expired_at: at, events_expired_at: null });
+    expect([s.video_expired_at, s.events_expired_at]).toEqual([at, null]);
+    // An older server sends neither field; junk is not a date.
+    const old = toSegment({ index: 0, state: "verified" });
+    expect([old.video_expired_at, old.events_expired_at]).toEqual([null, null]);
+    expect(toSegment({ index: 0, state: "verified", video_expired_at: 5 }).video_expired_at).toBeNull();
+    expect(segmentLabel(s)).toBe("Verified, video deleted by retention");
+  });
+
+  it("reads settled rows again after a while, because retention can still change them", () => {
+    const cache = new SegmentCache();
+    const rows = [0, 1, 2].map((i) => toSegment(row(i, "verified")));
+    const t0 = 1_000_000;
+    expect(cache.resume("s", 0, t0)).toBe(0);
+    cache.merge(0, 0, rows);
+    // Soon after: the verified rows are trusted and skipped.
+    expect(cache.resume("s", 0, t0 + 1000)).toBe(3);
+    expect(cache.resume("s", 0, t0 + REREAD_SETTLED_MS - 1)).toBe(3);
+    // Later: everything is read again, so an expiry shows up.
+    expect(cache.resume("s", 0, t0 + REREAD_SETTLED_MS)).toBe(0);
+    const expired = rows.map((r) => (r.index === 1 ? { ...r, video_expired_at: "2026-12-05T10:00:00Z" } : r));
+    expect(cache.merge(0, 0, expired).map((r) => r.video_expired_at ?? null)).toEqual([null, "2026-12-05T10:00:00Z", null]);
+    expect(cache.resume("s", 0, t0 + REREAD_SETTLED_MS + 1000)).toBe(3);
+    // Another session never inherits rows.
+    expect(cache.resume("other", 0, t0 + REREAD_SETTLED_MS + 2000)).toBe(0);
+  });
+
+  it("treats 410 for a segment's input events as nothing to show, not as a failure", async () => {
+    const store = new Map<string, string>();
+    const storage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) };
+    vi.stubGlobal("sessionStorage", storage);
+    vi.stubGlobal("localStorage", storage);
+    vi.stubGlobal("location", { origin: "http://localhost" });
+    vi.stubGlobal("fetch", async (url: string) => {
+      const index = Number(/segments\/(\d+)\/events/.exec(url)?.[1]);
+      if (index === 0) return { ok: true, status: 200, statusText: "OK", json: async () => [{ t: 1 }] };
+      if (index === 1) return { ok: false, status: 410, statusText: "Gone", json: async () => ({ error: "gone", message: "the events file was deleted after its retention window" }) };
+      return { ok: false, status: 409, statusText: "Conflict", json: async () => ({ error: "conflict", message: "segment is not verified" }) };
+    });
+    try {
+      const api = new HttpApi();
+      expect(await api.segmentEvents("s", 0)).toHaveLength(1);
+      expect(await api.segmentEvents("s", 1)).toEqual([]);
+      // Any other refusal is still an error the caller retries later.
+      await expect(api.segmentEvents("s", 2)).rejects.toBeInstanceOf(ApiFailure);
     } finally {
       vi.unstubAllGlobals();
     }

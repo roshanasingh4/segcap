@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SegmentRow, SegmentState } from "../src/api/types";
-import { CELL_STYLES, countSegments, eventLabel, eventSegment, eventsIssues, eventsStatusLabel, markers, segmentLabel } from "../src/lib/segments";
+import { CELL_STYLES, EXPIRED_STYLE, cellStyle, countSegments, eventLabel, eventSegment, eventsIssues, eventsStatusLabel, markers, segmentLabel, videoExpired } from "../src/lib/segments";
 
 const S = 10_000_000;
 const seg = (index: number, state: SegmentState, recovered = false): SegmentRow => ({
@@ -39,7 +39,34 @@ describe("segment states", () => {
 
   it("counts in the server's segment_counts shape, with recovered on top", () => {
     const c = countSegments([seg(0, "verified"), seg(1, "verified", true), seg(2, "pending"), seg(3, "uploaded"), seg(4, "lost"), seg(5, "failed")]);
-    expect(c).toEqual({ total: 6, verified: 2, uploaded: 1, pending: 1, failed: 1, lost: 1, unknown: 0, recovered: 1 });
+    expect(c).toEqual({ total: 6, verified: 2, uploaded: 1, pending: 1, failed: 1, lost: 1, unknown: 0, recovered: 1, expired: 0 });
+  });
+
+  it("draws a verified segment whose video retention deleted as its own shape", () => {
+    const gone = { ...seg(0, "verified"), video_expired_at: "2026-12-05T10:00:00Z" };
+    expect(videoExpired(gone)).toBe(true);
+    expect(cellStyle(gone)).toBe(EXPIRED_STYLE);
+    expect(cellStyle(seg(0, "verified"))).toBe(CELL_STYLES.verified);
+    expect(cellStyle({ ...seg(0, "verified"), video_expired_at: null })).toBe(CELL_STYLES.verified);
+    // Only the events file expired: the video plays, the cell is verified.
+    const eventsGone: SegmentRow = { ...seg(0, "verified"), events_expired_at: "2026-12-05T10:00:00Z" };
+    expect(cellStyle(eventsGone)).toBe(CELL_STYLES.verified);
+    // The mark belongs to verified rows; any other state keeps its own.
+    expect(cellStyle({ ...seg(0, "lost"), video_expired_at: "2026-12-05T10:00:00Z" })).toBe(CELL_STYLES.lost);
+
+    // Different from every state in shape, not only in color.
+    const shape = (c: typeof EXPIRED_STYLE) => `${c.fill}|${c.outline}|${c.hatch}|${c.crossed}`;
+    const others = (["pending", "uploaded", "verified", "failed", "lost", "unknown"] as SegmentState[]).map((s) => shape(CELL_STYLES[s]));
+    expect(others).not.toContain(shape(EXPIRED_STYLE));
+
+    expect(segmentLabel(gone)).toBe("Verified, video deleted by retention");
+    expect(segmentLabel({ ...gone, recovered: true })).toBe("Verified, video deleted by retention, recovered after crash");
+  });
+
+  it("counts expired segments as verified, and separately", () => {
+    const gone = { ...seg(1, "verified"), video_expired_at: "2026-12-05T10:00:00Z" };
+    const c = countSegments([seg(0, "verified"), gone, seg(2, "lost")]);
+    expect([c.total, c.verified, c.lost, c.expired]).toEqual([3, 2, 1, 1]);
   });
 });
 

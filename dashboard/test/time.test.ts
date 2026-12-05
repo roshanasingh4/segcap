@@ -104,3 +104,37 @@ describe("resolveSeek", () => {
     expect(resolveSeek(map, 45 * S)).toEqual({ kind: "pending", index: 4 });
   });
 });
+
+describe("segments whose video retention deleted", () => {
+  const gone = (index: number): SegmentRow => ({ ...seg(index, "verified"), video_expired_at: "2026-12-05T10:00:00Z" });
+  const segs = [gone(0), gone(1), seg(2, "verified"), { ...seg(3, "verified"), events_expired_at: "2026-12-05T10:00:00Z" }, seg(4, "lost"), gone(5)];
+  const map = buildMediaMap(segs);
+
+  it("stay in the playlist as gaps, in place and at full length", () => {
+    expect(map.ranges.map((r) => [r.index, r.gap, r.expired ?? false])).toEqual([
+      [0, true, true],
+      [1, true, true],
+      [2, false, false],
+      // Only the events file went: the video plays.
+      [3, false, false],
+      [4, true, false],
+      [5, true, true],
+    ]);
+    // The prefix is as long as before the expiry, and media time still
+    // lines up with session time for what is left.
+    expect(map.playableEnd).toBe(60 * S);
+    expect(map.firstPending).toBeNull();
+    expect(mediaToSession(map, 25 * S)).toBe(25 * S);
+    expect(sessionToMedia(map, 35 * S)).toBe(35 * S);
+    expect(map).toEqual({ ...buildMediaMap(segs.map((s) => ({ ...s, video_expired_at: null }))), ranges: map.ranges });
+  });
+
+  it("send a seek to the next segment that still has video, and say why", () => {
+    expect(resolveSeek(map, 5 * S)).toEqual({ kind: "expired", index: 0, t: 20 * S });
+    expect(resolveSeek(map, 15 * S)).toEqual({ kind: "expired", index: 1, t: 20 * S });
+    expect(resolveSeek(map, 22 * S)).toEqual({ kind: "ok", t: 22 * S });
+    expect(resolveSeek(map, 45 * S)).toEqual({ kind: "lost", index: 4, t: null });
+    // Nothing playable follows the last expired segment.
+    expect(resolveSeek(map, 55 * S)).toEqual({ kind: "expired", index: 5, t: null });
+  });
+});

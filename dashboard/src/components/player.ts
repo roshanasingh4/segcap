@@ -139,6 +139,8 @@ export class HlsPlayer implements Player {
    * to a freshly presigned storage URL, so they do not expire. If a fragment
    * still fails with 400/401/403 (an older server that put presigned URLs in
    * the playlist, or a token change), the playlist is reloaded as a fallback.
+   * The same for 410: retention deleted the segment's file after this
+   * playlist was loaded, and a fresh playlist lists it as a gap.
    *
    * Playlist failures (load error, timeout, parse error, or no levels) reload
    * the source; other network failures restart loading. Every retry counts
@@ -158,7 +160,11 @@ export class HlsPlayer implements Player {
       return;
     }
     const fragLike = data.details === D.FRAG_LOAD_ERROR || data.details === D.FRAG_LOAD_TIMEOUT || data.details === D.KEY_LOAD_ERROR;
-    const expired = fragLike && (status === 403 || status === 401 || status === 400);
+    // 410: retention deleted this segment's file after the playlist in
+    // hand was loaded. The playlist the server renders now lists the
+    // segment as a gap, so loading it again is the whole recovery.
+    const gone = fragLike && status === 410;
+    const expired = gone || (fragLike && (status === 403 || status === 401 || status === 400));
     const noPlaylist = manifest || hls.levels.length === 0;
     if (expired || (data.fatal && (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR || noPlaylist))) {
       if (this.retries >= MAX_RETRIES) {
@@ -167,7 +173,11 @@ export class HlsPlayer implements Player {
       }
       const delay = 1000 * 2 ** this.retries;
       this.retries++;
-      this.opts.onError(`Trouble loading video. Retrying (${this.retries} of ${MAX_RETRIES}).`);
+      this.opts.onError(
+        gone
+          ? "The video at this point was deleted when its retention period ended. Reloading the playlist to skip it."
+          : `Trouble loading video. Retrying (${this.retries} of ${MAX_RETRIES}).`,
+      );
       const at = this.video.currentTime;
       const wasPlaying = !this.video.paused;
       hls.stopLoad();

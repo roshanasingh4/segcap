@@ -6,7 +6,7 @@
 import { HNS_PER_SEC, type Hns, type InputEvent, type SegmentRow } from "../api/types";
 import { cssVar, h } from "../dom";
 import { appLabel, appTint, bucketDensity, focusRuns, type FocusRun } from "../lib/density";
-import { CELL_STYLES, segmentLabel, type CellTone, type Marker } from "../lib/segments";
+import { cellStyle, segmentLabel, videoExpired, type CellTone, type Marker } from "../lib/segments";
 import { formatClock, formatTimecode, segmentAt } from "../lib/time";
 
 const SEC = HNS_PER_SEC;
@@ -237,6 +237,7 @@ export class Timeline {
       item("waiting", "Not playable yet"),
       item("failed", "Failed verification, re-uploading"),
       item("lost", "Lost"),
+      item("expired", "Video deleted by retention"),
       item("unknown", "Unknown"),
       item("recovered", "Recovered after crash"),
       item("processed", "Processed through here"),
@@ -251,6 +252,8 @@ export class Timeline {
     const known = d.segments.length ? d.segments[d.segments.length - 1].start_hns + d.segments[d.segments.length - 1].duration_hns : 0;
     const present = new Set<string>(d.segments.map((s) => s.state));
     if (d.segments.some((s) => s.recovered)) present.add("recovered");
+    const expired = d.segments.filter(videoExpired);
+    if (expired.length) present.add("expired");
     if (d.segments.some((s) => s.state === "verified" && s.start_hns >= d.playableEnd)) present.add("waiting");
     if (d.liveTailFrom !== null) present.add("rec");
     // The mark is only worth a legend entry while something is still behind it.
@@ -261,6 +264,7 @@ export class Timeline {
     const lostTime = lost.reduce((a, s) => a + s.duration_hns, 0);
     const parts: string[] = [];
     if (lost.length) parts.push(`${lost.length} lost ${lost.length === 1 ? "segment" : "segments"} (${(lostTime / SEC).toFixed(1)} s missing)`);
+    if (expired.length) parts.push(`${expired.length} ${expired.length === 1 ? "segment" : "segments"} past retention (video deleted, ${formatClock(expired.reduce((a, s) => a + s.duration_hns, 0))} not playable)`);
     const rec = d.segments.filter((s) => s.recovered).length;
     if (rec) parts.push(`${rec} recovered after a crash`);
     if (d.playableEnd < known) parts.push(`playable to ${formatClock(d.playableEnd)}; later segments are still being verified`);
@@ -474,12 +478,14 @@ export class Timeline {
       const gap = w >= 3 ? 1 : 0;
       const cx = Math.round(xa);
       const cw = Math.max(1, Math.round(xb) - cx - gap);
-      const style = CELL_STYLES[s.state];
+      const style = cellStyle(s);
       const waiting = s.state === "verified" && s.start_hns >= d.playableEnd;
 
       if (style.hatch) {
-        this.hatch(c, cx, y0, Math.max(2, cw + gap), hgt, P.hatch);
-        continue;
+        // A lost segment is a hatched gap with no cell. An expired one
+        // keeps the outline of its cell around the hatch.
+        this.hatch(c, cx, y0, Math.max(2, style.outline ? cw : cw + gap), hgt, P.hatch);
+        if (!style.outline) continue;
       }
       if (style.fill > 0) {
         c.globalAlpha = waiting ? 0.42 : 1;
@@ -712,8 +718,9 @@ export class Timeline {
     for (let i = firstEndingAfter(d.segments, a); i < d.segments.length; i++) {
       const s = d.segments[i];
       if (s.start_hns > b) break;
-      // The events route serves verified segments only.
-      if (s.state !== "verified") continue;
+      // The events route serves verified segments only, and answers 410
+      // for an events file retention deleted.
+      if (s.state !== "verified" || typeof s.events_expired_at === "string") continue;
       if (this.loaded.has(s.index) || this.inflight.has(s.index)) continue;
       const failed = this.failedAt.get(s.index);
       if (failed && now - failed < 30_000) continue;

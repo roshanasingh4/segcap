@@ -176,6 +176,14 @@ export interface SegmentRow {
   /** SHA-256 (hex) and size in bytes of the events file the row is about. */
   events_sha256?: string | null;
   events_size?: number | null;
+  /**
+   * When retention deleted the verified segment file; null while it is
+   * stored. The row stays `verified`, the media route answers 410 and the
+   * playlist lists the segment as a gap.
+   */
+  video_expired_at?: string | null;
+  /** The same for the events file. */
+  events_expired_at?: string | null;
 }
 
 /**

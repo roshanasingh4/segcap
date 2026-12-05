@@ -3,7 +3,7 @@ import { DemoPlayer, HlsPlayer, type Player } from "../components/player";
 import { Timeline } from "../components/timeline";
 import { h, replace } from "../dom";
 import { formatAgo, formatBytes, formatDateTime, formatEventTime, formatPercent } from "../lib/format";
-import { CELL_STYLES, countSegments, eventLabel, eventSegment, eventsIssues, markers, segmentsEnd } from "../lib/segments";
+import { CELL_STYLES, countSegments, eventLabel, eventSegment, eventsIssues, markers, segmentsEnd, videoExpired } from "../lib/segments";
 import { buildMediaMap, formatClock, formatDuration, formatTimecode, liveElapsed, normalizeSegments, resolveSeek, type MediaMap } from "../lib/time";
 import { processedLine, watermarkFromSegments, watermarkTime } from "../lib/watermark";
 import type { Cleanup, Ctx } from "../main";
@@ -108,6 +108,10 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
       case "lost":
         target = r.t;
         message = `Lost segment ${r.index}: nothing playable survived.${from(r.t)}`;
+        break;
+      case "expired":
+        target = r.t;
+        message = `The video of segment ${r.index} was deleted when its retention period ended.${from(r.t)}`;
         break;
       case "hole":
         target = r.t;
@@ -263,7 +267,8 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
   const renderFacts = (d: SessionDetail, segments: ReturnType<typeof normalizeSegments>, w: Watermark) => {
     const m = d.meta;
     const c = countSegments(segments);
-    const size = segments.reduce((a, s) => a + s.size_bytes, 0);
+    // A video retention deleted is not stored any more.
+    const size = segments.reduce((a, s) => a + (videoExpired(s) ? 0 : s.size_bytes), 0);
     const swatch = (k: string) => h("span", { class: `sw sw-${k}`, "aria-hidden": "true" });
     const countRow = (k: string, label: string, n: number) => (n ? [h("dt", null, swatch(k), label), h("dd", { class: "num" }, String(n))] : []);
     const hb = d.last_heartbeat;
@@ -300,6 +305,7 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
           countRow("pending", "Uploading", c.pending),
           countRow("failed", "Failed, re-uploading", c.failed),
           countRow("lost", "Lost", c.lost),
+          countRow("expired", "Video deleted by retention", c.expired),
           countRow("unknown", CELL_STYLES.unknown.label, c.unknown),
           countRow("recovered", "Recovered", c.recovered),
           // Segments whose input events are not simply there, by cause.

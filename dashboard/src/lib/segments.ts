@@ -24,21 +24,44 @@ export const CELL_STYLES: Record<SegmentState, CellStyle> = {
   unknown: { label: "Unknown", tone: "faint", fill: 0, outline: true, hatch: false, crossed: false },
 };
 
+/**
+ * A verified segment whose video retention deleted. Not a state of its
+ * own on the server (the row stays `verified`), but nothing can be played
+ * there, so it is drawn differently: the cobalt outline of a cell that
+ * was verified, around the hatch of time that cannot be shown.
+ */
+export const EXPIRED_STYLE: CellStyle = { label: "Verified, video deleted by retention", tone: "cobalt", fill: 0, outline: true, hatch: true, crossed: false };
+
+/** Whether retention deleted this segment's video. */
+export function videoExpired(seg: Pick<SegmentRow, "state" | "video_expired_at">): boolean {
+  return seg.state === "verified" && typeof seg.video_expired_at === "string";
+}
+
+/** How to draw one segment. */
+export function cellStyle(seg: Pick<SegmentRow, "state" | "video_expired_at">): CellStyle {
+  return videoExpired(seg) ? EXPIRED_STYLE : CELL_STYLES[seg.state];
+}
+
 export const RECOVERED_LABEL = "Recovered after crash";
 
 /** Full label for one segment, e.g. "Verified, recovered after crash". */
-export function segmentLabel(seg: Pick<SegmentRow, "state" | "recovered">): string {
-  const base = CELL_STYLES[seg.state].label;
+export function segmentLabel(seg: Pick<SegmentRow, "state" | "recovered" | "video_expired_at">): string {
+  const base = cellStyle(seg).label;
   return seg.recovered ? `${base}, recovered after crash` : base;
 }
 
-/** Per-state counts in the server's `segment_counts` shape, plus unknown-state and recovered segments. */
-export function countSegments(segments: readonly SegmentRow[]): SegmentCounts & { unknown: number; recovered: number } {
-  const c = { total: 0, pending: 0, uploaded: 0, verified: 0, failed: 0, lost: 0, unknown: 0, recovered: 0 };
+/**
+ * Per-state counts in the server's `segment_counts` shape, plus
+ * unknown-state and recovered segments, and how many of the verified
+ * ones have no video any more (they still count as verified).
+ */
+export function countSegments(segments: readonly SegmentRow[]): SegmentCounts & { unknown: number; recovered: number; expired: number } {
+  const c = { total: 0, pending: 0, uploaded: 0, verified: 0, failed: 0, lost: 0, unknown: 0, recovered: 0, expired: 0 };
   for (const s of segments) {
     c.total++;
     c[s.state]++;
     if (s.recovered) c.recovered++;
+    if (videoExpired(s)) c.expired++;
   }
   return c;
 }

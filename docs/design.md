@@ -110,6 +110,7 @@ segment states.
 | Uploading / pending | Cobalt outline, 30% fill | Uploading |
 | Failed verification | Silkscreen outline, crossed | Failed verification |
 | Lost | No cell; hatched gap the width of the lost time | Lost |
+| Verified, video deleted by retention | Cobalt outline around a hatched cell | Verified, video deleted by retention |
 | Unknown (a state this build does not recognise) | Faint silkscreen outline, empty | Unknown |
 | Recovered | Any state, plus an amber cue notch on top and amber base line | Recovered after crash |
 | Recording | Tally red cell at the live edge | Recording |
@@ -325,3 +326,19 @@ Pass 4, processed watermark:
   colour of its own: a plain number is not a warning.
 - Sessions the server refuses are noted in the backlog cell in the same
   muted second line, with the full reasons in its tooltip.
+
+Pass 5, retention:
+- A verified segment whose video the server deleted at the end of its
+  retention period is still a verified segment, and nothing plays there.
+  It keeps the cobalt outline of its cell (it was verified) around the
+  hatch that already means "no picture for this time" (as for a lost
+  segment, which has the hatch and no cell). No new colour, and it reads
+  in grayscale: outline plus hatch is a shape no other state has.
+- The legend entry, the count under Segments and the sentence under the
+  timeline appear only when the session has such segments. Seeking into
+  one says what happened and where playback continues, like seeking into
+  a lost segment.
+- The "Stored" figure no longer counts video that was deleted.
+- If a file is deleted while a playlist loaded earlier is playing, the
+  player says so once and reloads the playlist, which lists the segment
+  as a gap; it is not reported as a playback failure.

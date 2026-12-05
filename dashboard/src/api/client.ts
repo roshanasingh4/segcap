@@ -188,6 +188,8 @@ export function toSegment(w: Loose): SegmentRow {
     size_bytes: num(w.size_bytes),
     recovered: w.recovered === true,
     error: typeof w.error === "string" ? w.error : null,
+    video_expired_at: typeof w.video_expired_at === "string" ? w.video_expired_at : null,
+    events_expired_at: typeof w.events_expired_at === "string" ? w.events_expired_at : null,
   };
 }
 
@@ -304,24 +306,41 @@ export async function readPages<T, C>(start: C, fetchPage: (cursor: C) => Promis
   return { items, truncated: false };
 }
 
-/** A verified or lost row never changes again, so it is not read twice. */
+/**
+ * The state of a verified or lost row never changes again, so such a row
+ * is not read on every refresh. One thing about a verified row can still
+ * change, rarely: retention can delete its files (`video_expired_at`,
+ * `events_expired_at`). `SegmentCache` therefore reads everything again
+ * every `REREAD_SETTLED_MS`.
+ */
 function isFinal(s: SegmentRow): boolean {
   return s.state === "verified" || s.state === "lost";
 }
 
 /**
+ * How long settled rows are trusted. Retention runs with the storage job
+ * (hourly by default) and its windows are days, so a view that is a few
+ * minutes behind on an expiry is accurate enough; the player and the
+ * events lane handle a file that went in the meantime.
+ */
+export const REREAD_SETTLED_MS = 5 * 60_000;
+
+/**
  * Rows of one session past the first page, kept between refreshes. A
- * refresh reads again only from the first row that can still change.
+ * refresh reads again only from the first row that can still change,
+ * and from the start once the kept rows are `REREAD_SETTLED_MS` old.
  */
 export class SegmentCache {
   private id: string | null = null;
   private rows = new Map<number, SegmentRow>();
+  private keptSince = 0;
 
   /** The index to read from: `from`, moved past the settled rows kept from before. */
-  resume(id: string, from: number): number {
-    if (this.id !== id) {
+  resume(id: string, from: number, now: number = Date.now()): number {
+    if (this.id !== id || now - this.keptSince >= REREAD_SETTLED_MS) {
       this.id = id;
       this.rows.clear();
+      this.keptSince = now;
     }
     let at = from;
     for (let row = this.rows.get(at); row && isFinal(row); row = this.rows.get(at)) at++;
@@ -432,8 +451,16 @@ export class HttpApi implements Api {
   }
 
   async segmentEvents(id: string, index: number): Promise<InputEvent[]> {
-    const r = await this.get<unknown>(`/v1/sessions/${encodeURIComponent(id)}/segments/${index}/events`);
-    return Array.isArray(r) ? (r as InputEvent[]) : [];
+    try {
+      const r = await this.get<unknown>(`/v1/sessions/${encodeURIComponent(id)}/segments/${index}/events`);
+      return Array.isArray(r) ? (r as InputEvent[]) : [];
+    } catch (err) {
+      // 410: retention deleted the events file since the segment list was
+      // read. That is final and there is nothing to show; it is not a
+      // failure to retry.
+      if (err instanceof ApiFailure && err.status === 410) return [];
+      throw err;
+    }
   }
 
   async listDevices(): Promise<DeviceList> {
