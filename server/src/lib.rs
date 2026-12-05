@@ -113,6 +113,10 @@ pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long closing the database pool may take at shutdown.
 const POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a shutdown waits for a run of the storage job to stop on its
+/// own before cancelling it.
+pub const STORAGE_JOB_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Serve the API on `listener` and run the verification workers and the
 /// storage job until `shutdown` is cancelled. Then, in this order: the listener stops
 /// accepting, waiting long polls answer with what they have, in-flight
@@ -164,9 +168,25 @@ pub async fn serve(
         let _ = w.await;
     }
     let _ = listener_task.await;
-    // A run in progress stops at its next page; what it did is recorded.
-    if let Some(job) = storage_job {
-        let _ = job.await;
+    // A run in progress stops before its next object and records what
+    // it did. One guarded delete may be waiting on a row lock or on
+    // storage, for longer than a shutdown should take; past the timeout
+    // the task is cancelled where it stands. That is safe at any point:
+    // its transaction rolls back, closing its lock connection releases
+    // the job lock, and an audit row without `completed_at` already
+    // means "outcome unknown, a later run looks again".
+    if let Some(mut job) = storage_job {
+        if tokio::time::timeout(STORAGE_JOB_STOP_TIMEOUT, &mut job)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                timeout = ?STORAGE_JOB_STOP_TIMEOUT,
+                "storage job still busy at shutdown; cancelling the run"
+            );
+            job.abort();
+            let _ = job.await;
+        }
     }
     tracing::info!("shut down cleanly");
     result.context("HTTP server")

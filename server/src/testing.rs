@@ -416,6 +416,15 @@ impl TestServer {
         (r.device_id, r.token)
     }
 
+    /// Graceful shutdown like [`TestServer::stop`], but the database and
+    /// the bucket stay for a look at what the shutdown left behind.
+    pub async fn shut_down(&mut self) {
+        self.shutdown.cancel();
+        if let Some(h) = self.server.take() {
+            let _ = h.await;
+        }
+    }
+
     /// Graceful shutdown: waits for in-flight work.
     pub async fn stop(mut self) {
         self.shutdown.cancel();
