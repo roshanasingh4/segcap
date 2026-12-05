@@ -101,6 +101,21 @@ startup, so there is no separate migration step. Any Postgres 13+ works.
 Use the pooled endpoint if you run many instances; the server keeps at most
 16 connections per process.
 
+**Upgrading to the watermark migration (`0002_watermark`).** Stop every
+server process of the previous version before the first process of the new
+version starts; do not roll this one out instance by instance. The
+migration computes each session's processed watermark from its segment
+rows and from then on every change to a segment advances it in the same
+transaction. A process of the previous version that is still running
+changes segment rows without advancing the watermark, and the stored
+watermark of the sessions it touches then stays behind until another
+segment of that session changes. The migration also replaces the index
+the verification queue is claimed through, which an old process would
+miss. Start the new version only once the old processes have exited; it
+runs the migration at startup, and further instances can be added as
+usual afterwards. While it runs, recorders keep their segments and upload
+when the server is back.
+
 ## 3. Secrets
 
 ```
@@ -142,10 +157,19 @@ See the "Limits" table in `docs/api.md` for the responses.
 | `SEGCAP_MAX_SESSIONS_PER_DAY` | 500 | new sessions per device per 24 h |
 | `SEGCAP_MAX_SEGMENTS_PER_SESSION` | 100000 | |
 | `SEGCAP_MAX_EVENTS_PER_SESSION` | 100000 | |
-| `SEGCAP_MAX_CONCURRENT_REQUESTS` | 512 | per process; more get `503` at once |
+| `SEGCAP_MAX_CONCURRENT_REQUESTS` | 512 | per process; more get `503` at once. A watermark long poll does not count while it waits |
+| `SEGCAP_MAX_LONG_POLLS` | 4096 | watermark long polls waiting at once, per process |
+| `SEGCAP_MAX_LONG_POLLS_PER_DEVICE` | 8 | of those, per device token |
+| `SEGCAP_MAX_LONG_POLLS_PER_VIEWER` | 256 | of those, for the viewer token |
 | `SEGCAP_REQUEST_TIMEOUT_SECS` | 30 | per request; `503` when exceeded |
 | `SEGCAP_STALE_AFTER_SECS` | 600 | a `recording` session with no heartbeat and no change for this long is flagged `stale` (10 to 31536000); nothing is closed automatically |
 | `SEGCAP_METRICS_TOKEN` | unset | a second bearer token accepted by `/metrics` only, so the scraper does not hold the viewer token |
+
+A long poll over one of its caps is answered at once with the current
+state instead of waiting; it is never an error. Each waiting long poll
+holds a connection and a little memory but no database connection, so the
+caps bound memory, not database load. `/readyz` probes the database and
+the bucket at most once a second however often it is called.
 
 The verifier streams each segment to a temp file while hashing it, so each
 worker needs disk space for one segment of the maximum size. Set

@@ -110,6 +110,28 @@ to poll this for every segment: the session's watermark (below) says in one
 request that every index below `final_through` is final. The per-segment
 status remains the way to ask about one index at or after `final_through`.
 
+### `GET /v1/sessions/{session_id}/segments?from=<index>&limit=<n>`
+The session's segment rows in index order, starting at `from` (default 0).
+`limit` is 1 to 1000 (default 200; anything else is `400 invalid`).
+Readable with the viewer token and by the device that owns the session
+(another device gets `403 forbidden`).
+
+→ `200`
+```json
+{"session_id": "uuid", "device_id": "uuid",
+ "segments": [ /* as "segments" of SessionDetail */ ],
+ "next_from": 1200}
+```
+`next_from` is the index to pass as `from` for the next page, `null` when
+there are no more rows. One request reads at most `limit` rows through the
+primary key, whatever the session's length.
+
+This is the bounded read a recorder uses before it deletes local files: for
+exactly the indexes it is about to delete it checks that the row is
+`verified` and that `sha256` and `size_bytes` are those of its own file
+(see "Local pruning"). It is also how the dashboard reads the rows of a
+session past the first 500.
+
 ### `GET /v1/sessions/{session_id}/watermark`
 How far the server has processed a session. Readable with the viewer token
 and by the device that owns the session (another device gets
@@ -166,7 +188,25 @@ answer is always the current view. `wait` is at most 25 (more is
 deadline; without `after` the request never waits. A waiting request holds
 no database connection, and works across server instances (advances are
 announced with Postgres `NOTIFY`, with a 5 s re-check as a safety net).
-It does count against the concurrent request limit.
+A waiting request also gives back its place under the concurrent request
+limit for the time it waits, so held long polls never keep heartbeats or
+uploads out.
+
+Waiting has its own caps instead: 8 long polls per device, 256 for the
+viewer token, 4096 per process (`SEGCAP_MAX_LONG_POLLS_PER_DEVICE`,
+`SEGCAP_MAX_LONG_POLLS_PER_VIEWER`, `SEGCAP_MAX_LONG_POLLS`). A long poll
+over a cap is not an error: it is answered at once with the current view,
+exactly as if `wait` had run out. A client must therefore not assume that
+an answer without news took `wait` seconds, and should pause briefly
+before asking again (the recorder waits 2 s).
+
+A long poll is woken by every change to the view, not only by an advance:
+the blocking segment going from `pending` to `uploaded` (which changes
+`blocked_on`) is announced too.
+
+Clients must check `session_id` and `device_id` of an answer against what
+they asked for and drop an answer that is about anything else. The
+recorder does, and never acts on such an answer.
 
 `If-None-Match: <etag>` answers `304 Not Modified` with no body when the
 view is still that version. Combined with `after` and `wait`, the request
@@ -250,23 +290,31 @@ Body:
  "cpu_percent": 4.2, "gpu_percent": 7.0, "encoder": "NVIDIA H.264 Encoder MFT",
  "app_version": "0.1.0",
  "last_sealed_index": 1260, "sealed_hns": 50440000000,
- "parked": [{"session_id": "uuid", "reason": "server returned 403: forbidden: ..."}]}
+ "parked": [{"session_id": "uuid", "reason": "server returned 403: forbidden: ..."}],
+ "refused": [{"session_id": "uuid", "index": 7, "reason": "server returned 413: limit_exceeded: ..."}]}
 ```
 → `204`
 
-`last_sealed_index`, `sealed_hns` and `parked` are optional.
+`last_sealed_index`, `sealed_hns`, `parked` and `refused` are optional.
 `last_sealed_index` is the highest segment index of `session_id` the
 recorder has sealed and `sealed_hns` the session time that segment ends at;
 together they are the recorded head the device watermark measures lag
 against. `parked` (at most 16 entries, reasons cut to 300 characters) lists
-sessions the uploader has stopped sending because the server refuses them.
+sessions the uploader has stopped sending because the server refuses the
+device or the session as a whole. `refused` (same bounds) lists single
+segments the server will not take as they are (too large, over a quota,
+invalid), while the rest of their session uploads normally. See "Parked
+sessions and refused segments".
 A heartbeat that names a session also keeps that session from being
 flagged `stale`.
 
 ### Read routes (viewer token only)
 - `GET /v1/sessions?limit=50` → `{"sessions": [SessionSummary]}`
-- `GET /v1/sessions/{id}` → `SessionDetail` (meta, state, segments with states,
-  the newest 1000 events, last heartbeat)
+- `GET /v1/sessions/{id}` → `SessionDetail` (meta, state, the first 500
+  segments with states, the newest 1000 events, last heartbeat)
+- `GET /v1/sessions/{id}/segments?from=<index>&limit=<1..1000, default 200>`
+  → segment rows in index order, paged (see above; also open to the owning
+  device)
 - `GET /v1/sessions/{id}/events?before=<id>&limit=<1..1000, default 200>` →
   the session's client events, newest first, paged
 - `GET /v1/watermarks` → feed of watermark advances (see above)
@@ -290,7 +338,8 @@ flagged `stale`.
   no-store`). This is the route the playlist's media URIs point to; players
   send `Range` requests, which the redirect and the storage host honour.
 - `GET /v1/sessions/{id}/segments/{index}/events` → JSON array of `InputEvent`
-- `GET /v1/devices` → devices with last heartbeat and watermark
+- `GET /v1/devices?limit=<1..500, default 100>&after=<cursor>` → devices
+  with last heartbeat and watermark, paged
 
 ### `GET /healthz` → `200 ok` (no auth)
 Liveness: the process is up.
@@ -299,7 +348,9 @@ Liveness: the process is up.
 Readiness: `200 {"ready": true, "postgres": "ok", "bucket": "ok"}` when the
 database answers a query and the bucket answers a `HeadBucket`, each within
 2 s; otherwise `503` with `"unavailable"` for whichever failed. Use this for
-load balancer health checks.
+load balancer health checks. The result is kept for one second and shared
+by all callers, so the route probes the database and the bucket at most
+once a second however often it is called.
 
 ### `GET /metrics`
 Prometheus text format. `Authorization: Bearer` with the viewer token or,
@@ -314,12 +365,101 @@ zero; queue gauges are read from the database on each request.
 | `segcap_verify_queue_oldest_age_seconds` | gauge | age of the oldest job (0 when empty) |
 | `segcap_verify_jobs_buried` | gauge | jobs buried because they never finished |
 | `segcap_watermark_long_polls` | gauge | watermark long polls waiting right now |
+| `segcap_watermark_long_polls_over_cap_total` | counter | long polls answered at once because a waiting cap was reached |
 | `segcap_http_requests_in_flight` | gauge | API requests running right now |
 | `segcap_segments_verified_total` | counter | segments verified |
 | `segcap_segments_failed_total{code}` | counter | segments failed, by `error_code` |
 | `segcap_watermark_advances_total` | counter | watermark advances |
 | `segcap_stale_verified_copies_deleted_total` | counter | copies of replaced uploads deleted |
-| `segcap_http_requests_total{method,route,status}` | counter | requests answered; `route` is the route template, never a path with ids |
+| `segcap_http_requests_total{method,route,status}` | counter | requests answered; see below for the labels |
+
+Every label of `segcap_http_requests_total` comes from a closed set, so
+no request can add a series the server did not already have a name for:
+`method` is one of the standard HTTP methods or `other`; `route` is a
+route template (never a path with ids) or `unmatched` for a path no route
+has; `status` is one of the status codes the server uses, or the class
+(`2xx`, `4xx`, ...) for any other. The number of series is capped at 2048
+as well; past that, requests are counted in one series whose three labels
+are all `other`.
+
+## Recorder behaviour
+
+What the reference uploader (`crates/segcap-uploader`) does with the
+contract above. Other clients are free to differ, except where this says
+"must".
+
+### Parked sessions and refused segments
+
+The uploader tells two kinds of "no" apart.
+
+- The server refuses the device or the session as a whole: `401` or `403`.
+  Nothing of that session can get through until someone acts, so the
+  session is *parked*: no further uploads for it, its files stay, nothing
+  is marked lost, and other sessions carry on. A parked session is tried
+  again once an hour (`park_retry`) and reported in the heartbeat's
+  `parked` list and in the uploader's stats.
+- The server refuses one segment as it is: `413`, `400`, `422`, or
+  `limit_exceeded` (too large, over the session's quota, invalid). Only
+  that segment is set aside, as *refused*. Its files stay, it is not
+  marked lost, and the rest of its session uploads normally. It is offered
+  again once per park interval in case the server's limits were raised.
+  It shows in the stats (`refused_segments`), in the heartbeat's `refused`
+  list, and as one `segment_refused` event with detail
+  `{"index": 7, "reason": "..."}` per distinct reason.
+
+Neither ever deletes a file. A session with a refused segment does not
+reach `complete` on the server until the segment is accepted or given up.
+
+### Local pruning
+
+The recorder deletes the local files of segments the server has verified.
+It is on by default: `local_retention` is 24 hours, and expired files are
+looked for once a minute (`prune_interval`). `local_retention: None`
+turns it off and keeps every file. The journal keeps the segment's row
+(flagged as pruned) until its whole session is finished with.
+
+Pruning fails closed. A segment's files are deleted only when all of the
+following hold in the same prune pass:
+
+1. The journal has the segment as verified for at least `local_retention`.
+2. A watermark fetched from the server in this pass (never one remembered
+   from a long poll or an earlier pass) names this session and this
+   device and puts the index below `final_through`.
+3. A segments range read in this pass shows the row for exactly that
+   index as `verified`, with the `sha256` and `size_bytes` the journal
+   recorded for the local file.
+
+No answer, an answer about another session or device, a missing row, a
+different state or a different checksum all mean the files stay, and the
+session is looked at again ten minutes later (sooner when a long poll
+reports that its watermark moved). A server whose database was restored
+from a backup, or that lost a segment for any reason, therefore costs no
+local data: the recorder uploads again instead. One pass asks about at
+most 8 sessions and reads at most 4 pages of rows for each; the rest
+waits for the next pass.
+
+A session's journal rows and directory are removed only after all of its
+files were pruned and a fresh watermark says the session is `complete`
+with the `segment_count` the journal holds.
+
+Files that cannot be seen are not files that are gone. If the recordings
+folder is on storage that cannot be reached (an unplugged or not yet
+mounted volume, a share that is down), the recorder changes nothing: no
+segment is recorded as pruned or lost until the storage is back. A
+missing file counts as deleted only while its session folder, or the
+recordings folder with the journal in it, can be seen without it.
+
+When the watermark says some of the indexes it passed were `lost`
+(`lost_in_prefix` is not 0), the recorder reads the rows and marks each of
+its segments by what the server says about that index. It never infers
+which ones were lost from a count.
+
+**Upgrading.** A recorder that did not prune before starts with the
+default: on its first pass after the upgrade it deletes the local files of
+every segment that was verified more than 24 hours ago and that the
+server still vouches for as above. Set `local_retention` to `None`, or to
+a longer time, before the first start if the local copies are still
+wanted.
 
 ## Server-side segment states
 
@@ -328,7 +468,12 @@ zero; queue gauges are read from the database on each request.
 passes, fragment byte ranges and duration recorded) or `failed` (with
 `error`). `lost` is set by a `segment_lost` event. Probe times come from
 90 kHz ticks, so they are compared with `info` using a one-tick tolerance. Verification is a Postgres-backed job queue
-(`FOR UPDATE SKIP LOCKED`), so several workers can run safely.
+(`FOR UPDATE SKIP LOCKED`), so several workers can run safely. A worker
+takes live work (segments of sessions still recording) before backfill,
+and within a priority takes one job per device in turn, so one device
+with a long queue does not hold up the others. Claiming a job walks a
+partial index on `(priority, device_id, run_at, id)` and costs a few index
+probes per device with waiting work, not a scan of the queue.
 
 ## Response shapes
 
@@ -396,11 +541,18 @@ Defaults; each is configurable (see `docs/deploy.md`).
 | Events per page of the events route | 1000 (fixed, default 200) | `400 invalid` |
 | Fragments per playlist response | 50000 (fixed) | the response stops before a segment and names it in `X-Segcap-Next-From` |
 | Watermark long poll `wait` | 25 s (fixed) | `400 invalid` |
+| Watermark long polls waiting, per device | 8 | answered at once with the current view |
+| Watermark long polls waiting, viewer token | 256 | answered at once with the current view |
+| Watermark long polls waiting, per process | 4096 | answered at once with the current view |
+| Segment rows in a `SessionDetail` | first 500 (fixed) | the rest through the segments route |
+| Segment rows per page of the segments route | 1000 (fixed, default 200) | `400 invalid` |
+| Devices per page of `GET /v1/devices` | 500 (fixed, default 100) | `400 invalid` |
+| `parked` and `refused` entries in a heartbeat | 16 each (fixed) | the rest are dropped |
 | Watermark feed `limit` | 1000 (fixed, default 100) | `400 invalid` |
 | Sessions per list | 500 (default 50) | `400 invalid` |
 | Event `detail` | 16 KiB | `413 limit_exceeded` |
 | JSON request body | 256 KiB (fixed) | `413 limit_exceeded` |
-| Concurrent requests per process | 512 | `503 unavailable` |
+| Concurrent requests per process | 512 | `503 unavailable` (a waiting long poll does not count) |
 | Request deadline | 30 s | `503 unavailable` |
 
 The verifier also enforces limits on what a file contains: at most 600
@@ -490,9 +642,13 @@ the events.
       "sealed_hns": 50440000000, "reported_at": "2026-12-05T10:05:00Z"},
     "lag_seconds": 24.0
   }
-}]}
+}],
+ "next_after": null}
 ```
-Ordered by `last_seen_at`, most recent first. `watermark` has the meaning
+`?limit=<1..500, default 100>&after=<cursor>`. `next_after` is the cursor
+of the next page (pass it as `after`), `null` on the last page; cursors are
+opaque. `last_heartbeat` also carries `refused` when the recorder sent it.
+Ordered by `last_seen_at`, most recent first (devices never seen last). `watermark` has the meaning
 of `GET /v1/devices/{id}/watermark`, with a short form of
 `oldest_incomplete` (ask the device or session watermark route for
 `blocked_on`).
@@ -538,6 +694,7 @@ All `SessionSummary` fields, plus:
     "events_count": 212, "events_status": "ok"
   }],
   "events": [{"id": 9001, "client_event_id": 42, "kind": "crash_recovered", "detail": {}, "created_at": "..."}],
+  "segments_next_from": null,
   "events_total": 1,
   "last_heartbeat": {"...": "as in GET /v1/devices"},
   "playlist_url": "https://segcap.example.com/v1/sessions/<id>/playlist.m3u8"
@@ -549,10 +706,10 @@ before. `playlist_url` is relative when `SEGCAP_PUBLIC_URL` is unset.
 verified (see "Events integrity").
 
 The response is bounded in events: `events` holds the newest 1000, oldest
-first, and `events_total` says how many the session has. `segments` has
-one element per segment the server knows, at most the per-session segment
-limit (100000 by default); each element is a fixed-size summary without
-its fragment list.
+first, and `events_total` says how many the session has. It is bounded in segments too: `segments` holds the first 500 rows by
+index, and `segments_next_from` is the index to continue from with
+`GET /v1/sessions/{id}/segments?from=` (`null` when the detail has them
+all). Each element is a fixed-size summary without its fragment list.
 
 ### `GET /v1/sessions/{id}/events?before=<id>&limit=200` → `200`
 ```json
