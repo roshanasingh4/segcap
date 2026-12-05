@@ -118,6 +118,11 @@ pub struct RecorderConfig {
     /// contain document names, so this is separate from `input_events`;
     /// when false the title is always an empty string.
     pub capture_window_titles: bool,
+    /// Start with input logging paused: the hooks are installed (when
+    /// `input_events` is set) but nothing is recorded until
+    /// `RecorderHandle::set_input_logging(true)`. The stream starts with an
+    /// `InputLogging { enabled: false }` event.
+    pub input_logging_paused: bool,
     pub segment_target: Hns,
     pub on_sealed: Option<OnSealed>,
 }
@@ -143,6 +148,7 @@ impl RecorderConfig {
             audio: true,
             input_events: true,
             capture_window_titles: true,
+            input_logging_paused: false,
             segment_target: Self::DEFAULT_SEGMENT_TARGET,
             on_sealed: None,
         }
@@ -211,6 +217,7 @@ impl fmt::Debug for RecorderConfig {
             .field("audio", &self.audio)
             .field("input_events", &self.input_events)
             .field("capture_window_titles", &self.capture_window_titles)
+            .field("input_logging_paused", &self.input_logging_paused)
             .field("segment_target", &self.segment_target)
             .field("on_sealed", &self.on_sealed.is_some())
             .finish_non_exhaustive()

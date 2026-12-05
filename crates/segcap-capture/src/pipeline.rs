@@ -378,8 +378,21 @@ mod win {
         if let Some(g) = audio_go {
             let _ = g.send(clock);
         }
-        let input_enabled = Arc::new(AtomicBool::new(cfg.input_events));
+        let start_paused = cfg.input_events && cfg.input_logging_paused;
+        let input_enabled = Arc::new(AtomicBool::new(cfg.input_events && !start_paused));
         let mut input_thread = None;
+        if start_paused {
+            // Say so in the stream, as a later pause would.
+            let e = InputEvent {
+                t_hns: clock.now(),
+                kind: InputEventKind::InputLogging { enabled: false },
+            };
+            if tx.try_send(SinkMsg::Event(e)).is_err() {
+                counters
+                    .input_events_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if cfg.input_events {
             let (iready_tx, iready_rx) = bounded(1);
             let it = InputThread {
