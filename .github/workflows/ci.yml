@@ -38,6 +38,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Install ffmpeg (Windows)
         if: runner.os == 'Windows'
+        # Tests fall back to checked-in fixtures if this download fails.
+        continue-on-error: true
         run: choco install ffmpeg -y --no-progress
       - name: fmt
         if: matrix.os == 'ubuntu-latest'
