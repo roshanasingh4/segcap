@@ -184,11 +184,17 @@ impl StatusPusher {
             state.delivering = true;
         }
         // If `read` or `deliver` panics, the next push must not find a
-        // delivery under way that nobody is making.
+        // delivery under way that nobody is making. Whether the status
+        // being delivered arrived is not known then, so it does not count
+        // as delivered: the next push sends it (again), and a request
+        // noted meanwhile stays noted.
         struct Delivering<'a>(&'a StatusPusher);
         impl Drop for Delivering<'_> {
             fn drop(&mut self) {
-                self.0.state().delivering = false;
+                let mut state = self.0.state();
+                state.delivering = false;
+                state.last = None;
+                state.wanted = true;
             }
         }
         let delivering = Delivering(self);
@@ -662,6 +668,74 @@ mod tests {
         assert!(failed.is_err());
         let seen = Mutex::new(Vec::new());
         pusher.push(|| 2u64, |s| seen.lock().unwrap().push(*s));
+        assert_eq!(*seen.lock().unwrap(), [2]);
+    }
+
+    #[test]
+    fn a_status_whose_delivery_panicked_is_not_taken_as_delivered() {
+        let pusher = StatusPusher::default();
+        let seen = Mutex::new(Vec::new());
+        let deliver = |s: &u64| seen.lock().unwrap().push(*s);
+        pusher.push(|| 1u64, deliver);
+        // The status changes to 2, and delivering it fails half way.
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pusher.push(|| 2u64, |_| panic!("the tray is gone"))
+        }));
+        assert!(failed.is_err());
+        // The same status again: it never arrived, so it is not skipped
+        // as a repeat.
+        pusher.push(|| 2u64, deliver);
+        assert_eq!(*seen.lock().unwrap(), [1, 2]);
+        // Delivered now, and a repeat again.
+        pusher.push(|| 2u64, deliver);
+        assert_eq!(*seen.lock().unwrap(), [1, 2]);
+
+        // Neither is the one before it: after a failure, whatever is
+        // current is sent, also if it equals the last one that arrived.
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pusher.push(|| 3u64, |_| panic!("the tray is gone"))
+        }));
+        assert!(failed.is_err());
+        pusher.push(|| 2u64, deliver);
+        assert_eq!(*seen.lock().unwrap(), [1, 2, 2]);
+    }
+
+    #[test]
+    fn a_request_noted_during_a_delivery_that_panics_is_kept() {
+        let pusher = Arc::new(StatusPusher::default());
+        let now = Arc::new(AtomicU64::new(1));
+        let (entered_tx, entered) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel::<()>();
+        let first = {
+            let (pusher, now) = (pusher.clone(), now.clone());
+            std::thread::spawn(move || {
+                pusher.push(
+                    || now.load(Ordering::SeqCst),
+                    |_| {
+                        entered_tx.send(()).unwrap();
+                        release.recv().unwrap();
+                        panic!("the tray is gone");
+                    },
+                )
+            })
+        };
+        entered.recv().unwrap();
+        // Noted while the first delivery is under way, and left to it.
+        now.store(2, Ordering::SeqCst);
+        pusher.push(|| now.load(Ordering::SeqCst), |_| panic!("out of turn"));
+        release_tx.send(()).unwrap();
+        assert!(first.join().is_err());
+        {
+            let state = pusher.state();
+            assert!(state.wanted, "the noted request was dropped");
+            assert!(!state.delivering && state.last.is_none());
+        }
+        // Whoever pushes next delivers what is current.
+        let seen = Mutex::new(Vec::new());
+        pusher.push(
+            || now.load(Ordering::SeqCst),
+            |s| seen.lock().unwrap().push(*s),
+        );
         assert_eq!(*seen.lock().unwrap(), [2]);
     }
 
