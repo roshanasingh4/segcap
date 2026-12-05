@@ -188,9 +188,12 @@ Recorder window, 420x640:
 | Backlog   3 segments, 48.8 MB        |
 | Rate      6.2 MB/s                   |
 +--------------------------------------+
-| Input logging                  [on]  |
-| Key codes only. Typed text is never  |
-| stored.                              |
+| Input logging                        |
+| On. Key codes and clicks are saved.  |
+| Logs key codes and clicks with the   |
+| video. Pause before typing anything  |
+| private.                             |
+| [ Pause input logging  Ctrl+Shift+F9]|
 +--------------------------------------+
 | Recent sessions             Open dash|
 +--------------------------------------+
@@ -208,7 +211,13 @@ Recorder window, 420x640:
    thing. No eyebrows above headings, no all caps, no decorative numbering.
 6. **Directions, not moods.** Empty and error states say what happened and
    what to do next.
-7. **Motion only answers.** The single ambient motion is the tally lamp's
+7. **Say exactly what is recorded.** Key codes are logged, and an ordered
+   key stream can reveal what was typed, so the recorder never claims that
+   typed text is safe. It says what is logged, tells the user to pause
+   before typing anything private, and makes pausing a full-width control
+   with a global shortcut (default Ctrl+Shift+F9). Window titles, which
+   often contain document names, can be turned off.
+8. **Motion only answers.** The single ambient motion is the tally lamp's
    slow pulse while recording (off with reduced motion). Everything else
    moves only in response to the user or to new data.
 
@@ -234,6 +243,44 @@ Recorder window, 420x640:
 
 ## Critique log
 
-Kept short; each line is a change made after looking at screenshots.
+Each line is a change made after looking at screenshots (light and dark,
+1280px and 420px for the dashboard, 420 x 640 for the recorder).
 
-See the end of this file for the post-build critique passes.
+Pass 1, dashboard:
+- The `hidden` attribute lost to `.key { display: inline-flex }`, so "Go to
+  live edge" and "Unmute" showed on a finished sample session. Added a global
+  `[hidden] { display: none !important }`.
+- The facts column was taller than the player, leaving a hole under the
+  transport. Merged frame, codec and tracks into fewer rows and moved the
+  session id and OS into the header line.
+- At 420px the timeline sat below the whole facts panel. The session view is
+  now one grid with named areas: stage, facts, timeline on wide screens;
+  stage, timeline, facts on narrow ones, as the plan said.
+- The simulated picture said "Waiting for input events" after events had
+  arrived; the timeline now notifies the player when a segment's events load.
+- The sample-data caption overlapped the burned-in timecode at 420px. It now
+  sits under the picture.
+- Event times mixed session timecode and wall-clock times in one monospace
+  column. Only session timecode is monospace now; wall-clock times are set
+  in the UI face and titled "Received by the server".
+- The device list used the cobalt lamp for a recording device. Red means
+  recording, so it is the tally lamp now; offline devices' meters are dimmed
+  and labelled "Last reported".
+- The mark's dark ground vanished into the dark header; it gets a lighter
+  slate ground in dark mode.
+- The end of a session touched the right edge, hiding the crash marker.
+  "Whole session" adds 1.5% of room after the end.
+
+Pass 2, dashboard:
+- The legend listed states the session did not have (uploading, recording
+  on a finished session). It now shows only what the timeline shows.
+
+Pass 1, recorder:
+- With the recovery banner the window overflowed 640px and hid the pause
+  control, the one control that must always be visible. Tightened unit
+  padding, made the banner actions inline links, and folded the upload rate
+  into the backlog line.
+- The first view focused the record key on launch, drawing a focus ring
+  nobody asked for. Focus now moves only on navigation.
+- Settings showed "Server" twice (legend and field label); the field is
+  "Address".

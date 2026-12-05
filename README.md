@@ -1,3 +1,18 @@
 # segcap
 
 Crash-resilient segmented screen capture for Windows. Work in progress.
+
+## Interface
+
+The web dashboard (`dashboard/`) shows every session at true time scale:
+one cell per segment, lost time as a hatched gap, crash recovery marked in
+amber, with input activity and the focused app in lanes underneath. Open it
+with `?demo=1` to explore a sample dataset without a server.
+
+![Session view with a lost segment and a crash-recovered final segment](docs/screenshots/dashboard-session.png)
+
+The recorder (`app/`) is a small Tauri window and tray icon.
+
+![Recorder window while recording, after a crash recovery](docs/screenshots/recorder-dark.png)
+
+Design notes: [`docs/design.md`](docs/design.md).
