@@ -2905,6 +2905,146 @@ mod tests {
     }
 
     #[test]
+    fn a_v5_journal_with_waits_and_tombstones_gains_the_held_tombstone_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.db");
+        let base = absolute_normalized(dir.path()).unwrap();
+        let m = meta("2026-01-02T00:00:00Z");
+        let t0 = now_ms() - 600_000;
+        {
+            let mut c = Connection::open(&old).unwrap();
+            let tx = c.transaction().unwrap();
+            for migration in &MIGRATIONS[..5] {
+                migration(&tx, &base).unwrap();
+            }
+            tx.execute_batch("PRAGMA user_version = 5").unwrap();
+            tx.execute(
+                "INSERT INTO sessions (id, started_at, meta, state, dir, registered, updated_ms)
+                 VALUES (?1, ?2, ?3, 'stopped', 's', 1, 0)",
+                params![
+                    m.session_id.to_string(),
+                    m.started_at,
+                    serde_json::to_string(&m).unwrap()
+                ],
+            )
+            .unwrap();
+            // 0: waits for its video, five minutes of it counted.
+            // 1: waits for its events file. 2: lost for a missing
+            // video, its tombstone not sent. 3: verified.
+            for (idx, state, video, events) in [
+                (0, "sealed", Some((t0, t0 + 300_000, 300_000)), None),
+                (1, "sealed", None, Some((t0, t0 + 120_000, 120_000))),
+                (2, "lost", Some((t0, t0 + 60_000, 0)), None),
+                (3, "verified", None, None),
+            ] {
+                let video: Option<(i64, i64, i64)> = video;
+                let events: Option<(i64, i64, i64)> = events;
+                tx.execute(
+                    "INSERT INTO segments (session_id, idx, state, path, events_path, start_hns,
+                                           duration_hns, size_bytes, sha256, recovered, updated_ms,
+                                           events_sha256, events_size, events_count,
+                                           video_gone_ms, video_look_ms, video_waited_ms,
+                                           events_gone_ms, events_look_ms, events_waited_ms,
+                                           attempts, last_error)
+                     VALUES (?1, ?2, ?3, 's/seg.mp4', 's/seg.jsonl', 0, 10, 1234, ?4, 0, 0,
+                             ?4, 20, 2, ?5, ?6, ?7, ?8, ?9, ?10, 3, 'kept')",
+                    params![
+                        m.session_id.to_string(),
+                        idx,
+                        state,
+                        "ab".repeat(32),
+                        video.map(|v| v.0),
+                        video.map(|v| v.1),
+                        video.map_or(0, |v| v.2),
+                        events.map(|e| e.0),
+                        events.map(|e| e.1),
+                        events.map_or(0, |e| e.2),
+                    ],
+                )
+                .unwrap();
+            }
+            tx.execute(
+                "INSERT INTO events (session_id, kind, detail, created_ms)
+                 VALUES (?1, 'segment_lost', '{\"index\":2,\"reason\":\"segment file is missing\"}', 0)",
+                params![m.session_id.to_string()],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let j = Journal::open(&old).unwrap();
+        let id = m.session_id;
+        let version: i64 = j
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, MIGRATIONS.len() as i64);
+        // The waits that were running are as they were.
+        assert_eq!(
+            j.absence(id, 0).unwrap(),
+            AbsenceRecord {
+                video_gone_ms: Some(t0),
+                video_look_ms: Some(t0 + 300_000),
+                video_waited_ms: 300_000,
+                ..AbsenceRecord::default()
+            }
+        );
+        assert_eq!(
+            j.absence(id, 1).unwrap(),
+            AbsenceRecord {
+                events_gone_ms: Some(t0),
+                events_look_ms: Some(t0 + 120_000),
+                events_waited_ms: 120_000,
+                ..AbsenceRecord::default()
+            }
+        );
+        assert_eq!(j.absence(id, 3).unwrap(), AbsenceRecord::default());
+        assert_eq!(j.waiting_for_files().unwrap(), 2);
+        let row = j.segment(id, 0).unwrap().unwrap();
+        assert_eq!((row.attempts, row.last_error.as_deref()), (3, Some("kept")));
+        assert_eq!(j.events_digest(id, 1).unwrap().unwrap().count, 2);
+        assert_eq!(j.unsent_events().unwrap().len(), 1);
+        // And they go on: a look a minute after the last one adds it.
+        let gap = Duration::from_secs(180);
+        let wait = j
+            .note_gone_at(id, 0, SegmentFile::Video, gap, t0 + 360_000)
+            .unwrap();
+        assert_eq!((wait.since_ms, wait.waited_ms), (t0, 360_000));
+        // The tombstone that was there has not been held back yet, and
+        // can be: the hold is timed from its first look.
+        let record = j.absence(id, 2).unwrap();
+        assert_eq!(
+            (record.returned_look_ms, record.returned_waited_ms),
+            (None, 0)
+        );
+        let lost: Vec<u32> = j
+            .lost_for_absence()
+            .unwrap()
+            .iter()
+            .map(|r| r.index)
+            .collect();
+        assert_eq!(lost, [2]);
+        assert_eq!(
+            j.note_returned_undecided_at(id, 2, gap, t0 + 400_000)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            j.note_returned_undecided_at(id, 2, gap, t0 + 460_000)
+                .unwrap(),
+            60_000
+        );
+        // Not for rows that are no such tombstone.
+        assert!(j.note_returned_undecided_at(id, 0, gap, t0).is_err());
+        assert!(j.recover_lost(id, 2).unwrap());
+        assert_eq!(j.absence(id, 2).unwrap(), AbsenceRecord::default());
+        assert!(j
+            .unsent_events()
+            .unwrap()
+            .iter()
+            .all(|e| e.2 != "segment_lost"));
+    }
+
+    #[test]
     fn a_wait_counts_only_the_time_between_looks_that_are_close() {
         let (_d, j, id) = setup();
         begin(&j, id, 0);
