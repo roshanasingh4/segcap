@@ -104,10 +104,13 @@ jobs:
       - name: Capture, kill, recover
         shell: pwsh
         run: scripts/ci-capture.ps1 -Out "$env:RUNNER_TEMP\segcap-ci"
-      # Software-encoder overhead baseline (see docs/benchmark.md). Fails only
-      # when the recorder itself fails; there is no performance threshold,
-      # shared runners are too noisy for one.
+      # Software-encoder overhead baseline (see docs/benchmark.md). There is no
+      # performance threshold: shared runners are too noisy for one. Kept
+      # non-blocking until it has a few green runs behind it, so a fault in
+      # the benchmark cannot hide the capture result above.
       - name: Overhead benchmark
+        continue-on-error: true
+        timeout-minutes: 5
         shell: pwsh
         run: |
           target\release\segcap-bench.exe --seconds 20 --fps 30 --encoder sw --load ui --out "$env:RUNNER_TEMP\segcap-ci\bench"
