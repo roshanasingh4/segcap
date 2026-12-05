@@ -10,6 +10,7 @@ shared clock. This file describes export schema version 2.
 | --- | --- |
 | `manifest.json` | Session facts, the clock, the list of clips and gaps, totals, and the size and SHA-256 of every other file. Read this first. |
 | `events.jsonl` | Every input event of the session, one JSON object per line, sorted by time. |
+| `actions.jsonl` | The events reduced to actions (click, drag, scroll, hotkey, ...), each with the frame to look at before it. Start here for training. |
 | `video/clip_NNNN.mp4` | The screen recording. Each clip is one unbroken stretch of video as a fragmented MP4 (H.264, plus AAC audio if the session recorded it). |
 | `video/clip_NNNN.frames.jsonl` | Only for a clip whose frames are not evenly spaced: the exact time of every frame. |
 
@@ -90,6 +91,7 @@ Each line of `events.jsonl` has:
 
 | Field | Meaning |
 | --- | --- |
+| `i` | Position of the line in the file, from 0. Actions refer to events by it. |
 | `t_hns`, `t_s` | When it happened, on the session clock. |
 | `frame` | Session-wide index of the frame on screen at that moment. |
 | `frame_before` | Session-wide index of the last frame that started strictly before the event, in the same clip; `null` if there is none. |
@@ -104,6 +106,44 @@ during a lost segment are not in the export at all.
 An `input_logging` event with `"enabled": false` means the person paused
 input logging: until the next one with `true`, the absence of events says
 nothing about what they did.
+
+## Actions
+
+Each line of `actions.jsonl` is one thing the person did:
+
+| `type` | What it is | Its own fields |
+| --- | --- | --- |
+| `click`, `right_click`, `middle_click` | A button pressed and released in place. | `x`, `y`, `button` |
+| `double_click` | Two left clicks within 500 ms and 4 pixels. | `x`, `y`, `button` |
+| `drag` | A button held while the pointer moved more than 4 pixels. | `x`, `y`, `x_end`, `y_end`, `button`, `path` (every pointer sample as `[t_hns, x, y]`) |
+| `scroll` | A burst of wheel movement in one direction. | `x`, `y`, `delta` (total), `direction`, `wheel_events` |
+| `hotkey` | A key combination. | `keys` such as `["ctrl","shift","k"]`, `vk`, `scan`, `key` |
+| `key_press` | A single key. | `vk`, `scan`, `key` (a name such as `enter`) |
+| `typing` | A run of typed keys. Only how many and for how long, never which. | `count` |
+| `type` | Only if the export was made with `--reconstruct-text`: a typing run with its `text`. | `count`, `text` |
+
+Every action also has:
+
+| Field | Meaning |
+| --- | --- |
+| `a` | Position of the line in the file, from 0. |
+| `t_hns`, `t_end_hns` | When it started and ended. |
+| `events` | `[first, last]`: the `i` of the raw events it was made from. |
+| `frame_before` | The last frame that started strictly before the action began. This is the picture to show a model that should predict the action. |
+| `frame_after` | The first frame at least half a second after the action ended, in the same clip; `null` if there is none. |
+| `clip` | The clip `frame_before` is in. |
+| `app` | The program that had focus, or `null` if not known. |
+| `modifiers` | Modifier keys held when it began, such as `["shift"]`; `null` if the export has no key events. |
+| `interrupted` | Present only if the end of the action was not seen: `gap`, `input_paused`, `missing_release`, `timeout` or `end`. |
+
+`frame_before` and `frame_after` are session-wide frame numbers like
+`frame`. Subtract the clip's `first_frame` to get the index inside the
+clip file.
+
+The exact limits used (double-click time, drag distance and so on) are in
+`manifest.json` under `derivation.action_thresholds`. Key names come from
+a fixed table based on a US keyboard; the keyboard layout that was really
+in use is not recorded, so trust `vk` and `scan` over `key` and `text`.
 
 ## Redaction
 

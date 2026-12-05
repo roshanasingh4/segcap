@@ -6,7 +6,7 @@ mod common;
 
 use segcap_core::export::{
     export_session, export_session_with_stats, ExportError, ExportOptions, GapReason, Manifest,
-    EVENTS_FILE, MANIFEST_FILE, SCHEMA_VERSION,
+    ACTIONS_FILE, EVENTS_FILE, MANIFEST_FILE, SCHEMA_VERSION,
 };
 use segcap_core::fmp4;
 use segcap_core::fsutil::sha256_file;
@@ -227,12 +227,134 @@ fn tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
-fn read_events(out: &Path) -> Vec<Value> {
-    std::fs::read_to_string(out.join(EVENTS_FILE))
+fn read_jsonl(out: &Path, file: &str) -> Vec<Value> {
+    std::fs::read_to_string(out.join(file))
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect()
+}
+
+fn read_events(out: &Path) -> Vec<Value> {
+    read_jsonl(out, EVENTS_FILE)
+}
+
+/// The `type` of every line.
+fn types(lines: &[Value]) -> Vec<&str> {
+    lines.iter().map(|l| l["type"].as_str().unwrap()).collect()
+}
+
+/// A scripted input stream: events by time, written into the sidecar of
+/// the 4 s segment that covers them.
+#[derive(Default)]
+struct Script {
+    events: Vec<InputEvent>,
+    mods: Modifiers,
+}
+
+const VK_CTRL: u32 = 0xA2;
+const VK_SHIFT: u32 = 0xA0;
+const VK_ENTER: u32 = 0x0D;
+const MS: Hns = 10_000;
+
+impl Script {
+    fn push(&mut self, t_hns: Hns, kind: InputEventKind) -> &mut Self {
+        self.events.push(InputEvent { t_hns, kind });
+        self
+    }
+
+    fn focus(&mut self, t: Hns, app: &str) -> &mut Self {
+        self.push(
+            t,
+            InputEventKind::FocusChange {
+                app: app.into(),
+                title: TITLE.into(),
+                pid: 7,
+            },
+        )
+    }
+
+    fn mv(&mut self, t: Hns, x: i32, y: i32) -> &mut Self {
+        self.push(t, InputEventKind::MouseMove { x, y })
+    }
+
+    fn button(&mut self, t: Hns, button: MouseButton, down: bool, x: i32, y: i32) -> &mut Self {
+        self.push(t, InputEventKind::MouseButton { x, y, button, down })
+    }
+
+    fn click(&mut self, t: Hns, x: i32, y: i32) -> &mut Self {
+        self.button(t, MouseButton::Left, true, x, y).button(
+            t + 80 * MS,
+            MouseButton::Left,
+            false,
+            x,
+            y,
+        )
+    }
+
+    fn wheel(&mut self, t: Hns, delta: i32) -> &mut Self {
+        self.push(
+            t,
+            InputEventKind::MouseWheel {
+                x: 640,
+                y: 360,
+                delta,
+                horizontal: false,
+            },
+        )
+    }
+
+    /// A key transition, with the modifier flags the recorder would
+    /// report: the state after the event.
+    fn key(&mut self, t: Hns, vk: u32, down: bool) -> &mut Self {
+        match vk {
+            VK_CTRL => self.mods.ctrl = down,
+            VK_SHIFT => self.mods.shift = down,
+            _ => {}
+        }
+        let modifiers = self.mods;
+        self.push(
+            t,
+            InputEventKind::Key {
+                vk,
+                scan: 30,
+                down,
+                modifiers,
+            },
+        )
+    }
+
+    fn tap(&mut self, t: Hns, vk: u32) -> &mut Self {
+        self.key(t, vk, true).key(t + 50 * MS, vk, false)
+    }
+
+    fn text(&mut self, t: Hns, text: &str) -> &mut Self {
+        for (n, c) in text.chars().enumerate() {
+            self.tap(t + n as i64 * 100 * MS, c.to_ascii_uppercase() as u32);
+        }
+        self
+    }
+
+    fn logging(&mut self, t: Hns, enabled: bool) -> &mut Self {
+        self.push(t, InputEventKind::InputLogging { enabled })
+    }
+
+    /// Replace the sidecars of segments `0..segments` with this script.
+    fn install(&self, s: &Session, segments: u32) {
+        let mut events = self.events.clone();
+        events.sort_by_key(|e| e.t_hns);
+        for index in 0..segments {
+            let lines: Vec<String> = events
+                .iter()
+                .filter(|e| {
+                    let at = (e.t_hns / (4 * HNS_PER_SEC)).clamp(0, i64::from(segments) - 1);
+                    at == i64::from(index)
+                })
+                .map(|e| serde_json::to_string(e).unwrap())
+                .collect();
+            s.write_sidecar(index, &lines);
+        }
+    }
 }
 
 /// The manifest's `hns_to_ticks` rule, written independently of the exporter.
@@ -343,6 +465,10 @@ fn check_export(out: &Path, m: &Manifest) -> Vec<Value> {
     // Events.
     let events = read_events(out);
     assert_eq!(m.totals.events, events.len() as u64);
+    for (i, e) in events.iter().enumerate() {
+        assert_eq!(e["i"], i as u64);
+    }
+    check_actions(out, m, &events, &frame_tables);
     let mut by_type: BTreeMap<String, u64> = BTreeMap::new();
     let mut without_frame = 0u64;
     let mut prev_t = i64::MIN;
@@ -400,6 +526,303 @@ fn check_export(out: &Path, m: &Manifest) -> Vec<Value> {
     assert_eq!(m.totals.events_by_type, by_type);
     assert_eq!(m.totals.events_without_frame, without_frame);
     events
+}
+
+/// Start time, in ticks, of session frame `frame`.
+fn pts_of(m: &Manifest, tables: &[Option<Vec<u64>>], frame: u64) -> (u32, u64) {
+    let c = m
+        .clips
+        .iter()
+        .find(|c| c.first_frame <= frame && frame < c.first_frame + c.frame_count)
+        .unwrap_or_else(|| panic!("frame {frame} is in no clip"));
+    let k = frame - c.first_frame;
+    let pts = match c.frame_duration_ticks {
+        Some(d) => c.start_ticks + k * d,
+        None => tables[c.index as usize].as_ref().unwrap()[k as usize],
+    };
+    (c.index, pts)
+}
+
+/// What holds for the actions of every export.
+fn check_actions(out: &Path, m: &Manifest, events: &[Value], tables: &[Option<Vec<u64>>]) {
+    let actions = read_jsonl(out, ACTIONS_FILE);
+    assert_eq!(m.totals.actions, actions.len() as u64);
+    let mut by_type: BTreeMap<String, u64> = BTreeMap::new();
+    let mut prev_first = None;
+    for (n, a) in actions.iter().enumerate() {
+        assert_eq!(a["a"], n as u64);
+        *by_type
+            .entry(a["type"].as_str().unwrap().to_string())
+            .or_insert(0) += 1;
+        // The raw events it points at exist, and bound it in time.
+        let first = &events[a["events"][0].as_u64().unwrap() as usize];
+        let last = &events[a["events"][1].as_u64().unwrap() as usize];
+        assert!(first["i"].as_u64() <= last["i"].as_u64(), "{a}");
+        assert!(
+            prev_first < first["i"].as_u64(),
+            "actions out of order at {a}"
+        );
+        prev_first = first["i"].as_u64();
+        assert_eq!(a["t_hns"], first["t_hns"], "{a}");
+        assert_eq!(a["t_end_hns"], last["t_hns"], "{a}");
+        assert_eq!(a["clip"], first["clip"], "{a}");
+        // The pre-action frame is the first event's, and it started
+        // strictly before the action did.
+        assert_eq!(a["frame_before"], first["frame_before"], "{a}");
+        if let Some(before) = a["frame_before"].as_u64() {
+            let (clip, pts) = pts_of(m, tables, before);
+            assert_eq!(a["clip"], clip, "{a}");
+            assert!((pts as i64) < tick_of(a["t_hns"].as_i64().unwrap()), "{a}");
+        }
+        // The post-action frame starts at least the settle time after
+        // the action ended, and is the first that does.
+        if let Some(after) = a["frame_after"].as_u64() {
+            let settle = m.derivation.action_thresholds.post_action_settle_hns;
+            let due = tick_of(a["t_end_hns"].as_i64().unwrap() + settle);
+            let (clip, pts) = pts_of(m, tables, after);
+            assert_eq!(last["clip"], clip, "{a}");
+            assert!(pts as i64 >= due, "{a}");
+            if after > m.clips[clip as usize].first_frame {
+                assert!((pts_of(m, tables, after - 1).1 as i64) < due, "{a}");
+            }
+        }
+        if m.redaction.keys_removed {
+            assert!(a["modifiers"].is_null(), "{a}");
+            let kind = a["type"].as_str().unwrap();
+            assert!(
+                !["hotkey", "key_press", "typing", "type"].contains(&kind),
+                "{a}"
+            );
+        }
+        if !m.derivation.reconstruct_text {
+            assert!(a.get("text").is_none() && a["type"] != "type", "{a}");
+        }
+    }
+    assert_eq!(m.totals.actions_by_type, by_type);
+}
+
+/// Three segments of video (12 s) with one of every kind of action.
+fn scripted_session() -> Session {
+    let mut s = Session::new(false);
+    s.record(0, 360, nominal);
+    let sec = HNS_PER_SEC;
+    let mut script = Script::default();
+    script
+        .focus(sec / 2, "editor.exe")
+        .click(sec, 100, 100)
+        // Two clicks 200 ms apart on the same spot.
+        .click(sec + 500 * MS, 200, 200)
+        .click(sec + 700 * MS, 201, 200)
+        .key(2 * sec, VK_CTRL, true)
+        .tap(2 * sec + 50 * MS, 0x53)
+        .key(2 * sec + 150 * MS, VK_CTRL, false)
+        .text(2 * sec + 500 * MS, "hello")
+        // A drag that starts in segment 0 and ends in segment 1.
+        .button(3 * sec + 800 * MS, MouseButton::Left, true, 300, 300)
+        .mv(3 * sec + 900 * MS, 350, 300)
+        .mv(4 * sec + 100 * MS, 420, 310)
+        .mv(4 * sec + 200 * MS, 480, 300)
+        .button(4 * sec + 300 * MS, MouseButton::Left, false, 500, 300)
+        .wheel(5 * sec, -120)
+        .wheel(5 * sec + 100 * MS, -120)
+        .tap(6 * sec, VK_ENTER)
+        .button(7 * sec, MouseButton::Right, true, 50, 60)
+        .button(7 * sec + 60 * MS, MouseButton::Right, false, 50, 60)
+        .click(9 * sec, 640, 360);
+    script.install(&s, 3);
+    s
+}
+
+#[test]
+fn actions_are_reduced_from_the_events() {
+    let s = scripted_session();
+    let m = s.export("plain", ExportOptions::default()).unwrap();
+    let out = s.out("plain");
+    let events = check_export(&out, &m);
+    let actions = read_jsonl(&out, ACTIONS_FILE);
+    assert_eq!(
+        types(&actions),
+        [
+            "click",
+            "double_click",
+            "hotkey",
+            "typing",
+            "drag",
+            "scroll",
+            "key_press",
+            "right_click",
+            "click"
+        ]
+    );
+    assert!(m.files.iter().any(|f| f.path == ACTIONS_FILE));
+    assert_eq!(m.totals.actions, 9);
+    assert_eq!(m.totals.actions_by_type["click"], 2);
+    assert!(!m.derivation.reconstruct_text);
+    assert_eq!(
+        m.derivation.action_thresholds.double_click_interval_hns,
+        500 * MS
+    );
+    assert_eq!(m.derivation.action_thresholds.drag_path_tolerance_px, 0);
+    assert!(actions.iter().all(|a| a["app"] == "editor.exe"));
+    assert!(actions.iter().all(|a| a.get("interrupted").is_none()));
+
+    // The click at exactly 1 s falls on frame 30's own tick: the frame
+    // to look at before it is 29, the one after it has settled is frame
+    // 48 (the first at or after 1.08 s + 0.5 s).
+    let click = &actions[0];
+    assert_eq!(
+        (click["x"].as_i64(), click["y"].as_i64()),
+        (Some(100), Some(100))
+    );
+    assert_eq!(click["frame_before"], 29);
+    assert_eq!(click["frame_after"], 48);
+    assert_eq!(click["modifiers"], serde_json::json!([]));
+    assert_eq!(actions[2]["keys"], serde_json::json!(["ctrl", "s"]));
+    assert_eq!(actions[2]["modifiers"], serde_json::json!(["ctrl"]));
+    assert_eq!(actions[3]["count"], 5);
+    assert_eq!(actions[5]["delta"], -240);
+    assert_eq!(actions[6]["key"], "enter");
+
+    // The drag crossed from one segment's event file into the next and is
+    // still one action, with its whole path.
+    let drag = &actions[4];
+    assert_eq!(
+        drag["path"],
+        serde_json::json!([
+            [38_000_000, 300, 300],
+            [39_000_000, 350, 300],
+            [41_000_000, 420, 310],
+            [42_000_000, 480, 300],
+            [43_000_000, 500, 300]
+        ])
+    );
+    let (first, last) = (
+        drag["events"][0].as_u64().unwrap(),
+        drag["events"][1].as_u64().unwrap(),
+    );
+    assert_eq!(last - first, 4);
+    assert_eq!(events[first as usize]["down"], true);
+    assert_eq!(events[last as usize]["down"], false);
+
+    // Typed characters are nowhere in the actions unless asked for.
+    let text = std::fs::read_to_string(out.join(ACTIONS_FILE)).unwrap();
+    assert!(!text.contains("hello") && !text.contains("\"text\""));
+    assert!(!text.contains(TITLE));
+    let m = s
+        .export(
+            "text",
+            ExportOptions {
+                reconstruct_text: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    check_export(&s.out("text"), &m);
+    assert!(m.derivation.reconstruct_text);
+    let typed = read_jsonl(&s.out("text"), ACTIONS_FILE);
+    assert_eq!(typed[3]["type"], "type");
+    assert_eq!(typed[3]["text"], "hello");
+    assert_eq!(m.totals.actions_by_type["type"], 1);
+    assert!(!m.totals.actions_by_type.contains_key("typing"));
+
+    // Without key events there are no key-derived actions, and the
+    // modifiers of the others are unknown.
+    let no_keys = ExportOptions {
+        no_keys: true,
+        ..Default::default()
+    };
+    let m = s.export("nokeys", no_keys).unwrap();
+    check_export(&s.out("nokeys"), &m);
+    let reduced = read_jsonl(&s.out("nokeys"), ACTIONS_FILE);
+    assert_eq!(
+        types(&reduced),
+        [
+            "click",
+            "double_click",
+            "drag",
+            "scroll",
+            "right_click",
+            "click"
+        ]
+    );
+    assert!(reduced.iter().all(|a| a["modifiers"].is_null()));
+    let text = std::fs::read_to_string(s.out("nokeys").join(ACTIONS_FILE)).unwrap();
+    assert!(!text.contains("\"vk\"") && !text.contains("\"keys\""));
+    // Text cannot be reconstructed from keys that are not there.
+    let both = ExportOptions {
+        no_keys: true,
+        reconstruct_text: true,
+        ..Default::default()
+    };
+    let err = s.export("both", both).unwrap_err();
+    assert!(err.to_string().contains("--reconstruct-text"), "{err}");
+    assert!(!s.out("both").exists());
+
+    // A path tolerance thins the drag and is recorded.
+    let m = s
+        .export(
+            "thin",
+            ExportOptions {
+                drag_path_tolerance_px: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    check_export(&s.out("thin"), &m);
+    assert_eq!(m.derivation.action_thresholds.drag_path_tolerance_px, 20);
+    let thin = &read_jsonl(&s.out("thin"), ACTIONS_FILE)[4];
+    assert_eq!(thin["path"].as_array().unwrap().len(), 2);
+    assert_eq!(thin["path_points_recorded"], 5);
+
+    // Same input, same bytes.
+    s.export("again", ExportOptions::default()).unwrap();
+    assert!(tree(&out) == tree(&s.out("again")));
+}
+
+#[test]
+fn a_gap_or_a_pause_interrupts_actions() {
+    // The middle segment is lost while a drag is under way.
+    let s = scripted_session();
+    s.journal.mark_lost(s.id, 1, "test").unwrap();
+    let m = s.export("gap", gaps_allowed()).unwrap();
+    check_export(&s.out("gap"), &m);
+    let actions = read_jsonl(&s.out("gap"), ACTIONS_FILE);
+    assert_eq!(
+        types(&actions),
+        ["click", "double_click", "hotkey", "typing", "drag", "click"]
+    );
+    let drag = &actions[4];
+    assert_eq!(drag["interrupted"], "gap");
+    // It ends with the last sample before the hole ...
+    assert_eq!(drag["t_end_hns"], 39_000_000);
+    assert_eq!(drag["path"].as_array().unwrap().len(), 2);
+    // ... and the first clip is over before anything could settle.
+    assert!(drag["frame_after"].is_null());
+    assert_eq!(drag["frame_before"], 113);
+    // After the hole the focused application is not known.
+    assert_eq!(actions[5]["clip"], 1);
+    assert!(actions[5]["app"].is_null());
+    assert!(actions[5].get("interrupted").is_none());
+
+    // Input logging is paused with a button down.
+    let mut s = Session::new(false);
+    s.record(0, 240, nominal);
+    let sec = HNS_PER_SEC;
+    let mut script = Script::default();
+    script
+        .button(sec, MouseButton::Left, true, 10, 10)
+        .logging(2 * sec, false)
+        .logging(5 * sec, true)
+        .button(5 * sec + 100 * MS, MouseButton::Left, false, 10, 10)
+        .click(6 * sec, 20, 20);
+    script.install(&s, 2);
+    let m = s.export("paused", ExportOptions::default()).unwrap();
+    check_export(&s.out("paused"), &m);
+    let actions = read_jsonl(&s.out("paused"), ACTIONS_FILE);
+    assert_eq!(types(&actions), ["click", "click"]);
+    assert_eq!(actions[0]["interrupted"], "input_paused");
+    assert_eq!(actions[0]["t_end_hns"], sec);
+    assert!(actions[1].get("interrupted").is_none());
 }
 
 #[test]
@@ -642,9 +1065,19 @@ fn redaction_flags() {
     assert_eq!(m.totals.events, plain.totals.events - keys);
     let text = std::fs::read_to_string(s.out("nokeys").join(EVENTS_FILE)).unwrap();
     assert!(!text.contains("\"vk\"") && !text.contains("\"scan\""));
-    // Everything else is untouched, titles included.
-    let kept: Vec<_> = plain_events.iter().filter(|e| e["type"] != "key").collect();
-    assert_eq!(kept, events.iter().collect::<Vec<_>>());
+    // Everything else is untouched, titles included (only the running
+    // index closes up).
+    let without_index = |e: &Value| {
+        let mut e = e.clone();
+        e.as_object_mut().unwrap().remove("i");
+        e
+    };
+    let kept: Vec<_> = plain_events
+        .iter()
+        .filter(|e| e["type"] != "key")
+        .map(without_index)
+        .collect();
+    assert_eq!(kept, events.iter().map(without_index).collect::<Vec<_>>());
     assert!(text.contains(TITLE));
 
     let m = s
@@ -1092,7 +1525,7 @@ fn redaction_survives_a_crafted_sidecar() {
     assert_eq!(crafted.len(), 2);
     assert_eq!(crafted[0]["title"], "");
     assert_eq!(crafted[0]["app"], "Resolve.exe");
-    assert_eq!(crafted[1].as_object().unwrap().len(), 8);
+    assert_eq!(crafted[1].as_object().unwrap().len(), 9);
     assert_eq!(crafted[1]["y"], 3);
 }
 

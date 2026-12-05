@@ -1,0 +1,2016 @@
+//! Action reduction: turns the raw input events of an export into the
+//! small vocabulary a model is trained on (click, drag, scroll, hotkey,
+//! ...), each paired with the frame to observe before it and after it.
+//! The format and the reasons for every rule are in `docs/dataset.md`.
+//!
+//! The reducer is a streaming state machine. It is fed the events of
+//! `events.jsonl` in order and hands back finished actions ordered by the
+//! index of their first event. Nothing here looks at pixels, at the wall
+//! clock or at anything outside the event stream, so the same events give
+//! the same actions.
+//!
+//! # Memory
+//!
+//! An action can only be handed back once every action that started
+//! before it is finished, so what is held is bounded by how long an action
+//! may stay open: [`MAX_ACTION_HOLD_HNS`]. A button or key held longer is
+//! cut there and marked `interrupted: "timeout"`. A drag keeps at most
+//! [`MAX_DRAG_PATH_POINTS`] points.
+
+use crate::model::{Hns, InputEventKind, MouseButton, HNS_PER_MS, HNS_PER_SEC};
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+/// A second left press this soon after the first one went down (the rule
+/// Windows uses, at its default setting) can make a double click.
+pub const DOUBLE_CLICK_INTERVAL_HNS: Hns = 500 * HNS_PER_MS;
+/// ... if it is also no further than this from the first, on each axis.
+pub const DOUBLE_CLICK_DISTANCE_PX: i32 = 4;
+/// A press is a drag once the pointer has been further than this from
+/// where the button went down, on either axis, at any point before the
+/// release. Hand jitter during a click stays below it.
+pub const DRAG_MIN_DISTANCE_PX: i32 = 4;
+/// Wheel events on the same axis, in the same direction, no further apart
+/// than this are one scroll.
+pub const SCROLL_COALESCE_GAP_HNS: Hns = 300 * HNS_PER_MS;
+/// Character keys no further apart than this are one typing run.
+pub const TYPING_MAX_GAP_HNS: Hns = 1500 * HNS_PER_MS;
+/// The post-action frame is the first frame that starts at least this
+/// long after the action's last event.
+pub const POST_ACTION_SETTLE_HNS: Hns = 500 * HNS_PER_MS;
+/// A button, key, scroll or typing run open for longer than this is cut.
+pub const MAX_ACTION_HOLD_HNS: Hns = 600 * HNS_PER_SEC;
+/// Points kept for one drag; a longer path is cut short and flagged.
+pub const MAX_DRAG_PATH_POINTS: usize = 50_000;
+/// Non-modifier keys tracked as held at the same time.
+pub const MAX_KEYS_DOWN: usize = 16;
+/// Application names are cut to this many characters in derived files.
+pub const MAX_APP_CHARS: usize = 128;
+
+/// The thresholds an export was made with, as recorded in its manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct ActionThresholds {
+    pub double_click_interval_hns: Hns,
+    pub double_click_distance_px: i32,
+    pub drag_min_distance_px: i32,
+    pub drag_path_tolerance_px: u32,
+    pub scroll_coalesce_gap_hns: Hns,
+    pub typing_max_gap_hns: Hns,
+    pub post_action_settle_hns: Hns,
+    pub max_action_hold_hns: Hns,
+    pub max_drag_path_points: u64,
+}
+
+impl ActionThresholds {
+    pub fn current(drag_path_tolerance_px: u32) -> Self {
+        Self {
+            double_click_interval_hns: DOUBLE_CLICK_INTERVAL_HNS,
+            double_click_distance_px: DOUBLE_CLICK_DISTANCE_PX,
+            drag_min_distance_px: DRAG_MIN_DISTANCE_PX,
+            drag_path_tolerance_px,
+            scroll_coalesce_gap_hns: SCROLL_COALESCE_GAP_HNS,
+            typing_max_gap_hns: TYPING_MAX_GAP_HNS,
+            post_action_settle_hns: POST_ACTION_SETTLE_HNS,
+            max_action_hold_hns: MAX_ACTION_HOLD_HNS,
+            max_drag_path_points: MAX_DRAG_PATH_POINTS as u64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionKind {
+    Click,
+    DoubleClick,
+    RightClick,
+    MiddleClick,
+    Drag,
+    Scroll,
+    Hotkey,
+    KeyPress,
+    Typing,
+    Type,
+}
+
+impl ActionKind {
+    pub const ALL: [Self; 10] = [
+        Self::Click,
+        Self::DoubleClick,
+        Self::RightClick,
+        Self::MiddleClick,
+        Self::Drag,
+        Self::Scroll,
+        Self::Hotkey,
+        Self::KeyPress,
+        Self::Typing,
+        Self::Type,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Click => "click",
+            Self::DoubleClick => "double_click",
+            Self::RightClick => "right_click",
+            Self::MiddleClick => "middle_click",
+            Self::Drag => "drag",
+            Self::Scroll => "scroll",
+            Self::Hotkey => "hotkey",
+            Self::KeyPress => "key_press",
+            Self::Typing => "typing",
+            Self::Type => "type",
+        }
+    }
+
+    /// True for the kinds that exist only because key events do.
+    pub fn from_keys(self) -> bool {
+        matches!(
+            self,
+            Self::Hotkey | Self::KeyPress | Self::Typing | Self::Type
+        )
+    }
+}
+
+/// What an action did, by type. Absent fields are not serialized.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Params {
+    /// Pointer position: of the press for clicks and drags, of the first
+    /// wheel event for a scroll.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    /// `left`, `right`, `middle`, `x1` or `x2`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub button: Option<&'static str>,
+    /// Where a drag was released.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_end: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y_end: Option<i32>,
+    /// A drag's pointer path as `[t_hns, x, y]`, press and release included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<Vec<[i64; 3]>>,
+    /// Points recorded for the drag, before any downsampling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_points_recorded: Option<u64>,
+    /// Present (and true) if the path hit [`MAX_DRAG_PATH_POINTS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_truncated: Option<bool>,
+    /// Sum of the wheel deltas of a scroll (120 per notch on most mice).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta: Option<i64>,
+    /// `up`, `down`, `left` or `right`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<&'static str>,
+    /// Wheel events coalesced into the scroll.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wheel_events: Option<u64>,
+    /// A hotkey's combination: modifiers in the order ctrl, shift, alt,
+    /// win, then the key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<String>>,
+    /// Virtual-key and scan code of the key of a hotkey or key press.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vk: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan: Option<u32>,
+    /// Name of that key (see `key_name`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Auto-repeats while the key was held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeats: Option<u64>,
+    /// Key presses in a typing run, repeats and backspaces included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    /// Only for `type`: the run's text, read off a US keyboard layout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// One reduced action: a line of `actions.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Action {
+    /// Position in `actions.jsonl`, from 0.
+    pub a: u64,
+    #[serde(rename = "type")]
+    pub kind: ActionKind,
+    /// Time of the first and the last raw event of the action.
+    pub t_hns: Hns,
+    pub t_end_hns: Hns,
+    /// `i` of the first and the last raw event the action was made from.
+    /// Events of other actions (and mouse movement) may lie in between.
+    pub events: [u64; 2],
+    /// Clip of the first event, if it has a frame.
+    pub clip: Option<u32>,
+    /// `frame_before` of the first event: the last frame that starts
+    /// strictly before the action does.
+    pub frame_before: Option<u64>,
+    /// First frame that starts at least [`POST_ACTION_SETTLE_HNS`] after
+    /// the last event, in that event's clip.
+    pub frame_after: Option<u64>,
+    /// Focused application when the action started, if known.
+    pub app: Option<String>,
+    /// Modifiers held when the action started (`ctrl`, `shift`, `alt`,
+    /// `win`); `null` when key events were removed from the export.
+    pub modifiers: Option<Vec<&'static str>>,
+    /// Why the action has no proper end, if it has none: `gap`,
+    /// `input_paused`, `timeout`, `missing_release` or `end`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<&'static str>,
+    #[serde(flatten)]
+    pub params: Params,
+}
+
+/// One event of `events.jsonl`, as the reducer needs it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawEvent {
+    pub i: u64,
+    pub t_hns: Hns,
+    pub clip: Option<u32>,
+    pub frame_before: Option<u64>,
+    /// `None` for an event type the reducer does not know.
+    pub kind: Option<InputEventKind>,
+}
+
+impl RawEvent {
+    /// Read one parsed line of `events.jsonl`.
+    pub fn from_json(v: &serde_json::Value) -> Option<Self> {
+        use serde::Deserialize as _;
+        Some(Self {
+            i: v.get("i")?.as_u64()?,
+            t_hns: v.get("t_hns")?.as_i64()?,
+            clip: v
+                .get("clip")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|c| u32::try_from(c).ok()),
+            frame_before: v.get("frame_before").and_then(serde_json::Value::as_u64),
+            kind: InputEventKind::deserialize(v).ok(),
+        })
+    }
+}
+
+/// What the reducer needs to know about the video.
+pub struct VideoContext<'a> {
+    /// Session-wide index of the first frame of clip `.0` that starts at
+    /// or after tick `.1`, if the clip has one.
+    pub frame_at_or_after: &'a dyn Fn(u32, i64) -> Option<u64>,
+    /// Ticks at which the video stops for a while (the end of every clip
+    /// that the next clip does not continue seamlessly), ascending.
+    pub breaks: &'a [i64],
+    /// `t_hns` to video ticks.
+    pub tick_of: &'a dyn Fn(Hns) -> i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReducerOptions {
+    /// Emit `type` actions with reconstructed text instead of `typing`.
+    pub reconstruct_text: bool,
+    /// Key events were removed: report `modifiers` as unknown.
+    pub keys_removed: bool,
+    /// Drop drag path points closer than this to the line between the
+    /// points kept around them (0 keeps every point).
+    pub drag_path_tolerance_px: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+const MOD_NAMES: [&str; 4] = ["ctrl", "shift", "alt", "win"];
+const CTRL: usize = 0;
+const SHIFT: usize = 1;
+const ALT: usize = 2;
+const WIN: usize = 3;
+
+fn modifier_of(vk: u32) -> Option<usize> {
+    match vk {
+        0x11 | 0xA2 | 0xA3 => Some(CTRL),
+        0x10 | 0xA0 | 0xA1 => Some(SHIFT),
+        0x12 | 0xA4 | 0xA5 => Some(ALT),
+        0x5B | 0x5C => Some(WIN),
+        _ => None,
+    }
+}
+
+/// US-layout legends of the keys that produce a character: unshifted and
+/// shifted.
+fn us_legend(vk: u32) -> Option<(char, char)> {
+    Some(match vk {
+        0x20 => (' ', ' '),
+        0x30 => ('0', ')'),
+        0x31 => ('1', '!'),
+        0x32 => ('2', '@'),
+        0x33 => ('3', '#'),
+        0x34 => ('4', '$'),
+        0x35 => ('5', '%'),
+        0x36 => ('6', '^'),
+        0x37 => ('7', '&'),
+        0x38 => ('8', '*'),
+        0x39 => ('9', '('),
+        0x41..=0x5A => {
+            let c = char::from(b'a' + (vk - 0x41) as u8);
+            (c, c.to_ascii_uppercase())
+        }
+        0x60..=0x69 => {
+            let c = char::from(b'0' + (vk - 0x60) as u8);
+            (c, c)
+        }
+        0x6A => ('*', '*'),
+        0x6B => ('+', '+'),
+        0x6D => ('-', '-'),
+        0x6E => ('.', '.'),
+        0x6F => ('/', '/'),
+        0xBA => (';', ':'),
+        0xBB => ('=', '+'),
+        0xBC => (',', '<'),
+        0xBD => ('-', '_'),
+        0xBE => ('.', '>'),
+        0xBF => ('/', '?'),
+        0xC0 => ('`', '~'),
+        0xDB => ('[', '{'),
+        0xDC => ('\\', '|'),
+        0xDD => (']', '}'),
+        0xDE => ('\'', '"'),
+        _ => return None,
+    })
+}
+
+const VK_BACKSPACE: u32 = 0x08;
+
+/// A stable name for a virtual-key code: the key's legend on a US layout
+/// for keys that have one, a word for the others, `vk_0xNN` for the rest.
+pub fn key_name(vk: u32) -> String {
+    let word = match vk {
+        0x08 => "backspace",
+        0x09 => "tab",
+        0x0D => "enter",
+        0x13 => "pause",
+        0x14 => "caps_lock",
+        0x1B => "escape",
+        0x20 => "space",
+        0x21 => "page_up",
+        0x22 => "page_down",
+        0x23 => "end",
+        0x24 => "home",
+        0x25 => "left",
+        0x26 => "up",
+        0x27 => "right",
+        0x28 => "down",
+        0x2C => "print_screen",
+        0x2D => "insert",
+        0x2E => "delete",
+        0x5D => "menu",
+        0x90 => "num_lock",
+        0x91 => "scroll_lock",
+        0x60..=0x69 => return format!("numpad{}", vk - 0x60),
+        0x6A => "numpad_multiply",
+        0x6B => "numpad_add",
+        0x6D => "numpad_subtract",
+        0x6E => "numpad_decimal",
+        0x6F => "numpad_divide",
+        0x70..=0x87 => return format!("f{}", vk - 0x6F),
+        _ => "",
+    };
+    if !word.is_empty() {
+        return word.to_string();
+    }
+    if let Some(m) = modifier_of(vk) {
+        return MOD_NAMES[m].to_string();
+    }
+    match us_legend(vk) {
+        Some((c, _)) => c.to_string(),
+        None => format!("vk_0x{vk:02X}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open actions
+// ---------------------------------------------------------------------------
+
+/// What every action records about how it started and where it is now.
+#[derive(Debug, Clone)]
+struct Span {
+    first_i: u64,
+    last_i: u64,
+    t0: Hns,
+    t_last: Hns,
+    clip: Option<u32>,
+    last_clip: Option<u32>,
+    frame_before: Option<u64>,
+    app: Option<String>,
+    mods: [bool; 4],
+}
+
+impl Span {
+    fn touch(&mut self, e: &RawEvent) {
+        self.last_i = e.i;
+        self.t_last = e.t_hns;
+        self.last_clip = e.clip;
+    }
+}
+
+#[derive(Debug)]
+struct Press {
+    span: Span,
+    button: MouseButton,
+    x: i32,
+    y: i32,
+    x_last: i32,
+    y_last: i32,
+    /// Furthest the pointer got from the press, on either axis.
+    reach: i64,
+    path: Vec<[i64; 3]>,
+    recorded: u64,
+    /// The click this press would turn into a double click.
+    first_click: Option<Box<Done>>,
+}
+
+#[derive(Debug)]
+struct Burst {
+    span: Span,
+    x: i32,
+    y: i32,
+    horizontal: bool,
+    delta: i64,
+    events: u64,
+}
+
+#[derive(Debug)]
+struct Run {
+    span: Span,
+    count: u64,
+    text: String,
+    /// Key of a run of one, which is reported as a key press.
+    vk: u32,
+    scan: u32,
+    /// Keys of the run that are still down.
+    down: Vec<u32>,
+}
+
+#[derive(Debug)]
+struct KeyHold {
+    span: Span,
+    vk: u32,
+    scan: u32,
+    hotkey: bool,
+    repeats: u64,
+}
+
+#[derive(Debug)]
+struct ModHold {
+    span: Span,
+    vk: u32,
+    scan: u32,
+}
+
+/// A finished action waiting for its turn in the output.
+#[derive(Debug)]
+struct Done {
+    kind: ActionKind,
+    span: Span,
+    interrupted: Option<&'static str>,
+    params: Params,
+}
+
+fn button_name(b: MouseButton) -> &'static str {
+    match b {
+        MouseButton::Left => "left",
+        MouseButton::Right => "right",
+        MouseButton::Middle => "middle",
+        MouseButton::X1 => "x1",
+        MouseButton::X2 => "x2",
+    }
+}
+
+fn button_slot(b: MouseButton) -> usize {
+    match b {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+        MouseButton::Middle => 2,
+        MouseButton::X1 => 3,
+        MouseButton::X2 => 4,
+    }
+}
+
+fn reach(x0: i32, y0: i32, x: i32, y: i32) -> i64 {
+    let dx = (i64::from(x) - i64::from(x0)).abs();
+    let dy = (i64::from(y) - i64::from(y0)).abs();
+    dx.max(dy)
+}
+
+/// Ramer-Douglas-Peucker on the x, y of `path`, in integer arithmetic:
+/// keeps the first and last point and every point further than `tol`
+/// pixels from the line between the kept points around it.
+fn simplify_path(path: &[[i64; 3]], tol: u32) -> Vec<[i64; 3]> {
+    if tol == 0 || path.len() < 3 {
+        return path.to_vec();
+    }
+    let tol2 = i128::from(tol) * i128::from(tol);
+    let mut keep = vec![false; path.len()];
+    keep[0] = true;
+    keep[path.len() - 1] = true;
+    let mut stack = vec![(0usize, path.len() - 1)];
+    while let Some((a, b)) = stack.pop() {
+        if b <= a + 1 {
+            continue;
+        }
+        let (ax, ay) = (i128::from(path[a][1]), i128::from(path[a][2]));
+        let (bx, by) = (i128::from(path[b][1]), i128::from(path[b][2]));
+        let (dx, dy) = (bx - ax, by - ay);
+        let len2 = dx * dx + dy * dy;
+        // Compare squared distances scaled by len2, so nothing is divided.
+        let mut worst = (0i128, a);
+        for (k, p) in path.iter().enumerate().take(b).skip(a + 1) {
+            let (px, py) = (i128::from(p[1]) - ax, i128::from(p[2]) - ay);
+            let scaled = if len2 == 0 {
+                px * px + py * py
+            } else {
+                let cross = dx * py - dy * px;
+                cross * cross
+            };
+            if scaled > worst.0 {
+                worst = (scaled, k);
+            }
+        }
+        let limit = if len2 == 0 { tol2 } else { tol2 * len2 };
+        if worst.0 > limit {
+            keep[worst.1] = true;
+            stack.push((a, worst.1));
+            stack.push((worst.1, b));
+        }
+    }
+    path.iter()
+        .zip(&keep)
+        .filter_map(|(p, &k)| k.then_some(*p))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// The reducer
+// ---------------------------------------------------------------------------
+
+pub struct Reducer<'a> {
+    opts: ReducerOptions,
+    video: VideoContext<'a>,
+    next_break: usize,
+    app: Option<String>,
+    mods: [bool; 4],
+    presses: [Option<Press>; 5],
+    pending_click: Option<Done>,
+    burst: Option<Burst>,
+    run: Option<Run>,
+    keys: Vec<KeyHold>,
+    mod_holds: [Option<ModHold>; 4],
+    /// Finished actions by the index of their first event.
+    done: BTreeMap<u64, Done>,
+    emitted: u64,
+}
+
+impl<'a> Reducer<'a> {
+    pub fn new(opts: ReducerOptions, video: VideoContext<'a>) -> Self {
+        Self {
+            opts,
+            video,
+            next_break: 0,
+            app: None,
+            mods: [false; 4],
+            presses: Default::default(),
+            pending_click: None,
+            burst: None,
+            run: None,
+            keys: Vec::new(),
+            mod_holds: Default::default(),
+            done: BTreeMap::new(),
+            emitted: 0,
+        }
+    }
+
+    fn span(&self, e: &RawEvent) -> Span {
+        Span {
+            first_i: e.i,
+            last_i: e.i,
+            t0: e.t_hns,
+            t_last: e.t_hns,
+            clip: e.clip,
+            last_clip: e.clip,
+            frame_before: e.frame_before,
+            app: self.app.clone(),
+            mods: self.mods,
+        }
+    }
+
+    fn finish_done(&mut self, d: Done) {
+        self.done.insert(d.span.first_i, d);
+    }
+
+    // -- closing open actions ------------------------------------------------
+
+    fn close_press(&mut self, slot: usize, interrupted: Option<&'static str>) {
+        let Some(mut p) = self.presses[slot].take() else {
+            return;
+        };
+        let first = p.first_click.take();
+        if p.reach > i64::from(DRAG_MIN_DISTANCE_PX) {
+            if let Some(first) = first {
+                self.finish_done(*first);
+            }
+            let path = simplify_path(&p.path, self.opts.drag_path_tolerance_px);
+            let truncated = p.recorded > p.path.len() as u64;
+            self.finish_done(Done {
+                kind: ActionKind::Drag,
+                span: p.span,
+                interrupted,
+                params: Params {
+                    x: Some(p.x),
+                    y: Some(p.y),
+                    button: Some(button_name(p.button)),
+                    x_end: Some(p.x_last),
+                    y_end: Some(p.y_last),
+                    path: Some(path),
+                    path_points_recorded: Some(p.recorded),
+                    path_truncated: truncated.then_some(true),
+                    ..Params::default()
+                },
+            });
+            return;
+        }
+        let click = |kind, span: Span, interrupted| Done {
+            kind,
+            span,
+            interrupted,
+            params: Params {
+                x: Some(p.x),
+                y: Some(p.y),
+                button: Some(button_name(p.button)),
+                ..Params::default()
+            },
+        };
+        match (first, interrupted) {
+            (Some(first), None) => {
+                // Two clicks close together: one double click, spanning both.
+                let mut span = first.span;
+                span.last_i = p.span.last_i;
+                span.t_last = p.span.t_last;
+                span.last_clip = p.span.last_clip;
+                let mut d = click(ActionKind::DoubleClick, span, None);
+                d.params.x = first.params.x;
+                d.params.y = first.params.y;
+                self.finish_done(d);
+            }
+            (first, interrupted) => {
+                if let Some(first) = first {
+                    self.finish_done(*first);
+                }
+                let kind = match p.button {
+                    MouseButton::Right => ActionKind::RightClick,
+                    MouseButton::Middle => ActionKind::MiddleClick,
+                    _ => ActionKind::Click,
+                };
+                let d = click(kind, p.span.clone(), interrupted);
+                if p.button == MouseButton::Left && interrupted.is_none() {
+                    // It may still become the first half of a double click.
+                    self.flush_pending_click();
+                    self.pending_click = Some(d);
+                } else {
+                    self.finish_done(d);
+                }
+            }
+        }
+    }
+
+    fn flush_pending_click(&mut self) {
+        if let Some(d) = self.pending_click.take() {
+            self.finish_done(d);
+        }
+    }
+
+    fn close_burst(&mut self) {
+        let Some(b) = self.burst.take() else {
+            return;
+        };
+        let direction = match (b.horizontal, b.delta > 0) {
+            (false, true) => "up",
+            (false, false) => "down",
+            (true, true) => "right",
+            (true, false) => "left",
+        };
+        self.finish_done(Done {
+            kind: ActionKind::Scroll,
+            span: b.span,
+            interrupted: None,
+            params: Params {
+                x: Some(b.x),
+                y: Some(b.y),
+                delta: Some(b.delta),
+                direction: Some(direction),
+                wheel_events: Some(b.events),
+                ..Params::default()
+            },
+        });
+    }
+
+    fn close_run(&mut self) {
+        let Some(r) = self.run.take() else {
+            return;
+        };
+        let params = if r.count == 1 {
+            Params {
+                vk: Some(r.vk),
+                scan: Some(r.scan),
+                key: Some(key_name(r.vk)),
+                ..Params::default()
+            }
+        } else if self.opts.reconstruct_text {
+            Params {
+                count: Some(r.count),
+                text: Some(r.text),
+                ..Params::default()
+            }
+        } else {
+            Params {
+                count: Some(r.count),
+                ..Params::default()
+            }
+        };
+        let kind = match (r.count, self.opts.reconstruct_text) {
+            (1, _) => ActionKind::KeyPress,
+            (_, true) => ActionKind::Type,
+            (_, false) => ActionKind::Typing,
+        };
+        self.finish_done(Done {
+            kind,
+            span: r.span,
+            interrupted: None,
+            params,
+        });
+    }
+
+    fn close_key(&mut self, at: usize, interrupted: Option<&'static str>) {
+        let k = self.keys.remove(at);
+        let name = key_name(k.vk);
+        let mut params = Params {
+            vk: Some(k.vk),
+            scan: Some(k.scan),
+            key: Some(name.clone()),
+            repeats: (k.repeats > 0).then_some(k.repeats),
+            ..Params::default()
+        };
+        if k.hotkey {
+            let mut keys: Vec<String> = MOD_NAMES
+                .iter()
+                .zip(k.span.mods)
+                .filter(|(_, held)| *held)
+                .map(|(n, _)| n.to_string())
+                .collect();
+            keys.push(name);
+            params.keys = Some(keys);
+        }
+        self.finish_done(Done {
+            kind: if k.hotkey {
+                ActionKind::Hotkey
+            } else {
+                ActionKind::KeyPress
+            },
+            span: k.span,
+            interrupted,
+            params,
+        });
+    }
+
+    /// End everything that is open because the input stream has a hole
+    /// here (`reason`), or simply ends.
+    fn interrupt(&mut self, reason: &'static str) {
+        for slot in 0..self.presses.len() {
+            self.close_press(slot, Some(reason));
+        }
+        self.flush_pending_click();
+        self.close_burst();
+        self.close_run();
+        while !self.keys.is_empty() {
+            self.close_key(0, Some(reason));
+        }
+        // A modifier that was down and did nothing is not an action.
+        self.mod_holds = Default::default();
+        self.mods = [false; 4];
+    }
+
+    /// A modifier is doing something: it is not a lone tap any more.
+    fn use_modifiers(&mut self) {
+        self.mod_holds = Default::default();
+    }
+
+    /// Close what time alone has ended by `t`.
+    fn expire(&mut self, t: Hns) {
+        if self
+            .pending_click
+            .as_ref()
+            .is_some_and(|c| t - c.span.t0 > DOUBLE_CLICK_INTERVAL_HNS)
+        {
+            self.flush_pending_click();
+        }
+        if self
+            .burst
+            .as_ref()
+            .is_some_and(|b| t - b.span.t_last > SCROLL_COALESCE_GAP_HNS)
+        {
+            self.close_burst();
+        }
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|r| t - r.span.t_last > TYPING_MAX_GAP_HNS && r.down.is_empty())
+        {
+            self.close_run();
+        }
+        let old = |s: &Span| t - s.t0 > MAX_ACTION_HOLD_HNS;
+        for slot in 0..self.presses.len() {
+            if self.presses[slot].as_ref().is_some_and(|p| old(&p.span)) {
+                self.close_press(slot, Some("timeout"));
+            }
+        }
+        while let Some(at) = self.keys.iter().position(|k| old(&k.span)) {
+            self.close_key(at, Some("timeout"));
+        }
+        if self.burst.as_ref().is_some_and(|b| old(&b.span)) {
+            self.close_burst();
+        }
+        if self.run.as_ref().is_some_and(|r| old(&r.span)) {
+            self.close_run();
+        }
+        for hold in &mut self.mod_holds {
+            if hold.as_ref().is_some_and(|h| old(&h.span)) {
+                *hold = None;
+            }
+        }
+    }
+
+    // -- events ---------------------------------------------------------------
+
+    /// Feed the next event. Actions that are finished and cannot be
+    /// preceded by one still open are appended to `out`.
+    pub fn push(&mut self, e: &RawEvent, out: &mut Vec<Action>) {
+        let tick = (self.video.tick_of)(e.t_hns);
+        let mut broke = false;
+        while self
+            .video
+            .breaks
+            .get(self.next_break)
+            .is_some_and(|&b| tick >= b)
+        {
+            self.next_break += 1;
+            broke = true;
+        }
+        if broke {
+            self.interrupt("gap");
+            // Focus may have moved while nothing was recorded.
+            self.app = None;
+        }
+        self.expire(e.t_hns);
+        match &e.kind {
+            Some(InputEventKind::MouseMove { x, y }) => self.pointer_moved(e, *x, *y),
+            Some(InputEventKind::MouseButton { x, y, button, down }) => {
+                if *down {
+                    // A second press without a release: the release was
+                    // lost, and where the pointer is now says nothing
+                    // about the first press.
+                    self.close_press(button_slot(*button), Some("missing_release"));
+                }
+                self.pointer_moved(e, *x, *y);
+                if *down {
+                    self.button_down(e, *x, *y, *button);
+                } else {
+                    self.close_press(button_slot(*button), None);
+                }
+            }
+            Some(InputEventKind::MouseWheel {
+                x,
+                y,
+                delta,
+                horizontal,
+            }) => self.wheel(e, *x, *y, *delta, *horizontal),
+            Some(InputEventKind::Key {
+                vk,
+                scan,
+                down,
+                modifiers,
+            }) => {
+                let reported = [
+                    modifiers.ctrl,
+                    modifiers.shift,
+                    modifiers.alt,
+                    modifiers.win,
+                ];
+                self.key(e, *vk, *scan, *down, reported);
+            }
+            Some(InputEventKind::FocusChange { app, .. }) => {
+                let app: String = app.chars().take(MAX_APP_CHARS).collect();
+                if self.app.as_deref() != Some(app.as_str()) {
+                    self.close_run();
+                    self.close_burst();
+                    self.app = Some(app);
+                }
+            }
+            Some(InputEventKind::InputLogging { .. }) => {
+                // Paused: what was open cannot be completed. Resumed: the
+                // keyboard state is unknown again. Either way, start clean.
+                self.interrupt("input_paused");
+            }
+            None => {}
+        }
+        self.release(out);
+    }
+
+    /// The stream has ended: close everything and hand back the rest.
+    pub fn finish(mut self, out: &mut Vec<Action>) {
+        self.interrupt("end");
+        self.release(out);
+    }
+
+    fn pointer_moved(&mut self, e: &RawEvent, x: i32, y: i32) {
+        for p in self.presses.iter_mut().flatten() {
+            p.span.touch(e);
+            p.reach = p.reach.max(reach(p.x, p.y, x, y));
+            p.x_last = x;
+            p.y_last = y;
+            p.recorded += 1;
+            if p.path.len() < MAX_DRAG_PATH_POINTS {
+                p.path.push([e.t_hns, i64::from(x), i64::from(y)]);
+            }
+        }
+    }
+
+    fn button_down(&mut self, e: &RawEvent, x: i32, y: i32, button: MouseButton) {
+        let slot = button_slot(button);
+        self.close_run();
+        self.close_burst();
+        self.use_modifiers();
+        let first_click = match self.pending_click.take() {
+            Some(c)
+                if button == MouseButton::Left
+                    && e.t_hns - c.span.t0 <= DOUBLE_CLICK_INTERVAL_HNS
+                    && c.params.x.zip(c.params.y).is_some_and(|(cx, cy)| {
+                        reach(cx, cy, x, y) <= i64::from(DOUBLE_CLICK_DISTANCE_PX)
+                    }) =>
+            {
+                Some(Box::new(c))
+            }
+            other => {
+                // Any other press ends the wait for a second click.
+                self.pending_click = other;
+                self.flush_pending_click();
+                None
+            }
+        };
+        self.presses[slot] = Some(Press {
+            span: self.span(e),
+            button,
+            x,
+            y,
+            x_last: x,
+            y_last: y,
+            reach: 0,
+            path: vec![[e.t_hns, i64::from(x), i64::from(y)]],
+            recorded: 1,
+            first_click,
+        });
+    }
+
+    fn wheel(&mut self, e: &RawEvent, x: i32, y: i32, delta: i32, horizontal: bool) {
+        if delta == 0 {
+            return;
+        }
+        self.close_run();
+        self.use_modifiers();
+        let continues = self.burst.as_ref().is_some_and(|b| {
+            b.horizontal == horizontal && (b.delta > 0) == (delta > 0) && b.span.mods == self.mods
+        });
+        if !continues {
+            self.close_burst();
+            self.burst = Some(Burst {
+                span: self.span(e),
+                x,
+                y,
+                horizontal,
+                delta: 0,
+                events: 0,
+            });
+        }
+        if let Some(b) = &mut self.burst {
+            b.span.touch(e);
+            b.delta += i64::from(delta);
+            b.events += 1;
+        }
+    }
+
+    fn key(&mut self, e: &RawEvent, vk: u32, scan: u32, down: bool, reported: [bool; 4]) {
+        if let Some(m) = modifier_of(vk) {
+            // The recorder reports the modifiers held after each key
+            // event, left and right keys combined, so its flags are the
+            // state; this only has to notice the edges.
+            let was_down = self.mods[m];
+            self.mods = reported;
+            if down && !was_down {
+                // Pressing a second modifier: neither is a lone tap.
+                let alone = self.mods.iter().filter(|&&held| held).count() == 1;
+                self.use_modifiers();
+                if alone {
+                    self.mod_holds[m] = Some(ModHold {
+                        span: self.span(e),
+                        vk,
+                        scan,
+                    });
+                }
+            } else if was_down && !self.mods[m] {
+                if let Some(mut hold) = self.mod_holds[m].take() {
+                    hold.span.touch(e);
+                    hold.span.mods = [false; 4];
+                    self.finish_done(Done {
+                        kind: ActionKind::Hotkey,
+                        span: hold.span,
+                        interrupted: None,
+                        params: Params {
+                            keys: Some(vec![MOD_NAMES[m].to_string()]),
+                            vk: Some(hold.vk),
+                            scan: Some(hold.scan),
+                            key: Some(MOD_NAMES[m].to_string()),
+                            ..Params::default()
+                        },
+                    });
+                }
+            }
+            return;
+        }
+        self.mods = reported;
+        if !down {
+            if let Some(at) = self.keys.iter().position(|k| k.vk == vk) {
+                self.keys[at].span.touch(e);
+                self.close_key(at, None);
+            } else if let Some(r) = &mut self.run {
+                if let Some(at) = r.down.iter().position(|&v| v == vk) {
+                    r.down.swap_remove(at);
+                    r.span.touch(e);
+                }
+            }
+            return;
+        }
+        self.use_modifiers();
+        if let Some(k) = self.keys.iter_mut().find(|k| k.vk == vk) {
+            // Auto-repeat of a held key.
+            k.span.touch(e);
+            k.repeats += 1;
+            return;
+        }
+        let command = self.mods[CTRL] || self.mods[ALT] || self.mods[WIN];
+        let legend = us_legend(vk);
+        let in_run = self.run.is_some();
+        let types = !command && (legend.is_some() || (vk == VK_BACKSPACE && in_run));
+        if types {
+            self.close_burst();
+            let continues = self
+                .run
+                .as_ref()
+                .is_some_and(|r| e.t_hns - r.span.t_last <= TYPING_MAX_GAP_HNS);
+            if !continues {
+                self.close_run();
+                self.run = Some(Run {
+                    span: self.span(e),
+                    count: 0,
+                    text: String::new(),
+                    vk,
+                    scan,
+                    down: Vec::new(),
+                });
+            }
+            let shift = self.mods[SHIFT];
+            let keep_text = self.opts.reconstruct_text;
+            if let Some(r) = &mut self.run {
+                r.span.touch(e);
+                r.count += 1;
+                if !r.down.contains(&vk) && r.down.len() < MAX_KEYS_DOWN {
+                    r.down.push(vk);
+                }
+                if keep_text {
+                    match legend {
+                        Some((plain, shifted)) => r.text.push(if shift { shifted } else { plain }),
+                        None => {
+                            r.text.pop();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        // A key that types nothing: a key press, or a hotkey if a
+        // modifier is held (shift included: shift+delete, shift+f5).
+        self.close_run();
+        self.close_burst();
+        if self.keys.len() >= MAX_KEYS_DOWN {
+            self.close_key(0, Some("timeout"));
+        }
+        self.keys.push(KeyHold {
+            span: self.span(e),
+            vk,
+            scan,
+            hotkey: self.mods.contains(&true),
+            repeats: 0,
+        });
+    }
+
+    // -- output ---------------------------------------------------------------
+
+    /// Index of the first event of the oldest action still open.
+    fn oldest_open(&self) -> Option<u64> {
+        let presses = self.presses.iter().flatten().map(|p| {
+            p.first_click
+                .as_ref()
+                .map_or(p.span.first_i, |c| c.span.first_i)
+        });
+        presses
+            .chain(self.pending_click.iter().map(|c| c.span.first_i))
+            .chain(self.burst.iter().map(|b| b.span.first_i))
+            .chain(self.run.iter().map(|r| r.span.first_i))
+            .chain(self.keys.iter().map(|k| k.span.first_i))
+            .chain(self.mod_holds.iter().flatten().map(|h| h.span.first_i))
+            .min()
+    }
+
+    fn release(&mut self, out: &mut Vec<Action>) {
+        let limit = self.oldest_open();
+        while let Some(entry) = self.done.first_entry() {
+            if limit.is_some_and(|l| *entry.key() > l) {
+                break;
+            }
+            let d = entry.remove();
+            let settled =
+                (self.video.tick_of)(d.span.t_last.saturating_add(POST_ACTION_SETTLE_HNS));
+            let frame_after = d
+                .span
+                .last_clip
+                .and_then(|clip| (self.video.frame_at_or_after)(clip, settled));
+            let modifiers = (!self.opts.keys_removed).then(|| {
+                MOD_NAMES
+                    .iter()
+                    .zip(d.span.mods)
+                    .filter_map(|(n, held)| held.then_some(*n))
+                    .collect()
+            });
+            out.push(Action {
+                a: self.emitted,
+                kind: d.kind,
+                t_hns: d.span.t0,
+                t_end_hns: d.span.t_last,
+                events: [d.span.first_i, d.span.last_i],
+                clip: d.span.clip,
+                frame_before: d.span.frame_before,
+                frame_after,
+                app: d.span.app,
+                modifiers,
+                interrupted: d.interrupted,
+                params: d.params,
+            });
+            self.emitted += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Modifiers;
+
+    const MS: Hns = HNS_PER_MS;
+    /// Frames of the test video: 30 per second, on the 90 kHz timescale.
+    const STEP: i64 = 3000;
+
+    fn tick_of(t: Hns) -> i64 {
+        (t * 9 + 500) / 1000
+    }
+
+    /// A synthetic event stream over clips given as (start, end) seconds.
+    struct Stream {
+        clips: Vec<(i64, i64)>,
+        events: Vec<RawEvent>,
+        /// Modifier keys that are down, by virtual-key code.
+        held: Vec<u32>,
+    }
+
+    impl Stream {
+        fn new() -> Self {
+            Self::with_clips(&[(0, 3600)])
+        }
+
+        fn with_clips(clips: &[(i64, i64)]) -> Self {
+            Self {
+                clips: clips.to_vec(),
+                events: Vec::new(),
+                held: Vec::new(),
+            }
+        }
+
+        /// (start tick, end tick, first frame) of every clip.
+        fn spans(&self) -> Vec<(i64, i64, u64)> {
+            let mut first = 0u64;
+            self.clips
+                .iter()
+                .map(|&(s, e)| {
+                    let span = (s * 90_000, e * 90_000, first);
+                    first += ((e - s) * 30) as u64;
+                    span
+                })
+                .collect()
+        }
+
+        fn push(&mut self, t: Hns, kind: InputEventKind) -> &mut Self {
+            let tick = tick_of(t);
+            let hit = self
+                .spans()
+                .into_iter()
+                .enumerate()
+                .find(|(_, (s, e, _))| *s <= tick && tick < *e);
+            // The export's rule for the frame strictly before an event.
+            let (clip, frame_before) = match hit {
+                Some((c, (start, _, first))) => {
+                    let k = (tick - start) / STEP;
+                    let prev = if start + k * STEP < tick { k } else { k - 1 };
+                    (Some(c as u32), (prev >= 0).then(|| first + prev as u64))
+                }
+                None => (None, None),
+            };
+            self.events.push(RawEvent {
+                i: self.events.len() as u64,
+                t_hns: t,
+                clip,
+                frame_before,
+                kind: Some(kind),
+            });
+            self
+        }
+
+        fn mv(&mut self, t: Hns, x: i32, y: i32) -> &mut Self {
+            self.push(t, InputEventKind::MouseMove { x, y })
+        }
+
+        fn button(&mut self, t: Hns, b: MouseButton, down: bool, x: i32, y: i32) -> &mut Self {
+            let button = b;
+            self.push(t, InputEventKind::MouseButton { x, y, button, down })
+        }
+
+        /// A full left click at `t`, released 80 ms later.
+        fn click(&mut self, t: Hns, x: i32, y: i32) -> &mut Self {
+            self.button(t, MouseButton::Left, true, x, y).button(
+                t + 80 * MS,
+                MouseButton::Left,
+                false,
+                x,
+                y,
+            )
+        }
+
+        fn wheel(&mut self, t: Hns, delta: i32, horizontal: bool) -> &mut Self {
+            let (x, y) = (500, 400);
+            self.push(
+                t,
+                InputEventKind::MouseWheel {
+                    x,
+                    y,
+                    delta,
+                    horizontal,
+                },
+            )
+        }
+
+        fn key(&mut self, t: Hns, vk: u32, down: bool) -> &mut Self {
+            // Like the recorder: the flags are the state after the event,
+            // left and right keys combined.
+            if modifier_of(vk).is_some() {
+                self.held.retain(|&v| v != vk);
+                if down {
+                    self.held.push(vk);
+                }
+            }
+            let has = |m: usize| self.held.iter().any(|&v| modifier_of(v) == Some(m));
+            let modifiers = Modifiers {
+                ctrl: has(CTRL),
+                shift: has(SHIFT),
+                alt: has(ALT),
+                win: has(WIN),
+            };
+            let scan = vk + 1000;
+            self.push(
+                t,
+                InputEventKind::Key {
+                    vk,
+                    scan,
+                    down,
+                    modifiers,
+                },
+            )
+        }
+
+        /// Press and release `vk`, 60 ms apart.
+        fn tap(&mut self, t: Hns, vk: u32) -> &mut Self {
+            self.key(t, vk, true).key(t + 60 * MS, vk, false)
+        }
+
+        fn focus(&mut self, t: Hns, app: &str) -> &mut Self {
+            self.push(
+                t,
+                InputEventKind::FocusChange {
+                    app: app.into(),
+                    title: "a title".into(),
+                    pid: 1,
+                },
+            )
+        }
+
+        fn logging(&mut self, t: Hns, enabled: bool) -> &mut Self {
+            self.push(t, InputEventKind::InputLogging { enabled })
+        }
+
+        fn reduce_with(&self, opts: ReducerOptions) -> Vec<Action> {
+            let spans = self.spans();
+            let after = |clip: u32, tick: i64| {
+                let (start, end, first) = *spans.get(clip as usize)?;
+                let k = ((tick - start).max(0) + STEP - 1) / STEP;
+                (start + k * STEP < end).then(|| first + k as u64)
+            };
+            // Every clip but the last is followed by a hole.
+            let breaks: Vec<i64> = spans[..spans.len() - 1].iter().map(|s| s.1).collect();
+            let mut r = Reducer::new(
+                opts,
+                VideoContext {
+                    frame_at_or_after: &after,
+                    breaks: &breaks,
+                    tick_of: &tick_of,
+                },
+            );
+            let mut out = Vec::new();
+            for e in &self.events {
+                r.push(e, &mut out);
+            }
+            r.finish(&mut out);
+            // Invariants of every reduction.
+            for (n, a) in out.iter().enumerate() {
+                assert_eq!(a.a, n as u64);
+                assert!(a.events[0] <= a.events[1] && a.t_hns <= a.t_end_hns);
+                assert_eq!(self.events[a.events[0] as usize].t_hns, a.t_hns);
+                assert_eq!(self.events[a.events[1] as usize].t_hns, a.t_end_hns);
+                assert_eq!(
+                    a.frame_before,
+                    self.events[a.events[0] as usize].frame_before
+                );
+                if let (Some(before), Some(clip)) = (a.frame_before, a.clip) {
+                    // Strictly before: the frame started before the action.
+                    let (start, _, first) = spans[clip as usize];
+                    let pts = start + (before - first) as i64 * STEP;
+                    assert!(pts < tick_of(a.t_hns), "{a:?}");
+                }
+                if let (Some(before), Some(after)) = (a.frame_before, a.frame_after) {
+                    assert!(after > before);
+                }
+            }
+            assert!(out.windows(2).all(|w| w[0].events[0] < w[1].events[0]));
+            out
+        }
+
+        fn reduce(&self) -> Vec<Action> {
+            self.reduce_with(ReducerOptions::default())
+        }
+    }
+
+    fn kinds(actions: &[Action]) -> Vec<&'static str> {
+        actions.iter().map(|a| a.kind.as_str()).collect()
+    }
+
+    const S: Hns = HNS_PER_SEC;
+    use MouseButton::{Left, Middle, Right, X1};
+
+    #[test]
+    fn clicks_by_button() {
+        let mut s = Stream::new();
+        s.click(S, 10, 20)
+            .button(2 * S, Right, true, 30, 40)
+            .button(2 * S + 50 * MS, Right, false, 30, 40)
+            .button(3 * S, Middle, true, 50, 60)
+            .button(3 * S + 50 * MS, Middle, false, 50, 60)
+            .button(4 * S, X1, true, 70, 80)
+            .button(4 * S + 50 * MS, X1, false, 70, 80);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["click", "right_click", "middle_click", "click"]);
+        assert_eq!((a[0].params.x, a[0].params.y), (Some(10), Some(20)));
+        let buttons: Vec<_> = a.iter().map(|a| a.params.button.unwrap()).collect();
+        assert_eq!(buttons, ["left", "right", "middle", "x1"]);
+        assert_eq!(a[0].events, [0, 1]);
+        assert_eq!((a[0].t_hns, a[0].t_end_hns), (S, S + 80 * MS));
+        // Pre-action frame: the click at exactly 1 s is on frame 30's own
+        // tick, so the frame before it is 29. Post-action: the first frame
+        // at least 500 ms after the release at 1.08 s is frame 48 (1.6 s).
+        assert_eq!(a[0].frame_before, Some(29));
+        assert_eq!(a[0].frame_after, Some(48));
+        assert_eq!(a[0].modifiers, Some(vec![]));
+        assert_eq!(a[0].app, None);
+        assert_eq!(a[0].interrupted, None);
+        // A release nobody pressed is ignored.
+        let mut s = Stream::new();
+        s.button(S, Left, false, 1, 1);
+        assert!(s.reduce().is_empty());
+    }
+
+    #[test]
+    fn double_click_or_two_clicks() {
+        // Second press 300 ms after the first, 3 px away: a double click.
+        let mut s = Stream::new();
+        s.click(S, 100, 100).click(S + 300 * MS, 103, 98);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["double_click"]);
+        assert_eq!(a[0].events, [0, 3]);
+        assert_eq!((a[0].params.x, a[0].params.y), (Some(100), Some(100)));
+        assert_eq!((a[0].t_hns, a[0].t_end_hns), (S, S + 380 * MS));
+        // Exactly at the interval still counts; one tick of the clock more
+        // does not.
+        let mut s = Stream::new();
+        s.click(S, 100, 100)
+            .click(S + DOUBLE_CLICK_INTERVAL_HNS, 100, 100);
+        assert_eq!(kinds(&s.reduce()), ["double_click"]);
+        let mut s = Stream::new();
+        s.click(S, 100, 100)
+            .click(S + DOUBLE_CLICK_INTERVAL_HNS + 1, 100, 100);
+        assert_eq!(kinds(&s.reduce()), ["click", "click"]);
+        // Too far apart in space.
+        let mut s = Stream::new();
+        s.click(S, 100, 100).click(S + 200 * MS, 105, 100);
+        assert_eq!(kinds(&s.reduce()), ["click", "click"]);
+        // Three quick clicks: a double click, then a click.
+        let mut s = Stream::new();
+        s.click(S, 9, 9)
+            .click(S + 200 * MS, 9, 9)
+            .click(S + 400 * MS, 9, 9);
+        assert_eq!(kinds(&s.reduce()), ["double_click", "click"]);
+        // Another button in between breaks the pair.
+        let mut s = Stream::new();
+        s.click(S, 9, 9)
+            .button(S + 100 * MS, Right, true, 9, 9)
+            .button(S + 150 * MS, Right, false, 9, 9)
+            .click(S + 200 * MS, 9, 9);
+        assert_eq!(kinds(&s.reduce()), ["click", "right_click", "click"]);
+        // A click followed at once by a drag is a click and a drag.
+        let mut s = Stream::new();
+        s.click(S, 9, 9)
+            .button(S + 200 * MS, Left, true, 9, 9)
+            .mv(S + 250 * MS, 60, 9)
+            .button(S + 300 * MS, Left, false, 60, 9);
+        assert_eq!(kinds(&s.reduce()), ["click", "drag"]);
+    }
+
+    #[test]
+    fn drag_or_click_with_jitter() {
+        // The hand moves up to 4 px while clicking: still a click.
+        let mut s = Stream::new();
+        s.button(S, Left, true, 200, 200)
+            .mv(S + 20 * MS, 202, 199)
+            .mv(S + 40 * MS, 204, 196)
+            .button(S + 60 * MS, Left, false, 203, 197);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["click"]);
+        assert_eq!(a[0].params.path, None);
+        assert_eq!(a[0].events, [0, 3]);
+        // One pixel more at any point, even if it comes back: a drag,
+        // with every point of the path.
+        let mut s = Stream::new();
+        s.button(S, Left, true, 200, 200)
+            .mv(S + 20 * MS, 205, 200)
+            .mv(S + 40 * MS, 300, 250)
+            .mv(S + 60 * MS, 201, 200)
+            .button(S + 80 * MS, Right, true, 201, 200)
+            .button(S + 90 * MS, Left, false, 201, 200)
+            .button(S + 95 * MS, Right, false, 201, 200);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["drag", "right_click"]);
+        let p = &a[0].params;
+        assert_eq!(
+            (p.x, p.y, p.x_end, p.y_end),
+            (Some(200), Some(200), Some(201), Some(200))
+        );
+        assert_eq!(
+            p.path.as_deref().unwrap(),
+            [
+                [S, 200, 200],
+                [S + 20 * MS, 205, 200],
+                [S + 40 * MS, 300, 250],
+                [S + 60 * MS, 201, 200],
+                // The other button going down is a pointer sample too.
+                [S + 80 * MS, 201, 200],
+                [S + 90 * MS, 201, 200],
+            ]
+        );
+        assert_eq!(p.path_points_recorded, Some(6));
+        assert_eq!(p.path_truncated, None);
+        assert_eq!(p.button, Some("left"));
+    }
+
+    #[test]
+    fn drag_paths_can_be_downsampled() {
+        let mut s = Stream::new();
+        s.button(S, Left, true, 0, 0);
+        // A straight scrub to the right with one pixel of wobble, then a
+        // corner and a run down.
+        for k in 1..=50 {
+            s.mv(S + k * 10 * MS, (k * 10) as i32, (k % 2) as i32);
+        }
+        for k in 1..=20 {
+            s.mv(S + (50 + k) * 10 * MS, 500, (k * 10) as i32);
+        }
+        s.button(S + 800 * MS, Left, false, 500, 200);
+        let full = s.reduce();
+        assert_eq!(full[0].params.path.as_ref().unwrap().len(), 72);
+        let opts = ReducerOptions {
+            drag_path_tolerance_px: 2,
+            ..Default::default()
+        };
+        let a = s.reduce_with(opts);
+        let p = &a[0].params;
+        let path = p.path.as_ref().unwrap();
+        assert_eq!(p.path_points_recorded, Some(72));
+        // Ends and the corner survive, with their own times.
+        assert_eq!(path.first(), Some(&[S, 0, 0]));
+        assert_eq!(path.last(), Some(&[S + 800 * MS, 500, 200]));
+        assert!(path.len() <= 5, "{path:?}");
+        assert!(path.iter().any(|p| p[1] == 500 && p[2] <= 1));
+        // Every dropped point is within the tolerance of the kept line.
+        assert!(full[0].params.path.as_ref().unwrap().iter().all(|p| {
+            path.windows(2).any(|w| {
+                let (ax, ay, bx, by) = (w[0][1], w[0][2], w[1][1], w[1][2]);
+                let cross = ((bx - ax) * (p[2] - ay) - (by - ay) * (p[1] - ax)).abs() as f64;
+                let len = (((bx - ax).pow(2) + (by - ay).pow(2)) as f64).sqrt();
+                w[0][0] <= p[0] && p[0] <= w[1][0] && cross / len.max(1.0) <= 2.0
+            })
+        }));
+        assert_eq!(
+            simplify_path(&[[0, 0, 0], [1, 5, 5], [2, 0, 0]], 3).len(),
+            3
+        );
+        assert_eq!(
+            simplify_path(&[[0, 0, 0], [1, 2, 2], [2, 0, 0]], 3).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn scroll_bursts() {
+        let mut s = Stream::new();
+        // Three notches down, 100 ms apart ...
+        s.wheel(S, -120, false)
+            .wheel(S + 100 * MS, -120, false)
+            .wheel(S + 200 * MS, -240, false)
+            // ... a reversal ...
+            .wheel(S + 300 * MS, 120, false)
+            // ... the same direction again, but after too long a pause ...
+            .wheel(S + 300 * MS + SCROLL_COALESCE_GAP_HNS + 1, 120, false)
+            // ... exactly at the limit still joins ...
+            .wheel(S + 300 * MS + 2 * SCROLL_COALESCE_GAP_HNS + 1, 120, false)
+            // ... and the other axis is another scroll.
+            .wheel(2 * S, 120, true)
+            .wheel(2 * S + 50 * MS, 0, true)
+            .wheel(2 * S + 100 * MS, -120, true);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["scroll"; 5]);
+        let got: Vec<_> = a
+            .iter()
+            .map(|a| {
+                let p = &a.params;
+                (
+                    p.delta.unwrap(),
+                    p.direction.unwrap(),
+                    p.wheel_events.unwrap(),
+                    a.events,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (-480, "down", 3, [0, 2]),
+                (120, "up", 1, [3, 3]),
+                (240, "up", 2, [4, 5]),
+                (120, "right", 1, [6, 6]),
+                (-120, "left", 1, [8, 8]),
+            ]
+        );
+        assert_eq!((a[0].params.x, a[0].params.y), (Some(500), Some(400)));
+        // Holding ctrl turns a scroll into a zoom: a different action.
+        let mut s = Stream::new();
+        s.wheel(S, 120, false)
+            .key(S + 50 * MS, 0xA2, true)
+            .wheel(S + 100 * MS, 120, false)
+            .key(S + 150 * MS, 0xA2, false);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["scroll", "scroll"]);
+        assert_eq!(a[0].modifiers, Some(vec![]));
+        assert_eq!(a[1].modifiers, Some(vec!["ctrl"]));
+    }
+
+    const VK_K: u32 = 0x4B;
+    const LCTRL: u32 = 0xA2;
+    const LSHIFT: u32 = 0xA0;
+    const RSHIFT: u32 = 0xA1;
+    const LALT: u32 = 0xA4;
+    const LWIN: u32 = 0x5B;
+    const ENTER: u32 = 0x0D;
+    const DELETE: u32 = 0x2E;
+
+    #[test]
+    fn hotkeys_whatever_the_release_order() {
+        let combos: [&[(u32, bool)]; 4] = [
+            // Released in reverse order of pressing.
+            &[
+                (LCTRL, true),
+                (LSHIFT, true),
+                (VK_K, true),
+                (VK_K, false),
+                (LSHIFT, false),
+                (LCTRL, false),
+            ],
+            // Modifiers released first.
+            &[
+                (LCTRL, true),
+                (LSHIFT, true),
+                (VK_K, true),
+                (LCTRL, false),
+                (LSHIFT, false),
+                (VK_K, false),
+            ],
+            // Modifiers pressed in the other order, released around the key.
+            &[
+                (LSHIFT, true),
+                (LCTRL, true),
+                (VK_K, true),
+                (LSHIFT, false),
+                (VK_K, false),
+                (LCTRL, false),
+            ],
+            // Both shift keys: letting one go does not release shift.
+            &[
+                (RSHIFT, true),
+                (LSHIFT, true),
+                (RSHIFT, false),
+                (LCTRL, true),
+                (VK_K, true),
+                (VK_K, false),
+                (LCTRL, false),
+                (LSHIFT, false),
+            ],
+        ];
+        for combo in combos {
+            let mut s = Stream::new();
+            for (n, &(vk, down)) in combo.iter().enumerate() {
+                s.key(S + n as i64 * 30 * MS, vk, down);
+            }
+            let a = s.reduce();
+            assert_eq!(kinds(&a), ["hotkey"], "{combo:?}");
+            let p = &a[0].params;
+            assert_eq!(p.keys.as_deref().unwrap(), ["ctrl", "shift", "k"]);
+            assert_eq!(
+                (p.vk, p.scan, p.key.as_deref()),
+                (Some(VK_K), Some(VK_K + 1000), Some("k"))
+            );
+            assert_eq!(a[0].modifiers, Some(vec!["ctrl", "shift"]));
+            // From the key going down to the key coming up.
+            let down = combo.iter().position(|&c| c == (VK_K, true)).unwrap() as u64;
+            let up = combo.iter().position(|&c| c == (VK_K, false)).unwrap() as u64;
+            assert_eq!(a[0].events, [down, up]);
+        }
+        // Two keys under one held modifier are two hotkeys.
+        let mut s = Stream::new();
+        s.key(S, LCTRL, true)
+            .tap(S + 100 * MS, 0x43)
+            .tap(S + 400 * MS, 0x56)
+            .key(S + 600 * MS, LCTRL, false);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["hotkey", "hotkey"]);
+        assert_eq!(a[0].params.keys.as_deref().unwrap(), ["ctrl", "c"]);
+        assert_eq!(a[1].params.keys.as_deref().unwrap(), ["ctrl", "v"]);
+        // A key that types nothing is a hotkey with shift alone; alt and
+        // win make a hotkey of anything; auto-repeat is counted.
+        let mut s = Stream::new();
+        s.key(S, LSHIFT, true)
+            .tap(S + 50 * MS, DELETE)
+            .key(S + 200 * MS, LSHIFT, false)
+            .key(2 * S, LALT, true)
+            .tap(2 * S + 50 * MS, 0x73)
+            .key(2 * S + 200 * MS, LALT, false)
+            .key(3 * S, LWIN, true)
+            .tap(3 * S + 50 * MS, 0x44)
+            .key(3 * S + 200 * MS, LWIN, false)
+            .key(4 * S, LCTRL, true)
+            .key(4 * S + 50 * MS, 0x5A, true)
+            .key(4 * S + 550 * MS, 0x5A, true)
+            .key(4 * S + 580 * MS, 0x5A, true)
+            .key(4 * S + 600 * MS, 0x5A, false)
+            .key(4 * S + 700 * MS, LCTRL, false);
+        let a = s.reduce();
+        let keys: Vec<_> = a
+            .iter()
+            .map(|a| a.params.keys.clone().unwrap().join("+"))
+            .collect();
+        assert_eq!(keys, ["shift+delete", "alt+f4", "win+d", "ctrl+z"]);
+        assert_eq!(a[3].params.repeats, Some(2));
+        assert_eq!(a[0].params.repeats, None);
+    }
+
+    #[test]
+    fn a_modifier_alone() {
+        // Tapped on its own it is an action (win opens the start menu).
+        let mut s = Stream::new();
+        s.tap(S, LWIN);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["hotkey"]);
+        assert_eq!(a[0].params.keys.as_deref().unwrap(), ["win"]);
+        assert_eq!(a[0].modifiers, Some(vec![]));
+        // Held for a click, a scroll or another key it is only a modifier.
+        let mut s = Stream::new();
+        s.key(S, LSHIFT, true)
+            .click(S + 100 * MS, 5, 5)
+            .key(S + 300 * MS, LSHIFT, false)
+            .key(2 * S, LCTRL, true)
+            .wheel(2 * S + 100 * MS, 120, false)
+            .key(2 * S + 200 * MS, LCTRL, false)
+            .key(3 * S, LCTRL, true)
+            .key(3 * S + 10 * MS, LSHIFT, true)
+            .key(3 * S + 20 * MS, LSHIFT, false)
+            .key(3 * S + 30 * MS, LCTRL, false);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["click", "scroll"]);
+        assert_eq!(a[0].modifiers, Some(vec!["shift"]));
+        assert_eq!(a[1].modifiers, Some(vec!["ctrl"]));
+    }
+
+    fn type_word(s: &mut Stream, t: Hns, word: &str) {
+        for (n, c) in word.chars().enumerate() {
+            let t = t + n as i64 * 120 * MS;
+            let upper = c.is_ascii_uppercase();
+            if upper {
+                s.key(t - 10 * MS, LSHIFT, true);
+            }
+            let vk = match c {
+                ' ' => 0x20,
+                '<' => VK_BACKSPACE,
+                c => c.to_ascii_uppercase() as u32,
+            };
+            s.tap(t, vk);
+            if upper {
+                s.key(t + 70 * MS, LSHIFT, false);
+            }
+        }
+    }
+
+    #[test]
+    fn typing_runs_and_key_presses() {
+        let mut s = Stream::new();
+        type_word(&mut s, S, "Hello wirld<<<<orld");
+        s.tap(4 * S, ENTER);
+        // A single letter on its own (a transport key in an editor).
+        s.tap(10 * S, VK_K);
+        // Two letters further apart than a typing run allows.
+        s.tap(20 * S, 0x4A)
+            .tap(20 * S + 60 * MS + TYPING_MAX_GAP_HNS + 1, 0x4C);
+        let a = s.reduce();
+        assert_eq!(
+            kinds(&a),
+            ["typing", "key_press", "key_press", "key_press", "key_press"]
+        );
+        assert_eq!(a[0].params.count, Some(19));
+        assert_eq!(a[0].params.text, None);
+        assert_eq!(a[0].params.vk, None);
+        assert_eq!(a[0].t_hns, S);
+        assert_eq!(a[0].t_end_hns, S + 18 * 120 * MS + 60 * MS);
+        // The run starts with shift held for the capital.
+        assert_eq!(a[0].modifiers, Some(vec!["shift"]));
+        let names: Vec<_> = a[1..]
+            .iter()
+            .map(|a| a.params.key.clone().unwrap())
+            .collect();
+        assert_eq!(names, ["enter", "k", "j", "l"]);
+        assert_eq!(a[2].params.vk, Some(VK_K));
+        assert_eq!((a[2].t_hns, a[2].t_end_hns), (10 * S, 10 * S + 60 * MS));
+        // No characters anywhere unless asked for.
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(!json.contains("\"text\""), "{json}");
+        assert!(!json.contains("ello"), "{json}");
+
+        let typed = s.reduce_with(ReducerOptions {
+            reconstruct_text: true,
+            ..Default::default()
+        });
+        assert_eq!(kinds(&typed)[0], "type");
+        assert_eq!(typed[0].params.text.as_deref(), Some("Hello world"));
+        assert_eq!(typed[0].params.count, Some(19));
+        assert_eq!(typed[0].events, a[0].events);
+        // Single keys stay key presses either way.
+        assert_eq!(kinds(&typed)[1..], kinds(&a)[1..]);
+
+        // A click, a hotkey or a change of application ends a run.
+        let mut s = Stream::new();
+        type_word(&mut s, S, "ab");
+        s.click(S + 300 * MS, 1, 1);
+        type_word(&mut s, S + 500 * MS, "cd");
+        s.key(S + 800 * MS, LCTRL, true)
+            .tap(S + 850 * MS, 0x53)
+            .key(S + 950 * MS, LCTRL, false);
+        type_word(&mut s, S + 1000 * MS, "ef");
+        s.focus(S + 1300 * MS, "other.exe");
+        type_word(&mut s, S + 1400 * MS, "gh");
+        let a = s.reduce();
+        assert_eq!(
+            kinds(&a),
+            ["typing", "click", "typing", "hotkey", "typing", "typing"]
+        );
+        assert!(a
+            .iter()
+            .all(|a| a.kind != ActionKind::Typing || a.params.count == Some(2)));
+        assert_eq!(a[5].app.as_deref(), Some("other.exe"));
+        assert_eq!(a[4].app, None);
+    }
+
+    #[test]
+    fn key_names() {
+        assert_eq!(key_name(0x41), "a");
+        assert_eq!(key_name(0x35), "5");
+        assert_eq!(key_name(0x70), "f1");
+        assert_eq!(key_name(0x7B), "f12");
+        assert_eq!(key_name(0x65), "numpad5");
+        assert_eq!(key_name(0xBF), "/");
+        assert_eq!(key_name(0x20), "space");
+        assert_eq!(key_name(0xA3), "ctrl");
+        assert_eq!(key_name(0xFF), "vk_0xFF");
+        assert_eq!(key_name(0x1234), "vk_0x1234");
+    }
+
+    #[test]
+    fn a_gap_interrupts_what_is_open() {
+        // Video from 0 to 10 s and from 20 s on; nothing in between.
+        let mut s = Stream::with_clips(&[(0, 10), (20, 60)]);
+        s.focus(S, "editor.exe")
+            // A drag that is still going when the video stops.
+            .button(8 * S, Left, true, 100, 100)
+            .mv(9 * S, 300, 100)
+            // A key that goes down before the hole and up after it.
+            .key(9 * S + 500 * MS, DELETE, true)
+            .key(21 * S, DELETE, false)
+            .button(21 * S + 100 * MS, Left, false, 600, 100)
+            .click(22 * S, 5, 5);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["drag", "key_press", "click"]);
+        assert_eq!(a[0].interrupted, Some("gap"));
+        assert_eq!(a[1].interrupted, Some("gap"));
+        assert_eq!(a[2].interrupted, None);
+        // The drag ends with the last thing seen of it.
+        assert_eq!(a[0].events, [1, 2]);
+        assert_eq!(a[0].t_end_hns, 9 * S);
+        assert_eq!(
+            (a[0].params.x_end, a[0].params.y_end),
+            (Some(300), Some(100))
+        );
+        assert_eq!(a[0].clip, Some(0));
+        // 9.5 s is still in the first clip; 10 s would not be.
+        assert_eq!(a[0].frame_after, Some(285));
+        assert_eq!(a[1].frame_after, None);
+        // The releases after the hole belong to nothing.
+        assert_eq!(a[2].events, [6, 7]);
+        assert_eq!(a[2].clip, Some(1));
+        // Focus is unknown after a hole until it is reported again.
+        assert_eq!(a[0].app.as_deref(), Some("editor.exe"));
+        assert_eq!(a[2].app, None);
+        // An action that starts on a clip's first tick has no frame before.
+        let mut s = Stream::with_clips(&[(0, 10), (20, 60)]);
+        s.click(20 * S, 5, 5).click(59 * S + 800 * MS, 5, 5);
+        let a = s.reduce();
+        assert_eq!((a[0].clip, a[0].frame_before), (Some(1), None));
+        assert_eq!(a[0].frame_after, Some(300 + 18));
+        // Nothing left of the clip half a second after the last click.
+        assert_eq!(
+            (a[1].frame_before, a[1].frame_after),
+            (Some(300 + 1193), None)
+        );
+    }
+
+    #[test]
+    fn pausing_input_logging_interrupts_what_is_open() {
+        let mut s = Stream::new();
+        s.key(S, LCTRL, true)
+            .button(S + 100 * MS, Left, true, 10, 10)
+            .logging(S + 200 * MS, false)
+            .logging(5 * S, true)
+            .button(5 * S + 100 * MS, Left, false, 10, 10)
+            // Ctrl went up while nothing was logged.
+            .click(6 * S, 20, 20);
+        s.held.clear();
+        type_word(&mut s, 7 * S, "ab");
+        s.logging(7 * S + 200 * MS, false);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["click", "click", "typing"]);
+        assert_eq!(a[0].interrupted, Some("input_paused"));
+        assert_eq!(a[0].events, [1, 1]);
+        assert_eq!(a[0].modifiers, Some(vec!["ctrl"]));
+        // After the pause the old modifier state is not trusted.
+        assert_eq!(a[1].modifiers, Some(vec![]));
+        assert_eq!(a[1].interrupted, None);
+        // A typing run is complete as far as it goes.
+        assert_eq!(a[2].interrupted, None);
+        assert_eq!(a[2].params.count, Some(2));
+    }
+
+    #[test]
+    fn lost_releases_and_long_holds_are_cut() {
+        let mut s = Stream::new();
+        // A press whose release never arrives, then a real click.
+        s.button(S, Left, true, 10, 10)
+            .button(5 * S, Left, true, 50, 50)
+            .button(5 * S + 50 * MS, Left, false, 50, 50)
+            // A key held past the limit.
+            .key(10 * S, DELETE, true)
+            .mv(10 * S + MAX_ACTION_HOLD_HNS + 1, 0, 0)
+            // A button still down when the stream ends.
+            .button(700 * S, Right, true, 1, 1);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["click", "click", "key_press", "right_click"]);
+        let why: Vec<_> = a.iter().map(|a| a.interrupted).collect();
+        assert_eq!(
+            why,
+            [Some("missing_release"), None, Some("timeout"), Some("end")]
+        );
+        assert_eq!(a[2].events, [3, 3]);
+    }
+
+    #[test]
+    fn output_is_ordered_by_first_event_and_deterministic() {
+        let mut s = Stream::new();
+        s.focus(0, "editor.exe")
+            // A long drag with a key press and a scroll inside it.
+            .button(S, Left, true, 0, 0)
+            .mv(S + 100 * MS, 50, 0)
+            .tap(S + 200 * MS, ENTER)
+            .wheel(S + 400 * MS, -120, false)
+            .mv(S + 900 * MS, 90, 0)
+            .button(2 * S, Left, false, 90, 0)
+            .click(3 * S, 5, 5)
+            .tap(3 * S + 100 * MS, ENTER);
+        let a = s.reduce();
+        // The drag started first, so it comes first although the key
+        // press and the scroll finished long before it.
+        assert_eq!(
+            kinds(&a),
+            ["drag", "key_press", "scroll", "click", "key_press"]
+        );
+        assert_eq!(a[0].events, [1, 7]);
+        assert!(a.iter().all(|a| a.app.as_deref() == Some("editor.exe")));
+        assert_eq!(a, s.reduce());
+        assert_eq!(
+            serde_json::to_string(&a).unwrap(),
+            serde_json::to_string(&s.reduce()).unwrap()
+        );
+        // The serialized form: common fields first, in a fixed order.
+        let line = serde_json::to_string(&a[3]).unwrap();
+        assert_eq!(
+            line,
+            r#"{"a":3,"type":"click","t_hns":30000000,"t_end_hns":30800000,"events":[8,9],"clip":0,"frame_before":89,"frame_after":108,"app":"editor.exe","modifiers":[],"x":5,"y":5,"button":"left"}"#
+        );
+    }
+
+    #[test]
+    fn without_key_events_modifiers_are_unknown() {
+        let mut s = Stream::new();
+        s.click(S, 1, 1).wheel(2 * S, 120, false);
+        let a = s.reduce_with(ReducerOptions {
+            keys_removed: true,
+            ..Default::default()
+        });
+        assert_eq!(kinds(&a), ["click", "scroll"]);
+        assert!(a.iter().all(|a| a.modifiers.is_none()));
+        assert!(a.iter().all(|a| !a.kind.from_keys()));
+        assert!(serde_json::to_string(&a[0])
+            .unwrap()
+            .contains("\"modifiers\":null"));
+    }
+
+    #[test]
+    fn events_parse_from_export_lines() {
+        let line = r#"{"i":7,"t_hns":1334333,"t_s":0.1334333,"frame":4,"frame_before":3,"clip":0,"clip_frame":4,"type":"key","down":true,"modifiers":{"alt":false,"ctrl":false,"shift":true,"win":false},"scan":30,"vk":65}"#;
+        let e = RawEvent::from_json(&serde_json::from_str(line).unwrap()).unwrap();
+        assert_eq!(
+            (e.i, e.t_hns, e.clip, e.frame_before),
+            (7, 1_334_333, Some(0), Some(3))
+        );
+        assert!(matches!(
+            e.kind,
+            Some(InputEventKind::Key {
+                vk: 65,
+                down: true,
+                ..
+            })
+        ));
+        let line = r#"{"i":8,"t_hns":5,"t_s":0.0000005,"frame":null,"frame_before":null,"clip":null,"clip_frame":null,"type":"something_new","x":"y"}"#;
+        let e = RawEvent::from_json(&serde_json::from_str(line).unwrap()).unwrap();
+        assert_eq!((e.clip, e.frame_before, e.kind), (None, None, None));
+    }
+}

@@ -87,6 +87,15 @@ enum Cmd {
         /// Blank window titles (application names are kept).
         #[arg(long)]
         no_titles: bool,
+        /// Write typing runs to actions.jsonl as `type` actions with the
+        /// text that was typed (read off a US layout). Off by default
+        /// because it makes passwords searchable.
+        #[arg(long, conflicts_with = "no_keys")]
+        reconstruct_text: bool,
+        /// Downsample drag paths: drop points within this many pixels of
+        /// the line between their neighbours. 0 keeps the full path.
+        #[arg(long, value_name = "PX", default_value_t = 0)]
+        drag_path_tolerance: u32,
     },
 }
 
@@ -130,6 +139,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             include_lost_gaps,
             no_keys,
             no_titles,
+            reconstruct_text,
+            drag_path_tolerance,
         } => {
             let journal_path = data_dir.join(JOURNAL_FILE_NAME);
             // Opening would create an empty journal in a mistyped directory.
@@ -145,6 +156,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 include_lost_gaps,
                 no_keys,
                 no_titles,
+                reconstruct_text,
+                drag_path_tolerance_px: drag_path_tolerance,
             };
             let m = export::export_session(&journal, session, &out, &opts)?;
             print_line(&json!({
@@ -156,6 +169,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 "frames": m.totals.frames,
                 "duration_hns": m.totals.duration_hns,
                 "events": m.totals.events,
+                "actions": m.totals.actions,
                 "bytes": m.totals.bytes,
             }))
         }

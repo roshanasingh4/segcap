@@ -10,6 +10,7 @@ version 2) and explains why it has this shape. The implementation is
 ```
 segcap-sim export --data-dir <dir> --session <id> --out <dir>
                   [--include-lost-gaps] [--no-keys] [--no-titles]
+                  [--reconstruct-text] [--drag-path-tolerance <px>]
 ```
 
 ## Why this shape
@@ -50,6 +51,7 @@ Three further properties follow from the data being used for training:
 <out>/
   manifest.json
   events.jsonl
+  actions.jsonl
   README.md
   video/
     clip_0000.mp4
@@ -212,11 +214,14 @@ formula is exact, never approximately right.
 with equal times keep their recorded order):
 
 ```json
-{"t_hns":1000000,"t_s":0.1000000,"frame":3,"frame_before":2,"clip":0,"clip_frame":3,"type":"mouse_move","x":21,"y":540}
-{"t_hns":1334333,"t_s":0.1334333,"frame":4,"frame_before":4,"clip":0,"clip_frame":4,"type":"key","down":true,"modifiers":{"alt":false,"ctrl":false,"shift":true,"win":false},"scan":30,"vk":65}
+{"i":0,"t_hns":1000000,"t_s":0.1000000,"frame":3,"frame_before":2,"clip":0,"clip_frame":3,"type":"mouse_move","x":21,"y":540}
+{"i":1,"t_hns":1334333,"t_s":0.1334333,"frame":4,"frame_before":4,"clip":0,"clip_frame":4,"type":"key","down":true,"modifiers":{"alt":false,"ctrl":false,"shift":true,"win":false},"scan":30,"vk":65}
 ```
 
-The first six fields are added by the export and always come first, then
+`i` is the line's position in the file, from 0. It is stable for a given
+export and is how `actions.jsonl` points back at the raw events.
+
+The first seven fields are added by the export and always come first, then
 `type`, then the event's own fields exactly as recorded (see
 `InputEventKind` in `crates/segcap-core/src/model.rs`), in key order.
 When nothing is redacted, event types and fields the exporter does not
@@ -232,6 +237,151 @@ actions with none of its video is worse than a clean hole.
 `input_logging` events mark where the user paused or resumed input
 logging. Between `enabled: false` and the next `enabled: true`, silence
 in the event stream does not mean the user did nothing.
+
+## Actions
+
+`events.jsonl` is the record: every button transition, every key code,
+every pointer sample. Models that operate a computer are not trained on
+that. They are trained on a small vocabulary of actions ("click here",
+"drag from here along this path", "press ctrl+shift+k"), each paired with
+what the screen looked like just before it. `actions.jsonl` is that
+reduction, done once, with every rule written down here and every
+threshold recorded in the manifest. The raw events stay untouched; an
+action names the events it was made from, so anything the reduction got
+wrong for your purpose can be redone from the source.
+
+```json
+{"a":0,"type":"click","t_hns":10000000,"t_end_hns":10800000,"events":[1,2],"clip":0,"frame_before":29,"frame_after":48,"app":"Resolve.exe","modifiers":[],"x":100,"y":100,"button":"left"}
+{"a":4,"type":"drag","t_hns":38000000,"t_end_hns":43000000,"events":[21,25],"clip":0,"frame_before":113,"frame_after":144,"app":"Resolve.exe","modifiers":["shift"],"x":300,"y":300,"button":"left","x_end":500,"y_end":300,"path":[[38000000,300,300],[39000000,350,300],[43000000,500,300]],"path_points_recorded":3}
+```
+
+Fields of every action, in this order:
+
+| Field | Meaning |
+| --- | --- |
+| `a` | Position in the file, from 0. |
+| `type` | One of the ten types below. |
+| `t_hns`, `t_end_hns` | Time of the action's first and last raw event. |
+| `events` | `[first, last]`: the `i` of those two events. Events of other actions, and pointer movement, may lie between them. |
+| `clip` | Clip of the first event, `null` if it has no frame. |
+| `frame_before` | The **pre-action frame**: `frame_before` of the first event, that is the last frame that starts strictly before the action begins. `null` if the clip has no earlier frame. |
+| `frame_after` | The **post-action frame**: the first frame that starts at least 500 ms (`post_action_settle_hns`) after the last event, in that event's clip. `null` if the clip ends first. |
+| `app` | Focused application when the action began, from the last `focus_change`. `null` when unknown: before the first one, and after a hole in the video until the next one. |
+| `modifiers` | Modifiers held when the action began, in the order `ctrl`, `shift`, `alt`, `win`. `null` if key events were removed (`--no-keys`). |
+| `interrupted` | Only present when the action has no proper end. See below. |
+
+Then the fields of its type:
+
+| `type` | Made from | Fields |
+| --- | --- | --- |
+| `click` | Left (or `x1`, `x2`) button down and up without leaving the drag threshold. | `x`, `y` (where it went down), `button` |
+| `double_click` | Two left clicks, the second pressed within 500 ms of the first press and within 4 px of it on each axis. | `x`, `y` of the first, `button` |
+| `right_click`, `middle_click` | As `click`, other buttons. | `x`, `y`, `button` |
+| `drag` | Button down, pointer further than 4 px from the press on either axis at any point, button up. | `x`, `y`, `button`, `x_end`, `y_end`, `path`, `path_points_recorded`, `path_truncated` |
+| `scroll` | Wheel events on one axis in one direction, each within 300 ms of the one before, under the same modifiers. | `x`, `y` (of the first), `delta` (sum), `direction`, `wheel_events` |
+| `hotkey` | A key pressed while `ctrl`, `alt` or `win` is held; a key that types nothing pressed while `shift` is held; or a modifier pressed and released alone. | `keys`, `vk`, `scan`, `key`, `repeats` |
+| `key_press` | One key with no modifier that is not part of a typing run. | `vk`, `scan`, `key`, `repeats` |
+| `typing` | Two or more character keys, each within 1.5 s of the one before. | `count` |
+| `type` | The same, only with `--reconstruct-text`. | `count`, `text` |
+
+Details that matter:
+
+- **Why `frame_before` and not `frame`.** Published computer-use
+  pipelines pair an action with the last frame before the action begins.
+  The frame that is on screen at the instant of a click can already show
+  the button pressed or the menu open, and a model trained on it learns
+  to predict an action from its own result. `frame_before` is strictly
+  earlier (see "The frame before an action").
+- **`frame_after` is a convenience, not a guarantee.** It is the first
+  frame half a second after the action, which is long enough for most
+  interface feedback and far too short for a render. The next action may
+  already have started by then. For "the state the next action was
+  decided on", use the next action's `frame_before`.
+- **Drags keep their path.** In an editor a drag is a trim, a scrub or a
+  move, and where the pointer went in between, and how fast, is the
+  signal. `path` is every pointer sample from press to release as
+  `[t_hns, x, y]` (the recorder samples the pointer once per video
+  frame). `--drag-path-tolerance <px>` thins it with the
+  Ramer-Douglas-Peucker rule, in integer arithmetic: a point is dropped
+  if it lies within that many pixels of the straight line between the
+  kept points around it. Kept points keep their own times. The default,
+  0, drops nothing. `path_points_recorded` is the count before thinning.
+  A path longer than 50,000 points is cut there and marked
+  `"path_truncated": true`; `x_end`, `y_end` are still the true release.
+- **Key names** (`key`, and the last element of `keys`) are a fixed
+  mapping from the virtual-key code: `enter`, `escape`, `f5`, `left`,
+  `numpad3`, the US-layout legend for keys that have one (`a`, `7`, `/`),
+  `vk_0xNN` for anything else. `vk` and `scan` are always there too.
+  `keys` lists modifiers first, in the order `ctrl`, `shift`, `alt`,
+  `win`, whatever order they were pressed or released in.
+- **A hotkey lasts from the key going down to the key coming up.** The
+  modifiers may be released before or after it. Auto-repeat while the
+  key is held is counted in `repeats`, not emitted again.
+- **Typing has no characters by default.** A `typing` action says that
+  `count` keys were typed between `t_hns` and `t_end_hns`, and nothing
+  else. With `--reconstruct-text` the run becomes a `type` action whose
+  `text` is read off a US layout (shift applied, backspace removing the
+  last character, caps lock ignored). That flag is off by default
+  because it turns a key stream that takes effort to read into plain,
+  searchable text, passwords included. Note that `key_press` still
+  names single keys, and that the raw key codes are in `events.jsonl`
+  either way unless `--no-keys` is given.
+- **A single letter is a `key_press`, a quick pair is `typing`.** Editors
+  use bare letters as commands (J, K, L for transport). The reducer
+  cannot tell `j` `j` `l` tapped quickly from text being typed; it calls
+  two or more character keys within 1.5 s typing. Use the raw events and
+  the focused application if you need to tell them apart.
+- **Pointer movement on its own is not an action.** Hover is in the raw
+  events.
+- **`--no-keys` removes every key-derived action** (`hotkey`,
+  `key_press`, `typing`, `type`), because the key events they would be
+  made from are gone, and `modifiers` becomes `null` everywhere.
+  `--no-titles` changes nothing here: actions carry the application name
+  and never a window title.
+
+### Interrupted actions
+
+An action whose end was not observed is still written, with what was
+seen of it, and marked:
+
+| `interrupted` | Meaning |
+| --- | --- |
+| `gap` | The video stopped (lost segment, or the recording was stopped) while the button or key was down. |
+| `input_paused` | Input logging was paused or resumed while it was down. |
+| `missing_release` | The same button went down again without a release in between. |
+| `timeout` | Still down after 10 minutes (`max_action_hold_hns`). |
+| `end` | Still down at the end of the session. |
+
+A press that is interrupted is a `drag` if the pointer had already left
+the drag threshold and a click otherwise; its `t_end_hns` is the last
+sample seen. Releases that arrive after the interruption belong to
+nothing and are ignored. After a hole in the video, modifier state and
+focused application are reset to unknown, because both can change while
+nothing is recorded.
+
+### Thresholds
+
+All of them are constants in `crates/segcap-core/src/actions.rs` and are
+written to `derivation.action_thresholds` in the manifest:
+
+| Manifest field | Value | Meaning |
+| --- | --- | --- |
+| `double_click_interval_hns` | 5,000,000 (500 ms) | Longest time from the first press to the second for a double click. The Windows default. |
+| `double_click_distance_px` | 4 | Furthest the second press may be from the first, per axis. |
+| `drag_min_distance_px` | 4 | A press becomes a drag when the pointer is further than this from the press point, per axis. |
+| `drag_path_tolerance_px` | 0 | From `--drag-path-tolerance`. |
+| `scroll_coalesce_gap_hns` | 3,000,000 (300 ms) | Longest pause inside one scroll. |
+| `typing_max_gap_hns` | 15,000,000 (1.5 s) | Longest pause inside one typing run. |
+| `post_action_settle_hns` | 5,000,000 (500 ms) | From the action's last event to `frame_after`. |
+| `max_action_hold_hns` | 6,000,000,000 (10 min) | A button, key, scroll or typing run open longer is cut. |
+| `max_drag_path_points` | 50,000 | Points kept per drag. |
+
+Distances are in the pixels of the raw events (see the limitations on
+coordinates below) and are not scaled for display density.
+
+The reduction is deterministic and streaming: actions are written in the
+order of their first event, and the reducer holds only the actions that
+overlap one still open, which `max_action_hold_hns` bounds.
 
 ## Gaps
 
@@ -350,6 +500,16 @@ the journal) and contains no file system paths.
     "keys_removed": false, "titles_removed": false, "allowlist": false,
     "events_dropped_unknown": 0, "fields_dropped_unknown": 0
   },
+  "derivation": {
+    "reconstruct_text": false,
+    "action_thresholds": {
+      "double_click_interval_hns": 5000000, "double_click_distance_px": 4,
+      "drag_min_distance_px": 4, "drag_path_tolerance_px": 0,
+      "scroll_coalesce_gap_hns": 3000000, "typing_max_gap_hns": 15000000,
+      "post_action_settle_hns": 5000000, "max_action_hold_hns": 6000000000,
+      "max_drag_path_points": 50000
+    }
+  },
   "clips": [
     {
       "index": 0,
@@ -372,10 +532,12 @@ the journal) and contains no file system paths.
     "frames": 420, "duration_hns": 140000000,
     "source_bytes": 137292, "bytes": 149207,
     "events": 140, "events_by_type": { "mouse_move": 140 },
-    "events_without_frame": 0
+    "events_without_frame": 0,
+    "actions": 0, "actions_by_type": {}
   },
   "files": [
     { "path": "README.md", "bytes": 4301, "sha256": "..." },
+    { "path": "actions.jsonl", "bytes": 0, "sha256": "..." },
     { "path": "events.jsonl", "bytes": 15281, "sha256": "..." },
     { "path": "video/clip_0000.mp4", "bytes": 133914, "sha256": "..." }
   ]

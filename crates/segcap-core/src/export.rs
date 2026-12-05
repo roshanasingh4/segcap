@@ -6,6 +6,7 @@
 //! <out>/
 //!   manifest.json                  schema, session, clock, clips, gaps, totals, hashes
 //!   events.jsonl                   every input event, time ordered, with its frame
+//!   actions.jsonl                  the events reduced to clicks, drags, hotkeys, ...
 //!   video/clip_0000.mp4            contiguous segments joined into one fMP4
 //!   video/clip_0000.frames.jsonl   only for a clip that is not constant frame rate
 //!   README.md                      the format in plain language
@@ -44,6 +45,7 @@
 //!   [`fmp4::probe_detailed`] (capped, checked arithmetic), sidecars are
 //!   size and line capped, and nothing here panics on bad bytes.
 
+use crate::actions::{Action, ActionThresholds, RawEvent, Reducer, ReducerOptions, VideoContext};
 use crate::fmp4::{self, VIDEO_TIMESCALE};
 use crate::fsutil;
 use crate::journal::{Journal, SegmentRow};
@@ -62,6 +64,7 @@ use std::path::{Path, PathBuf};
 pub const SCHEMA_VERSION: u32 = 2;
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const EVENTS_FILE: &str = "events.jsonl";
+pub const ACTIONS_FILE: &str = "actions.jsonl";
 pub const README_FILE: &str = "README.md";
 pub const VIDEO_DIR: &str = "video";
 
@@ -86,7 +89,8 @@ const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// Fields the export adds to every event; an input field of the same name
 /// is dropped so the meaning of these is never in doubt.
-const RESERVED_EVENT_FIELDS: [&str; 7] = [
+const RESERVED_EVENT_FIELDS: [&str; 8] = [
+    "i",
     "t_hns",
     "t_s",
     "frame",
@@ -109,6 +113,15 @@ pub struct ExportOptions {
     pub no_keys: bool,
     /// Blank window titles (the application name is kept).
     pub no_titles: bool,
+    /// Turn typing runs into `type` actions that carry the text, read off
+    /// a US keyboard layout. Off by default: it makes whatever was typed,
+    /// passwords included, searchable as plain text. Cannot be combined
+    /// with `no_keys`.
+    pub reconstruct_text: bool,
+    /// Downsample drag paths in `actions.jsonl`: drop points closer than
+    /// this many pixels to the line between the points kept around them.
+    /// 0 keeps every recorded point.
+    pub drag_path_tolerance_px: u32,
 }
 
 /// What an export needed while it ran. Not part of the output.
@@ -190,6 +203,8 @@ pub struct Manifest {
     pub session: ManifestSession,
     pub clock: ManifestClock,
     pub redaction: Redaction,
+    /// How the derived files were made from the events.
+    pub derivation: Derivation,
     pub clips: Vec<Clip>,
     pub gaps: Vec<Gap>,
     /// Segments left out because the recorder had not sealed them yet.
@@ -253,6 +268,15 @@ pub struct Redaction {
     /// Fields the allowlist does not know (or with a value of the wrong
     /// kind), dropped from events that were kept.
     pub fields_dropped_unknown: u64,
+}
+
+/// The settings of the action reduction, so that a consumer knows what a
+/// "double click" or a "drag" meant when this export was made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Derivation {
+    /// True if typing runs were written as `type` actions with their text.
+    pub reconstruct_text: bool,
+    pub action_thresholds: ActionThresholds,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,6 +345,9 @@ pub struct Totals {
     pub events_by_type: BTreeMap<String, u64>,
     /// Events that fall outside every clip (`frame` is null).
     pub events_without_frame: u64,
+    /// Lines of `actions.jsonl`.
+    pub actions: u64,
+    pub actions_by_type: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,6 +380,11 @@ pub fn export_session_with_stats(
     out: &Path,
     opts: &ExportOptions,
 ) -> anyhow::Result<(Manifest, ExportStats)> {
+    anyhow::ensure!(
+        !(opts.reconstruct_text && opts.no_keys),
+        "text cannot be reconstructed from an export without key events: \
+         --reconstruct-text and --no-keys exclude each other"
+    );
     let row = journal
         .session(session)?
         .ok_or(ExportError::UnknownSession(session))?;
@@ -516,6 +548,21 @@ impl Timeline {
                 ((tick - self.start) / (*step).max(1)).min(count.saturating_sub(1))
             }
             FrameTimes::Table(t) => frame_in_table(t, tick),
+        }
+    }
+
+    /// Index within the clip of the first frame that starts at or after
+    /// `tick`, if the clip has one.
+    fn frame_at_or_after(&self, tick: u64) -> Option<u64> {
+        match &self.times {
+            FrameTimes::Constant { step, count } => {
+                let k = tick.saturating_sub(self.start).div_ceil((*step).max(1));
+                (k < *count).then_some(k)
+            }
+            FrameTimes::Table(t) => {
+                let k = t.partition_point(|&pts| pts < tick);
+                (k < t.len()).then_some(k as u64)
+            }
         }
     }
 
@@ -1452,7 +1499,8 @@ impl Builder<'_> {
             line.clear();
             let _ = write!(
                 line,
-                "{{\"t_hns\":{},\"t_s\":{},",
+                "{{\"i\":{},\"t_hns\":{},\"t_s\":{},",
+                self.totals.events,
                 e.t_hns,
                 seconds(e.t_hns)
             );
@@ -1492,6 +1540,90 @@ impl Builder<'_> {
         }
         Ok(())
     }
+}
+
+/// Call `each` with every line of a JSON Lines file this export wrote.
+fn read_jsonl(
+    path: &Path,
+    mut each: impl FnMut(serde_json::Value) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .with_context(|| format!("read {}", path.display()))?;
+        if n == 0 {
+            return Ok(());
+        }
+        let value = serde_json::from_slice(&line)
+            .with_context(|| format!("internal error: bad line in {}", path.display()))?;
+        each(value)?;
+    }
+}
+
+/// Ticks at which the video stops for a while: the end of every clip the
+/// next one does not continue without a hole.
+fn video_breaks(clips: &[Clip]) -> Vec<i64> {
+    clips
+        .windows(2)
+        .filter(|w| w[1].starts_after == "gap" || w[1].start_ticks != w[0].end_ticks)
+        .map(|w| i64::try_from(w[0].end_ticks).unwrap_or(i64::MAX))
+        .collect()
+}
+
+/// Reduce the finished `events.jsonl` to `actions.jsonl`.
+fn derive_actions(
+    root: &Path,
+    clips: &[Clip],
+    timelines: &[Timeline],
+    opts: &ExportOptions,
+    totals: &mut Totals,
+) -> anyhow::Result<FileEntry> {
+    let breaks = video_breaks(clips);
+    let frame_at_or_after = |clip: u32, tick: i64| {
+        let t = timelines.get(clip as usize)?;
+        let k = t.frame_at_or_after(u64::try_from(tick).unwrap_or(0))?;
+        Some(t.first_frame + k)
+    };
+    let tick_of = |t_hns: i64| fmp4::hns_to_ticks(t_hns, VIDEO_TIMESCALE);
+    let mut reducer = Reducer::new(
+        ReducerOptions {
+            reconstruct_text: opts.reconstruct_text,
+            keys_removed: opts.no_keys,
+            drag_path_tolerance_px: opts.drag_path_tolerance_px,
+        },
+        VideoContext {
+            frame_at_or_after: &frame_at_or_after,
+            breaks: &breaks,
+            tick_of: &tick_of,
+        },
+    );
+    let mut out = HashingWriter::create(root, ACTIONS_FILE)?;
+    let mut ready: Vec<Action> = Vec::new();
+    let mut write = |ready: &mut Vec<Action>, totals: &mut Totals| -> anyhow::Result<()> {
+        for a in ready.drain(..) {
+            let mut line = serde_json::to_vec(&a)?;
+            line.push(b'\n');
+            out.put(&line)?;
+            totals.actions += 1;
+            *totals
+                .actions_by_type
+                .entry(a.kind.as_str().to_string())
+                .or_insert(0) += 1;
+        }
+        Ok(())
+    };
+    read_jsonl(&root.join(EVENTS_FILE), |line| {
+        let e = RawEvent::from_json(&line).context("internal error: event without index")?;
+        reducer.push(&e, &mut ready);
+        write(&mut ready, totals)
+    })?;
+    reducer.finish(&mut ready);
+    write(&mut ready, totals)?;
+    out.finish()
 }
 
 fn build(
@@ -1556,6 +1688,7 @@ fn build(
     let Builder {
         mut files,
         clips,
+        timelines,
         gaps,
         skipped,
         frames,
@@ -1566,6 +1699,7 @@ fn build(
         ..
     } = b;
     files.push(events_out.finish()?);
+    files.push(derive_actions(root, &clips, &timelines, opts, &mut totals)?);
     files.push(write_small(root, README_FILE, README.as_bytes())?);
     files.sort_by(|a, b| a.path.cmp(&b.path));
     totals.clips = clips.len() as u32;
@@ -1620,6 +1754,10 @@ fn build(
             allowlist: opts.no_keys || opts.no_titles,
             events_dropped_unknown: dropped.events,
             fields_dropped_unknown: dropped.fields,
+        },
+        derivation: Derivation {
+            reconstruct_text: opts.reconstruct_text,
+            action_thresholds: ActionThresholds::current(opts.drag_path_tolerance_px),
         },
         clips,
         gaps,
