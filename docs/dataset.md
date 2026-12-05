@@ -11,6 +11,7 @@ version 2) and explains why it has this shape. The implementation is
 segcap-sim export --data-dir <dir> --session <id> --out <dir>
                   [--include-lost-gaps] [--no-keys] [--no-titles]
                   [--reconstruct-text] [--drag-path-tolerance <px>]
+                  [--idle-gap-secs <seconds>]
 ```
 
 ## Why this shape
@@ -52,6 +53,7 @@ Three further properties follow from the data being used for training:
   manifest.json
   events.jsonl
   actions.jsonl
+  episodes.jsonl
   README.md
   video/
     clip_0000.mp4
@@ -383,6 +385,97 @@ The reduction is deterministic and streaming: actions are written in the
 order of their first event, and the reducer holds only the actions that
 overlap one still open, which `max_action_hold_hns` bounds.
 
+## Episodes
+
+A recorded session is hours long and is not one task. `episodes.jsonl`
+cuts it where the work stops: every line is one span of the session, and
+the spans together cover the video timeline from the start of the first
+clip to the end of the last, without overlap and without holes.
+
+**Nothing is deleted.** A span that is not work is still a line, with a
+`kind` that says what it is. Whoever builds a training set decides what
+to keep.
+
+| `kind` | Meaning |
+| --- | --- |
+| `active` | Input is arriving and the primary application has focus (or focus is unknown). |
+| `away` | Input is arriving and another application has focus. |
+| `idle` | No input for at least the idle threshold (`--idle-gap-secs`, default 30 s). |
+| `input_paused` | The user had paused input logging. What they did is not recorded. |
+| `gap` | No video: between two clips, because segments were lost (`reason: "gap"`) or the recording was stopped and resumed (`reason: "time_discontinuity"`). |
+
+**What `idle` cannot tell you.** An idle span is a stretch without
+input. Without looking at pixels the exporter cannot distinguish "the
+person left the desk" from "the person is watching a render finish" or
+"reviewing playback", and in an editor the last two are real work whose
+video may be exactly what you want. That is why idle spans are labelled
+and kept, not dropped. To tell them apart, look at whether the frames
+of the span change.
+
+A new span starts at:
+
+- **An idle stretch.** When no input event (pointer movement, button,
+  wheel, key) arrives for the idle threshold, the span that was running
+  ends at the last input and an `idle` span runs from there to the next
+  input. A switch between the primary application and another one also
+  counts as activity here.
+- **Focus leaving and returning.** The *primary application* is the one
+  that had focus for the most time while video was running
+  (`derivation.primary_app`; ties go to the first by name). A
+  `focus_change` to any other application starts an `away` span; the
+  change back starts an `active` one. Changes among other applications,
+  and title changes, do not split.
+- **A pause of input logging**, at `input_logging` with
+  `"enabled": false`, and its end.
+- **A clip boundary.** An episode never spans two clips, so its frames
+  are one contiguous range of one file.
+
+```json
+{"episode":0,"kind":"active","t_start_hns":0,"t_end_hns":20800000,"duration_hns":20800000,"clip":0,"first_frame":0,"last_frame":62,"actions":3,"actions_by_type":{"click":3},"actions_per_minute":86.5385,"app_share":{"(unknown)":0.0962,"Resolve.exe":0.9038},"touches_gap":false,"touches_input_paused":false,"quality":0.204}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `episode` | Position in the file, from 0. |
+| `t_start_hns`, `t_end_hns`, `duration_hns` | The span. Each span starts where the previous one ends. |
+| `clip` | The clip it lies in; `null` for a `gap`. |
+| `first_frame`, `last_frame` | Session-wide frame indices: the frame on screen when the span starts, and the last frame that starts before it ends. Subtract the clip's `first_frame` for indices in the clip file. Two neighbouring spans share a frame when the cut falls inside it. `null` for a `gap`. |
+| `actions`, `actions_by_type` | Actions of `actions.jsonl` whose first event lies in the span. |
+| `actions_per_minute` | `actions` divided by the duration in minutes; 0 for a span of no duration. |
+| `app_share` | Share of the span's time per focused application (names cut to 128 characters, at most 16, the rest under `(other)`; `(unknown)` while focus has not been reported, which includes the time after a hole in the video until the next `focus_change`). Empty for a `gap`. |
+| `touches_gap` | The span begins right after lost video or ends right before it. Whatever was being done there is cut off. |
+| `touches_input_paused` | The span begins where input logging resumed or ends where it was paused. |
+| `quality` | See below. |
+
+A span can have no duration: a single click in the middle of idle time is
+an `active` span that starts and ends at the click. Events stamped
+before the first frame or after the last one are counted with the first
+and the last span.
+
+### Quality score
+
+`quality` is a number from 0 to 1 that puts the episodes most likely to
+be useful first. It is deliberately simple, it is built only from the
+fields above, and it is not a judgement of the work. It is 0 for `idle`,
+`input_paused` and `gap`. For `active` and `away`:
+
+```
+length       = min(1, duration / 10 s)
+focus        = share of time in the primary application
+               + half the share of time with unknown focus
+activity     = min(1, actions_per_minute / 6)
+completeness = 1 - 0.5 * touches_gap - 0.5 * touches_input_paused
+quality      = length * (0.4 * focus + 0.3 * activity + 0.3 * completeness)
+```
+
+So an episode of ten seconds or more, in the primary application, with
+an action at least every ten seconds and no cut-off end scores 1; an
+`away` episode scores at most 0.6; a span shorter than ten seconds
+scales down in proportion. The constants are in
+`crates/segcap-core/src/episodes.rs` and in the manifest under
+`derivation.episode_thresholds`. Shares and scores are rounded to four
+decimals.
+
 ## Gaps
 
 A gap is a run of consecutive segments that are not in the export:
@@ -508,7 +601,13 @@ the journal) and contains no file system paths.
       "scroll_coalesce_gap_hns": 3000000, "typing_max_gap_hns": 15000000,
       "post_action_settle_hns": 5000000, "max_action_hold_hns": 6000000000,
       "max_drag_path_points": 50000
-    }
+    },
+    "episode_thresholds": {
+      "idle_gap_hns": 300000000, "quality_full_length_hns": 100000000,
+      "quality_full_actions_per_minute": 6.0, "quality_weight_focus": 0.4,
+      "quality_weight_activity": 0.3, "quality_weight_completeness": 0.3
+    },
+    "primary_app": "Resolve.exe"
   },
   "clips": [
     {
@@ -533,11 +632,13 @@ the journal) and contains no file system paths.
     "source_bytes": 137292, "bytes": 149207,
     "events": 140, "events_by_type": { "mouse_move": 140 },
     "events_without_frame": 0,
-    "actions": 0, "actions_by_type": {}
+    "actions": 0, "actions_by_type": {},
+    "episodes": 1, "episodes_by_kind": { "active": 1 }
   },
   "files": [
     { "path": "README.md", "bytes": 4301, "sha256": "..." },
     { "path": "actions.jsonl", "bytes": 0, "sha256": "..." },
+    { "path": "episodes.jsonl", "bytes": 356, "sha256": "..." },
     { "path": "events.jsonl", "bytes": 15281, "sha256": "..." },
     { "path": "video/clip_0000.mp4", "bytes": 133914, "sha256": "..." }
   ]

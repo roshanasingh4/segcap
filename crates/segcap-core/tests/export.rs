@@ -6,7 +6,7 @@ mod common;
 
 use segcap_core::export::{
     export_session, export_session_with_stats, ExportError, ExportOptions, GapReason, Manifest,
-    ACTIONS_FILE, EVENTS_FILE, MANIFEST_FILE, SCHEMA_VERSION,
+    ACTIONS_FILE, EPISODES_FILE, EVENTS_FILE, MANIFEST_FILE, SCHEMA_VERSION,
 };
 use segcap_core::fmp4;
 use segcap_core::fsutil::sha256_file;
@@ -469,6 +469,7 @@ fn check_export(out: &Path, m: &Manifest) -> Vec<Value> {
         assert_eq!(e["i"], i as u64);
     }
     check_actions(out, m, &events, &frame_tables);
+    check_episodes(out, m);
     let mut by_type: BTreeMap<String, u64> = BTreeMap::new();
     let mut without_frame = 0u64;
     let mut prev_t = i64::MIN;
@@ -599,6 +600,227 @@ fn check_actions(out: &Path, m: &Manifest, events: &[Value], tables: &[Option<Ve
         }
     }
     assert_eq!(m.totals.actions_by_type, by_type);
+}
+
+/// What holds for the episodes of every export: they partition the video
+/// timeline, clip by clip, and account for every action.
+fn check_episodes(out: &Path, m: &Manifest) {
+    let episodes = read_jsonl(out, EPISODES_FILE);
+    assert_eq!(m.totals.episodes, episodes.len() as u64);
+    let mut by_kind: BTreeMap<String, u64> = BTreeMap::new();
+    let mut t = m.clips[0].start_hns;
+    let mut clip = 0usize;
+    for (n, e) in episodes.iter().enumerate() {
+        assert_eq!(e["episode"], n as u64);
+        let kind = e["kind"].as_str().unwrap();
+        *by_kind.entry(kind.to_string()).or_insert(0) += 1;
+        let (start, end) = (
+            e["t_start_hns"].as_i64().unwrap(),
+            e["t_end_hns"].as_i64().unwrap(),
+        );
+        assert_eq!(start, t, "episodes do not join at {e}");
+        assert_eq!(e["duration_hns"], end - start);
+        assert!(end >= start);
+        t = end;
+        if kind == "gap" {
+            // Exactly the stretch between two clips.
+            let c = &m.clips[clip];
+            assert_eq!(start, c.start_hns + c.duration_hns, "{e}");
+            assert_eq!(end, m.clips[clip + 1].start_hns, "{e}");
+            assert!(e["clip"].is_null() && e["first_frame"].is_null(), "{e}");
+            assert_eq!(e["quality"], 0.0);
+            clip += 1;
+            continue;
+        }
+        if e["clip"] != clip as u64 {
+            // Clips that touch (an init change) have no gap span between.
+            clip += 1;
+            assert_eq!(start, m.clips[clip].start_hns, "{e}");
+        }
+        let c = &m.clips[clip];
+        assert_eq!(e["clip"], c.index, "{e}");
+        assert!(
+            start >= c.start_hns && end <= c.start_hns + c.duration_hns,
+            "{e}"
+        );
+        let (first, last) = (
+            e["first_frame"].as_u64().unwrap(),
+            e["last_frame"].as_u64().unwrap(),
+        );
+        assert!(c.first_frame <= first && first <= last, "{e}");
+        assert!(last < c.first_frame + c.frame_count, "{e}");
+        let quality = e["quality"].as_f64().unwrap();
+        assert!((0.0..=1.0).contains(&quality), "{e}");
+        assert!(quality == 0.0 || kind == "active" || kind == "away", "{e}");
+        let by_type = e["actions_by_type"].as_object().unwrap();
+        assert_eq!(
+            e["actions"].as_u64().unwrap(),
+            by_type.values().map(|v| v.as_u64().unwrap()).sum::<u64>()
+        );
+    }
+    assert_eq!(clip, m.clips.len() - 1);
+    let last = m.clips.last().unwrap();
+    assert_eq!(t, last.start_hns + last.duration_hns);
+    assert_eq!(m.totals.episodes_by_kind, by_kind);
+    assert_eq!(
+        episodes
+            .iter()
+            .map(|e| e["actions"].as_u64().unwrap())
+            .sum::<u64>(),
+        m.totals.actions
+    );
+}
+
+/// (kind, start, end) of every episode, times in milliseconds.
+fn spans(episodes: &[Value]) -> Vec<(&str, i64, i64)> {
+    episodes
+        .iter()
+        .map(|e| {
+            (
+                e["kind"].as_str().unwrap(),
+                e["t_start_hns"].as_i64().unwrap() / MS,
+                e["t_end_hns"].as_i64().unwrap() / MS,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn episodes_split_at_idle_focus_pauses_and_gaps() {
+    let mut s = Session::new(false);
+    s.record(0, 480, nominal);
+    let sec = HNS_PER_SEC;
+    let mut script = Script::default();
+    script
+        .focus(sec / 5, "editor.exe")
+        .click(sec, 10, 10)
+        .click(sec + 500 * MS, 300, 10)
+        .click(2 * sec, 600, 10)
+        // Nothing for four seconds, then more work ...
+        .click(6 * sec, 10, 10)
+        .click(6 * sec + 500 * MS, 300, 10)
+        // ... a detour to the browser ...
+        .focus(7 * sec, "browser.exe")
+        .key(7 * sec + 500 * MS, VK_CTRL, true)
+        .tap(7 * sec + 550 * MS, 0x54)
+        .key(7 * sec + 700 * MS, VK_CTRL, false)
+        .focus(8 * sec + 500 * MS, "editor.exe")
+        .click(9 * sec, 10, 10)
+        // ... input logging paused for a second and a half ...
+        .logging(10 * sec, false)
+        .logging(11 * sec + 500 * MS, true)
+        .click(12 * sec, 10, 10);
+    script.install(&s, 4);
+    let opts = ExportOptions {
+        idle_gap_hns: 3 * sec,
+        ..Default::default()
+    };
+    let m = s.export("whole", opts).unwrap();
+    check_export(&s.out("whole"), &m);
+    let episodes = read_jsonl(&s.out("whole"), EPISODES_FILE);
+    assert_eq!(
+        spans(&episodes),
+        [
+            ("active", 0, 2080),
+            ("idle", 2080, 6000),
+            ("active", 6000, 7000),
+            ("away", 7000, 8500),
+            ("active", 8500, 10000),
+            ("input_paused", 10000, 11500),
+            ("active", 11500, 12080),
+            ("idle", 12080, 16000),
+        ]
+    );
+    assert_eq!(m.derivation.primary_app.as_deref(), Some("editor.exe"));
+    assert_eq!(m.derivation.episode_thresholds.idle_gap_hns, 3 * sec);
+    assert_eq!(m.totals.episodes, 8);
+    assert_eq!(m.totals.episodes_by_kind["active"], 4);
+    assert!(m.files.iter().any(|f| f.path == EPISODES_FILE));
+    let first = &episodes[0];
+    assert_eq!(first["actions_by_type"], serde_json::json!({"click": 3}));
+    assert_eq!(
+        (first["clip"].as_u64(), first["first_frame"].as_u64()),
+        (Some(0), Some(0))
+    );
+    // 2.08 s is in frame 62 (2.0667 s to 2.1 s).
+    assert_eq!(first["last_frame"], 62);
+    assert_eq!(episodes[1]["first_frame"], 62);
+    assert_eq!(episodes[1]["last_frame"], 179);
+    // Focus was unknown for the first 0.2 s of 2.08 s.
+    assert_eq!(first["app_share"]["editor.exe"], 0.9038);
+    assert_eq!(first["app_share"]["(unknown)"], 0.0962);
+    assert_eq!(
+        episodes[3]["actions_by_type"],
+        serde_json::json!({"hotkey": 1})
+    );
+    assert_eq!(
+        episodes[3]["app_share"],
+        serde_json::json!({"browser.exe": 1.0})
+    );
+    let flags = |e: &Value| (e["touches_gap"] == true, e["touches_input_paused"] == true);
+    assert_eq!(flags(&episodes[4]), (false, true));
+    assert_eq!(flags(&episodes[6]), (false, true));
+    assert_eq!(flags(&episodes[0]), (false, false));
+    assert_eq!(episodes[5]["actions"], 0);
+    // Idle is a label, not a deletion: the stretch is all there.
+    assert_eq!(episodes[1]["quality"], 0.0);
+    assert!(episodes[0]["quality"].as_f64().unwrap() > 0.0);
+
+    // The default threshold of 30 s sees no idle time in 16 s.
+    let m = s.export("default", ExportOptions::default()).unwrap();
+    check_export(&s.out("default"), &m);
+    assert!(!m.totals.episodes_by_kind.contains_key("idle"));
+    assert_eq!(m.derivation.episode_thresholds.idle_gap_hns, 30 * sec);
+    let too_short = ExportOptions {
+        idle_gap_hns: sec / 2,
+        ..Default::default()
+    };
+    assert!(s.export("short", too_short).is_err());
+
+    // With the third segment (8 s to 12 s) lost, the hole is a span of
+    // its own and the episodes on both sides say that they touch it.
+    s.journal.mark_lost(s.id, 2, "test").unwrap();
+    let m = s
+        .export(
+            "holed",
+            ExportOptions {
+                include_lost_gaps: true,
+                ..opts
+            },
+        )
+        .unwrap();
+    check_export(&s.out("holed"), &m);
+    let episodes = read_jsonl(&s.out("holed"), EPISODES_FILE);
+    assert_eq!(
+        spans(&episodes),
+        [
+            ("active", 0, 2080),
+            ("idle", 2080, 6000),
+            ("active", 6000, 7000),
+            ("away", 7000, 8000),
+            ("gap", 8000, 12000),
+            ("active", 12000, 12080),
+            ("idle", 12080, 16000),
+        ]
+    );
+    assert_eq!(episodes[4]["reason"], "gap");
+    assert_eq!(flags(&episodes[3]), (true, false));
+    assert_eq!(flags(&episodes[5]), (true, false));
+    assert_eq!(flags(&episodes[2]), (false, false));
+    assert_eq!(
+        (
+            episodes[5]["clip"].as_u64(),
+            episodes[5]["first_frame"].as_u64()
+        ),
+        (Some(1), Some(240))
+    );
+    // Same input, same bytes.
+    let again = ExportOptions {
+        include_lost_gaps: true,
+        ..opts
+    };
+    s.export("again", again).unwrap();
+    assert!(tree(&s.out("holed")) == tree(&s.out("again")));
 }
 
 /// Three segments of video (12 s) with one of every kind of action.

@@ -96,6 +96,10 @@ enum Cmd {
         /// the line between their neighbours. 0 keeps the full path.
         #[arg(long, value_name = "PX", default_value_t = 0)]
         drag_path_tolerance: u32,
+        /// Seconds without input after which a stretch is an `idle`
+        /// episode.
+        #[arg(long, value_name = "SECONDS", default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
+        idle_gap_secs: u32,
     },
 }
 
@@ -141,6 +145,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             no_titles,
             reconstruct_text,
             drag_path_tolerance,
+            idle_gap_secs,
         } => {
             let journal_path = data_dir.join(JOURNAL_FILE_NAME);
             // Opening would create an empty journal in a mistyped directory.
@@ -158,6 +163,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 no_titles,
                 reconstruct_text,
                 drag_path_tolerance_px: drag_path_tolerance,
+                idle_gap_hns: i64::from(idle_gap_secs) * HNS_PER_SEC,
             };
             let m = export::export_session(&journal, session, &out, &opts)?;
             print_line(&json!({
@@ -170,6 +176,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 "duration_hns": m.totals.duration_hns,
                 "events": m.totals.events,
                 "actions": m.totals.actions,
+                "episodes": m.totals.episodes,
                 "bytes": m.totals.bytes,
             }))
         }

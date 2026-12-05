@@ -11,6 +11,7 @@ shared clock. This file describes export schema version 2.
 | `manifest.json` | Session facts, the clock, the list of clips and gaps, totals, and the size and SHA-256 of every other file. Read this first. |
 | `events.jsonl` | Every input event of the session, one JSON object per line, sorted by time. |
 | `actions.jsonl` | The events reduced to actions (click, drag, scroll, hotkey, ...), each with the frame to look at before it. Start here for training. |
+| `episodes.jsonl` | The session cut into spans of continuous work, with idle time, pauses and holes labelled. |
 | `video/clip_NNNN.mp4` | The screen recording. Each clip is one unbroken stretch of video as a fragmented MP4 (H.264, plus AAC audio if the session recorded it). |
 | `video/clip_NNNN.frames.jsonl` | Only for a clip whose frames are not evenly spaced: the exact time of every frame. |
 
@@ -144,6 +145,33 @@ The exact limits used (double-click time, drag distance and so on) are in
 `manifest.json` under `derivation.action_thresholds`. Key names come from
 a fixed table based on a US keyboard; the keyboard layout that was really
 in use is not recorded, so trust `vk` and `scan` over `key` and `text`.
+
+## Episodes
+
+`episodes.jsonl` divides the whole recording into consecutive spans. Each
+line has a `kind`:
+
+- `active`: the person is working in their main program
+  (`derivation.primary_app` in the manifest).
+- `away`: they are working in another program.
+- `idle`: no mouse or keyboard input for 30 seconds or more (the exact
+  value is `derivation.episode_thresholds.idle_gap_hns`).
+- `input_paused`: they had switched input logging off.
+- `gap`: no video (see Clips and gaps).
+
+Nothing is removed from the export on these grounds. In particular an
+`idle` span only means that there was no input. The screen may still
+have been changing, for example during a render or while the person
+watched their edit play back. The export does not look at the pictures
+and cannot tell; if it matters, compare the frames of the span.
+
+Each line also gives the span's time range, its `clip` and frame range
+(`first_frame` to `last_frame`), how many actions it contains and of
+which types, `actions_per_minute`, the share of time per program in
+`app_share`, whether it is cut off by missing video (`touches_gap`) or by
+a pause of input logging (`touches_input_paused`), and a `quality` score
+from 0 to 1 that is higher for longer, busier, uninterrupted spans in the
+main program. The score is a sorting aid, nothing more.
 
 ## Redaction
 

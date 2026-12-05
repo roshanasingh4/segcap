@@ -121,6 +121,10 @@ impl ActionKind {
         }
     }
 
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
     /// True for the kinds that exist only because key events do.
     pub fn from_keys(self) -> bool {
         matches!(

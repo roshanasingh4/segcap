@@ -7,6 +7,7 @@
 //!   manifest.json                  schema, session, clock, clips, gaps, totals, hashes
 //!   events.jsonl                   every input event, time ordered, with its frame
 //!   actions.jsonl                  the events reduced to clicks, drags, hotkeys, ...
+//!   episodes.jsonl                 the session cut at idle time, focus changes and holes
 //!   video/clip_0000.mp4            contiguous segments joined into one fMP4
 //!   video/clip_0000.frames.jsonl   only for a clip that is not constant frame rate
 //!   README.md                      the format in plain language
@@ -45,7 +46,13 @@
 //!   [`fmp4::probe_detailed`] (capped, checked arithmetic), sidecars are
 //!   size and line capped, and nothing here panics on bad bytes.
 
-use crate::actions::{Action, ActionThresholds, RawEvent, Reducer, ReducerOptions, VideoContext};
+use crate::actions::{
+    Action, ActionKind, ActionThresholds, RawEvent, Reducer, ReducerOptions, VideoContext,
+};
+use crate::episodes::{
+    Episode, EpisodeClip, EpisodeThresholds, FocusTotals, Segmenter, DEFAULT_IDLE_GAP_HNS,
+    MIN_IDLE_GAP_HNS,
+};
 use crate::fmp4::{self, VIDEO_TIMESCALE};
 use crate::fsutil;
 use crate::journal::{Journal, SegmentRow};
@@ -65,6 +72,7 @@ pub const SCHEMA_VERSION: u32 = 2;
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const EVENTS_FILE: &str = "events.jsonl";
 pub const ACTIONS_FILE: &str = "actions.jsonl";
+pub const EPISODES_FILE: &str = "episodes.jsonl";
 pub const README_FILE: &str = "README.md";
 pub const VIDEO_DIR: &str = "video";
 
@@ -100,8 +108,8 @@ const RESERVED_EVENT_FIELDS: [&str; 8] = [
     "type",
 ];
 
-/// What the caller can choose.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What the caller can choose. Start from `ExportOptions::default()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExportOptions {
     /// Export a session that has unusable segments (lost according to the
     /// journal, or failing verification now), recording each run of them
@@ -122,6 +130,22 @@ pub struct ExportOptions {
     /// this many pixels to the line between the points kept around them.
     /// 0 keeps every recorded point.
     pub drag_path_tolerance_px: u32,
+    /// No input for this long is an `idle` span in `episodes.jsonl`.
+    /// Default 30 s, at least 1 s.
+    pub idle_gap_hns: i64,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            include_lost_gaps: false,
+            no_keys: false,
+            no_titles: false,
+            reconstruct_text: false,
+            drag_path_tolerance_px: 0,
+            idle_gap_hns: DEFAULT_IDLE_GAP_HNS,
+        }
+    }
 }
 
 /// What an export needed while it ran. Not part of the output.
@@ -192,7 +216,7 @@ pub enum ExportError {
 // Manifest
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub schema_version: u32,
     /// Always `"segcap-dataset"`.
@@ -272,11 +296,15 @@ pub struct Redaction {
 
 /// The settings of the action reduction, so that a consumer knows what a
 /// "double click" or a "drag" meant when this export was made.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Derivation {
     /// True if typing runs were written as `type` actions with their text.
     pub reconstruct_text: bool,
     pub action_thresholds: ActionThresholds,
+    pub episode_thresholds: EpisodeThresholds,
+    /// The application with the most focused time: episodes with another
+    /// one in front are `away`. `null` if focus was never reported.
+    pub primary_app: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +376,9 @@ pub struct Totals {
     /// Lines of `actions.jsonl`.
     pub actions: u64,
     pub actions_by_type: BTreeMap<String, u64>,
+    /// Lines of `episodes.jsonl`, of every kind.
+    pub episodes: u64,
+    pub episodes_by_kind: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,6 +415,10 @@ pub fn export_session_with_stats(
         !(opts.reconstruct_text && opts.no_keys),
         "text cannot be reconstructed from an export without key events: \
          --reconstruct-text and --no-keys exclude each other"
+    );
+    anyhow::ensure!(
+        opts.idle_gap_hns >= MIN_IDLE_GAP_HNS,
+        "the idle gap must be at least one second"
     );
     let row = journal
         .session(session)?
@@ -1542,25 +1577,44 @@ impl Builder<'_> {
     }
 }
 
-/// Call `each` with every line of a JSON Lines file this export wrote.
-fn read_jsonl(
-    path: &Path,
-    mut each: impl FnMut(serde_json::Value) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let n = reader
-            .read_until(b'\n', &mut line)
-            .with_context(|| format!("read {}", path.display()))?;
+/// Reads back, line by line, a JSON Lines file this export wrote.
+struct JsonlReader {
+    path: PathBuf,
+    reader: BufReader<File>,
+    line: Vec<u8>,
+}
+
+impl JsonlReader {
+    fn open(path: PathBuf) -> anyhow::Result<Self> {
+        let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        Ok(Self {
+            path,
+            reader: BufReader::with_capacity(256 * 1024, file),
+            line: Vec::new(),
+        })
+    }
+
+    fn next(&mut self) -> anyhow::Result<Option<serde_json::Value>> {
+        self.line.clear();
+        let n = self
+            .reader
+            .read_until(b'\n', &mut self.line)
+            .with_context(|| format!("read {}", self.path.display()))?;
         if n == 0 {
-            return Ok(());
+            return Ok(None);
         }
-        let value = serde_json::from_slice(&line)
-            .with_context(|| format!("internal error: bad line in {}", path.display()))?;
-        each(value)?;
+        serde_json::from_slice(&self.line)
+            .map(Some)
+            .with_context(|| format!("internal error: bad line in {}", self.path.display()))
+    }
+
+    fn next_event(&mut self) -> anyhow::Result<Option<RawEvent>> {
+        let Some(line) = self.next()? else {
+            return Ok(None);
+        };
+        RawEvent::from_json(&line)
+            .map(Some)
+            .context("internal error: event without index")
     }
 }
 
@@ -1581,7 +1635,7 @@ fn derive_actions(
     timelines: &[Timeline],
     opts: &ExportOptions,
     totals: &mut Totals,
-) -> anyhow::Result<FileEntry> {
+) -> anyhow::Result<(FileEntry, Option<String>)> {
     let breaks = video_breaks(clips);
     let frame_at_or_after = |clip: u32, tick: i64| {
         let t = timelines.get(clip as usize)?;
@@ -1616,13 +1670,107 @@ fn derive_actions(
         }
         Ok(())
     };
-    read_jsonl(&root.join(EVENTS_FILE), |line| {
-        let e = RawEvent::from_json(&line).context("internal error: event without index")?;
+    let mut focus = FocusTotals::default();
+    let mut events = JsonlReader::open(root.join(EVENTS_FILE))?;
+    while let Some(e) = events.next_event()? {
+        focus.event(&e);
         reducer.push(&e, &mut ready);
-        write(&mut ready, totals)
-    })?;
+        write(&mut ready, totals)?;
+    }
     reducer.finish(&mut ready);
     write(&mut ready, totals)?;
+    Ok((out.finish()?, focus.primary()))
+}
+
+/// Cut the session into `episodes.jsonl`, from the finished events and
+/// actions.
+fn derive_episodes(
+    root: &Path,
+    clips: &[Clip],
+    timelines: &[Timeline],
+    gaps: &[Gap],
+    opts: &ExportOptions,
+    primary: Option<&str>,
+    totals: &mut Totals,
+) -> anyhow::Result<FileEntry> {
+    let episode_clips: Vec<EpisodeClip> = clips
+        .iter()
+        .enumerate()
+        .map(|(n, c)| EpisodeClip {
+            start_hns: c.start_hns,
+            end_hns: c.start_hns + c.duration_hns,
+            after_gap: c.starts_after == "gap",
+            after_hole: n > 0 && clips[n - 1].end_ticks != c.start_ticks,
+        })
+        .collect();
+    let trailing_gap = match (gaps.last(), clips.last()) {
+        (Some(g), Some(c)) => g.first_segment > c.last_segment,
+        _ => false,
+    };
+    // First and last frame of a span: the frame on screen when it starts,
+    // and the last one that starts before it ends.
+    let frames = |clip: u32, start_hns: i64, end_hns: i64| {
+        let Some(t) = timelines.get(clip as usize) else {
+            return (0, 0);
+        };
+        let tick = |hns: i64| u64::try_from(fmp4::hns_to_ticks(hns, VIDEO_TIMESCALE)).unwrap_or(0);
+        let last_tick = t.end.saturating_sub(1).max(t.start);
+        let first = tick(start_hns).clamp(t.start, last_tick);
+        let last = tick(end_hns).saturating_sub(1).clamp(first, last_tick);
+        (
+            t.first_frame + t.frame_at(first),
+            t.first_frame + t.frame_at(last),
+        )
+    };
+    let mut segmenter = Segmenter::new(
+        opts.idle_gap_hns,
+        &episode_clips,
+        trailing_gap,
+        primary,
+        &frames,
+    );
+    let mut out = HashingWriter::create(root, EPISODES_FILE)?;
+    let mut ready: Vec<Episode> = Vec::new();
+    let mut write = |ready: &mut Vec<Episode>| -> anyhow::Result<()> {
+        for e in ready.drain(..) {
+            let mut line = serde_json::to_vec(&e)?;
+            line.push(b'\n');
+            out.put(&line)?;
+        }
+        Ok(())
+    };
+    let mut events = JsonlReader::open(root.join(EVENTS_FILE))?;
+    let mut actions = JsonlReader::open(root.join(ACTIONS_FILE))?;
+    let mut action = actions.next()?;
+    // An action belongs to the span that is open right after its first
+    // event, so it is counted before the next event is looked at.
+    let mut count_until = |segmenter: &mut Segmenter, before: u64| -> anyhow::Result<()> {
+        while let Some(a) = &action {
+            let first = a["events"][0].as_u64();
+            let kind = a["type"].as_str().and_then(ActionKind::parse);
+            let (Some(first), Some(kind)) = (first, kind) else {
+                anyhow::bail!("internal error: bad line in {ACTIONS_FILE}");
+            };
+            if first >= before {
+                break;
+            }
+            segmenter.action(kind);
+            action = actions.next()?;
+        }
+        Ok(())
+    };
+    while let Some(e) = events.next_event()? {
+        count_until(&mut segmenter, e.i)?;
+        segmenter.event(&e, &mut ready);
+        write(&mut ready)?;
+    }
+    count_until(&mut segmenter, u64::MAX)?;
+    let by_kind = segmenter.finish(&mut ready);
+    write(&mut ready)?;
+    for (kind, n) in by_kind {
+        totals.episodes += n;
+        totals.episodes_by_kind.insert(kind.to_string(), n);
+    }
     out.finish()
 }
 
@@ -1699,7 +1847,17 @@ fn build(
         ..
     } = b;
     files.push(events_out.finish()?);
-    files.push(derive_actions(root, &clips, &timelines, opts, &mut totals)?);
+    let (actions, primary_app) = derive_actions(root, &clips, &timelines, opts, &mut totals)?;
+    files.push(actions);
+    files.push(derive_episodes(
+        root,
+        &clips,
+        &timelines,
+        &gaps,
+        opts,
+        primary_app.as_deref(),
+        &mut totals,
+    )?);
     files.push(write_small(root, README_FILE, README.as_bytes())?);
     files.sort_by(|a, b| a.path.cmp(&b.path));
     totals.clips = clips.len() as u32;
@@ -1758,6 +1916,8 @@ fn build(
         derivation: Derivation {
             reconstruct_text: opts.reconstruct_text,
             action_thresholds: ActionThresholds::current(opts.drag_path_tolerance_px),
+            episode_thresholds: EpisodeThresholds::current(opts.idle_gap_hns),
+            primary_app,
         },
         clips,
         gaps,
