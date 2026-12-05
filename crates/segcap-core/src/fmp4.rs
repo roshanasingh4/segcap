@@ -494,6 +494,19 @@ fn plan_track<'a>(
     let mut end = 0u64;
     for (i, s) in samples.iter().enumerate() {
         ensure!(s.dts >= 0, "negative dts {} on track {track_id}", s.dts);
+        // An empty sample can never be decoded, and salvage would read a
+        // fragment holding one as corrupt.
+        ensure!(
+            !s.data.is_empty(),
+            "empty sample at dts {} on track {track_id}",
+            s.dts
+        );
+        ensure!(
+            u32::try_from(s.data.len()).is_ok(),
+            "sample of {} bytes at dts {} on track {track_id} is too large",
+            s.data.len(),
+            s.dts
+        );
         let t = hns_to_ticks(s.dts, timescale);
         if i == 0 {
             if let Some(prev) = prev_last_dts_ticks {
@@ -1014,10 +1027,17 @@ fn parse_trak(p: &[u8]) -> Result<TrackInfo, FormatError> {
 }
 
 fn parse_moov(p: &[u8]) -> Result<Vec<TrackInfo>, FormatError> {
-    let mut tracks = Vec::new();
+    let mut tracks: Vec<TrackInfo> = Vec::new();
     for (t, body) in children(p)? {
         if &t == b"trak" {
-            tracks.push(parse_trak(body)?);
+            if tracks.len() >= MAX_TRACKS {
+                return Err(malformed("too many tracks"));
+            }
+            let tr = parse_trak(body)?;
+            if tracks.iter().any(|o| o.id == tr.id) {
+                return Err(malformed(format!("duplicate track id {}", tr.id)));
+            }
+            tracks.push(tr);
         }
     }
     if let Some(mvex) = child(p, b"mvex")? {
@@ -1041,7 +1061,13 @@ fn parse_moov(p: &[u8]) -> Result<Vec<TrackInfo>, FormatError> {
 
 /// Hostile-input limits. The server runs [`probe`] on uploaded files, so no
 /// field may make it allocate, loop or compute without bound.
-const MAX_SAMPLES_PER_TRUN: u32 = 1_000_000;
+/// Samples per moof, summed over all its truns and trafs.
+const MAX_SAMPLES_PER_MOOF: u32 = 1_000_000;
+/// Tracks per file; segcap writes two. Bounds every per-traf track lookup.
+const MAX_TRACKS: usize = 8;
+/// Top-level boxes skipped (free, skip, uuid, ...) per file, before the
+/// moov and between fragments together.
+const MAX_SKIPPED_BOXES: u32 = 10_000;
 /// Upper bound on fragments scanned per file (a 60 s segment has 60).
 const MAX_FRAGMENTS: u32 = if cfg!(test) { 64 } else { 100_000 };
 /// Upper bound on the boxes read into memory.
@@ -1072,7 +1098,7 @@ fn parse_moof(
     tracks: &[TrackInfo],
     collect_samples: bool,
 ) -> Result<Vec<TrafInfo>, FormatError> {
-    let mut out = Vec::new();
+    let mut out: Vec<TrafInfo> = Vec::new();
     let mut total_samples = 0u32;
     for (t, traf) in children(p)? {
         if &t != b"traf" {
@@ -1086,6 +1112,9 @@ fn parse_moof(
             .iter()
             .find(|tr| tr.id == track_id)
             .ok_or_else(|| malformed(format!("traf for unknown track {track_id}")))?;
+        if out.iter().any(|o| o.track_id == track_id) {
+            return Err(malformed(format!("second traf for track {track_id}")));
+        }
         let base = if flags & TFHD_BASE_DATA_OFFSET != 0 {
             r.u64()?
         } else {
@@ -1118,6 +1147,9 @@ fn parse_moof(
             sample_ranges: Vec::new(),
         };
         let mut cursor = base;
+        // End of the previous trun's data in this traf: runs must be
+        // ascending and must not overlap.
+        let mut prev_end = 0u64;
         for (t, body) in children(traf)? {
             match &t {
                 b"tfdt" => {
@@ -1151,15 +1183,17 @@ fn parse_moof(
                         .filter(|&&f| tf & f != 0)
                         .count();
                     // Bound the count before looping: by what the payload can
-                    // hold, or by a fixed cap when no per-sample fields exist.
+                    // hold, and by a fixed cap on the whole moof.
                     let remaining = body.len() - r.p;
-                    let cap = remaining
-                        .checked_div(per_sample)
-                        .map_or(MAX_SAMPLES_PER_TRUN as usize, |c| {
-                            c.min(MAX_SAMPLES_PER_TRUN as usize)
-                        });
-                    if count as usize > cap {
-                        return Err(malformed("trun sample count too large"));
+                    if per_sample > 0 && count as usize > remaining / per_sample {
+                        return Err(malformed("trun sample count exceeds the box"));
+                    }
+                    total_samples = total_samples
+                        .checked_add(count)
+                        .filter(|&n| n <= MAX_SAMPLES_PER_MOOF)
+                        .ok_or_else(|| malformed("too many samples in one moof"))?;
+                    if cursor < prev_end {
+                        return Err(malformed("trun data overlaps the previous run"));
                     }
                     if count > 0 && tf & TRUN_SIZE == 0 && def_size == 0 {
                         return Err(malformed("trun without sample sizes"));
@@ -1202,14 +1236,12 @@ fn parse_moof(
                         .ok_or_else(|| malformed("sample count overflow"))?;
                     let end = add(cursor, size_sum)?;
                     info.data.push((cursor, end));
+                    prev_end = end;
                     cursor = end;
                 }
                 _ => {}
             }
         }
-        total_samples = total_samples
-            .checked_add(info.samples)
-            .ok_or_else(|| malformed("sample count overflow"))?;
         out.push(info);
     }
     if total_samples == 0 {
@@ -1285,6 +1317,7 @@ struct Scanner {
     video: TrackInfo,
     audio: Option<TrackInfo>,
     init_len: u64,
+    skipped_before_moov: u32,
 }
 
 impl Scanner {
@@ -1296,6 +1329,7 @@ impl Scanner {
         // ftyp then moov (free/skip/uuid allowed in between).
         let mut pos = 0u64;
         let mut seen_ftyp = false;
+        let mut skipped = 0u32;
         let (tracks, init_len) = loop {
             let Some(h) = read_header(&mut f, pos, file_len)? else {
                 return Err(malformed("file ends before the init segment is complete").into());
@@ -1308,7 +1342,12 @@ impl Scanner {
                 b"moov" if seen_ftyp => {
                     break (parse_moov(&read_payload(&mut f, &h, MAX_MOOV)?)?, h.end)
                 }
-                b"free" | b"skip" | b"uuid" if seen_ftyp => {}
+                b"free" | b"skip" | b"uuid" if seen_ftyp => {
+                    skipped += 1;
+                    if skipped > MAX_SKIPPED_BOXES {
+                        return Err(malformed("too many boxes before moov").into());
+                    }
+                }
                 t => {
                     return Err(malformed(format!(
                         "unexpected box '{}' at {pos} before moov",
@@ -1319,6 +1358,9 @@ impl Scanner {
             }
             pos = h.end;
         };
+        if skipped > 0 {
+            tracing::debug!(skipped, "skipped boxes before moov");
+        }
         let video = tracks
             .iter()
             .find(|t| &t.handler == b"vide")
@@ -1332,6 +1374,7 @@ impl Scanner {
             video,
             audio,
             init_len,
+            skipped_before_moov: skipped,
         })
     }
 
@@ -1356,6 +1399,7 @@ impl Scanner {
         };
         let mut video_start: Option<u64> = None;
         let mut video_end: u64 = 0;
+        let mut skipped = self.skipped_before_moov;
         let mut pos = self.init_len;
         while rep.fragments < MAX_FRAGMENTS {
             let Some(h) = read_header(&mut self.f, pos, file_len)? else {
@@ -1369,6 +1413,11 @@ impl Scanner {
                     let Some(frag) = self.fragment_at(&h, file_len, video_end, false)? else {
                         break;
                     };
+                    // Video decode time must not go backwards: a fragment
+                    // that starts before the previous one ended is corrupt.
+                    if frag.has_video && video_start.is_some() && frag.span.0 < video_end {
+                        break;
+                    }
                     let (Some(video_samples), Some(audio_samples)) = (
                         rep.video_samples.checked_add(frag.video_samples),
                         rep.audio_samples.checked_add(frag.audio_samples),
@@ -1395,7 +1444,13 @@ impl Scanner {
                     pos = frag.end;
                 }
                 // Boxes that may legally sit between fragments.
-                b"free" | b"skip" | b"styp" | b"sidx" | b"prft" | b"emsg" | b"uuid" => pos = h.end,
+                b"free" | b"skip" | b"styp" | b"sidx" | b"prft" | b"emsg" | b"uuid" => {
+                    skipped += 1;
+                    if skipped > MAX_SKIPPED_BOXES {
+                        break;
+                    }
+                    pos = h.end;
+                }
                 _ => break,
             }
         }
@@ -1431,12 +1486,16 @@ impl Scanner {
             return Ok(None);
         }
         let body = (mdat.start + mdat.header_len, mdat.end);
-        let in_mdat = trafs
-            .iter()
-            .flat_map(|t| t.data.iter())
-            .all(|&(s, e)| s >= body.0 && e <= body.1);
-        if !in_mdat {
-            return Ok(None); // sample data points outside its mdat: corrupt
+        // Every run must lie inside this mdat, and no two runs may share
+        // bytes (so the sample sizes sum to at most the mdat payload).
+        let mut ranges: Vec<(u64, u64)> =
+            trafs.iter().flat_map(|t| t.data.iter().copied()).collect();
+        ranges.sort_unstable();
+        let in_mdat = ranges.iter().all(|&(s, e)| s >= body.0 && e <= body.1);
+        let disjoint = ranges.windows(2).all(|w| w[0].1 <= w[1].0);
+        let total: u64 = ranges.iter().map(|&(s, e)| e - s).sum();
+        if !in_mdat || !disjoint || total > body.1 - body.0 {
+            return Ok(None); // sample data outside its mdat or aliased: corrupt
         }
         let mut frag = Fragment {
             end: mdat.end,
@@ -1478,24 +1537,29 @@ impl Scanner {
         let Some(frag) = self.fragment_at(&h, self.file_len, 0, true)? else {
             return Ok(false);
         };
-        let mut buf = Vec::new();
+        // Read only the 4-byte NAL lengths, skipping NAL bodies; samples are
+        // ascending, so a buffered reader mostly seeks within its buffer.
+        let mut r = std::io::BufReader::with_capacity(64 * 1024, &self.f);
+        let mut pos = r.seek(SeekFrom::Start(0))?;
         for (start, size) in frag.video_sample_ranges {
-            buf.resize(size as usize, 0);
-            self.f.seek(SeekFrom::Start(start))?;
-            self.f.read_exact(&mut buf)?;
-            let mut p = 0usize;
-            while p < buf.len() {
-                if buf.len() - p < 4 {
+            if size == 0 {
+                return Ok(false);
+            }
+            let end = start + u64::from(size);
+            let mut p = start;
+            while p < end {
+                if end - p < 4 {
                     return Ok(false);
                 }
-                let n = u32::from_be_bytes([buf[p], buf[p + 1], buf[p + 2], buf[p + 3]]) as usize;
-                if n == 0 || n > buf.len() - p - 4 {
+                r.seek_relative(p as i64 - pos as i64)?;
+                let mut len = [0u8; 4];
+                r.read_exact(&mut len)?;
+                pos = p + 4;
+                let n = u64::from(u32::from_be_bytes(len));
+                if n == 0 || n > end - p - 4 {
                     return Ok(false);
                 }
                 p += 4 + n;
-            }
-            if buf.is_empty() {
-                return Ok(false);
             }
         }
         Ok(true)
@@ -1524,10 +1588,11 @@ pub fn probe(path: &Path) -> anyhow::Result<ProbeReport> {
 /// Truncate a crashed segment to its last complete fragment. Returns the
 /// report for the salvaged file, or `None` if not even one fragment survived.
 ///
-/// Beyond [`probe`]'s structural checks, the last fragments' video payloads
-/// must be well-formed AVCC (see `video_payload_plausible`); trailing
-/// fragments that fail are dropped, which catches a zero-filled tail after
-/// power loss.
+/// Beyond [`probe`]'s structural checks, the video payloads of the last two
+/// fragments must be well-formed AVCC (see `video_payload_plausible`);
+/// trailing fragments that fail are dropped, which catches a zero-filled
+/// tail after power loss. Plausibility alone never empties a file: if the
+/// first fragment fails too, the structurally valid fragments are kept.
 ///
 /// I/O errors (including a missing file) are returned as errors so the
 /// caller never deletes data it merely failed to read. A file whose init
@@ -1539,20 +1604,38 @@ pub fn salvage(path: &Path) -> anyhow::Result<Option<ProbeReport>> {
         Err(e) => return Err(e),
     };
     let mut rep = scanner.scan(u64::MAX)?;
-    while let Some(last) = rep.fragment_ranges.last() {
-        if scanner.video_payload_plausible(last.offset)? {
-            break;
-        }
-        tracing::warn!(
-            path = %path.display(),
-            offset = last.offset,
-            "dropping a fragment whose video payload is not valid AVCC"
-        );
-        let limit = last.offset;
-        rep = scanner.scan(limit)?;
-    }
     if rep.fragments == 0 {
         return Ok(None);
+    }
+    // Only the last two fragments can hold data that never reached the
+    // disk: earlier ones were sync_data'ed before the next was written.
+    let n = rep.fragment_ranges.len();
+    let mut first_bad = None;
+    for i in n.saturating_sub(2)..n {
+        if !scanner.video_payload_plausible(rep.fragment_ranges[i].offset)? {
+            first_bad = Some(i);
+            break;
+        }
+    }
+    match first_bad {
+        Some(0) => {
+            // Never delete a structurally valid file on these grounds alone.
+            tracing::warn!(
+                path = %path.display(),
+                "every fragment fails the AVCC check; keeping them all"
+            );
+        }
+        Some(i) => {
+            let limit = rep.fragment_ranges[i].offset;
+            tracing::warn!(
+                path = %path.display(),
+                offset = limit,
+                dropped = n - i,
+                "dropping trailing fragments whose video payload is not valid AVCC"
+            );
+            rep = scanner.scan(limit)?;
+        }
+        None => {}
     }
     drop(scanner);
     let f = OpenOptions::new()
@@ -2130,5 +2213,232 @@ mod tests {
         let init = build_init(&video_cfg(), None).unwrap();
         let at = find(&init, b"colr", 0);
         assert_eq!(&init[at + 4..at + 15], b"nclx\0\x01\0\x01\0\x01\0");
+    }
+
+    // Box builders for crafted inputs (mirroring the review harness).
+    fn cbx(t: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(t);
+        v.extend_from_slice(body);
+        v
+    }
+    fn ctfhd(flags: u32, id: u32, extra: &[u8]) -> Vec<u8> {
+        cbx(
+            b"tfhd",
+            &[&flags.to_be_bytes()[..], &id.to_be_bytes(), extra].concat(),
+        )
+    }
+    fn ctfdt(t: u64) -> Vec<u8> {
+        cbx(
+            b"tfdt",
+            &[&(1u32 << 24).to_be_bytes()[..], &t.to_be_bytes()].concat(),
+        )
+    }
+    /// One-sample video fragment with its payload right after the moof.
+    fn cfrag(tfdt: u64, dur: u32, payload: &[u8]) -> Vec<u8> {
+        let trun = cbx(
+            b"trun",
+            &[0x301u32, 1, 88, dur, payload.len() as u32]
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let moof = cbx(
+            b"moof",
+            &cbx(
+                b"traf",
+                &[ctfhd(0x02_0000, 1, &[]), ctfdt(tfdt), trun].concat(),
+            ),
+        );
+        assert_eq!(moof.len(), 80);
+        [moof, cbx(b"mdat", payload)].concat()
+    }
+    fn init_of(data: &[u8]) -> Vec<u8> {
+        let ftyp = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+        let moov = u32::from_be_bytes(data[ftyp..ftyp + 4].try_into().unwrap()) as usize;
+        data[..ftyp + moov].to_vec()
+    }
+
+    #[test]
+    fn total_samples_per_moof_are_capped_and_runs_may_not_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, data, _) = sample_file(dir.path());
+        let init = init_of(&data);
+        // 200 truns of 1M samples, default size 1, all over one 1 MB mdat.
+        let build = |n: usize, count: u32| {
+            let moof_len = 8 + 8 + 20 + 20 + n * 20;
+            let mut traf = [ctfhd(0x02_0010, 1, &1u32.to_be_bytes()), ctfdt(0)].concat();
+            for _ in 0..n {
+                let body: Vec<u8> = [1u32, count, moof_len as u32 + 8]
+                    .iter()
+                    .flat_map(|v| v.to_be_bytes())
+                    .collect();
+                traf.extend(cbx(b"trun", &body));
+            }
+            let moof = cbx(b"moof", &cbx(b"traf", &traf));
+            assert_eq!(moof.len(), moof_len);
+            [init.clone(), moof, cbx(b"mdat", &vec![1u8; 1_000_000])].concat()
+        };
+        let p = dir.path().join("t.mp4");
+        std::fs::write(&p, build(200, 1_000_000)).unwrap();
+        assert_eq!(probe(&p).unwrap().fragments, 0);
+        assert!(salvage(&p).unwrap().is_none());
+        // Two runs over the same bytes: aliased, rejected.
+        std::fs::write(&p, build(2, 10)).unwrap();
+        assert_eq!(probe(&p).unwrap().fragments, 0);
+        // One run of 1M one-byte samples is legal, and salvage stays cheap.
+        std::fs::write(&p, build(1, 1_000_000)).unwrap();
+        assert_eq!(probe(&p).unwrap().video_samples, 1_000_000);
+        assert_eq!(salvage(&p).unwrap().unwrap().fragments, 1);
+    }
+
+    #[test]
+    fn track_and_traf_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, data, _) = sample_file(dir.path());
+        let init = init_of(&data);
+        let ftyp = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+        let trak = |id: u32, h: &[u8; 4]| {
+            let tkhd = cbx(b"tkhd", &[&[0u8; 12][..], &id.to_be_bytes()].concat());
+            let mdhd = cbx(
+                b"mdhd",
+                &[&[0u8; 12][..], &90_000u32.to_be_bytes()].concat(),
+            );
+            let hdlr = cbx(b"hdlr", &[&[0u8; 8][..], h].concat());
+            cbx(
+                b"trak",
+                &[tkhd, cbx(b"mdia", &[mdhd, hdlr].concat())].concat(),
+            )
+        };
+        let p = dir.path().join("t.mp4");
+        // Nine tracks, and two tracks sharing an id, are both refused.
+        let many: Vec<u8> = (1..=9).flat_map(|i| trak(i, b"vide")).collect();
+        std::fs::write(&p, [&data[..ftyp], &cbx(b"moov", &many)].concat()).unwrap();
+        assert!(is_format_error(&probe(&p).unwrap_err()));
+        let dup = [trak(1, b"vide"), trak(1, b"soun")].concat();
+        std::fs::write(&p, [&data[..ftyp], &cbx(b"moov", &dup)].concat()).unwrap();
+        assert!(is_format_error(&probe(&p).unwrap_err()));
+        // A second traf for the same track in one moof ends the scan.
+        let mk = |t: u64| {
+            let trun: Vec<u8> = [0x301u32, 1, 160, 3000, 5]
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect();
+            cbx(
+                b"traf",
+                &[ctfhd(0x02_0000, 1, &[]), ctfdt(t), cbx(b"trun", &trun)].concat(),
+            )
+        };
+        let moof = cbx(b"moof", &[mk(0), mk(1 << 40)].concat());
+        assert_eq!(moof.len(), 152);
+        let d = [init.clone(), moof, cbx(b"mdat", &[0, 0, 0, 1, 0x41])].concat();
+        std::fs::write(&p, d).unwrap();
+        assert_eq!(probe(&p).unwrap().fragments, 0);
+    }
+
+    #[test]
+    fn skipped_boxes_are_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, data, ends) = sample_file(dir.path());
+        let ftyp = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+        let frees = |n: usize| cbx(b"free", &[]).repeat(n);
+        let p = dir.path().join("t.mp4");
+        // Before the moov: refused past the cap, fine below it.
+        let d = [
+            &data[..ftyp],
+            &frees(MAX_SKIPPED_BOXES as usize + 1),
+            &data[ftyp..],
+        ]
+        .concat();
+        std::fs::write(&p, d).unwrap();
+        assert!(is_format_error(&probe(&p).unwrap_err()));
+        let d = [&data[..ftyp], &frees(100), &data[ftyp..]].concat();
+        std::fs::write(&p, d).unwrap();
+        assert_eq!(probe(&p).unwrap().fragments, 3);
+        // Between fragments: the scan ends at the cap, keeping the prefix.
+        let m = ends[0] as usize;
+        let d = [
+            &data[..m],
+            &frees(MAX_SKIPPED_BOXES as usize + 1),
+            &data[m..],
+        ]
+        .concat();
+        std::fs::write(&p, d).unwrap();
+        assert_eq!(probe(&p).unwrap().fragments, 1);
+    }
+
+    #[test]
+    fn video_time_going_backwards_ends_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, data, _) = sample_file(dir.path());
+        let init = init_of(&data);
+        let nal = [0u8, 0, 0, 1, 0x41];
+        let p = dir.path().join("t.mp4");
+        let d = [
+            init.clone(),
+            cfrag(900_000, 3000, &nal),
+            cfrag(0, 3000, &nal),
+        ]
+        .concat();
+        std::fs::write(&p, d).unwrap();
+        let r = probe(&p).unwrap();
+        assert_eq!(r.fragments, 1);
+        assert_eq!(r.start_hns, 100_000_000);
+        // Overlapping (starts before the previous end) is just as bad.
+        let d = [init, cfrag(0, 3000, &nal), cfrag(2999, 3000, &nal)].concat();
+        std::fs::write(&p, d).unwrap();
+        assert_eq!(probe(&p).unwrap().fragments, 1);
+    }
+
+    #[test]
+    fn salvage_checks_only_the_tail_and_never_empties_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, data, _) = sample_file(dir.path());
+        let init = init_of(&data);
+        let good = [0u8, 0, 0, 1, 0x41];
+        let zero = [0u8; 5];
+        let p = dir.path().join("t.mp4");
+        // Zero-filled first fragment, good tail: only the tail is checked
+        // (the start was synced long ago), so all three are kept.
+        let d = [
+            init.clone(),
+            cfrag(0, 3000, &zero),
+            cfrag(3000, 3000, &good),
+            cfrag(6000, 3000, &good),
+        ]
+        .concat();
+        std::fs::write(&p, &d).unwrap();
+        assert_eq!(salvage(&p).unwrap().unwrap().fragments, 3);
+        // Every fragment zero-filled: structurally valid, so kept rather
+        // than deleted.
+        let d = [
+            init.clone(),
+            cfrag(0, 3000, &zero),
+            cfrag(3000, 3000, &zero),
+        ]
+        .concat();
+        std::fs::write(&p, &d).unwrap();
+        let s = salvage(&p).unwrap().unwrap();
+        assert_eq!(s.fragments, 2);
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), d.len() as u64);
+        // Empty sample in the last fragment: dropped, the rest kept.
+        let d = [init, cfrag(0, 3000, &good), cfrag(3000, 3000, &[])].concat();
+        std::fs::write(&p, &d).unwrap();
+        assert_eq!(salvage(&p).unwrap().unwrap().fragments, 1);
+    }
+
+    #[test]
+    fn writer_rejects_empty_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("e.mp4");
+        let mut w = Fmp4Writer::create(&p, &video_cfg(), Some(&audio_cfg())).unwrap();
+        let mut v = vsample(0, true, 8);
+        v.data.clear();
+        assert!(w.write_fragment(&[v]).is_err());
+        let mut a = asample(0);
+        a.data.clear();
+        assert!(w.write_fragment(&[vsample(0, true, 8), a]).is_err());
+        assert_eq!(w.fragments(), 0);
+        w.write_fragment(&[vsample(0, true, 8)]).unwrap();
     }
 }
