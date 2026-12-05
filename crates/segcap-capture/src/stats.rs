@@ -25,6 +25,8 @@ pub struct Counters {
     pub encoder: Mutex<Option<crate::EncoderInfo>>,
     pub capture_method: Mutex<Option<String>>,
     pub error: Mutex<Option<String>>,
+    /// Encoder submission to output, per frame (see [`crate::latency`]).
+    pub encode_latency: Mutex<crate::latency::LatencyHistogram>,
 }
 
 impl Counters {
@@ -69,6 +71,11 @@ impl Counters {
             current_segment: self.current_segment.load(Relaxed),
             device_recoveries: self.device_recoveries.load(Relaxed),
             process_cpu_percent: cpu_percent,
+            encode_latency: self
+                .encode_latency
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .summary(),
             error: self.error.lock().unwrap_or_else(|p| p.into_inner()).clone(),
         }
     }
@@ -103,6 +110,9 @@ pub struct RecorderStats {
     /// Process CPU usage since the previous `stats()` call, as a percentage
     /// of all logical processors (0..=100).
     pub process_cpu_percent: Option<f64>,
+    /// Time from handing a frame to the encoder until its access unit came
+    /// out, over the whole session so far. `None` until a frame was matched.
+    pub encode_latency: Option<crate::latency::LatencySummary>,
     pub error: Option<String>,
 }
 

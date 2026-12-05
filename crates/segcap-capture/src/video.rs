@@ -41,7 +41,7 @@ use std::sync::atomic::{
     Ordering::{Acquire, Relaxed},
 };
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct VideoSettings {
@@ -152,6 +152,8 @@ struct Session {
     /// after a (re)build, which forces the next frame to be an IDR.
     last_slot: Option<u64>,
     last_pts: Option<i64>,
+    /// Submission instants of frames still inside the encoder.
+    submitted: crate::latency::SubmitTracker,
 }
 
 const MAX_DEVICE_RECOVERIES: u32 = 3;
@@ -182,6 +184,7 @@ impl VideoThread {
             params: None,
             last_slot: None,
             last_pts: None,
+            submitted: Default::default(),
         };
         if let Err(e) = self.capture_loop(stack, clock, &mut session) {
             let msg = format!("{e:#}");
@@ -359,6 +362,7 @@ impl VideoThread {
             }
         };
         let force = keyframe_due(session.last_slot, tick.slot, session.fps);
+        session.submitted.submit(tick.pts, Instant::now());
         let outs = stack.encoder.encode(&vf, tick.pts, tick.duration, force)?;
         session.last_slot = Some(tick.slot);
         for o in outs {
@@ -373,6 +377,13 @@ impl VideoThread {
         encoder: &VideoEncoder,
         session: &mut Session,
     ) -> Result<()> {
+        if let Some(latency) = session.submitted.complete(out.pts, Instant::now()) {
+            self.counters
+                .encode_latency
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record(latency);
+        }
         let au = match annexb_to_avcc(&out.annexb) {
             Ok(au) => au,
             Err(e) => {
