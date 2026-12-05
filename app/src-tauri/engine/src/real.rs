@@ -1244,6 +1244,14 @@ impl Inner {
         // while the last segment is being written. A reading taken after
         // the seal would then be from after the resume, and a pending
         // restart measuring from it would never see that sleep.
+        //
+        // Everything a pending restart times is counted from here, so
+        // also the pause before the first attempt (`first_delay`, and the
+        // 20 s of a suspend with no sleep): from when the interruption
+        // was noticed, not from the end of the seal. A seal that takes
+        // longer than the pause is followed by the attempt at once; if
+        // the display is not back by then, the attempt fails and is
+        // repeated like any other.
         let now = self.backend.clocks();
         let outcome = match catch_unwind(AssertUnwindSafe(|| active.stop())) {
             Ok(Ok(outcome)) => outcome,

@@ -37,7 +37,9 @@ pub struct RestartPolicy {
     /// interruption.
     pub window: Duration,
     /// Wait before the first attempt, for interruptions other than a
-    /// suspend: lets the display stack settle.
+    /// suspend: lets the display stack settle. Counted from the moment
+    /// the interruption was noticed, before the recording is sealed, so
+    /// the time the seal takes is part of it.
     pub first_delay: Duration,
     /// After a suspend: how long the machine must have been back before
     /// the new session starts (devices reappear over the first seconds).

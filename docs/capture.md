@@ -189,7 +189,9 @@ The tray app answers a restartable stop by starting a new session itself:
   was sealed. That is still an observed sleep. The stop summary says how
   long the recorder saw the machine asleep (`slept_secs`), and the app
   reads its own clocks before it seals, not after;
-- every other restartable reason: after 2 seconds;
+- every other restartable reason: after 2 seconds, counted from the
+  moment the app noticed the interruption (sealing the interrupted
+  session is part of the 2 seconds, not added to them);
 - an attempt that fails (the display is not back yet) is repeated after
   2, 4, 8, 16 and then every 30 seconds, for up to 10 minutes of awake
   time;

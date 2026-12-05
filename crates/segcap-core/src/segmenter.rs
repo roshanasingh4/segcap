@@ -566,7 +566,8 @@ impl Segmenter {
                 .log_event(session_id, TRAILING_EVENTS_KIND, detail)
                 .map(|_| ())
                 .inspect_err(|e| {
-                    tracing::warn!(error = %format!("{e:#}"), part, "could not keep trailing input events in the journal");
+                    let events = detail["events"].as_array().map_or(0, Vec::len);
+                    tracing::warn!(error = %format!("{e:#}"), part, events, "could not keep trailing input events in the journal");
                 })
         });
         if omitted > 0 || written < kept {

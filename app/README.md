@@ -38,7 +38,7 @@ anything worth testing belongs in `engine/`.
 cd app
 npm ci
 npm run build                 # typecheck + build ui/dist
-npm test                      # unit tests of the UI logic (node --test)
+npm test                      # unit tests of the UI logic (node --test; Node 22.18 or newer)
 npm run tauri dev -- --features mock-engine   # run with the simulated recorder
 npm run tauri build           # Windows: NSIS installer in src-tauri/target/release/bundle
 npm run dev                   # UI only, in a browser, with a simulated recorder
