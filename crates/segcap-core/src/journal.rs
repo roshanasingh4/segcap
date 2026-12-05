@@ -466,6 +466,29 @@ impl Journal {
         })
     }
 
+    /// [`Journal::mark_lost`] plus a `segment_lost` event with detail
+    /// `{"index": n, "reason": "..."}`, in one transaction so the server is
+    /// told about exactly the tombstones the journal holds. Returns the event id.
+    pub fn mark_lost_with_event(
+        &self,
+        id: SessionId,
+        index: SegmentIndex,
+        reason: &str,
+    ) -> anyhow::Result<i64> {
+        let detail = serde_json::json!({ "index": index, "reason": reason }).to_string();
+        let mut event_id = 0;
+        self.transition(id, index, SegmentState::Lost, |tx, _| {
+            tx.execute(
+                "UPDATE segments SET last_error = ?3 WHERE session_id = ?1 AND idx = ?2",
+                params![id.to_string(), index, reason],
+            )?;
+            delete_parts(tx, id, index)?;
+            event_id = insert_event(tx, id, "segment_lost", &detail)?;
+            Ok(())
+        })?;
+        Ok(event_id)
+    }
+
     /// `Sealed -> Uploading`, or `Uploading -> Uploading` to resume. If the
     /// upload id changes, parts recorded under the old id are discarded.
     pub fn start_upload(
