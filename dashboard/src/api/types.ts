@@ -124,6 +124,13 @@ export interface ParkedSession {
   reason: string;
 }
 
+/** A segment the server will not take as it is; the rest of its session uploads. */
+export interface RefusedSegment {
+  session_id: string;
+  index: number;
+  reason: string;
+}
+
 export interface SegmentRow {
   index: number;
   state: SegmentState;
@@ -174,12 +181,20 @@ export interface Heartbeat {
   received_at: string;
   /** Sessions the uploader stopped sending because the server refuses them. */
   parked: ParkedSession[];
+  /** Single segments the server refused; their files stay on the device. */
+  refused: RefusedSegment[];
 }
 
 /** `GET /v1/sessions/{id}`: summary fields plus detail. */
 export interface SessionDetail extends SessionSummary {
   meta: SessionMeta;
+  /**
+   * Segment rows by index. The server sends the first 500 with the detail
+   * and the rest through the paged segments route; the client joins them.
+   */
   segments: SegmentRow[];
+  /** True when the session has more rows than the client is willing to read. */
+  segments_truncated: boolean;
   /** The newest events (at most 1000), oldest first. */
   events: ClientEvent[];
   /** All events the session has, including those not in `events`. */

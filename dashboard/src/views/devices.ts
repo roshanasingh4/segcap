@@ -51,6 +51,7 @@ export function mountDevices(root: HTMLElement, ctx: Ctx): Cleanup {
       const on = isOnline(d, now);
       const behind = lagDetail(d.watermark, now);
       const parked = hb?.parked ?? [];
+      const refused = hb?.refused ?? [];
       return h(
         "tr",
         { class: on ? "row" : "row row-offline" },
@@ -63,6 +64,13 @@ export function mountDevices(root: HTMLElement, ctx: Ctx): Cleanup {
           hb ? (hb.backlog_segments ? `${hb.backlog_segments} segments, ${formatBytes(hb.backlog_bytes)}` : "Empty") : "Unknown",
           parked.length
             ? h("span", { class: "muted small", title: parked.map((p) => `${p.session_id}: ${p.reason}`).join("\n") }, `${parked.length} ${parked.length === 1 ? "session" : "sessions"} parked: ${parked[0].reason}`)
+            : null,
+          refused.length
+            ? h(
+                "span",
+                { class: "muted small", title: refused.map((r) => `${r.session_id} segment ${r.index}: ${r.reason}`).join("\n") },
+                `${refused.length} ${refused.length === 1 ? "segment" : "segments"} refused: ${refused[0].reason}`,
+              )
             : null,
         ),
         h("td", { class: "c-lag num" }, lagText(d.watermark), behind ? h("span", { class: "muted small" }, behind) : null),

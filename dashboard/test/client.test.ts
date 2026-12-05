@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { ApiFailure, normalizeBase, toDetail, toDevice, toSummaries, toSummary } from "../src/api/client";
+import { describe, expect, it, vi } from "vitest";
+import { ApiFailure, HttpApi, normalizeBase, readPages, toDetail, toDevice, toSummaries, toSummary } from "../src/api/client";
 import { formatDateTime } from "../src/lib/format";
 import { CELL_STYLES, countSegments, segmentLabel } from "../src/lib/segments";
 import { liveElapsed } from "../src/lib/time";
@@ -145,5 +145,84 @@ describe("wire mapping", () => {
     expect(d.last_heartbeat?.app_version).toBeNull();
     const full = toDevice({ device_id: "d", last_heartbeat: { encoder: "e", app_version: "0.1.0" } });
     expect([full.last_heartbeat?.encoder, full.last_heartbeat?.app_version]).toEqual(["e", "0.1.0"]);
+  });
+});
+
+describe("paged reads", () => {
+  const row = (index: number, state: string) => ({ index, state, start_hns: index * 10, duration_hns: 10, size_bytes: 1, sha256: null, recovered: false, error: null });
+
+  it("follows cursors to the end and stops at the page cap", async () => {
+    const asked: number[] = [];
+    const all = await readPages<number, number>(0, async (c) => {
+      asked.push(c);
+      return { items: [c], next: c < 3 ? c + 1 : null };
+    });
+    expect(all).toEqual({ items: [0, 1, 2, 3], truncated: false });
+    expect(asked).toEqual([0, 1, 2, 3]);
+
+    const capped = await readPages<number, number>(0, async (c) => ({ items: [c], next: c + 1 }), 5);
+    expect(capped.items).toHaveLength(5);
+    expect(capped.truncated).toBe(true);
+
+    const stuck = await readPages<number, string>("a", async () => ({ items: [1], next: "a" }));
+    expect(stuck).toEqual({ items: [1], truncated: true });
+  });
+
+  it("pages devices and the segment rows past the detail", async () => {
+    const store = new Map<string, string>();
+    const storage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) };
+    vi.stubGlobal("sessionStorage", storage);
+    vi.stubGlobal("localStorage", storage);
+    vi.stubGlobal("location", { origin: "http://localhost" });
+    const urls: string[] = [];
+    let tailState = "uploaded";
+    vi.stubGlobal("fetch", async (url: string) => {
+      urls.push(url);
+      const u = new URL(url, "http://localhost");
+      let body: unknown;
+      if (u.pathname === "/v1/devices") {
+        const after = u.searchParams.get("after");
+        body = after === null ? { devices: [{ device_id: "a", name: "A" }], next_after: "c1 &x" } : { devices: [{ device_id: "b", name: "B" }], next_after: null };
+        if (after !== null) expect(after).toBe("c1 &x");
+      } else if (u.pathname === "/v1/sessions/s") {
+        body = { session_id: "s", state: "recording", meta: { segment_target_hns: 10 }, segments: [row(0, "verified"), row(1, "verified")], segments_next_from: 2, events: [] };
+      } else {
+        const from = Number(u.searchParams.get("from"));
+        const rows = [row(2, "verified"), row(3, "lost"), row(4, tailState)].filter((r) => r.index >= from);
+        body = { segments: rows.slice(0, 2), next_from: rows.length > 2 ? rows[2].index : null };
+      }
+      return { ok: true, status: 200, statusText: "OK", json: async () => body };
+    });
+    try {
+      const api = new HttpApi();
+      expect((await api.listDevices()).map((d) => d.device_id)).toEqual(["a", "b"]);
+
+      urls.length = 0;
+      const d = await api.getSession("s");
+      expect(d.segments.map((s) => s.index)).toEqual([0, 1, 2, 3, 4]);
+      expect(d.segments_truncated).toBe(false);
+      expect(urls.filter((u) => u.includes("/segments?")).map((u) => new URL(u, "http://localhost").searchParams.get("from"))).toEqual(["2", "4"]);
+
+      // Settled rows are kept; the next refresh reads from the first row that can still change.
+      urls.length = 0;
+      tailState = "verified";
+      const again = await api.getSession("s");
+      expect(again.segments.map((s) => [s.index, s.state])).toEqual([
+        [0, "verified"],
+        [1, "verified"],
+        [2, "verified"],
+        [3, "lost"],
+        [4, "verified"],
+      ]);
+      expect(urls.filter((u) => u.includes("/segments?")).map((u) => new URL(u, "http://localhost").searchParams.get("from"))).toEqual(["4"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reads refused segments from a heartbeat", () => {
+    const d = toDevice({ device_id: "d", last_heartbeat: { refused: [{ session_id: "s", index: 7, reason: "too large" }, { index: 1 }] } });
+    expect(d.last_heartbeat?.refused).toEqual([{ session_id: "s", index: 7, reason: "too large" }]);
+    expect(toDevice({ device_id: "d", last_heartbeat: {} }).last_heartbeat?.refused).toEqual([]);
   });
 });

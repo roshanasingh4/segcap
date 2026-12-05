@@ -274,6 +274,7 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
         h("h2", null, "Segments"),
         h("p", { class: "processed" }, `${processedLine(w, lastIndex(d, w))}.`),
         w.stale ? h("p", { class: "processed muted" }, "Nothing has been heard from the recorder for a while. The session stays open until it reports again.") : null,
+        d.segments_truncated ? h("p", { class: "processed muted" }, `This session has more segments than one view loads. The first ${segments.length} are shown and counted here.`) : null,
         h(
           "dl",
           null,

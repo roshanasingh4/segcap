@@ -382,6 +382,7 @@ export class DemoApi implements Api {
       app_version: "0.1.0",
       received_at: new Date(now - 1800).toISOString(),
       parked: [],
+      refused: [],
     };
   }
 
@@ -400,6 +401,7 @@ export class DemoApi implements Api {
       ...this.summary(s, now),
       meta: s.meta,
       segments: segmentsFor(s, now),
+      segments_truncated: false,
       events: s.events(s.startMs),
       events_total: s.events(s.startMs).length,
       last_heartbeat: live ? this.heartbeat(now, s.meta.session_id) : null,
@@ -460,6 +462,7 @@ export class DemoApi implements Api {
           app_version: "0.1.0",
           received_at: colorSeen,
           parked: [],
+          refused: [],
         },
         watermark: { sessions_behind: 0, lag_seconds: 0, recorded_head: null, blocked_on: null },
       },

@@ -1,4 +1,4 @@
-import type { ApiError, BlockedOn, Device, DeviceWatermark, Heartbeat, InputEvent, SegmentRow, SegmentState, SessionDetail, SessionState, SessionSummary, Watermark } from "./types";
+import type { ApiError, BlockedOn, Device, DeviceWatermark, Heartbeat, InputEvent, RefusedSegment, SegmentRow, SegmentState, SessionDetail, SessionState, SessionSummary, Watermark } from "./types";
 
 export interface Api {
   readonly demo: boolean;
@@ -172,7 +172,7 @@ function toDeviceWatermark(w: unknown): DeviceWatermark | null {
   };
 }
 
-function toSegment(w: Loose): SegmentRow {
+export function toSegment(w: Loose): SegmentRow {
   return {
     ...(w as unknown as SegmentRow),
     index: num(w.index),
@@ -202,6 +202,9 @@ function toHeartbeat(w: unknown): Heartbeat | null {
     parked: objects(h.parked)
       .filter((p) => typeof p.session_id === "string")
       .map((p) => ({ session_id: str(p.session_id), reason: str(p.reason, "No reason given") })),
+    refused: objects(h.refused)
+      .filter((r) => typeof r.session_id === "string" && typeof r.index === "number")
+      .map((r): RefusedSegment => ({ session_id: str(r.session_id), index: num(r.index), reason: str(r.reason, "No reason given") })),
   };
 }
 
@@ -222,6 +225,7 @@ export function toDetail(w: Loose): SessionDetail {
     // (new Date(null) would be 1 Jan 1970).
     meta: { ...(w.meta as unknown as SessionDetail["meta"]), started_at: str(w.meta.started_at) },
     segments,
+    segments_truncated: false,
     events,
     events_total: Math.max(num(w.events_total), events.length),
     segment_count: typeof w.segment_count === "number" ? w.segment_count : null,
@@ -247,6 +251,72 @@ export function toDevice(w: Loose): Device {
     last_heartbeat: toHeartbeat(w.last_heartbeat),
     watermark: toDeviceWatermark(w.watermark),
   };
+}
+
+/** Rows per request of the paged segments route (the server's maximum). */
+export const SEGMENTS_PAGE = 1000;
+/** Devices per request of `GET /v1/devices` (the server's maximum). */
+export const DEVICES_PAGE = 500;
+/**
+ * Most pages one refresh follows. A session of more rows than this many
+ * pages is shown cut short, and says so, rather than read without end.
+ */
+export const MAX_PAGES = 100;
+
+/** One page of a cursor-paged list: its items and where the next page starts. */
+export interface Page<T, C> {
+  items: T[];
+  next: C | null;
+}
+
+/**
+ * Follows a paged list from `start` until the server names no next page.
+ * Stops after `maxPages` requests, or when a cursor repeats, and reports
+ * the list as cut short.
+ */
+export async function readPages<T, C>(start: C, fetchPage: (cursor: C) => Promise<Page<T, C>>, maxPages = MAX_PAGES): Promise<{ items: T[]; truncated: boolean }> {
+  const items: T[] = [];
+  let cursor: C | null = start;
+  for (let n = 0; cursor !== null; n++) {
+    if (n >= maxPages) return { items, truncated: true };
+    const page: Page<T, C> = await fetchPage(cursor);
+    items.push(...page.items);
+    if (page.next === cursor) return { items, truncated: true };
+    cursor = page.next;
+  }
+  return { items, truncated: false };
+}
+
+/** A verified or lost row never changes again, so it is not read twice. */
+function isFinal(s: SegmentRow): boolean {
+  return s.state === "verified" || s.state === "lost";
+}
+
+/**
+ * Rows of one session past the first page, kept between refreshes. A
+ * refresh reads again only from the first row that can still change.
+ */
+export class SegmentCache {
+  private id: string | null = null;
+  private rows = new Map<number, SegmentRow>();
+
+  /** The index to read from: `from`, moved past the settled rows kept from before. */
+  resume(id: string, from: number): number {
+    if (this.id !== id) {
+      this.id = id;
+      this.rows.clear();
+    }
+    let at = from;
+    for (let row = this.rows.get(at); row && isFinal(row); row = this.rows.get(at)) at++;
+    return at;
+  }
+
+  /** Replaces everything from `from` on with `rows`, and returns all rows at or past `first`. */
+  merge(first: number, from: number, rows: SegmentRow[]): SegmentRow[] {
+    for (const k of [...this.rows.keys()]) if (k >= from || k < first) this.rows.delete(k);
+    for (const r of rows) this.rows.set(r.index, r);
+    return [...this.rows.values()].sort((a, b) => a.index - b.index);
+  }
 }
 
 /**
@@ -316,8 +386,21 @@ export class HttpApi implements Api {
     return toSummaries(r.sessions);
   }
 
+  private readonly segmentCache = new SegmentCache();
+
   async getSession(id: string): Promise<SessionDetail> {
-    return toDetail(await this.get<Loose>(`/v1/sessions/${encodeURIComponent(id)}`));
+    const raw = await this.get<Loose>(`/v1/sessions/${encodeURIComponent(id)}`);
+    const d = toDetail(raw);
+    // The detail carries the first rows only; the rest come in pages.
+    const first = typeof raw.segments_next_from === "number" ? raw.segments_next_from : null;
+    if (first === null) return d;
+    const from = this.segmentCache.resume(id, first);
+    const rest = await readPages<SegmentRow, number>(from, async (cursor) => {
+      const r = await this.get<Loose>(`/v1/sessions/${encodeURIComponent(id)}/segments?from=${cursor}&limit=${SEGMENTS_PAGE}`);
+      return { items: objects(r.segments).map(toSegment), next: typeof r.next_from === "number" ? r.next_from : null };
+    });
+    const later = this.segmentCache.merge(first, from, rest.items);
+    return { ...d, segments: [...d.segments.filter((s) => s.index < first), ...later], segments_truncated: rest.truncated };
   }
 
   async getWatermark(id: string): Promise<Watermark | null> {
@@ -337,8 +420,12 @@ export class HttpApi implements Api {
   }
 
   async listDevices(): Promise<Device[]> {
-    const r = await this.get<{ devices?: Loose[] }>("/v1/devices");
-    return objects(r.devices).map(toDevice);
+    const all = await readPages<Device, string>("", async (cursor) => {
+      const after = cursor ? `&after=${encodeURIComponent(cursor)}` : "";
+      const r = await this.get<Loose>(`/v1/devices?limit=${DEVICES_PAGE}${after}`);
+      return { items: objects(r.devices).map(toDevice), next: typeof r.next_after === "string" && r.next_after ? r.next_after : null };
+    });
+    return all.items;
   }
 
   /**
