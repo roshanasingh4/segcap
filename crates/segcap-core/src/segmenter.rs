@@ -184,12 +184,18 @@ const MAX_PENDING_EVENTS: usize = 100_000;
 /// end of a session with no open segment. Its detail:
 ///
 /// - `after_segment`: index of the last segment of the session, `null`
-///   when it has none. The events are later than that segment's end.
+///   when it has none. The events are the ones that did not go into that
+///   segment's events file: none of them lies before its end (an event
+///   goes into a segment only when its `t_hns` is before the segment's
+///   end, so the first one here is at or after it).
 /// - `part`, `parts`: this event's place among those written for the
 ///   session, counted from 1.
 /// - `events`: the input events, in the form of a sidecar line each.
-/// - `omitted`: on the last part only, how many further events were not
-///   kept because the limit below was reached. Absent when none.
+/// - `omitted`: on the last part only, how many of the events are in no
+///   part: those beyond the limit below, and those of a part the journal
+///   refused. Absent when none. If the journal refuses the last part
+///   itself, one more event with the same `part` and `parts` and an empty
+///   `events` is written to carry the count.
 pub const TRAILING_EVENTS_KIND: &str = "trailing_input_events";
 
 /// Largest `events` array of one such session event, serialized. Servers
@@ -202,6 +208,51 @@ pub const MAX_TRAILING_EVENTS_BYTES: usize = 12 * 1024;
 /// journal when an encoder never produced a keyframe and the whole queue
 /// is left.
 pub const MAX_TRAILING_EVENTS_PARTS: usize = 64;
+
+/// Writes the parts of a session's trailing input events with `write`
+/// (part number from 1, detail) and returns how many events were written.
+///
+/// `omitted` is the number of events that are in no part because of the
+/// limits. Events of a part that `write` refuses are added to it, and the
+/// sum is stated on the last part. If that last write is the one refused,
+/// the count would be lost with it: it is then written once more on its
+/// own, without events, which a journal that had no room for the part may
+/// still take.
+fn write_trailing_parts(
+    parts: Vec<Vec<serde_json::Value>>,
+    after_segment: Option<SegmentIndex>,
+    omitted: usize,
+    mut write: impl FnMut(usize, &serde_json::Value) -> anyhow::Result<()>,
+) -> usize {
+    let count = parts.len();
+    let mut missing = omitted;
+    let mut written = 0usize;
+    for (i, events) in parts.into_iter().enumerate() {
+        let (part, n) = (i + 1, events.len());
+        let last = part == count;
+        let mut detail = serde_json::json!({
+            "after_segment": after_segment,
+            "part": part,
+            "parts": count,
+            "events": events,
+        });
+        if last && missing > 0 {
+            detail["omitted"] = missing.into();
+        }
+        if write(part, &detail).is_ok() {
+            written += n;
+            continue;
+        }
+        missing += n;
+        if last {
+            detail["events"] = serde_json::json!([]);
+            detail["omitted"] = missing.into();
+            // Refused as well: the caller's log line is all there is.
+            let _ = write(part, &detail);
+        }
+    }
+    written
+}
 
 struct OpenSegment {
     index: SegmentIndex,
@@ -479,7 +530,9 @@ impl Segmenter {
     /// The sidecar of the last sealed segment is not touched.
     ///
     /// Best effort like every session event: a journal that refuses the
-    /// write is logged and does not keep the session from ending.
+    /// write is logged and does not keep the session from ending. The
+    /// events of a refused part are counted in `omitted`, so that what is
+    /// in the journal says how much is missing from it.
     fn keep_trailing_events(&mut self) {
         let after_segment = self.next_index.checked_sub(1);
         let total = self.pending_events.len();
@@ -507,29 +560,15 @@ impl Segmenter {
         }
         self.pending_events.clear();
         let omitted = total - kept;
-        let count = parts.len();
-        let mut written = 0usize;
-        for (i, events) in parts.into_iter().enumerate() {
-            let n = events.len();
-            let mut detail = serde_json::json!({
-                "after_segment": after_segment,
-                "part": i + 1,
-                "parts": count,
-                "events": events,
-            });
-            if omitted > 0 && i + 1 == count {
-                detail["omitted"] = omitted.into();
-            }
-            match self
-                .journal
-                .log_event(self.cfg.session_id, TRAILING_EVENTS_KIND, &detail)
-            {
-                Ok(_) => written += n,
-                Err(e) => {
-                    tracing::warn!(error = %format!("{e:#}"), part = i + 1, events = n, "could not keep trailing input events in the journal");
-                }
-            }
-        }
+        let (journal, session_id) = (&self.journal, self.cfg.session_id);
+        let written = write_trailing_parts(parts, after_segment, omitted, |part, detail| {
+            journal
+                .log_event(session_id, TRAILING_EVENTS_KIND, detail)
+                .map(|_| ())
+                .inspect_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), part, "could not keep trailing input events in the journal");
+                })
+        });
         if omitted > 0 || written < kept {
             tracing::warn!(
                 total,
@@ -1331,6 +1370,72 @@ mod tests {
             .unwrap()
             .iter()
             .any(|(_, s, kind, _)| *s == id && kind == TRAILING_EVENTS_KIND));
+    }
+
+    #[test]
+    fn events_of_a_refused_part_are_counted_as_omitted() {
+        let parts = |n: usize| -> Vec<Vec<serde_json::Value>> {
+            (0..n)
+                .map(|p| {
+                    (0..3)
+                        .map(|e| serde_json::json!({ "t_hns": p * 3 + e }))
+                        .collect()
+                })
+                .collect()
+        };
+        let run = |n: usize, omitted: usize, refuse: &dyn Fn(usize, &serde_json::Value) -> bool| {
+            let mut seen = Vec::new();
+            let written = write_trailing_parts(parts(n), Some(4), omitted, |part, d| {
+                if refuse(part, d) {
+                    anyhow::bail!("the journal is full");
+                }
+                seen.push(d.clone());
+                Ok(())
+            });
+            (written, seen)
+        };
+        let empty = |d: &serde_json::Value| d["events"].as_array().is_some_and(Vec::is_empty);
+
+        // Nothing refused, nothing over the limit: no `omitted` anywhere.
+        let (written, seen) = run(3, 0, &|_, _| false);
+        assert_eq!(written, 9);
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|d| d.get("omitted").is_none()));
+
+        // A part in the middle is refused: the last part says so, on top
+        // of what did not fit.
+        let (written, seen) = run(3, 5, &|part, _| part == 2);
+        assert_eq!(written, 6);
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].get("omitted").is_none());
+        assert_eq!(seen[1]["part"], 3);
+        assert_eq!(seen[1]["omitted"], 5 + 3);
+        assert_eq!(seen[1]["events"].as_array().unwrap().len(), 3);
+
+        // The last part is refused with its events: the count is written
+        // on its own, in that part's place.
+        let (written, seen) = run(3, 5, &|part, d| part == 3 && !empty(d));
+        assert_eq!(written, 6);
+        assert_eq!(seen.len(), 3);
+        let d = &seen[2];
+        assert_eq!(
+            (d["part"].as_u64(), d["parts"].as_u64()),
+            (Some(3), Some(3))
+        );
+        assert_eq!(d["after_segment"], 4);
+        assert!(empty(d));
+        assert_eq!(d["omitted"], 5 + 3);
+
+        // The same when nothing was over the limit and it is the only part.
+        let (written, seen) = run(1, 0, &|_, d| !empty(d));
+        assert_eq!(written, 0);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["omitted"], 3);
+
+        // A journal that takes nothing at all is tried once more and left.
+        let (written, seen) = run(2, 1, &|_, _| true);
+        assert_eq!(written, 0);
+        assert!(seen.is_empty());
     }
 
     #[test]

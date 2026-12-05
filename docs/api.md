@@ -1206,7 +1206,7 @@ event (`kind` plus a `detail` object):
 | `recorder_error` | `source`, `error`, `reason`. Only for non-restartable failures. |
 | `display_geometry` | the same object as the `display_geometry` input event |
 | `video_gap` | `start_hns`, `duration_hns`, `dropped_frames`, `cause` (`writer_backpressure` or `capture_stalled`) |
-| `trailing_input_events` | `after_segment` (index of the session's last segment, or `null`), `part`, `parts`, `events` (input events, each as a line of an events file), `omitted` (on the last part, when events did not fit). Input events that were still waiting when the session ended with no open segment: it ended between a video gap and the next keyframe. See below. |
+| `trailing_input_events` | `after_segment` (index of the session's last segment, or `null`), `part`, `parts`, `events` (input events, each as a line of an events file), `omitted` (on the last part: how many events are in no part, because they did not fit or the journal refused a part; if the last part itself was refused, an event with the same `part`, empty `events` and `omitted` stands in for it). Input events that were still waiting when the session ended with no open segment: it ended between a video gap and the next keyframe. See below. |
 | `session_continues` | `previous_session_id`, `reason`, `at`. Written by the tray app on a session it started on its own after the previous one was interrupted; `reason` is that session's stop reason. |
 | `gpu_converter_fallback` | `error`, `encoder`, `encoder_rebuilt` |
 | `input_hooks_failed` | `error` |
@@ -1217,9 +1217,13 @@ the last segment of a session was sealed (the `video_gap` declaration
 itself, when the session ends before video resumes at a keyframe) are
 therefore not appended to it. They are sent as `trailing_input_events`
 session events, at most 12 KiB of events per part and at most 64 parts
-per session; their `t_hns` is later than the end of segment
-`after_segment`. They are not part of any segment's events and a dataset
-export, which reads the events files, does not contain them.
+per session. `after_segment` is the index of the session's last segment
+(`null` for a session without one): the events are the ones that did
+not go into its events file, and none of them lies before its end. An
+event belongs to a segment when its `t_hns` is before the segment's end,
+so the first of these is at or after it, not necessarily later. They
+are not part of any segment's events and a dataset export, which reads
+the events files, does not contain them.
 
 `reason` is one of `requested`, `suspend`, `clock_jump`, `display_lost`,
 `device_lost`, `encoder_changed`, `segmenter_stall`, `write_error`,
