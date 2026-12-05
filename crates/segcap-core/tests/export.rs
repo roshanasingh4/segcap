@@ -2506,7 +2506,7 @@ fn cli_export() {
     );
 }
 
-/// The lines a reviewer used to crash the exporter: event times at the
+/// Lines that used to crash the exporter: event times at the
 /// ends of the 64-bit range.
 #[test]
 fn event_times_out_of_range_are_refused_without_a_panic() {

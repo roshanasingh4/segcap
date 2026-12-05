@@ -1618,7 +1618,7 @@ impl Builder<'_> {
         if let (Some(first), Some(written)) = (p.events.first(), self.last_written_hns) {
             if first.t_hns < written {
                 return Err(malformed(format!(
-                    "an event at t_hns {} is older than events of earlier segments that                      are already merged (up to t_hns {written})",
+                    "an event at t_hns {} is older than events of earlier segments that are already merged (up to t_hns {written})",
                     first.t_hns
                 )));
             }
