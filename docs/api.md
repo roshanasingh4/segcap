@@ -302,8 +302,8 @@ Idempotent on `(session_id, client_event_id)`.
 
 The server stores every kind and acts on one. The reference recorder
 sends, besides its lifecycle events: `segment_refused`,
-`prune_unconfirmed`, `events_lost`, `events_found`, `segment_recovered`
-and `lost_file_kept`, each with the segment's `index` in its detail (see
+`prune_unconfirmed`, `events_lost`, `events_found`, `events_mismatch`,
+`segment_recovered` and `lost_file_kept`, each with the segment's `index` in its detail (see
 "Recorder behaviour").
 
 Kind `segment_lost` with detail `{"index": 7, "reason": "..."}` is a
@@ -546,17 +546,34 @@ back and has the size and SHA-256 that were sealed:
 | does not answer | changes nothing; asked again at the next look |
 
 A `segment_lost` event that has not been sent yet is held back while its
-file is on disk again, until that look has decided. A file that is back
-with other bytes (it is longer than the sealed file, or it has the
-sealed size and another SHA-256) is left alone and the loss stands.
+file is on disk again, until that look has decided. What a file in the
+place of the video is taken for:
 
-A file that is shorter than the sealed one, or that cannot be read, is
-not decided: that is what a file looks like while it is being copied
-back, or while another program has it open. It is looked at again at
-every look and its `segment_lost` event stays held back. If it stays
-that way, without its size or modification time changing, for
-`absence_grace`, it is taken for other bytes: the event is sent and the
-loss stands.
+| The file | is |
+|---|---|
+| has the sealed size and SHA-256 | the sealed file: the server is asked, as above |
+| is longer than the sealed file | another file: left alone, the loss stands, the event is sent |
+| has the sealed size and another SHA-256, and three looks in a row found its size and modification time unchanged | another file, as above |
+| has the sealed size and another SHA-256, and was written to since the look before | not decided |
+| is shorter than the sealed file | not decided |
+| cannot be read | not decided |
+
+The undecided cases are what a file looks like while it is being copied
+back (a copy that grows the file, or one that gives it its full size
+first and fills it in), or while another program has it open. Such a
+file is looked at again at every look, and the `segment_lost` event
+stays held back.
+
+It is not held back for ever. The journal counts for how long the event
+of a segment has been held back over an undecided file
+(`returned_look_ms` and `returned_waited_ms` on the segment's row), in
+the same way as the grace period: each look adds the time since the look
+before it, at most three times `absence_relook`. The count goes on
+across restarts and whatever the file does in the meantime (it grows, it
+is written to, it goes away and comes back). When it reaches
+`absence_grace`, a file that is not the sealed one is taken for another
+file: the event is sent and the loss stands. The count ends only when
+the loss is taken back.
 
 #### An events file that is given up
 
@@ -581,12 +598,8 @@ when the grace period ends. The server can refuse the empty file: it may
 already hold this very video, `uploaded` or `verified`, with an events
 file. That happens when an upload was completed and the recorder stopped
 (or lost the answer) before its journal said so, and the events file was
-deleted before the next try. The recorder then reads the server's row.
-If it is about the video that was sealed (same SHA-256 and size), the
-segment is `uploaded` in the journal, nothing is sent, and no
-`events_lost` event is logged: nothing was lost. If the row is about
-another video, the conflict is retried with backoff like any other, and
-the segment's `last_error` says so.
+deleted before the next try. See "A segment the server already holds"
+below.
 
 The event is logged once each time a segment's events file is given up,
 in the same journal transaction that flags the segment, and is sent to
@@ -633,6 +646,43 @@ If the events file comes back:
 A video that went up without its sealed events is never pruned, whether
 or not the events file comes back: condition 5 cannot hold for it. It
 stays on the device, with its journal row, for someone to look at.
+
+#### A segment the server already holds
+
+The server answers `409` to the start of an upload when it already holds
+the index, `uploaded` or `verified`, with other files than the ones
+offered. The recorder then reads the server's row for the index.
+
+If the row is about another video (another SHA-256 or size), the
+conflict is retried with backoff, and the segment's `last_error` says
+so.
+
+If the row is about the video that was sealed, the server has the
+segment, from an upload whose completion the journal never recorded (the
+recorder stopped, or lost the answer, right after it), and only the
+events file differs from what the recorder has to offer now. An uploaded
+events file is never replaced, so nothing can be sent any more. The
+segment becomes `uploaded` in the journal, and what is said about its
+events follows from the events file the server's row names:
+
+| The server holds | the recorder |
+|---|---|
+| the events file that was sealed (same SHA-256 and size) | marks the segment `uploaded`. Nothing was lost and no event is logged. If the events file had been given up earlier, the flag is taken back and one `events_found` event is logged |
+| an empty events file, and the journal sealed events | flags the segment and logs one `events_lost` event, as for an events file that is given up (unless that was done already), and marks it `uploaded`. An events file on disk stays there |
+| any other events file, or its row does not say | marks the segment `uploaded` and logs one `events_mismatch` event. Nothing is flagged as lost or found |
+
+```json
+{"kind": "events_mismatch",
+ "detail": {"index": 7, "reason": "...",
+            "server_events_sha256": "64 hex", "server_events_size": 1204,
+            "sealed_events_sha256": "64 hex", "local_events": "present"}}
+```
+
+`sealed_events_sha256` is `null` when the journal has no seal-time
+record; `local_events` is `present` or `missing`. In the last two cases
+the server does not hold the events that were sealed, so the segment's
+local files are never pruned (condition 5 of "Local pruning" cannot
+hold) and stay on the device with the journal row.
 
 ### Local pruning
 
@@ -732,9 +782,11 @@ its segments by what the server says about that index. It never infers
 which ones were lost from a count.
 
 **Upgrading.** The journal gains three columns for the grace period
-(schema version 4) and four for the time waited (schema version 5). The
-changes are additive and applied when the journal is opened; segments
-recorded before them read as never seen gone. A wait that was running
+(schema version 4), four for the time waited (schema version 5) and two
+for the time a `segment_lost` event has been held back over a returned
+file (schema version 6). The changes are additive and applied when the
+journal is opened; segments recorded before them read as never seen
+gone. A wait that was running
 under schema version 4 goes on with nothing waited yet, because that
 version timed it by the clock alone. An older recorder refuses to open a
 journal a newer one has written, as before.
