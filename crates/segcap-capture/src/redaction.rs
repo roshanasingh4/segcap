@@ -50,13 +50,21 @@ pub const FOCUS_SETTLE: Hns = 100 * HNS_PER_MS;
 pub const FOCUS_FRESH: Hns = HNS_PER_SEC;
 /// Counts of redacted input are written at least this often.
 pub const MARKER_WINDOW: Hns = HNS_PER_SEC;
+/// While a window is being activated there is for a moment no foreground
+/// window at all. That is not news about what is on the screen, so the
+/// last verdict stands for this long before "no foreground window" counts
+/// as unknown.
+pub const NO_FOREGROUND_GRACE: Hns = 200 * HNS_PER_MS;
 /// Keys tracked as held down; more than a keyboard can report at once.
 const MAX_HELD_KEYS: usize = 64;
 
 /// What is known about the foreground window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Foreground<'a> {
-    /// There is no foreground window, or nothing can be found out about it.
+    /// There is no foreground window on the recorder's own desktop. Normal
+    /// for a moment during a switch (see [`NO_FOREGROUND_GRACE`]).
+    None,
+    /// There is a foreground window and its application cannot be named.
     Unknown,
     /// The input desktop is not the one the recorder runs on: a UAC
     /// prompt, Ctrl+Alt+Del or the lock screen.
@@ -177,6 +185,12 @@ fn insert(list: &mut Vec<u32>, vk: u32) -> bool {
     true
 }
 
+/// Keys that usually move the keyboard focus to another control: Tab,
+/// Enter and Escape.
+pub fn moves_focus(vk: u32) -> bool {
+    matches!(vk, 0x09 | 0x0D | 0x1B)
+}
+
 /// The redaction state of one recording session. See the module text.
 #[derive(Debug)]
 pub struct Redactor {
@@ -187,6 +201,8 @@ pub struct Redactor {
     /// Why the foreground window of the last observation may not be
     /// recorded; `None` if it may.
     app: Option<RedactionReason>,
+    /// Since when there has been no foreground window.
+    no_foreground_since: Option<Hns>,
     /// The open redaction.
     span: Option<RedactionReason>,
     /// The open redaction blacks the video and its cause is gone since
@@ -215,6 +231,7 @@ impl Redactor {
             observed: false,
             locked: false,
             app: None,
+            no_foreground_since: None,
             span: None,
             clearing: None,
             video,
@@ -378,8 +395,20 @@ impl Redactor {
         window_changed: bool,
         out: &mut Vec<InputEvent>,
     ) {
+        let first = !self.observed;
         self.observed = true;
+        let since = self.no_foreground_since.take();
         self.app = match foreground {
+            Foreground::None => {
+                let since = since.unwrap_or(t);
+                self.no_foreground_since = Some(since);
+                if first || t - since >= NO_FOREGROUND_GRACE {
+                    Some(RedactionReason::UnknownApp)
+                } else {
+                    // The verdict on the window that was there stands.
+                    self.app
+                }
+            }
             Foreground::Unknown => Some(RedactionReason::UnknownApp),
             Foreground::SecureDesktop => Some(RedactionReason::SecureDesktop),
             Foreground::Window(w) => self.rules.verdict(Some(&w)),
@@ -508,6 +537,22 @@ impl Redactor {
         if !self.keys_logging {
             return InputVerdict::Redact;
         }
+        let verdict = self.key_verdict(t, vk, down, out);
+        if down && moves_focus(vk) {
+            // Judged by where the focus was; what follows is judged by
+            // where it went, once that is known.
+            self.focus.invalidate(t, true);
+        }
+        verdict
+    }
+
+    fn key_verdict(
+        &mut self,
+        t: Hns,
+        vk: u32,
+        down: bool,
+        out: &mut Vec<InputEvent>,
+    ) -> InputVerdict {
         if self.screen_redacted() {
             return self.redact_key(t, vk, down);
         }
@@ -554,6 +599,12 @@ impl Redactor {
         } else {
             InputVerdict::Record
         }
+    }
+
+    /// The recording is ending: write the counts not yet written. An
+    /// open redaction stays open; a reader treats it as lasting to the end.
+    pub fn finish(&mut self, t: Hns, out: &mut Vec<InputEvent>) {
+        self.flush_marker(t, out);
     }
 
     /// Time passed. Writes counts that have waited long enough and
@@ -785,6 +836,76 @@ mod tests {
             ]
         );
         assert_eq!(r.video_gate(), VideoGate::Black { fresh_after: None });
+    }
+
+    #[test]
+    fn a_moment_without_a_foreground_window_keeps_the_last_verdict() {
+        let mut r = clear_redactor(true);
+        let mut out = Vec::new();
+        // Mid-switch: nothing is in front for a few frames.
+        r.observe_foreground(100 * MS, Foreground::None, true, &mut out);
+        r.observe_foreground(150 * MS, Foreground::None, false, &mut out);
+        assert_eq!(r.video_gate(), VideoGate::Show);
+        assert!(out.is_empty());
+        // The switch ends on a blocked app: black from that observation.
+        r.observe_foreground(180 * MS, vault(), true, &mut out);
+        assert_eq!(kinds(&out), vec![started(RedactionReason::BlockedApp)]);
+        out.clear();
+        // Nothing in front while redacted: still redacted.
+        r.observe_foreground(200 * MS, Foreground::None, true, &mut out);
+        assert!(out.is_empty());
+        assert!(r.screen_redacted());
+        // Nothing in front for longer than a switch takes: unknown.
+        r.observe_foreground(500 * MS, Foreground::None, false, &mut out);
+        assert_eq!(
+            kinds(&out),
+            vec![
+                ended(RedactionReason::BlockedApp),
+                started(RedactionReason::UnknownApp)
+            ]
+        );
+
+        let mut r = clear_redactor(true);
+        let mut out = Vec::new();
+        r.observe_foreground(100 * MS, Foreground::None, true, &mut out);
+        r.observe_foreground(299 * MS, Foreground::None, false, &mut out);
+        assert!(out.is_empty());
+        r.observe_foreground(300 * MS, Foreground::None, false, &mut out);
+        assert_eq!(kinds(&out), vec![started(RedactionReason::UnknownApp)]);
+        // A window in between starts the wait afresh.
+        let mut r = clear_redactor(true);
+        r.observe_foreground(100 * MS, Foreground::None, true, &mut out);
+        r.observe_foreground(200 * MS, editor(), true, &mut out);
+        out.clear();
+        r.observe_foreground(350 * MS, Foreground::None, true, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn no_foreground_window_at_the_first_look_is_unknown() {
+        let mut r = Redactor::new(RedactionRules::default(), true, true);
+        let mut out = Vec::new();
+        r.observe_foreground(0, Foreground::None, true, &mut out);
+        assert_eq!(kinds(&out), vec![started(RedactionReason::UnknownApp)]);
+    }
+
+    #[test]
+    fn tab_enter_and_escape_make_the_focus_unknown_after_themselves() {
+        for vk in [0x09, 0x0D, 0x1B] {
+            let mut r = clear_redactor(true);
+            let mut out = Vec::new();
+            answer(&mut r, 100 * MS, Some(false), &mut out);
+            // The key itself is judged by where the focus was.
+            assert_eq!(r.key(200 * MS, vk, true, &mut out), InputVerdict::Record);
+            assert_eq!(r.focus_state(201 * MS), FocusState::Unknown);
+            // No query may start before the application had time to act.
+            assert_eq!(r.focus_begin(250 * MS), Err(200 * MS + FOCUS_SETTLE));
+            assert_eq!(r.key(250 * MS, 0x41, true, &mut out), InputVerdict::Redact);
+            // Its own release is still recorded.
+            assert_eq!(r.key(260 * MS, vk, false, &mut out), InputVerdict::Record);
+            answer(&mut r, 320 * MS, Some(false), &mut out);
+            assert_eq!(r.key(330 * MS, 0x42, true, &mut out), InputVerdict::Record);
+        }
     }
 
     #[test]

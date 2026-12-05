@@ -30,6 +30,15 @@ pub fn nv12_len(width: u32, height: u32) -> usize {
     width as usize * height as usize * 3 / 2
 }
 
+/// A tightly packed NV12 frame of video black (limited range: luma 16,
+/// chroma 128), which is what a black screen converts to.
+pub fn black_nv12(width: u32, height: u32) -> Vec<u8> {
+    let luma = width as usize * height as usize;
+    let mut out = vec![128u8; nv12_len(width, height)];
+    out[..luma].fill(16);
+    out
+}
+
 /// Convert a BGRA image (`src_pitch` bytes per row) into a tightly packed
 /// NV12 buffer of `dst_w` x `dst_h` (both even). The source is scaled with
 /// nearest-neighbour sampling into the aspect-preserving fit rectangle and
@@ -125,6 +134,16 @@ mod tests {
         assert!((62..=64).contains(&y), "{y}");
         assert!((101..=103).contains(&u), "{u}");
         assert!((239..=240).contains(&v), "{v}");
+    }
+
+    #[test]
+    fn black_is_what_a_black_screen_converts_to() {
+        let (w, h) = (8, 6);
+        let mut converted = vec![0u8; nv12_len(w, h)];
+        let src = solid(w, h, [0, 0, 0, 255]);
+        bgra_to_nv12(&src, w, h, w as usize * 4, w, h, &mut converted);
+        assert_eq!(black_nv12(w, h), converted);
+        assert_eq!(black_nv12(w, h).len(), nv12_len(w, h));
     }
 
     #[test]

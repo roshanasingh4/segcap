@@ -2,6 +2,7 @@
 
 use crate::stop::StopReason;
 use segcap_core::model::Hns;
+use segcap_core::redaction::RedactionReason;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -44,6 +45,12 @@ pub struct Counters {
     /// Both clocks (wall, awake; see [`clock_pair`]) at the moment the
     /// stop reason was set.
     pub stopped_at: Mutex<Option<(Hns, Hns)>>,
+    /// The open redaction, as [`redaction_code`] (0: none).
+    pub redaction: AtomicU32,
+    /// Redactions started so far.
+    pub redaction_spans: AtomicU64,
+    /// Video frames encoded black instead of the screen.
+    pub frames_redacted: AtomicU64,
     pub failed: AtomicBool,
     /// The segmenter thread sealed (or gave up on) the last segment.
     pub segmenter_done: AtomicBool,
@@ -58,6 +65,34 @@ pub struct Counters {
     pub error: Mutex<Option<String>>,
     /// Encoder submission to output, per frame (see [`crate::latency`]).
     pub encode_latency: Mutex<crate::latency::LatencyHistogram>,
+}
+
+/// A redaction reason as a number an atomic can hold; 0 is "none".
+pub fn redaction_code(reason: Option<RedactionReason>) -> u32 {
+    match reason {
+        None => 0,
+        Some(RedactionReason::PasswordField) => 1,
+        Some(RedactionReason::BlockedApp) => 2,
+        Some(RedactionReason::NotAllowedApp) => 3,
+        Some(RedactionReason::SecureDesktop) => 4,
+        Some(RedactionReason::UnknownApp) => 5,
+        Some(RedactionReason::UnknownFocus) => 6,
+        Some(RedactionReason::Other) => 7,
+    }
+}
+
+/// The inverse of [`redaction_code`].
+pub fn redaction_from_code(code: u32) -> Option<RedactionReason> {
+    Some(match code {
+        1 => RedactionReason::PasswordField,
+        2 => RedactionReason::BlockedApp,
+        3 => RedactionReason::NotAllowedApp,
+        4 => RedactionReason::SecureDesktop,
+        5 => RedactionReason::UnknownApp,
+        6 => RedactionReason::UnknownFocus,
+        7 => RedactionReason::Other,
+        _ => return None,
+    })
 }
 
 impl Counters {
@@ -199,6 +234,9 @@ impl Counters {
                 2 => Some(true),
                 _ => None,
             },
+            redaction: redaction_from_code(self.redaction.load(Relaxed)),
+            redaction_spans: self.redaction_spans.load(Relaxed),
+            frames_redacted: self.frames_redacted.load(Relaxed),
             stop_reason: self.stop_reason(),
             restartable: self.stop_reason().is_some_and(StopReason::restartable),
             notices: self
@@ -271,6 +309,13 @@ pub struct RecorderStats {
     /// unlock notification. The recorder does not pause on lock; the caller
     /// decides.
     pub session_locked: Option<bool>,
+    /// Why the recording is being redacted right now (see
+    /// `docs/privacy.md`); `None` while nothing is.
+    pub redaction: Option<RedactionReason>,
+    /// Redactions started so far (`redaction_started` events).
+    pub redaction_spans: u64,
+    /// Video frames encoded black instead of the screen.
+    pub frames_redacted: u64,
     /// Why the pipeline stopped on its own, once it has. `None` while it is
     /// healthy. After `stop()` the summary carries the final reason.
     pub stop_reason: Option<StopReason>,
@@ -306,6 +351,31 @@ mod tests {
         assert_eq!(cpu_percent(10, 0, 4), None);
         assert_eq!(cpu_percent(10_000_000, 10_000_000, 4), Some(25.0));
         assert_eq!(cpu_percent(80_000_000, 10_000_000, 4), Some(100.0));
+    }
+
+    #[test]
+    fn redaction_codes_round_trip() {
+        assert_eq!(redaction_from_code(redaction_code(None)), None);
+        for r in [
+            RedactionReason::PasswordField,
+            RedactionReason::BlockedApp,
+            RedactionReason::NotAllowedApp,
+            RedactionReason::SecureDesktop,
+            RedactionReason::UnknownApp,
+            RedactionReason::UnknownFocus,
+            RedactionReason::Other,
+        ] {
+            assert_ne!(redaction_code(Some(r)), 0);
+            assert_eq!(redaction_from_code(redaction_code(Some(r))), Some(r));
+        }
+        let c = Counters::default();
+        assert_eq!(c.snapshot(None).redaction, None);
+        c.redaction
+            .store(redaction_code(Some(RedactionReason::BlockedApp)), Relaxed);
+        assert_eq!(
+            c.snapshot(None).redaction,
+            Some(RedactionReason::BlockedApp)
+        );
     }
 
     #[test]
