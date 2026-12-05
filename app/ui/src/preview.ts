@@ -75,7 +75,7 @@ export class PreviewBackend implements Backend {
     this.previewUpdate(q.get("update"));
     if (q.get("paused") === "1") this.settings.input_logging = false;
     if (q.get("recovery") === "1") {
-      this.recovery = { session_id: this.sessions[0].session_id, kept_segments: 6, missing_segments: q.get("files") === "1" ? 2 : 0, repaired_segments: 1, lost_segments: 0, recovered_at: new Date().toISOString() };
+      this.recovery = { session_id: this.sessions[0].session_id, kept_segments: 6, missing_segments: q.get("files") === "1" ? 2 : 0, unreachable_segments: q.get("files") === "1" ? 1 : 0, repaired_segments: 1, lost_segments: 0, recovered_at: new Date().toISOString() };
     }
     this.files = q.get("files") === "1";
     if (rec > 0) {

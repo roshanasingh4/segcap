@@ -89,13 +89,18 @@ export function recorderView(app: App): View {
   // only while there is something to say.
   const fileRow = (label: string) => {
     const dt = h("dt", { hidden: true }, label);
-    const dd = h("dd", { hidden: true });
+    const figure = h("span", { class: "num" });
+    const rest = h("span");
+    const dd = h("dd", { hidden: true }, figure, rest);
     return {
       dt,
       dd,
-      set(text: string) {
-        dt.hidden = dd.hidden = !text;
-        dd.textContent = text;
+      // The count is a figure like the backlog's; the sentence after it
+      // is prose.
+      set(count: number, text: string) {
+        dt.hidden = dd.hidden = !count;
+        figure.textContent = count ? String(count) : "";
+        rest.textContent = count ? ` ${text}` : "";
       },
     };
   };
@@ -199,11 +204,16 @@ export function recorderView(app: App): View {
     if (!r) return;
     const parts = [`${plural(r.kept_segments, "segment")} kept`];
     if (r.missing_segments) parts.push(`${plural(r.missing_segments, "file")} not found`);
+    if (r.unreachable_segments) parts.push(`${plural(r.unreachable_segments, "segment")} on storage that is not connected`);
+    const notes = [
+      r.missing_segments ? " A segment whose file is not found is uploaded if the file returns. If it stays away, the segment is given up as lost." : "",
+      r.unreachable_segments ? " Segments on storage that is not connected are uploaded when it is back." : "",
+    ].join("");
     if (r.repaired_segments) parts.push(`${plural(r.repaired_segments, "partial segment")} repaired`);
     if (r.lost_segments) parts.push(`${plural(r.lost_segments, "segment")} lost`);
     replace(
       banner,
-      h("p", null, `Recovered after an unexpected shutdown: ${parts.join(", ")}.${r.missing_segments ? " A segment whose file is not found is uploaded if the file returns, and given up as lost if it does not." : ""}`),
+      h("p", null, `Recovered after an unexpected shutdown: ${parts.join(", ")}.${notes}`),
       h(
         "div",
         { class: "banner-actions" },
@@ -281,18 +291,18 @@ export function recorderView(app: App): View {
     else if (s.restart_required && s.device_name) backlog.textContent = `Uploads are off until segcap restarts${s.backlog_segments ? `. ${plural(s.backlog_segments, "segment")}, ${bytes(s.backlog_bytes)}, stay in the current folder` : ""}.`;
     else backlog.textContent = `Not connected. Recordings stay on this PC${s.backlog_segments ? `: ${plural(s.backlog_segments, "segment")}, ${bytes(s.backlog_bytes)}` : ""}.`;
     upRate.textContent = s.enrolled && s.backlog_segments && s.upload_rate_bps ? `, uploading at ${rate(s.upload_rate_bps)}` : "";
+    const one = (n: number, single: string, many: string) => (n === 1 ? single : many);
     waiting.set(
-      s.waiting_for_files_segments
-        ? `${plural(s.waiting_for_files_segments, "segment waits", "segments wait")} for a file that is not in the data folder. Uploaded if the file returns, given up if it does not.`
-        : "",
+      s.waiting_for_files_segments,
+      `${one(s.waiting_for_files_segments, "segment waits", "segments wait")} for a file that is not in the data folder. Uploaded if the file returns, given up if it does not.`,
     );
     noEvents.set(
-      s.events_lost_segments
-        ? `${plural(s.events_lost_segments, "segment")} uploaded without input events: the events file was gone.${s.events_files_returned ? ` ${plural(s.events_files_returned, "events file is", "events files are")} back and kept on this PC.` : ""}`
-        : "",
+      s.events_lost_segments,
+      `${one(s.events_lost_segments, "segment", "segments")} uploaded without input events: the events file was gone.${s.events_files_returned ? ` ${plural(s.events_files_returned, "events file is", "events files are")} back and kept on this PC.` : ""}`,
     );
     keptFiles.set(
-      s.lost_files_kept ? `${plural(s.lost_files_kept, "lost segment has its file", "lost segments have their files")} back. Kept on this PC, not uploaded.` : "",
+      s.lost_files_kept,
+      `${one(s.lost_files_kept, "lost segment has its file", "lost segments have their files")} back. Kept on this PC, not uploaded.`,
     );
     upError.hidden = !(s.enrolled && s.upload_error);
     if (s.enrolled && s.upload_error) upError.textContent = `Uploads are not getting through and will be retried: ${s.upload_error}`;

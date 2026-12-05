@@ -19,8 +19,10 @@ export interface SegmentTile {
 export interface RecoveryReport {
   session_id: string;
   kept_segments: number;
-  /** Sealed segments whose video file was not found: not kept, not lost yet. */
+  /** Sealed segments whose video file is certainly gone: not kept, not lost yet. */
   missing_segments: number;
+  /** Sealed segments on storage that is away: uploaded when it is back. */
+  unreachable_segments: number;
   repaired_segments: number;
   lost_segments: number;
   recovered_at: string;
