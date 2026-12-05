@@ -1,6 +1,7 @@
 //! Crash recovery, run once at startup before recording or uploading.
 //!
-//! CONTRACT:
+//! # Contract
+//!
 //! For every session still in `Recording` (the process died mid-session):
 //! - each segment in `Recording` is salvaged with `fmp4::salvage`: the file
 //!   is truncated to its last complete fragment and sealed with
@@ -19,7 +20,8 @@
 //! ([`crate::instance::InstanceLock`]): recovery truncates files and must
 //! never run against a live recorder.
 //!
-//! Safety rules (what recovery will never do)
+//! # Safety rules (what recovery will never do)
+//!
 //! - Never tombstone anything in a session whose directory is missing (an
 //!   unmounted drive, a renamed folder). The session is reported in
 //!   `sessions_skipped`, marked `Interrupted` if it was recording, and its
@@ -34,7 +36,8 @@
 //!   next run retries them. A recording session is still marked
 //!   `Interrupted`. Callers should log errors and start recording anyway.
 //!
-//! Implementation notes
+//! # Implementation notes
+//!
 //! - Idempotent: every step either moves a row out of the state that
 //!   triggers it, or deletes unreferenced files. A crash during recovery is
 //!   repaired by the next run (a truncated but unsealed file is salvaged
@@ -337,7 +340,7 @@ mod tests {
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let journal = Journal::open(&dir.path().join("journal.db")).unwrap();
+        let journal = Journal::open(&dir.path().join(crate::journal::JOURNAL_FILE_NAME)).unwrap();
         let id = SessionId::new();
         let sdir = dir.path().join("sessions").join(id.to_string());
         std::fs::create_dir_all(&sdir).unwrap();
@@ -633,7 +636,7 @@ mod tests {
         ));
         std::fs::rename(&root, &moved).unwrap();
         let result = std::panic::catch_unwind(|| {
-            let j = Journal::open(&moved.join("journal.db")).unwrap();
+            let j = Journal::open(&moved.join(crate::journal::JOURNAL_FILE_NAME)).unwrap();
             let r = recover(&j).unwrap();
             assert!(r.segments_lost.is_empty(), "{r:?}");
             assert!(r.sessions_skipped.is_empty(), "{r:?}");

@@ -8,17 +8,19 @@
 //! journal never points at a segment it thinks is sealed but whose bytes are
 //! not on disk, and never loses a `begin_segment` row for a file that exists.
 //!
-//! CONTRACT (used by segmenter, recovery, uploader, app): the public items of
-//! this module are stable; extend, do not change.
+//! Stability: the segmenter, recovery, uploader and app use the public
+//! items of this module; extend them, do not change them.
 //!
-//! Paths
+//! # Paths
+//!
 //! - Session dirs and segment paths are stored relative to the directory
 //!   that holds the journal file, and resolved against it when read. Moving
 //!   or renaming the whole data directory (or changing its drive letter)
 //!   therefore keeps every row valid. Paths outside that directory are
 //!   rejected. Rows and arguments always use absolute paths.
 //!
-//! Concurrency
+//! # Concurrency
+//!
 //! - A `Journal` serializes its own calls through one connection. A second
 //!   component (the uploader) should call [`Journal::open_additional`] to get
 //!   its own connection, so it never waits on the segmenter's mutex. SQLite

@@ -7,8 +7,8 @@
 //! file and these are muxed A+V). The server serves them in HLS with
 //! EXT-X-MAP and EXT-X-BYTERANGE, using `ProbeReport::fragment_ranges`.
 //!
-//! CONTRACT (used by segmenter, recovery and the server's verifier): the
-//! public items of this module are stable; extend, do not change.
+//! Stability: the segmenter, recovery and the server's verifier use the
+//! public items of this module; extend them, do not change them.
 //!
 //! Durability: [`Fmp4Writer::write_fragment`] writes the whole fragment with
 //! one `write_all` and then `sync_data`s the file, so after a process kill
@@ -22,7 +22,8 @@
 //! arithmetic and capped, so a crafted file can end the scan early but can
 //! never panic, spin or allocate without bound.
 //!
-//! Implementation notes
+//! # Implementation notes
+//!
 //! - Box references are ISO/IEC 14496-12 (ISOBMFF) and 14496-15 (avcC).
 //! - The video sample entry carries a `colr` (nclx) box declaring BT.709
 //!   primaries, transfer and matrix with limited range, which is what the

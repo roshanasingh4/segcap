@@ -493,7 +493,7 @@ mod tests {
 
     fn setup(target_secs: i64, audio: bool) -> (tempfile::TempDir, Journal, Segmenter) {
         let dir = tempfile::tempdir().unwrap();
-        let journal = Journal::open(&dir.path().join("journal.db")).unwrap();
+        let journal = Journal::open(&dir.path().join(crate::journal::JOURNAL_FILE_NAME)).unwrap();
         let id = SessionId::new();
         let session_dir = dir.path().join("sessions").join(id.to_string());
         journal
