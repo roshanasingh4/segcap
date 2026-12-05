@@ -17,6 +17,12 @@
 //!   few times per second from this thread's timer, not by a global
 //!   EVENT_OBJECT_NAMECHANGE hook (which fires for every caption and
 //!   control in the session and is far too chatty);
+//! - what must not be recorded at all is decided by `crate::redaction`
+//!   and asked about here for every key, button and focus change: keys
+//!   typed into a password field, and everything while a blocked
+//!   application (or, in allow-list mode, one that is not listed) is in
+//!   front. Those are counted (`input_redacted`), never identified, and a
+//!   focus change onto such a window is recorded without its name;
 //! - while the secure desktop is active (UAC prompt, Ctrl+Alt+Del, lock
 //!   screen password entry) low-level hooks are not called at all, so
 //!   nothing typed there can ever be logged. This is an OS guarantee, not
@@ -46,17 +52,20 @@ use crate::coalesce::{
 };
 use crate::gate::SinkMsg;
 use crate::geometry::monitor_id_for_name;
+use crate::redact_win::RedactionShared;
+use crate::redaction::InputVerdict;
 use crate::stats::Counters;
 use crate::winerr::{wide_to_string, HrExt};
 use anyhow::Result;
 use crossbeam_channel::{Sender, TrySendError};
 use segcap_core::model::{Hns, InputEvent, InputEventKind, MonitorDesc, MouseButton, PixelRect};
+use segcap_core::redaction::REDACTED_LABEL;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::{w, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONULL,
 };
@@ -64,10 +73,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
-use windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_HIGHEST,
-};
+use windows::Win32::System::Threading::{GetCurrentThreadId, THREAD_PRIORITY_HIGHEST};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO,
@@ -83,6 +89,8 @@ pub struct InputThread {
     pub install_hooks: bool,
     pub capture_titles: bool,
     pub counters: Arc<Counters>,
+    /// Decides what may be recorded (see `crate::redaction`).
+    pub redaction: Arc<RedactionShared>,
     /// Mouse moves are coalesced to one per video frame interval.
     pub frame_interval: Hns,
     /// Set to this thread's id as soon as its message queue exists (before
@@ -103,6 +111,7 @@ struct HookState {
     enabled: Arc<AtomicBool>,
     capture_titles: bool,
     counters: Arc<Counters>,
+    redaction: Arc<RedactionShared>,
     coalescer: MouseCoalescer,
     mods: ModifierTracker,
     last_focus: Option<FocusKey>,
@@ -111,9 +120,6 @@ struct HookState {
     /// would otherwise produce an event on every poll).
     last_rect: Option<PixelRect>,
     settling_rect: Option<PixelRect>,
-    /// Executable name of the last foreground window, keyed by (hwnd, pid),
-    /// so the 4 Hz poll does not open the process every time.
-    exe_cache: Option<(isize, u32, String)>,
     watchdog: InputWatchdog,
     pointer: PointerTracker,
     /// The recorded monitor and the desktop topology, cached from the
@@ -165,6 +171,8 @@ fn drain_lock_notices() {
             handled = true;
             st.locked = locked;
             st.counters.set_session_locked(locked);
+            // Nothing is recorded while locked, whatever was in front.
+            st.redaction.set_locked(locked);
             tracing::info!(locked, "workstation lock state changed");
             if !locked {
                 // Win+L locks before the key-ups arrive.
@@ -316,16 +324,39 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         with_state(|st| {
             let t = st.clock.ticks_to_session(ticks);
             st.hook_seen(t);
+            let down = matches!(
+                msg,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+            );
+            if st.enabled() {
+                let redact = match msg {
+                    // Far too many to look at the foreground for each one;
+                    // the video thread does that for every frame.
+                    WM_MOUSEMOVE => st.redaction.screen_redacted(),
+                    WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+                        st.redaction.pointer(false, false) == InputVerdict::Redact
+                    }
+                    WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                        st.redaction.pointer(true, false) == InputVerdict::Redact
+                    }
+                    _ if down => st.redaction.pointer(true, true) == InputVerdict::Redact,
+                    _ => false,
+                };
+                if redact {
+                    // Not where the pointer is, not what it did. A move
+                    // still waiting to be written is from before; the
+                    // pointer is reported afresh afterwards.
+                    let _ = st.coalescer.flush();
+                    st.pointer.reset();
+                    return;
+                }
+            }
             // Before the pause check: while paused this only forgets the
             // pointer state, so it is reported afresh on resume.
             st.pointer_at(t, x, y);
             if !st.enabled() {
                 return;
             }
-            let down = matches!(
-                msg,
-                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
-            );
             let button = |button| InputEventKind::MouseButton {
                 x,
                 y,
@@ -388,6 +419,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if !st.enabled() {
                 return;
             }
+            if st.redaction.key(vk, down) == InputVerdict::Redact {
+                return;
+            }
             let modifiers = st.mods.modifiers();
             st.emit_ordered(InputEvent {
                 t_hns: t,
@@ -403,39 +437,6 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
     // SAFETY: always pass the event on.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
-}
-
-fn exe_name(pid: u32) -> String {
-    // SAFETY: handle is closed below; the buffer length is passed in/out.
-    unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            // Limited query access is granted for almost every process,
-            // elevated ones included; it is refused for protected system
-            // processes and fails when the process has just exited. (The
-            // real limitation with elevated applications is a different
-            // one: while a window of an elevated process is in the
-            // foreground, UIPI keeps the low-level hooks from being called
-            // at all. See the `input_blind` event.)
-            return String::new();
-        };
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let r =
-            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
-        let _ = CloseHandle(h);
-        if r.is_err() {
-            return String::new();
-        }
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
-        path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string()
-    }
-}
-
-fn window_title(hwnd: HWND) -> String {
-    let mut buf = [0u16; 512];
-    // SAFETY: valid buffer; GetWindowTextW truncates to its length.
-    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
 /// The window rectangle in virtual-desktop physical pixels (this process is
@@ -475,28 +476,51 @@ fn window_monitor_name(hwnd: HWND) -> Option<String> {
     }
 }
 
-fn report_focus(hwnd: HWND) {
-    if hwnd.is_invalid() {
-        return;
-    }
+/// Look at the foreground window: tell the redaction what is in front,
+/// and record a focus change when the window, its title or its rectangle
+/// changed.
+fn report_focus() {
     let ticks = now_ticks();
-    let mut pid = 0u32;
-    // SAFETY: valid out pointer.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     with_state(|st| {
+        // Before the pause check: video and audio follow the foreground
+        // whether or not input is being logged.
+        let seen = st.redaction.observe_window();
         if !st.enabled() {
             return;
         }
-        let app = match &st.exe_cache {
-            Some((h, p, name)) if *h == hwnd.0 as isize && *p == pid => name.clone(),
-            _ => {
-                let name = exe_name(pid);
-                st.exe_cache = Some((hwnd.0 as isize, pid, name.clone()));
-                name
+        if seen.redacted {
+            // That the focus went somewhere that is not recorded, once,
+            // and nothing about where.
+            let key = (REDACTED_LABEL.to_string(), REDACTED_LABEL.to_string(), 0);
+            if st.last_focus.as_ref() == Some(&key) {
+                return;
             }
-        };
+            st.mods.resync(key_is_down);
+            st.last_focus = Some(key);
+            st.last_rect = None;
+            st.settling_rect = None;
+            let t = st.clock.ticks_to_session(ticks);
+            st.emit_ordered(InputEvent {
+                t_hns: t,
+                kind: InputEventKind::FocusChange {
+                    app: REDACTED_LABEL.to_string(),
+                    title: REDACTED_LABEL.to_string(),
+                    pid: 0,
+                    rect: None,
+                    monitor_id: None,
+                },
+            });
+            return;
+        }
+        if seen.hwnd == 0 {
+            // Between two windows; the next look says which.
+            return;
+        }
+        let hwnd = HWND(seen.hwnd as *mut _);
+        let pid = seen.pid;
+        let app = seen.exe;
         let title = if st.capture_titles {
-            window_title(hwnd)
+            seen.title
         } else {
             String::new()
         };
@@ -539,7 +563,7 @@ fn report_focus(hwnd: HWND) {
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
-    hwnd: HWND,
+    _hwnd: HWND,
     _id_object: i32,
     _id_child: i32,
     _thread: u32,
@@ -547,7 +571,11 @@ unsafe extern "system" fn win_event_proc(
 ) {
     let _ = std::panic::catch_unwind(|| {
         if event == EVENT_SYSTEM_FOREGROUND {
-            report_focus(hwnd);
+            report_focus();
+        } else if event == EVENT_OBJECT_FOCUS {
+            // The keyboard focus moved to another control: whether it is
+            // a password field has to be asked again.
+            with_state(|st| st.redaction.focus_moved());
         }
     });
 }
@@ -715,12 +743,12 @@ impl InputThread {
                 enabled: self.enabled.clone(),
                 capture_titles: self.capture_titles,
                 counters: self.counters.clone(),
+                redaction: self.redaction.clone(),
                 coalescer: MouseCoalescer::new(self.frame_interval),
                 mods,
                 last_focus: None,
                 last_rect: None,
                 settling_rect: None,
-                exe_cache: None,
                 watchdog: InputWatchdog::default(),
                 pointer: PointerTracker::default(),
                 monitor_rect: None,
@@ -741,6 +769,7 @@ impl InputThread {
             let session_window = create_session_window();
             let mut hooks = None;
             let mut fg = HWINEVENTHOOK::default();
+            let mut focus = HWINEVENTHOOK::default();
             let mut timer = 0usize;
             if self.install_hooks {
                 // A hook callback that waits too long for the CPU delays
@@ -770,6 +799,18 @@ impl InputThread {
                 if fg.is_invalid() {
                     tracing::warn!("SetWinEventHook(EVENT_SYSTEM_FOREGROUND) failed; focus changes are picked up by polling only");
                 }
+                focus = SetWinEventHook(
+                    EVENT_OBJECT_FOCUS,
+                    EVENT_OBJECT_FOCUS,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+                if focus.is_invalid() {
+                    tracing::warn!("SetWinEventHook(EVENT_OBJECT_FOCUS) failed; a focus that moves without a click or a key is noticed by polling only");
+                }
                 let interval_ms = ((self.frame_interval / 10_000).max(1)) as u32;
                 // With no window, SetTimer ignores the id argument and returns
                 // a new one; that returned id is what KillTimer needs.
@@ -793,7 +834,7 @@ impl InputThread {
                         st.pointer_at(t, pt.x, pt.y);
                     });
                 }
-                report_focus(GetForegroundWindow());
+                report_focus();
             } else if !self.install_hooks {
                 tracing::info!(
                     lock_notifications = session_window.is_some(),
@@ -822,7 +863,7 @@ impl InputThread {
                         // Catches title changes of the foreground window
                         // (and any foreground change the WinEvent missed);
                         // report_focus only emits when something changed.
-                        report_focus(GetForegroundWindow());
+                        report_focus();
                         self.check_hooks(&mut hooks);
                     }
                     continue;
@@ -841,6 +882,9 @@ impl InputThread {
             }
             if !fg.is_invalid() {
                 let _ = UnhookWinEvent(fg);
+            }
+            if !focus.is_invalid() {
+                let _ = UnhookWinEvent(focus);
             }
             if let Some(h) = hooks.take() {
                 h.remove();

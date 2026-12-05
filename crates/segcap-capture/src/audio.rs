@@ -32,6 +32,7 @@ use crate::aac::{aac_lc_asc, asc_from_mf_user_data, priming_frames, AAC_FRAME_SA
 use crate::clock::SessionClock;
 use crate::mf::{self, Output};
 use crate::pcm::{downmix_to_stereo, f32_to_i16_bytes, to_f32, SampleFormat, StereoResampler};
+use crate::redact_win::RedactionShared;
 use crate::stall::{audio_reopen_delay, endpoint_tag, AUDIO_CATCH_UP_STEP, AUDIO_CATCH_UP_STEPS};
 use crate::stop::{reason_of, LogThrottle, StopReason, DISCONTINUITY_THRESHOLD};
 use crate::timeline::{frames_to_hns, hns_to_frames, AudioTimeline, Discontinuity};
@@ -40,6 +41,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use segcap_core::media::{AudioTrackConfig, EncodedSample, TrackKind};
 use segcap_core::model::{AudioEndpointState, Hns, InputEvent, InputEventKind, HNS_PER_MS};
 use serde::Serialize;
+use std::sync::Arc;
 use windows::core::GUID;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::*;
@@ -601,7 +603,9 @@ impl AudioWriter {
     /// than one catch-up step ahead of the timeline is refused: the
     /// timeline is behind (the loop was blocked), the caller drops the
     /// packet and lets [`AudioWriter::catch_up_step`] close the distance.
-    pub fn packet(&mut self, p: &Packet<'_>) -> Result<(), Discontinuity> {
+    /// With `mute` the packet takes its place on the timeline as silence:
+    /// what played is not recorded (see `crate::redaction`).
+    pub fn packet(&mut self, p: &Packet<'_>, mute: bool) -> Result<(), Discontinuity> {
         let frames = (p.samples.len() / 2) as u64;
         let place = self
             .timeline
@@ -615,7 +619,14 @@ impl AudioWriter {
             self.push_silence(place.silence_before);
         }
         let skip = (place.skip as usize * 2).min(p.samples.len());
-        f32_to_i16_bytes(&p.samples[skip..], &mut self.pcm);
+        if mute {
+            // Two bytes per sample; not counted as inserted silence, which
+            // means "nothing was captured".
+            let bytes = (p.samples.len() - skip) * 2;
+            self.pcm.resize(self.pcm.len() + bytes, 0);
+        } else {
+            f32_to_i16_bytes(&p.samples[skip..], &mut self.pcm);
+        }
         Ok(())
     }
 
@@ -672,6 +683,8 @@ pub fn current_default_id() -> Option<String> {
 
 /// How often a failing reopen of the default endpoint is logged.
 const REOPEN_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long the audio stays silent after a redaction ended.
+const MUTE_TAIL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Everything the audio thread needs.
 pub struct AudioThread {
@@ -689,7 +702,7 @@ impl AudioThread {
     pub fn run(
         self,
         ready: crossbeam_channel::Sender<Result<String>>,
-        go: crossbeam_channel::Receiver<SessionClock>,
+        go: crossbeam_channel::Receiver<(SessionClock, Arc<RedactionShared>)>,
     ) {
         let _com = match crate::winerr::ComGuard::mta() {
             Ok(c) => c,
@@ -717,7 +730,9 @@ impl AudioThread {
             |l| l.name.clone(),
         );
         let _ = ready.send(Ok(format!("{source} via {}", encoder.name)));
-        let Ok(clock) = go.recv() else { return };
+        let Ok((clock, redaction)) = go.recv() else {
+            return;
+        };
         if let Err(e) = crate::gate::send(
             &self.tx,
             crate::gate::SinkMsg::AudioConfig(Some(encoder.track_config())),
@@ -725,7 +740,7 @@ impl AudioThread {
             tracing::error!(error = %format!("{e:#}"), "could not announce the audio track");
             return;
         }
-        if let Err(e) = self.capture_loop(clock, encoder, loopback) {
+        if let Err(e) = self.capture_loop(clock, &redaction, encoder, loopback) {
             let reason = reason_of(&e);
             let msg = format!("{e:#}");
             if reason == StopReason::Error {
@@ -789,6 +804,7 @@ impl AudioThread {
     fn capture_loop(
         &self,
         clock: SessionClock,
+        redaction: &RedactionShared,
         encoder: AacEncoder,
         loopback: Option<Loopback>,
     ) -> Result<()> {
@@ -811,6 +827,7 @@ impl AudioThread {
         let mut was_behind = false;
         let mut last_check = Instant::now();
         let mut reopen_failures = 0u32;
+        let mut mute_until: Option<Instant> = None;
         while !self.stop.load(Acquire) {
             std::thread::sleep(Duration::from_millis(10));
             let mut got = 0;
@@ -818,8 +835,16 @@ impl AudioThread {
             // A packet the timeline cannot reach in one step was dropped.
             let mut behind = false;
             if let Some(l) = lb.as_mut() {
+                // Looked at here as well as by the video thread, so the
+                // audio follows the foreground window even while video is
+                // held up. What was captured just before a redaction ended
+                // may be read just after it: stay silent a little longer.
+                if redaction.observe() {
+                    mute_until = Some(Instant::now() + MUTE_TAIL);
+                }
+                let mute = mute_until.is_some_and(|until| Instant::now() < until);
                 let read = l.read(&clock, |p| {
-                    if writer.packet(&p).is_err() {
+                    if writer.packet(&p, mute).is_err() {
                         behind = true;
                     }
                 });

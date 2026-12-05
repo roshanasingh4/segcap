@@ -19,6 +19,7 @@ use crate::stats::RecorderStats;
 use crate::stop::StopReason;
 use anyhow::Result;
 use segcap_core::model::{DisplayGeometry, Hns, InputEvent, InputEventKind, SessionId};
+use segcap_core::redaction::RedactionRules;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -243,6 +244,23 @@ impl RecorderHandle {
         }
     }
 
+    /// Replace the redaction rules of the running session. They apply to
+    /// whatever is in the foreground right now: a newly blocked
+    /// application goes black with the next frame. Rules that do not
+    /// validate are refused and the old ones stay.
+    pub fn set_redaction_rules(&self, rules: RedactionRules) -> Result<()> {
+        rules
+            .validate()
+            .map_err(|e| anyhow::anyhow!("redaction rules: {e}"))?;
+        #[cfg(windows)]
+        {
+            self.inner.redaction.set_rules(rules);
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        match self.never {}
+    }
+
     /// Stop all threads, seal the last segment and mark the session stopped.
     pub fn stop(self) -> Result<RecorderSummary> {
         #[cfg(windows)]
@@ -264,6 +282,7 @@ mod win {
     use crate::gate::{Gate, SinkMsg};
     use crate::input::{self, InputThread};
     use crate::power::PowerWatch;
+    use crate::redact_win::{self, RedactionShared};
     use crate::stats::Counters;
     use crate::stop::reason_or;
     use crate::sysinfo::{self, CpuMeter};
@@ -280,6 +299,8 @@ mod win {
 
     const CHANNEL_CAPACITY: usize = 2048;
     const INPUT_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+    /// The focus probe may be inside a call into another application.
+    const PROBE_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
     /// Finishing the last segment includes an fsync; allow it time, but
     /// never hang `stop()` on a dead disk.
     const SEGMENTER_JOIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -297,6 +318,8 @@ mod win {
         video: Option<JoinHandle<()>>,
         audio_thread: Option<JoinHandle<()>>,
         input_thread: Option<(JoinHandle<()>, Arc<AtomicU32>)>,
+        pub redaction: Arc<RedactionShared>,
+        focus_probe: Option<JoinHandle<()>>,
         power: Option<PowerWatch>,
         segmenter: Option<JoinHandle<Result<Vec<SealedInfo>>>>,
         cpu: Mutex<CpuMeter>,
@@ -330,7 +353,7 @@ mod win {
 
         // 1. Video stack.
         let (vready_tx, vready_rx) = bounded(1);
-        let (vgo_tx, vgo_rx) = bounded::<SessionClock>(1);
+        let (vgo_tx, vgo_rx) = bounded::<(SessionClock, Arc<RedactionShared>)>(1);
         let vt = VideoThread {
             settings: VideoSettings {
                 monitor: cfg.monitor,
@@ -376,7 +399,7 @@ mod win {
         let mut audio = false;
         if cfg.audio {
             let (aready_tx, aready_rx) = bounded(1);
-            let (ago_tx, ago_rx) = bounded::<SessionClock>(1);
+            let (ago_tx, ago_rx) = bounded::<(SessionClock, Arc<RedactionShared>)>(1);
             let at = AudioThread {
                 tx: tx.clone(),
                 stop: stop.clone(),
@@ -477,10 +500,6 @@ mod win {
                 None
             }
         };
-        let _ = vgo_tx.send(clock);
-        if let Some(g) = audio_go {
-            let _ = g.send(clock);
-        }
         // Asked here, not earlier: a pause the caller requested while the
         // devices were coming up is honoured before any input is recorded.
         // (`cfg` is partly moved by now, hence the free function.)
@@ -490,6 +509,27 @@ mod win {
         );
         let (logging, paused_event) = initial_input_logging(cfg.input_events, paused, clock.now());
         let input_enabled = Arc::new(AtomicBool::new(logging));
+        // What may be recorded is decided in one place for all threads.
+        // Until the first of them has looked at the foreground window,
+        // nothing may: the first frame is black unless that look, made
+        // before the frame is encoded, finds a window that is clear.
+        let (redaction, kicked) = RedactionShared::new(
+            cfg.redaction.clone(),
+            logging,
+            tx.clone(),
+            counters.clone(),
+            clock,
+        );
+        let focus_probe = {
+            let (shared, stop) = (redaction.clone(), stop.clone());
+            spawn("segcap-focus-probe", move || {
+                redact_win::run_focus_probe(shared, kicked, stop)
+            })?
+        };
+        let _ = vgo_tx.send((clock, redaction.clone()));
+        if let Some(g) = audio_go {
+            let _ = g.send((clock, redaction.clone()));
+        }
         // Queued before the input thread exists, so no input or focus
         // event can precede it. Context events from the video and audio
         // threads, which are already running (the display geometry at
@@ -516,6 +556,7 @@ mod win {
                 install_hooks: cfg.input_events,
                 capture_titles: cfg.capture_window_titles,
                 counters: counters.clone(),
+                redaction: redaction.clone(),
                 frame_interval: segcap_core::model::HNS_PER_SEC / vinfo.fps.max(1) as i64,
                 thread_id: Arc::new(AtomicU32::new(0)),
             };
@@ -551,6 +592,8 @@ mod win {
                 video: Some(video),
                 audio_thread,
                 input_thread,
+                redaction,
+                focus_probe: Some(focus_probe),
                 power,
                 segmenter: Some(segmenter),
                 cpu: Mutex::new(CpuMeter::new()),
@@ -738,6 +781,11 @@ mod win {
                 return;
             }
             tracing::info!(enabled, "input logging toggled");
+            if !enabled {
+                // Closes a password-field redaction and writes its counts
+                // before the stream says that logging is off.
+                self.redaction.set_keys_logging(false);
+            }
             if let Some(tx) = &self.tx {
                 let e = InputEvent {
                     t_hns: self.clock.now(),
@@ -748,6 +796,9 @@ mod win {
                         .input_events_dropped
                         .fetch_add(1, Ordering::Relaxed);
                 }
+            }
+            if enabled {
+                self.redaction.set_keys_logging(true);
             }
         }
 
@@ -776,6 +827,15 @@ mod win {
             if let Some(h) = self.audio_thread.take() {
                 if h.join().is_err() {
                     tracing::error!("audio thread panicked");
+                }
+            }
+            // Counts of redacted input not yet written.
+            self.redaction.finish();
+            if let Some(h) = self.focus_probe.take() {
+                // It checks the stop flag at least every 200 ms, unless it
+                // is waiting for an application that does not answer.
+                if join_within(h, PROBE_JOIN_TIMEOUT).is_none() {
+                    tracing::warn!("focus probe thread did not exit within 1 s; abandoning it");
                 }
             }
             // Everything the video and audio threads sent is queued ahead of

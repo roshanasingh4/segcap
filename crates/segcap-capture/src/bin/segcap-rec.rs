@@ -10,6 +10,7 @@ use segcap_capture::{CaptureMethod, EncoderPreference, MonitorSelector, Recorder
 use segcap_core::instance::InstanceLock;
 use segcap_core::journal::{Journal, JOURNAL_FILE_NAME};
 use segcap_core::model::HNS_PER_SEC;
+use segcap_core::redaction::AppRule;
 use serde_json::json;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -91,6 +92,17 @@ struct RecordArgs {
     /// this flag focus changes are still recorded, without the titles.
     #[arg(long)]
     no_titles: bool,
+    /// Never record this program while it is in front: its window is
+    /// black in the video, audio is silent and input is only counted.
+    /// `program.exe`, or `program.exe:text` for windows whose title
+    /// contains the text. Repeatable; adds to the built-in list (see
+    /// docs/privacy.md).
+    #[arg(long, value_name = "RULE")]
+    block: Vec<String>,
+    /// Record only these programs; everything else is treated like a
+    /// blocked program. Same form as --block. Repeatable.
+    #[arg(long, value_name = "RULE")]
+    allow: Vec<String>,
 }
 
 fn emit(v: serde_json::Value) {
@@ -160,6 +172,11 @@ fn record(args: RecordArgs) -> Result<bool> {
     cfg.audio = !args.no_audio;
     cfg.input_events = !args.no_input;
     cfg.capture_window_titles = !args.no_titles;
+    cfg.redaction
+        .blocklist
+        .extend(args.block.iter().map(|r| AppRule::parse(r)));
+    cfg.redaction.allow_only = !args.allow.is_empty();
+    cfg.redaction.allowlist = args.allow.iter().map(|r| AppRule::parse(r)).collect();
     cfg.on_sealed = Some(Box::new(|s| {
         emit(json!({
             "event": "segment_sealed",

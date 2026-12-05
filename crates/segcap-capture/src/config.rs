@@ -3,6 +3,7 @@
 use anyhow::{bail, Result};
 use segcap_core::journal::Journal;
 use segcap_core::model::{Hns, VideoCodec, HNS_PER_SEC};
+use segcap_core::redaction::RedactionRules;
 use segcap_core::segmenter::SealedSegment;
 use serde::Serialize;
 use std::fmt;
@@ -149,6 +150,11 @@ pub struct RecorderConfig {
     /// exactly as with `input_logging_paused`. After the start, pausing and
     /// resuming go through `RecorderHandle::set_input_logging`.
     pub input_logging_pause_request: Option<Arc<AtomicBool>>,
+    /// Which applications are never recorded (see `docs/privacy.md`). The
+    /// default is the built-in blocklist. Keys typed into password fields
+    /// are left out whatever this says. Can be replaced while recording
+    /// with `RecorderHandle::set_redaction_rules`.
+    pub redaction: RedactionRules,
     pub segment_target: Hns,
     pub on_sealed: Option<OnSealed>,
 }
@@ -178,6 +184,7 @@ impl RecorderConfig {
             capture_window_titles: true,
             input_logging_paused: false,
             input_logging_pause_request: None,
+            redaction: RedactionRules::default(),
             segment_target: Self::DEFAULT_SEGMENT_TARGET,
             on_sealed: None,
         }
@@ -196,6 +203,9 @@ impl RecorderConfig {
     /// Reject configurations the pipeline cannot honour. Called by
     /// `Recorder::start` before any device is touched.
     pub fn validate(&self) -> Result<()> {
+        self.redaction
+            .validate()
+            .map_err(|e| anyhow::anyhow!("redaction rules: {e}"))?;
         validate_parts(
             self.fps,
             self.bitrate,

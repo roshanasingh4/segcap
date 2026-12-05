@@ -55,6 +55,8 @@ mod mf;
 #[cfg(windows)]
 mod power;
 #[cfg(windows)]
+mod redact_win;
+#[cfg(windows)]
 mod source;
 #[cfg(windows)]
 mod sysinfo;

@@ -52,6 +52,8 @@ use crate::geometry::{
     software_limit_notice, topology_change, Rotation, TopologyChange,
 };
 use crate::pacing::{decide, keyframe_due, FramePacer, SlotAction, Tick};
+use crate::redact_win::RedactionShared;
+use crate::redaction::{VideoGate, VIDEO_RESUME_GRACE};
 use crate::source::{self, CapturedFrame, FrameSource};
 use crate::stall::{
     after_capture, classify, measured_sleep, AfterCapture, Interval, Phase, Stamp, MAX_BLOCKED,
@@ -119,6 +121,10 @@ struct Stack {
     /// the next slot keeps WGC from reusing its buffer before that work has
     /// executed.
     held: Option<CapturedFrame>,
+    /// While the video is black: the newest capture frame, unconverted.
+    /// It is what the screen shows, and the first frame encoded when the
+    /// redaction ends if the screen does not change again.
+    pending: Option<CapturedFrame>,
 }
 
 /// Microsoft Basic Render Driver / WARP: the "GPU" is the CPU.
@@ -285,6 +291,7 @@ fn build(s: &VideoSettings, fixed: Option<&Fixed>) -> Result<(Stack, VideoReady)
             encoder,
             enc_settings,
             held: None,
+            pending: None,
         },
         ready,
     ))
@@ -321,6 +328,12 @@ struct Session {
     layout: Vec<(isize, [i32; 4])>,
     /// Consecutive layout checks that did not find the recorded monitor.
     monitor_missing: u32,
+    /// Says for every frame slot whether the screen may be recorded.
+    redaction: Arc<RedactionShared>,
+    /// The previous slot was encoded black.
+    blacked: bool,
+    /// Content size and rotation of the newest capture frame.
+    frame_shape: Option<(u32, u32, Rotation)>,
 }
 
 /// The recorded monitor must be missing in this many consecutive checks
@@ -331,7 +344,11 @@ const MONITOR_MISSING_CHECKS: u32 = 2;
 const TOPOLOGY_POLL: Duration = Duration::from_secs(2);
 
 impl VideoThread {
-    pub fn run(self, ready: Sender<Result<VideoReady>>, go: Receiver<SessionClock>) {
+    pub fn run(
+        self,
+        ready: Sender<Result<VideoReady>>,
+        go: Receiver<(SessionClock, Arc<RedactionShared>)>,
+    ) {
         let _com = match crate::winerr::ComGuard::mta() {
             Ok(c) => c,
             Err(e) => {
@@ -354,7 +371,9 @@ impl VideoThread {
         };
         let geometry = info.geometry.clone();
         let _ = ready.send(Ok(info));
-        let Ok(clock) = go.recv() else { return };
+        let Ok((clock, redaction)) = go.recv() else {
+            return;
+        };
         let mut session = Session {
             width: fixed.width,
             height: fixed.height,
@@ -370,6 +389,9 @@ impl VideoThread {
             geometry,
             layout: d3d::display_fingerprint(),
             monitor_missing: 0,
+            redaction,
+            blacked: false,
+            frame_shape: None,
         };
         if let Err(e) = self.capture_loop(stack, &fixed, &mut session) {
             let reason = reason_of(&e);
@@ -835,6 +857,33 @@ impl VideoThread {
         self.counters
             .frames_captured
             .fetch_add(arrived as u64, Relaxed);
+        if let Some(f) = &frame {
+            session.frame_shape = Some((f.content_width, f.content_height, f.rotation));
+        }
+        // Asked after the poll, so the frame in hand is older than the
+        // look at the foreground window this makes. A frame is therefore
+        // only ever shown when a look made after it was captured found
+        // the foreground clear; one that was captured before a blocked
+        // window was noticed never is.
+        let (frame, arrived) = match self.redaction_gate(stack, session, frame, arrived) {
+            Some(shown) => shown,
+            None => {
+                // Nothing of the screen in this slot, and nothing of it
+                // kept to be repeated in a later one.
+                *last = None;
+                session.blacked = true;
+                self.counters.frames_redacted.fetch_add(1, Relaxed);
+                let vf = match stack.converter.black(&stack.d3d, session.frame_shape) {
+                    Ok(v) => v,
+                    Err(e) if stack.converter.is_gpu() && !is_device_lost(&e) => {
+                        self.fall_back_to_cpu(stack, session, e)?;
+                        stack.converter.black(&stack.d3d, session.frame_shape)?
+                    }
+                    Err(e) => return Err(e),
+                };
+                return self.submit(stack, clock, session, tick, &vf);
+            }
+        };
         let vf = match decide(arrived, last.is_some()) {
             SlotAction::Wait => return Ok(()),
             SlotAction::EncodeNew { dropped } => {
@@ -866,6 +915,59 @@ impl VideoThread {
                 last.clone().context("duplicate without a previous frame")?
             }
         };
+        self.submit(stack, clock, session, tick, &vf)
+    }
+
+    /// Whether this slot may show the screen. `Some`: yes, with the frame
+    /// to use and the count of new frames (after a redaction that is the
+    /// newest frame kept while it lasted). `None`: the slot is black.
+    fn redaction_gate(
+        &self,
+        stack: &mut Stack,
+        session: &mut Session,
+        frame: Option<CapturedFrame>,
+        arrived: u32,
+    ) -> Option<(Option<CapturedFrame>, u32)> {
+        let (gate, now) = session.redaction.video_gate();
+        if let VideoGate::Black { fresh_after } = gate {
+            if let Some(f) = frame {
+                stack.pending = Some(f);
+            } else if stack.pending.is_none() {
+                // The screen has not changed since the frame encoded last.
+                stack.pending = stack.held.take();
+            }
+            // The cause is gone and there is a frame captured since, or
+            // the screen has stayed as it is for a while: then the newest
+            // frame is what it shows.
+            let ready = match (fresh_after, &stack.pending) {
+                (Some(since), Some(p)) => p.timestamp >= since || now - since >= VIDEO_RESUME_GRACE,
+                _ => false,
+            };
+            if !ready || !session.redaction.video_resumed() {
+                return None;
+            }
+            session.blacked = false;
+            return Some((stack.pending.take(), arrived.max(1)));
+        }
+        if std::mem::take(&mut session.blacked) && frame.is_none() {
+            if let Some(p) = stack.pending.take() {
+                return Some((Some(p), arrived.max(1)));
+            }
+        }
+        stack.pending = None;
+        Some((frame, arrived))
+    }
+
+    /// Hand a converted frame to the encoder for the slot of `tick` and
+    /// pass on what the encoder has finished.
+    fn submit(
+        &self,
+        stack: &mut Stack,
+        clock: &SessionClock,
+        session: &mut Session,
+        tick: Tick,
+        vf: &VideoFrame,
+    ) -> Result<()> {
         // A keyframe is due once per second, and at once when the writer
         // has room again after video was dropped under back-pressure.
         // More than the segmenter holds a frame for since the last one: a
@@ -880,7 +982,7 @@ impl VideoThread {
                 .throttle
                 .take_keyframe_request(&session.sink, clock.now());
         session.submitted.submit(tick.pts, Instant::now());
-        let outs = stack.encoder.encode(&vf, tick.pts, tick.duration, force)?;
+        let outs = stack.encoder.encode(vf, tick.pts, tick.duration, force)?;
         session.last_slot = Some(tick.slot);
         session.last_submitted = Some((tick.slot, tick.pts));
         if let Some((slot, pts)) = hole {

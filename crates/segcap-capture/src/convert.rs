@@ -10,7 +10,7 @@
 //! output is BT.709 limited range ("studio"), which is what the encoder
 //! signals in the VUI and what every player assumes for HD content.
 
-use crate::cpu_convert::{bgra_to_nv12, nv12_len};
+use crate::cpu_convert::{bgra_to_nv12, black_nv12, nv12_len};
 use crate::d3d::D3D;
 use crate::geometry::{fit_rect, rotate_bgra, Rotation};
 use crate::source::CapturedFrame;
@@ -74,6 +74,17 @@ impl Converter {
             Self::Cpu(c) => c.convert(frame).map(VideoFrame::Cpu),
         }
     }
+
+    /// A black frame of the output size, for the slots in which the screen
+    /// may not be recorded. `like`: the size and rotation of the capture
+    /// frames it stands in for, so the video processor is not rebuilt
+    /// when black and captured frames alternate.
+    pub fn black(&mut self, d3d: &D3D, like: Option<(u32, u32, Rotation)>) -> Result<VideoFrame> {
+        match self {
+            Self::Gpu(c) => c.black(d3d, like).map(VideoFrame::Gpu),
+            Self::Cpu(c) => Ok(VideoFrame::Cpu(c.black())),
+        }
+    }
 }
 
 const NV12_RING: usize = 8;
@@ -93,6 +104,8 @@ pub struct GpuConverter {
     input_views: Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
     /// Stream rotation is currently enabled on the processor.
     rotating: bool,
+    /// A black BGRA texture and its size (see [`GpuConverter::black`]).
+    black_input: Option<(ID3D11Texture2D, u32, u32)>,
 }
 
 fn create_nv12_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D> {
@@ -156,6 +169,7 @@ impl GpuConverter {
             next: 0,
             input_views: Vec::new(),
             rotating: false,
+            black_input: None,
         };
         c.configure_processor();
         Ok(c)
@@ -417,6 +431,75 @@ impl GpuConverter {
     }
 }
 
+impl GpuConverter {
+    /// Convert a black image the way a captured one is converted. The
+    /// result goes through the same output ring as every other frame, so
+    /// the encoder sees nothing special.
+    pub fn black(
+        &mut self,
+        d3d: &D3D,
+        like: Option<(u32, u32, Rotation)>,
+    ) -> Result<ID3D11Texture2D> {
+        let (w, h, rotation) = like.unwrap_or((self.in_size.0, self.in_size.1, Rotation::None));
+        let texture = match &self.black_input {
+            Some((t, bw, bh)) if (*bw, *bh) == (w, h) => t.clone(),
+            _ => {
+                let t = create_black_bgra(d3d, w, h)?;
+                self.black_input = Some((t.clone(), w, h));
+                t
+            }
+        };
+        self.convert(&CapturedFrame {
+            texture,
+            timestamp: 0,
+            content_width: w,
+            content_height: h,
+            rotation,
+            _hold: None,
+        })
+    }
+}
+
+/// An opaque black BGRA texture the video processor can read.
+fn create_black_bgra(d3d: &D3D, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    // SAFETY: valid descriptor and out pointer.
+    unsafe { d3d.device.CreateTexture2D(&desc, None, Some(&mut tex)) }
+        .with_ctx(|| format!("ID3D11Device::CreateTexture2D(black BGRA {w}x{h})"))?;
+    let tex = tex.context("CreateTexture2D returned no black texture")?;
+    let mut view = None;
+    // SAFETY: valid resource and out pointer; the default view covers the
+    // whole texture.
+    unsafe {
+        d3d.device
+            .CreateRenderTargetView(&tex, None, Some(&mut view))
+    }
+    .ctx("ID3D11Device::CreateRenderTargetView(black BGRA)")?;
+    let view = view.context("CreateRenderTargetView returned no view")?;
+    // A new texture has no defined content: clear it.
+    // SAFETY: valid view; four colour components.
+    unsafe {
+        d3d.context
+            .ClearRenderTargetView(&view, &[0.0, 0.0, 0.0, 1.0])
+    };
+    Ok(tex)
+}
+
 /// CPU readback converter.
 pub struct CpuConverter {
     device: ID3D11Device,
@@ -424,6 +507,7 @@ pub struct CpuConverter {
     out_w: u32,
     out_h: u32,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
+    black: Option<Arc<Vec<u8>>>,
 }
 
 impl CpuConverter {
@@ -434,7 +518,16 @@ impl CpuConverter {
             out_w,
             out_h,
             staging: None,
+            black: None,
         }
+    }
+
+    /// A black NV12 frame of the output size.
+    pub fn black(&mut self) -> Arc<Vec<u8>> {
+        let (w, h) = (self.out_w, self.out_h);
+        self.black
+            .get_or_insert_with(|| Arc::new(black_nv12(w, h)))
+            .clone()
     }
 
     fn staging(&mut self, w: u32, h: u32) -> Result<ID3D11Texture2D> {

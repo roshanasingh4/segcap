@@ -1,0 +1,584 @@
+//! The Windows side of redaction: what the recorder observes, fed to the
+//! decisions in [`crate::redaction`].
+//!
+//! One [`RedactionShared`] per session, used by the video, audio and input
+//! threads and by the focus probe thread started here. Every call takes
+//! one short lock. Inside it only calls that cannot block are made:
+//!
+//! - `GetForegroundWindow`, `GetWindowThreadProcessId` and
+//!   `InternalGetWindowText` read window manager state and never send a
+//!   message to the window, so a hung application cannot hold them up;
+//! - the executable name is read once per (window, process) with
+//!   `QueryFullProcessImageNameW`;
+//! - the input desktop is only looked at when there is no foreground
+//!   window.
+//!
+//! The one question that needs a call into another process, "is the
+//! keyboard focus in a password field", is asked through UI Automation on
+//! a thread of its own (`segcap-focus-probe`). The capture threads never
+//! wait for it. While it has no current answer the focus is unknown and
+//! keys are not recorded: a query that hangs redacts, it does not stall.
+//!
+//! A second, synchronous signal covers classic Win32 password boxes
+//! without any delay: the focused control's window class and its
+//! `ES_PASSWORD` style, read when a key goes down.
+
+use crate::clock::SessionClock;
+use crate::gate::SinkMsg;
+use crate::redaction::{Foreground, InputVerdict, Redactor, VideoGate, FOCUS_SETTLE};
+use crate::stats::{redaction_code, Counters};
+use crate::winerr::ComGuard;
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
+use segcap_core::model::{Hns, InputEvent, HNS_PER_MS};
+use segcap_core::redaction::{RedactionRules, WindowInfo};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
+    DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, HDESK, UOI_NAME,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowThreadProcessId,
+    InternalGetWindowText, GUITHREADINFO, GWL_STYLE,
+};
+
+/// How often the focus is asked about when nothing prompted a question.
+/// Several answers fit into [`crate::redaction::FOCUS_FRESH`].
+const FOCUS_POLL: Duration = Duration::from_millis(200);
+/// How long UI Automation may wait for another process, in milliseconds.
+/// Well inside [`crate::redaction::FOCUS_FRESH`]; an application that
+/// does not answer in this time counts as "unknown".
+const UIA_TIMEOUT_MS: u32 = 400;
+/// `ES_PASSWORD`: an edit control that shows dots.
+const ES_PASSWORD: u32 = 0x0020;
+
+/// The file name of a process's executable; empty when it cannot be read
+/// (a protected system process, or the process has just exited).
+pub fn exe_name(pid: u32) -> String {
+    // SAFETY: the handle is closed below; the buffer length is passed in
+    // and out.
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            // Limited query access is granted for almost every process,
+            // elevated ones included; it is refused for protected system
+            // processes and fails when the process has just exited. (The
+            // real limitation with elevated applications is a different
+            // one: while a window of an elevated process is in the
+            // foreground, UIPI keeps the low-level hooks from being called
+            // at all. See the `input_blind` event.)
+            return String::new();
+        };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let r =
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(h);
+        if r.is_err() {
+            return String::new();
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string()
+    }
+}
+
+/// The name of a desktop object ("Default", "Winlogon", ...).
+fn desktop_name(desktop: HDESK) -> Option<String> {
+    let mut buf = [0u16; 128];
+    let mut needed = 0u32;
+    // SAFETY: the buffer and its size in bytes; `needed` is a valid out
+    // pointer.
+    unsafe {
+        GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(buf.as_mut_ptr().cast()),
+            std::mem::size_of_val(&buf) as u32,
+            Some(&mut needed),
+        )
+    }
+    .ok()?;
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// The desktop this thread runs on. Every thread of the recorder is on the
+/// desktop the process started on.
+fn own_desktop_name() -> Option<String> {
+    // SAFETY: plain query; the handle is owned by the system and is not
+    // closed.
+    let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) }.ok()?;
+    desktop_name(desktop)
+}
+
+/// The desktop that currently receives input; `None` when it cannot be
+/// opened, which is the case for the secure desktop (UAC prompt,
+/// Ctrl+Alt+Del, lock screen) from an ordinary process.
+fn input_desktop_name() -> Option<String> {
+    // SAFETY: the handle is closed below.
+    let desktop =
+        unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) }.ok()?;
+    let name = desktop_name(desktop);
+    // SAFETY: opened above, closed exactly once.
+    let _ = unsafe { CloseDesktop(desktop) };
+    name
+}
+
+/// The control with the keyboard focus in the thread of `hwnd`; null when
+/// there is none or it cannot be read. No message is sent to the window.
+fn focus_control(hwnd: HWND) -> HWND {
+    // SAFETY: plain queries with a properly sized out structure.
+    unsafe {
+        let tid = GetWindowThreadProcessId(hwnd, None);
+        if tid == 0 {
+            return HWND::default();
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut info).is_err() {
+            return HWND::default();
+        }
+        info.hwndFocus
+    }
+}
+
+/// Whether `focus` is a classic password edit box. No message is sent to
+/// the window.
+fn is_password_edit(focus: HWND) -> bool {
+    if focus.is_invalid() {
+        return false;
+    }
+    // SAFETY: plain queries on a window handle; a stale handle fails.
+    unsafe {
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(focus, &mut class).max(0) as usize;
+        let class = String::from_utf16_lossy(&class[..n]).to_ascii_lowercase();
+        // "Edit", "RichEdit50W", "TEdit", "WindowsForms10.EDIT...": the
+        // style bit only means "password" on edit controls. A wrong guess
+        // on some other class that has "edit" in its name redacts keys
+        // that did not need it, never the other way round.
+        class.contains("edit") && GetWindowLongW(focus, GWL_STYLE) as u32 & ES_PASSWORD != 0
+    }
+}
+
+/// What a look at the foreground found, for the caller that reports focus
+/// changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForegroundSnapshot {
+    /// 0 when there is no foreground window.
+    pub hwnd: isize,
+    pub pid: u32,
+    /// Empty when it could not be read.
+    pub exe: String,
+    pub title: String,
+    /// Video, audio and input are being redacted: nothing about the window
+    /// may be recorded.
+    pub redacted: bool,
+}
+
+struct State {
+    redactor: Redactor,
+    /// Executable name of the last foreground window, by (hwnd, pid).
+    exe_cache: Option<(isize, u32, String)>,
+    title: String,
+    last_hwnd: isize,
+    last_pid: u32,
+    /// The control that had the keyboard focus at the last look.
+    last_focus: isize,
+    own_desktop: Option<String>,
+    /// Time of the last call; the redactor never sees time run backwards
+    /// when two threads read the clock on either side of the lock.
+    last_t: Hns,
+    out: Vec<InputEvent>,
+}
+
+enum Seen {
+    None,
+    Secure,
+    Unknown,
+    Window,
+}
+
+impl State {
+    /// Look at the foreground window. Leaves its executable name in
+    /// `exe_cache` and its title in `title`.
+    fn look(&mut self) -> (Seen, isize, u32) {
+        // SAFETY: plain queries; see the module text for why none of them
+        // can block.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_invalid() {
+                let own = match &self.own_desktop {
+                    Some(n) => Some(n.clone()),
+                    None => {
+                        self.own_desktop = own_desktop_name();
+                        self.own_desktop.clone()
+                    }
+                };
+                let ours = match (input_desktop_name(), own) {
+                    (Some(input), Some(own)) => input.eq_ignore_ascii_case(&own),
+                    _ => false,
+                };
+                return (if ours { Seen::None } else { Seen::Secure }, 0, 0);
+            }
+            let mut pid = 0u32;
+            if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid == 0 {
+                // Destroyed between the two calls.
+                return (Seen::None, 0, 0);
+            }
+            let key = hwnd.0 as isize;
+            let cached = matches!(&self.exe_cache, Some((h, p, _)) if *h == key && *p == pid);
+            if !cached {
+                let name = exe_name(pid);
+                if name.is_empty() {
+                    self.exe_cache = None;
+                    return (Seen::Unknown, key, pid);
+                }
+                self.exe_cache = Some((key, pid, name));
+            }
+            let mut buf = [0u16; 512];
+            let n = InternalGetWindowText(hwnd, &mut buf).max(0) as usize;
+            self.title.clear();
+            self.title.extend(
+                char::decode_utf16(buf[..n.min(buf.len())].iter().copied())
+                    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
+            );
+            (Seen::Window, key, pid)
+        }
+    }
+
+    /// Look at the foreground and tell the redactor. True when the focus
+    /// may have moved since the last look.
+    fn observe(&mut self, t: Hns) -> bool {
+        let (seen, hwnd, pid) = self.look();
+        let changed = hwnd != self.last_hwnd || pid != self.last_pid;
+        self.last_hwnd = hwnd;
+        self.last_pid = pid;
+        let exe = self.exe_cache.as_ref().map(|(_, _, n)| n.as_str());
+        let foreground = match (seen, exe) {
+            (Seen::None, _) => Foreground::None,
+            (Seen::Secure, _) => Foreground::SecureDesktop,
+            (Seen::Window, Some(exe)) => Foreground::Window(WindowInfo {
+                exe,
+                title: &self.title,
+            }),
+            (Seen::Unknown, _) | (Seen::Window, None) => Foreground::Unknown,
+        };
+        self.redactor
+            .observe_foreground(t, foreground, changed, &mut self.out);
+        // Another control of the same window has the focus: what was
+        // known about the old one says nothing about this one.
+        let focus = if hwnd != 0 && self.redactor.focus_wanted() {
+            focus_control(HWND(hwnd as *mut _)).0 as isize
+        } else {
+            0
+        };
+        let moved = focus != self.last_focus;
+        self.last_focus = focus;
+        if moved && !changed {
+            self.redactor.focus_invalidate(t, false);
+        }
+        self.redactor.tick(t, &mut self.out);
+        changed || moved
+    }
+}
+
+/// The redaction state of one session, shared by its threads.
+pub struct RedactionShared {
+    state: Mutex<State>,
+    tx: Sender<SinkMsg>,
+    counters: Arc<Counters>,
+    clock: SessionClock,
+    /// Video, audio and input are being redacted. A copy of
+    /// [`Redactor::screen_redacted`] for the callers that must not take
+    /// the lock for every event (mouse moves).
+    screen: AtomicBool,
+    /// Wakes the focus probe thread.
+    kick: Sender<()>,
+}
+
+impl RedactionShared {
+    /// `keys_logging`: key events are recorded from the start. The receiver
+    /// goes to [`run_focus_probe`].
+    pub fn new(
+        rules: RedactionRules,
+        keys_logging: bool,
+        tx: Sender<SinkMsg>,
+        counters: Arc<Counters>,
+        clock: SessionClock,
+    ) -> (Arc<Self>, Receiver<()>) {
+        let (kick, kicked) = bounded(1);
+        let shared = Arc::new(Self {
+            state: Mutex::new(State {
+                redactor: Redactor::new(rules, true, keys_logging),
+                exe_cache: None,
+                title: String::new(),
+                last_hwnd: 0,
+                last_pid: 0,
+                last_focus: 0,
+                own_desktop: None,
+                last_t: 0,
+                out: Vec::new(),
+            }),
+            tx,
+            counters,
+            clock,
+            screen: AtomicBool::new(true),
+            kick,
+        });
+        (shared, kicked)
+    }
+
+    fn observed(&self, st: &mut State, t: Hns) {
+        if st.observe(t) {
+            self.kick();
+        }
+    }
+
+    fn kick(&self) {
+        // Full means a wake-up is already waiting.
+        let _ = self.kick.try_send(());
+    }
+
+    /// Run `f` on the state at the current session time, then publish what
+    /// changed: the events, the flag and the counters.
+    fn with<R>(&self, f: impl FnOnce(&mut State, Hns) -> R) -> R {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let t = self.clock.now().max(st.last_t);
+        st.last_t = t;
+        let r = f(&mut st, t);
+        for e in st.out.drain(..) {
+            // Context, like lock state and hook health: recorded whether
+            // or not input logging is on, and never blocking.
+            if self.tx.try_send(SinkMsg::Event(e)).is_ok() {
+                self.counters.input_events.fetch_add(1, Relaxed);
+            } else {
+                self.counters.input_events_dropped.fetch_add(1, Relaxed);
+            }
+        }
+        self.screen.store(st.redactor.screen_redacted(), Relaxed);
+        self.counters
+            .redaction
+            .store(redaction_code(st.redactor.active()), Relaxed);
+        self.counters
+            .redaction_spans
+            .store(st.redactor.spans(), Relaxed);
+        r
+    }
+
+    /// Look at the foreground window now. True while video, audio and
+    /// input must be redacted.
+    pub fn observe(&self) -> bool {
+        self.with(|st, t| {
+            self.observed(st, t);
+            st.redactor.screen_redacted()
+        })
+    }
+
+    /// As [`RedactionShared::observe`], and say what was seen.
+    pub fn observe_window(&self) -> ForegroundSnapshot {
+        self.with(|st, t| {
+            self.observed(st, t);
+            let redacted = st.redactor.screen_redacted();
+            if redacted {
+                return ForegroundSnapshot {
+                    redacted,
+                    ..Default::default()
+                };
+            }
+            ForegroundSnapshot {
+                hwnd: st.last_hwnd,
+                pid: st.last_pid,
+                exe: st
+                    .exe_cache
+                    .as_ref()
+                    .map(|(_, _, n)| n.clone())
+                    .unwrap_or_default(),
+                title: st.title.clone(),
+                redacted,
+            }
+        })
+    }
+
+    /// The last known state, without looking again.
+    pub fn screen_redacted(&self) -> bool {
+        self.screen.load(Relaxed)
+    }
+
+    /// For the video thread, once per frame slot and after it took the
+    /// newest frame from the capture source: any frame it holds is older
+    /// than this look at the foreground.
+    pub fn video_gate(&self) -> (VideoGate, Hns) {
+        self.with(|st, t| {
+            self.observed(st, t);
+            (st.redactor.video_gate(), t)
+        })
+    }
+
+    /// See [`Redactor::video_resumed`].
+    pub fn video_resumed(&self) -> bool {
+        self.with(|st, t| st.redactor.video_resumed(t, &mut st.out))
+    }
+
+    /// A key went down or up while input logging is on.
+    pub fn key(&self, vk: u32, down: bool) -> InputVerdict {
+        self.with(|st, t| {
+            self.observed(st, t);
+            if down && is_password_edit(HWND(st.last_focus as *mut _)) {
+                // Known at once, without waiting for UI Automation.
+                st.redactor.focus_invalidate(t, false);
+                if let Ok(q) = st.redactor.focus_begin(t) {
+                    st.redactor.focus_answer(q, t, Some(true), &mut st.out);
+                }
+            }
+            let verdict = st.redactor.key(t, vk, down, &mut st.out);
+            if verdict == InputVerdict::Redact || crate::redaction::moves_focus(vk) {
+                self.kick();
+            }
+            verdict
+        })
+    }
+
+    /// A mouse button or the wheel was used while input logging is on.
+    /// `press`: a button went down, which may move the keyboard focus.
+    pub fn pointer(&self, counted: bool, press: bool) -> InputVerdict {
+        self.with(|st, t| {
+            self.observed(st, t);
+            if press {
+                st.redactor.focus_invalidate(t, true);
+                self.kick();
+            }
+            st.redactor.pointer(t, counted)
+        })
+    }
+
+    /// The system reported that the keyboard focus moved.
+    pub fn focus_moved(&self) {
+        self.with(|st, t| st.redactor.focus_invalidate(t, false));
+        self.kick();
+    }
+
+    pub fn set_locked(&self, locked: bool) {
+        self.with(|st, t| {
+            st.redactor.set_locked(t, locked, &mut st.out);
+            self.observed(st, t);
+        });
+    }
+
+    /// New rules, applied to what is in front right now.
+    pub fn set_rules(&self, rules: RedactionRules) {
+        self.with(|st, t| {
+            st.redactor.set_rules(rules);
+            self.observed(st, t);
+        });
+    }
+
+    pub fn set_keys_logging(&self, on: bool) {
+        self.with(|st, t| st.redactor.set_keys_logging(t, on, &mut st.out));
+        self.kick();
+    }
+
+    /// The recording is ending.
+    pub fn finish(&self) {
+        self.with(|st, t| st.redactor.finish(t, &mut st.out));
+    }
+}
+
+/// UI Automation, with timeouts where the system has them.
+fn create_automation() -> Option<IUIAutomation> {
+    // SAFETY: COM is initialised on this thread; plain activation calls.
+    unsafe {
+        if let Ok(uia) =
+            CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+        {
+            // Without these a hung application holds a query for the
+            // system default of many seconds. The focus would count as
+            // unknown all the same; this only gets the next answer sooner.
+            let _ = uia.SetConnectionTimeout(UIA_TIMEOUT_MS);
+            let _ = uia.SetTransactionTimeout(UIA_TIMEOUT_MS);
+            return Some(uia.into());
+        }
+        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+    }
+}
+
+/// Whether the element with the keyboard focus is a password field.
+/// `None` when the question could not be answered.
+fn focused_is_password(uia: &IUIAutomation) -> Option<bool> {
+    // SAFETY: plain COM calls on an interface created on this thread.
+    unsafe {
+        let element = uia.GetFocusedElement().ok()?;
+        element.CurrentIsPassword().ok().map(|b| b.as_bool())
+    }
+}
+
+/// The focus probe thread: asks UI Automation whether the keyboard focus
+/// is in a password field, a few times per second and whenever something
+/// may have moved the focus, for as long as keys are being logged.
+pub fn run_focus_probe(shared: Arc<RedactionShared>, kicked: Receiver<()>, stop: Arc<AtomicBool>) {
+    let _com = ComGuard::mta();
+    let uia = create_automation();
+    if uia.is_none() {
+        tracing::error!(
+            "UI Automation is unavailable; password fields cannot be recognised, so no key is recorded"
+        );
+        shared.counters.add_notice(
+            "password fields cannot be recognised on this system (UI Automation is unavailable); keys are not recorded"
+                .into(),
+        );
+    }
+    let mut failures = 0u64;
+    while !stop.load(Relaxed) {
+        match kicked.recv_timeout(FOCUS_POLL) {
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if stop.load(Relaxed) {
+            break;
+        }
+        let begin = shared.with(|st, t| {
+            st.redactor
+                .focus_wanted()
+                .then(|| st.redactor.focus_begin(t).map_err(|until| until - t))
+        });
+        let query = match begin {
+            // Keys are not being logged: nobody needs to know.
+            None => continue,
+            Some(Ok(q)) => q,
+            Some(Err(wait)) => {
+                // The application is still acting on a click or a key.
+                let wait = wait.clamp(0, FOCUS_SETTLE) / HNS_PER_MS;
+                std::thread::sleep(Duration::from_millis(wait as u64 + 1));
+                match shared.with(|st, t| st.redactor.focus_begin(t)) {
+                    Ok(q) => q,
+                    // Something else moved the focus meanwhile; the kick
+                    // it sent brings us back here.
+                    Err(_) => continue,
+                }
+            }
+        };
+        let secure = uia.as_ref().and_then(focused_is_password);
+        if secure.is_none() && uia.is_some() {
+            failures += 1;
+            if failures.is_power_of_two() {
+                tracing::debug!(
+                    failures,
+                    "the focused element could not be queried; keys are not recorded until it can"
+                );
+            }
+        }
+        shared.with(|st, t| st.redactor.focus_answer(query, t, secure, &mut st.out));
+    }
+}
