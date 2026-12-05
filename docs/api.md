@@ -26,7 +26,8 @@ short-lived presigned URLs (default 15 minutes).
 ## Errors
 
 Non-2xx responses have body `{"error": "<code>", "message": "<human text>"}`.
-Clients branch on `error`, not on the HTTP status.
+Clients branch on `error`, falling back to the HTTP status when the body is
+not JSON (proxy errors, storage PUT failures).
 Codes: `unauthorized`, `forbidden`, `not_found`, `conflict`, `invalid`, `upload_expired`,
 `checksum_mismatch`, `internal`.
 
@@ -104,12 +105,14 @@ Idempotent on `(session_id, client_event_id)`.
 
 Kind `segment_lost` with detail `{"index": 7, "reason": "..."}` is a
 tombstone: the server records segment 7 as `lost` (creating the row if
-needed) so the dashboard and playlist show the gap. The tombstone is ignored
+needed) so the dashboard and playlist show the gap. The response is always
+`204`; server state is authoritative. The tombstone is ignored
 if the server state is `uploaded` or `verified`: the server holds the bytes,
 so its own verification decides. A client only gives up on an uploaded
 segment after the server reported `failed`, never after a poll timeout.
-A lost segment's time span is the gap between its neighbours'
-`start_hns`/`duration_hns`; when it has no later neighbour, the session's
+A lost segment's time span is the gap between its nearest non-lost
+neighbours (starting at 0 if there is none earlier), split evenly across
+consecutive tombstones; when there is no later neighbour, the session's
 `segment_target_hns` is used.
 
 ### `POST /v1/heartbeat`
