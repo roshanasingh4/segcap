@@ -300,6 +300,12 @@ Client-side lifecycle events (crash recovered, encoder fallback, logging paused)
 Body `{"kind": "crash_recovered", "detail": {...}, "client_event_id": 42}` → `204`.
 Idempotent on `(session_id, client_event_id)`.
 
+The server stores every kind and acts on one. The reference recorder
+sends, besides its lifecycle events: `segment_refused`,
+`prune_unconfirmed`, `events_lost`, `events_found`, `segment_recovered`
+and `lost_file_kept`, each with the segment's `index` in its detail (see
+"Recorder behaviour").
+
 Kind `segment_lost` with detail `{"index": 7, "reason": "..."}` is a
 tombstone: the server records segment 7 as `lost` (creating the row if
 needed) so the dashboard and playlist show the gap. The response is always
@@ -323,11 +329,16 @@ Body:
  "app_version": "0.1.0",
  "last_sealed_index": 1260, "sealed_hns": 50440000000,
  "parked": [{"session_id": "uuid", "reason": "server returned 403: forbidden: ..."}],
- "refused": [{"session_id": "uuid", "index": 7, "reason": "server returned 413: limit_exceeded: ..."}]}
+ "refused": [{"session_id": "uuid", "index": 7, "reason": "server returned 413: limit_exceeded: ..."}],
+ "waiting_for_files": 1,
+ "events_lost": [{"session_id": "uuid", "index": 7, "sealed_count": 212,
+                  "sealed_size": 18044, "file_returned": false}],
+ "lost_files_kept": [{"session_id": "uuid", "index": 9}]}
 ```
 → `204`
 
-`last_sealed_index`, `sealed_hns`, `parked` and `refused` are optional.
+`last_sealed_index`, `sealed_hns`, `parked`, `refused`,
+`waiting_for_files`, `events_lost` and `lost_files_kept` are optional.
 `last_sealed_index` is the highest segment index of `session_id` the
 recorder has sealed and `sealed_hns` the session time that segment ends at;
 together they are the recorded head the device watermark measures lag
@@ -336,7 +347,13 @@ sessions the uploader has stopped sending because the server refuses the
 device or the session as a whole. `refused` (same bounds) lists single
 segments the server will not take as they are (too large, over a quota,
 invalid), while the rest of their session uploads normally. See "Parked
-sessions and refused segments".
+sessions and refused segments". `waiting_for_files` counts sealed
+segments with a file that is gone and not yet given up; `events_lost`
+(at most 16 entries) lists segments that went up without the input
+events recorded for them, with what was recorded and whether an events
+file has turned up on the device since; `lost_files_kept` (at most 16)
+lists lost segments whose file is back on the device after the server
+recorded the loss. See "Files that are not there".
 A heartbeat that names a session also keeps that session from being
 flagged `stale`.
 
@@ -449,29 +466,134 @@ The uploader tells two kinds of "no" apart.
 Neither ever deletes a file. A session with a refused segment does not
 reach `complete` on the server until the segment is accepted or given up.
 
-### Events files that are not there
+### Files that are not there
 
-A segment's events file that cannot be found when the segment is about to
-be uploaded is never quietly replaced by an empty file. The recorder's
-journal records the size, SHA-256 and event count of the events file when
-the segment is sealed, and the uploader goes by that:
+A sealed segment has two local files: the video and the events file. The
+recorder's journal records the size and SHA-256 of the video, and the
+size, SHA-256 and event count of the events file, when the segment is
+sealed. Before anything of a segment is sent (also when an interrupted
+upload is resumed) the uploader looks for both files. A file that is not
+found is one of two things:
 
-| The events file is not found, and | the uploader |
+- **Out of sight.** Its folder cannot be seen either and may only be away:
+  an unplugged or not yet mounted volume, a network share that is down.
+- **Gone.** Its session folder is there without the file, or the session
+  folder itself is missing from a recordings folder that is there. This
+  is what a deleted file looks like, and also a file or folder that is
+  being renamed, moved or restored.
+
+A file that is out of sight is never given up. The segment is retried
+with backoff (up to five minutes between tries) for as long as it takes,
+and nothing is read or hashed for such a try.
+
+A file that is gone is not given up at once either, because of the
+renames and moves that look the same. It gets a grace period,
+`absence_grace`, one hour by default:
+
+1. The first look that finds the file gone writes the time to the
+   journal (`video_gone_ms` or `events_gone_ms` on the segment's row).
+   The segment stays `sealed` and in the backlog; nothing is uploaded and
+   the server is told nothing. Its `last_error` says what is missing and
+   how long is left, and the stats count it in
+   `waiting_for_files_segments`.
+2. The segment is looked at again every `absence_relook` (a minute by
+   default). A look that finds the file ends the wait, clears the time,
+   and the segment is uploaded as if nothing had happened. A look that
+   finds the file out of sight also ends the wait: if the file is found
+   gone again later, the grace period starts over.
+3. When a look finds the file gone and the recorded time is at least
+   `absence_grace` old, the file is given up (below). The time is in the
+   journal, so restarting the recorder neither starts the wait over nor
+   skips it. It is measured on the machine's clock; a recorded time that
+   lies in the future (the clock was set back) is replaced by the time of
+   the look, so the wait is never longer than `absence_grace`.
+
+The video is hashed only after both files have been found, so a segment
+that waits costs a look per try, not a read of the recording. A video
+that is there but is not the bytes that were sealed is not waited for:
+the segment is given up as lost at once.
+
+Crash recovery at startup leaves sealed segments with a missing file to
+this procedure; it does not give them up itself.
+
+#### A video that is given up
+
+The segment becomes `lost` in the journal and a `segment_lost` event
+with detail `{"index": 7, "reason": "segment file is missing"}` tells the
+server, which records the loss and lets the watermark pass the index.
+The journal keeps the time the file was first seen gone, which marks
+this loss as one for a missing file.
+
+Such a segment is looked for again every `absence_relook`. If its file is
+back and has the size and SHA-256 that were sealed:
+
+| The server, asked for the segment's status, | the uploader |
 |---|---|
-| its folder cannot be seen either (storage that is away) | waits and tries again; nothing is uploaded |
-| the journal recorded events in it at seal | waits and tries again for as long as the file is missing; the segment is never uploaded without it |
-| the journal recorded an empty file at seal | uploads an empty file (the same bytes) |
-| the journal recorded nothing, and the folder is there without the file | uploads an empty file with `events_status` `missing` (or `paused`) |
+| has no row for it, does not know the session, or holds it as `pending` or `failed` (the tombstone never arrived) | takes the loss back: the row is `sealed` again, a `segment_lost` event that was not sent yet is withdrawn, one `segment_recovered` event with detail `{"index": 7}` is logged, and the segment is uploaded |
+| holds it as `uploaded` or `verified` | the same; the upload finds the bytes already there |
+| holds it as `lost` | changes nothing. A loss the server has recorded is final there, and uploads for the index are refused. The file stays on disk and is never deleted; the segment is listed in the stats (`lost_files_kept`) and in the heartbeat, and one `lost_file_kept` event with detail `{"index": 7, "reason": "..."}` is logged |
+| does not answer | changes nothing; asked again at the next look |
+
+A `segment_lost` event that has not been sent yet is held back while its
+file is on disk again, until that look has decided. A file that is back
+with other bytes is left alone and the loss stands.
+
+#### An events file that is given up
+
+What happens depends on what the journal recorded when the segment was
+sealed:
+
+| The events file is gone, and | the uploader |
+|---|---|
+| the journal recorded events in it | waits out the grace period as above; then uploads the video with an empty events file, `events_status` `missing` and `events_count` 0, and logs one `events_lost` event |
+| the journal recorded an empty file | uploads an empty file (the same bytes), at once |
+| the journal recorded nothing | uploads an empty file with `events_status` `missing` (or `paused`), at once |
 
 The journal has no record for segments sealed by a recorder older than
 this record, and for segments whose events file could not be read at
-seal. For those, a file that is certainly not there is all the uploader
-can go by, so the last row applies. If such a file turns up again later,
-it is not lost: pruning compares the bytes on disk with what the server
-holds (below) and keeps both files of the segment.
+seal. A lost events file therefore costs the events of one segment and
+nothing else: the video is uploaded and verified, the watermark passes
+the index, and the rest of the session follows.
 
-The same check of the video file and the events file runs when an
-interrupted upload is resumed, not only before a new one.
+The `events_lost` event is logged once per segment, in the same journal
+transaction that flags the segment, and is sent to the server like any
+other event:
+
+```json
+{"kind": "events_lost",
+ "detail": {"index": 7, "sealed_count": 212, "sealed_size": 18044,
+            "sealed_sha256": "64 hex"}}
+```
+
+`sealed_count`, `sealed_size` and `sealed_sha256` are what the journal
+recorded of the file at seal. On the server the segment is `verified`
+with `events_status` `missing`, `events_size` 0 and `events_count` 0, and
+the event is in the session's events: together they say that the
+segment's input events existed and were lost on the device, as opposed to
+a segment that never had any. The dashboard lists such segments in the
+session's facts and shows the event with its numbers.
+
+The journal keeps its seal-time record of the events file. The segment
+is listed in the stats (`events_lost_segments`) and in the heartbeat
+(`events_lost`) for as long as its row is in the journal.
+
+If the events file comes back:
+
+- **Within the grace period:** the wait ends and the segment is uploaded
+  with the file. No event is logged.
+- **After it was given up, before the upload was completed:** the file
+  goes up with the video after all. The journal takes the flag back and
+  logs one `events_found` event with detail `{"index": 7}`. (If the
+  server already holds the video with the empty events file, that upload
+  stands, and the next case applies.)
+- **After the video went up as `missing`:** nothing is uploaded again
+  and nothing is deleted. Pruning keeps both files, because the server
+  does not hold these events (see "Local pruning", condition 5); the
+  stats and the heartbeat show the segment with `file_returned: true`.
+
+A video that went up without its sealed events is never pruned, whether
+or not the events file comes back: condition 5 cannot hold for it. It
+stays on the device, with its journal row, for someone to look at.
 
 ### Local pruning
 
@@ -512,14 +634,25 @@ What each deletion requires:
 
 Nothing else is deleted: files of segments that are `lost`, `refused` or
 not yet verified are never touched, and the journal itself is not derived
-data that could be rebuilt from the files.
+data that could be rebuilt from the files. A session's rows also stay in
+the journal while the file of one of its segments that was given up as
+lost for a missing file is on disk again (see "A video that is given
+up"): the row is all that says what that file is.
 
 If the video matches and the events file does not (condition 5), both
 files stay. The recorder says so once per segment: an error in its stats,
 a count in `prune_unconfirmed_segments`, and one `prune_unconfirmed` event
 with detail `{"index": 7, "reason": "..."}`. This is what protects an
 events file that was out of its folder when the segment was uploaded and
-came back afterwards.
+came back afterwards, and the video of a segment that went up without
+the events sealed with it.
+
+The cheap checks run first: the video is read and hashed last, only when
+everything else would let the files go. A segment that was refused is
+not read again on later passes while neither of its files (size and
+modification time) nor the server's row has changed; the refusal simply
+stands. A deletion is never decided from anything remembered: it always
+follows a pass in which both files were hashed.
 
 No answer, an answer about another session or device, a missing row, a
 different state or a different checksum all mean the files stay. A
@@ -559,7 +692,12 @@ When the watermark says some of the indexes it passed were `lost`
 its segments by what the server says about that index. It never infers
 which ones were lost from a count.
 
-**Upgrading.** A recorder that did not prune before starts with the
+**Upgrading.** The journal gains three columns for the grace period
+(schema version 4). The change is additive and applied when the journal
+is opened; segments recorded before it read as never seen gone. An older
+recorder refuses to open a journal a newer one has written, as before.
+
+A recorder that did not prune before starts with the
 default: on its first pass after the upgrade it deletes the local files of
 every segment that was verified more than 24 hours ago and that the
 server still vouches for as above. Set `local_retention` to `None`, or to
@@ -654,7 +792,7 @@ Defaults; each is configurable (see `docs/deploy.md`).
 | Segment rows in a `SessionDetail` | first 500 (fixed) | the rest through the segments route |
 | Segment rows per page of the segments route | 1000 (fixed, default 200) | `400 invalid` |
 | Devices per page of `GET /v1/devices` | 500 (fixed, default 100) | `400 invalid` |
-| `parked` and `refused` entries in a heartbeat | 16 each (fixed) | the rest are dropped |
+| `parked`, `refused`, `events_lost` and `lost_files_kept` entries in a heartbeat | 16 each (fixed) | the rest are dropped |
 | Watermark feed `limit` | 1000 (fixed, default 100) | `400 invalid` |
 | Sessions per list | 500 (default 50) | `400 invalid` |
 | Event `detail` | 16 KiB | `413 limit_exceeded` |
@@ -757,7 +895,8 @@ the events.
 ```
 `?limit=<1..500, default 100>&after=<cursor>`. `next_after` is the cursor
 of the next page (pass it as `after`), `null` on the last page; cursors are
-opaque. `last_heartbeat` also carries `refused` when the recorder sent it.
+opaque. `last_heartbeat` also carries `refused`, `waiting_for_files`,
+`events_lost` and `lost_files_kept` when the recorder sent them.
 Ordered and paged by enrollment: `created_at`, newest first, then
 `device_id`. Both are fixed when a device enrolls, so following
 `next_after` lists every device exactly once whatever heartbeats arrive
