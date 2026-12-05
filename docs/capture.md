@@ -19,7 +19,17 @@ is in [api.md](api.md).
   foreground window changes. Logging can be paused at any time.
 - Context events that are recorded even while input logging is paused:
   `display_geometry`, `session_locked`, `session_unlocked`, `input_blind`,
-  `input_restored`, `audio_endpoint`, `video_gap`.
+  `input_restored`, `audio_endpoint`, `video_gap`. They carry no user
+  input. An audio device is identified by a short hash tag (`ep-` and
+  eight hex digits), never by its name, which usually contains the
+  owner's name.
+
+With input logging switched off for a whole session
+(`RecorderConfig::input_events = false`, `segcap-rec record --no-input`)
+no hook is installed and the session is marked `input_events: false`. The
+event file next to each segment is still written, and still holds the
+context events above except `input_blind` and `input_restored`, which
+only exist while hooks are installed.
 
 Segments target 4 seconds by default (a segment always ends on a keyframe,
 and there is a keyframe every second).
@@ -59,7 +69,7 @@ stopped on its own, and `RecorderHandle::stop_reason()` says why.
 |---|---|---|
 | `requested` | no | `stop()` was called. |
 | `suspend` | yes | The system suspended. The session is sealed before the machine sleeps where the notification allows it. |
-| `clock_jump` | yes | The session clock jumped by more than 5 seconds without a suspend notification (process frozen, VM paused). |
+| `clock_jump` | yes | The capture loop asked to sleep for a frame and woke more than 5 seconds late while the machine was awake: the process was frozen (a debugger, a paused virtual machine). Time spent inside the recorder's own calls never counts; see "A blocked capture loop" below. |
 | `display_lost` | yes | The recorded monitor went away. |
 | `device_lost` | yes | The graphics device was lost more than three times in ten minutes, or could not be rebuilt. |
 | `encoder_changed` | yes | The encoder's parameter sets changed mid-session (a rebuild selected a different encoder). |
@@ -68,14 +78,97 @@ stopped on its own, and `RecorderHandle::stop_reason()` says why.
 | `error` | no | Anything else. |
 
 Restartable means: start a new session (after resume, for `suspend`). The
-recorder does not restart by itself. Nothing is ever encoded across a
-clock discontinuity: no frame is stretched over it and no silence is
-generated to fill it.
+capture crate does not restart by itself; the tray app does (see
+"Automatic restart" below). Nothing is ever encoded across a suspend or a
+frozen process: no frame is stretched over it and no silence is generated
+to fill it.
 
-A slow disk does not end the session. Video is dropped in whole GOPs and
-resumes at a keyframe as soon as the writer has room; each interruption is
-a `video_gap` event. Only a writer that accepts nothing for 60 seconds
-ends the session.
+Audio trouble never ends a session. A lost or slow audio endpoint leaves
+silence in the track (bracketed by `audio_endpoint` events), reopening is
+retried with a pause that grows from 1 to 16 seconds, and an audio loop
+that fell behind catches up in steps of at most one second of silence.
+
+## A blocked capture loop
+
+A call into the OS can take seconds: a display driver during a monitor
+hot-plug, a GPU timeout, an encoder rebuild, a Bluetooth audio device that
+is out of range. From the inside that looks like the clock running far
+ahead of the loop, which is also what a suspend looks like. The recorder
+tells them apart with two clocks and by knowing which part of an iteration
+the time went into:
+
+- the session clock counts through sleep, the system's unbiased interrupt
+  time does not. More than a second of difference between them over an
+  interval means the machine slept: `suspend`;
+- a long interval with the machine awake that covers the loop's own calls
+  is a blocked call. The session continues;
+- a long interval with the machine awake that covers only the loop's
+  short sleep is a frozen process: `clock_jump`.
+
+After a blocked call the video loop resynchronises to the clock, counts
+the frames it could not take as skipped, forces a keyframe and declares
+the time without video as a `video_gap` (`cause`: `capture_stalled`).
+`RecorderStats::loop_stalls` counts these. When the recorded monitor
+cannot be found during a device rebuild the lookup is retried for 3
+seconds before the session ends with `display_lost`: during a hot-plug
+the monitor list is briefly empty.
+
+## Gaps in the video
+
+A recording can have holes in its video while the session continues:
+
+- the disk could not keep up. Video is dropped in whole GOPs and resumes
+  at a keyframe as soon as the writer has room (`cause`:
+  `writer_backpressure`). Only a writer that accepts nothing for 60
+  seconds ends the session (`segmenter_stall`);
+- the capture loop was blocked (`cause`: `capture_stalled`).
+
+Each hole is a `video_gap` event, in the input event stream and as a
+session event, with its start, its duration and the number of frame slots
+lost (the session event also names the cause). In the files it appears like this:
+
+- up to 2 seconds without a frame: the last frame before the hole is
+  shown for that long. Nothing else changes;
+- more than 2 seconds: the open segment ends at the last frame before the
+  hole, and a new segment begins at the first keyframe after it. Segment
+  timestamps stay session-absolute, so the next segment's `start_hns` is
+  later than the previous one's end by the length of the hole. Audio that
+  falls into the hole stays with the earlier segment up to its end and is
+  not carried into the next one, so audio and video start together again.
+
+No segment therefore spans more than 12 seconds, which is what the server
+accepts, however long the hole was. Players see the hole as a
+discontinuity: the playlist puts one before every segment file, and the
+dashboard places each segment on the timeline by its own start time.
+
+## Automatic restart
+
+The tray app answers a restartable stop by starting a new session itself:
+
+- `suspend`: after the machine has been back for 3 seconds (it compares
+  the same two clocks). If no sleep is observed within 20 seconds of the
+  notification, the suspend was cancelled and the session starts anyway;
+- every other restartable reason: after 2 seconds;
+- an attempt that fails (the display is not back yet) is repeated after
+  2, 4, 8, 16 and then every 30 seconds, for up to 10 minutes of awake
+  time;
+- at most 5 automatic restarts in any 10 minutes. The next interruption
+  inside that window stops the recording with a message that says so.
+
+While a restart is pending the app's state is `resuming` and it says what
+it waits for ("Resuming after sleep", "Waiting for the display to come
+back"). Stop cancels a pending restart; if the new session is being
+started at that moment it is sealed at once. A restart passes the same
+checks as a start by the user: it does not happen when the data folder or
+server was changed and waits for an application restart.
+
+The new session's journal gets a `session_continues` session event naming
+the session it continues and the reason, so a reader can put the two
+recordings one after the other. Each session keeps its own clock; the
+time between them (the sleep) is in neither.
+
+`segcap-rec` records one session and exits; a script that wants the same
+behaviour restarts it when the JSON summary says `"restartable": true`.
 
 ## Encoder selection and CPU budget
 
@@ -108,7 +201,10 @@ size is kept; only the frame rate is limited then.
   advance without hook activity) and brackets the stretch with
   `input_blind` and `input_restored`, but the events themselves cannot be
   recovered. The video is unaffected. Nothing typed on the secure desktop
-  (UAC prompt, lock screen) is ever logged.
+  (UAC prompt, lock screen) is ever logged; typing there looks the same
+  to the recorder as typing into an elevated window, so a UAC prompt that
+  is typed into leaves an `input_blind` / `input_restored` pair in the
+  log, and nothing else.
 - **Pen pressure and tilt are not captured.** Pen and touch input appear
   as the mouse events Windows synthesises from them.
 - **Windows 10 capture border and cursor.** Windows.Graphics.Capture

@@ -127,6 +127,11 @@ pub struct RecorderConfig {
     /// should take. Set this to keep the requested size and frame rate.
     pub allow_heavy_software_encode: bool,
     pub audio: bool,
+    /// Log user input: keys, mouse, focus changes. When false no hook is
+    /// installed and `SessionMeta::input_events` is false, but the event
+    /// file next to each segment is still written: it holds the context
+    /// events that carry no user input (display geometry, workstation lock
+    /// and unlock, audio endpoint changes, video gaps).
     pub input_events: bool,
     /// Record foreground window titles in `FocusChange` events. Titles can
     /// contain document names, so this is separate from `input_events`;

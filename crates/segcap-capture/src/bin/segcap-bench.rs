@@ -51,8 +51,10 @@ struct Cli {
     /// Do not record system audio (the recorder records it by default).
     #[arg(long)]
     no_audio: bool,
-    /// Do not log input events (the recorder logs them by default, which
-    /// installs low-level keyboard and mouse hooks).
+    /// Do not log user input (the recorder logs it by default, which
+    /// installs low-level keyboard and mouse hooks). Context events that
+    /// carry no user input (display geometry, lock and unlock, audio
+    /// endpoint changes, video gaps) are still written.
     #[arg(long)]
     no_input: bool,
     /// Internal: run the synthetic workload (used by --load).

@@ -1028,6 +1028,10 @@ Context (recorded regardless of input logging; they carry no user input):
 | `audio_endpoint` | `state` (`opened`, `lost`, `restored`, `unavailable`), optional `device`, optional `format` |
 | `video_gap` | `start_hns`, `duration_hns`, `dropped_frames` |
 
+A reader must accept event types it does not know and skip them: new
+context events are added without a version change. (`segcap-core` reads
+them as `unknown`.)
+
 - `display_geometry` is emitted at `t_hns` 0 and again whenever anything
   in it changes (resolution, monitor layout, cursor compositing). Fields:
   `monitor_id` (stable id of the recorded monitor), `monitor_rect`
@@ -1037,7 +1041,9 @@ Context (recorded regardless of input logging; they carry no user input):
   `native_width`, `native_height`, `monitor_name`, `dpi_scale`,
   `rotation_degrees`, `refresh_hz`, `hdr_active`, `capture_method`
   (`wgc` or `dxgi_duplication`), `cursor_in_video`, `keyboard_layout`
-  (KLID), `utc_offset_minutes`, and `topology`: every attached monitor as
+  (the input locale of the foreground window's thread as eight hex
+  digits, for example `04090409`: language id in the low half, keyboard
+  layout in the high half), `utc_offset_minutes`, and `topology`: every attached monitor as
   `{id, name, rect, primary}`. To map an event at `(x, y)` to a video
   pixel: if the point is outside `monitor_rect` it is not in the video;
   otherwise `px = content_rect.left + (x - monitor_rect.left) *
@@ -1051,10 +1057,16 @@ Context (recorded regardless of input logging; they carry no user input):
 - `audio_endpoint`: the system audio device feeding the audio track.
   `unavailable` at the start means no output device existed; the track
   then holds silence until `restored`. Between `lost` and `restored` the
-  track holds silence.
-- `video_gap`: the disk could not keep up and whole GOPs were dropped.
-  Video is missing from `start_hns` for `duration_hns`; it resumes with a
-  keyframe at the event's `t_hns`.
+  track holds silence. `device` is a tag derived from the device id
+  (`ep-` and eight hex digits): the same device gets the same tag, and
+  the device's name is never recorded.
+- `video_gap`: video is missing from `start_hns` for `duration_hns`,
+  because the disk could not keep up and whole GOPs were dropped, or
+  because the capture loop was held up inside a system call. It resumes
+  with a keyframe at the event's `t_hns`. When the hole is longer than 2
+  seconds the segment ends before it and the next segment starts after
+  it, so consecutive segments of a session are not always contiguous:
+  use each segment's `start_hns`. See [capture.md](capture.md).
 
 #### Session event kinds written by the capture client
 
@@ -1066,7 +1078,8 @@ event (`kind` plus a `detail` object):
 | `recorder_stopped` | `reason`, `restartable`, `message`, `segments`. Written once per session, when it ends. |
 | `recorder_error` | `source`, `error`, `reason`. Only for non-restartable failures. |
 | `display_geometry` | the same object as the `display_geometry` input event |
-| `video_gap` | `start_hns`, `duration_hns`, `dropped_frames` |
+| `video_gap` | `start_hns`, `duration_hns`, `dropped_frames`, `cause` (`writer_backpressure` or `capture_stalled`) |
+| `session_continues` | `previous_session_id`, `reason`, `at`. Written by the tray app on a session it started on its own after the previous one was interrupted; `reason` is that session's stop reason. |
 | `gpu_converter_fallback` | `error`, `encoder`, `encoder_rebuilt` |
 | `input_hooks_failed` | `error` |
 

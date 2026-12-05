@@ -34,8 +34,9 @@ enum Cmd {
     /// Privacy: by default the recording includes an input event log with
     /// key codes (every key pressed, so typed text can be reconstructed),
     /// mouse activity, and the title of the focused window. Pass --no-input
-    /// to disable the input event log entirely, or --no-titles to keep it
-    /// but leave window titles out.
+    /// to log no user input at all (see that flag for what the event file
+    /// still holds), or --no-titles to keep the log but leave window
+    /// titles out.
     Record(RecordArgs),
     /// Print a JSON description of capture and encoding capabilities.
     Probe,

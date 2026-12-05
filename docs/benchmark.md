@@ -56,6 +56,11 @@ target\release\segcap-bench.exe --seconds 60 --fps 60 --encoder hw --load cpu --
 - The load runs in a child process during both phases. Close other
   applications first: anything else that is busy lands in both columns and
   adds noise.
+- The load child ends when the benchmark tells it to. If its window loop
+  does not return within 2 seconds of that (or the benchmark died and
+  the child outlived its time limit), a watchdog prints one line to stderr
+  and ends the process with exit code 3. The benchmark does not use the
+  child's exit code, so a forced end changes no measurement.
 
 ### Options
 
