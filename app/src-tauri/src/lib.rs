@@ -11,7 +11,10 @@ use segcap_app_engine::engine::{
     MockOptions, RecentSession, RecorderState, Settings, Status,
 };
 use segcap_app_engine::real::RealEngine;
-use segcap_app_engine::shell::{seal_before_quit, tray_tooltip, ExitGate, StatusPusher};
+use segcap_app_engine::shell::{
+    seal_before_quit, tray_toggle, tray_toggle_enabled, tray_toggle_label, tray_tooltip, ExitGate,
+    StatusPusher,
+};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -285,27 +288,9 @@ fn refresh_tray(app: &AppHandle, status: &Status) {
     let Some(t) = app.state::<AppState>().tray.lock().unwrap().clone() else {
         return;
     };
-    let recording = matches!(
-        status.state,
-        RecorderState::Recording | RecorderState::Resuming
-    );
-    let busy = matches!(
-        status.state,
-        RecorderState::Starting | RecorderState::Stopping
-    );
     let _ = t.icon.set_tooltip(Some(tray_tooltip(status)));
-    let _ = t.toggle.set_text(match status.state {
-        RecorderState::Recording => "Stop recording",
-        RecorderState::Starting => "Starting...",
-        RecorderState::Stopping => "Stopping...",
-        RecorderState::Resuming => "Stop recording (restart pending)",
-        RecorderState::Idle => "Start recording",
-    });
-    // The real recorder also works without a server (recordings stay on
-    // this PC); only the simulated one insists on enrollment.
-    let _ = t
-        .toggle
-        .set_enabled(!busy && (recording || status.enrolled || !status.simulated));
+    let _ = t.toggle.set_text(tray_toggle_label(status.state));
+    let _ = t.toggle.set_enabled(tray_toggle_enabled(status));
 }
 
 /// Pushes the current status to the tray and the window, unless it is
@@ -329,21 +314,10 @@ fn toggle_recording(app: &AppHandle) {
     let gate = app.state::<AppState>().gate.clone();
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let result = match engine.status().state {
-            // Stopping is always allowed, and stopping while a restart is
-            // pending cancels the restart.
-            RecorderState::Recording | RecorderState::Resuming => engine.stop_recording(),
-            // Starting is not allowed while the app quits or installs an
-            // update.
-            RecorderState::Idle => match gate.enter_start() {
-                Ok(_permit) => engine.start_recording(),
-                Err(why) => Err(EngineFailure::Busy(why.message().into())),
-            },
-            // A start or stop is already under way; the menu item is disabled
-            // for this, but a click can race the refresh.
-            RecorderState::Starting | RecorderState::Stopping => return,
-        };
-        if let Err(e) = result {
+        // Stops in every state that has a recording to end, also one the
+        // monitor is saving after an interruption: the engine remembers
+        // the stop and does not restart.
+        if let Err(e) = tray_toggle(&*engine, &gate) {
             let _ = app.emit(
                 "error",
                 engine::EngineError {

@@ -7,6 +7,7 @@
     "dev": "vite ui",
     "build": "tsc -p ui && vite build ui",
     "typecheck": "tsc -p ui",
+    "test": "node --test \"ui/src/**/*.test.ts\"",
     "preview": "vite preview ui",
     "tauri": "tauri",
     "icons": "tauri icon src-tauri/icons/mark.svg -o src-tauri/icons"

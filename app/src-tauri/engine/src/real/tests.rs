@@ -3,7 +3,7 @@
 //! thing (settings and enrollment files, token store, recovery, uploader).
 
 use super::*;
-use crate::shell::{seal_before_quit, ExitGate};
+use crate::shell::{seal_before_quit, tray_toggle, ExitGate};
 use crate::store::{FileTokenStore, SETTINGS_FILE};
 use segcap_core::fsutil::sha256_file;
 use segcap_core::model::{
@@ -2762,6 +2762,51 @@ fn a_stop_by_the_user_wins_while_the_monitor_is_sealing_an_interruption() {
     assert!(matches!(e.stop_recording(), Err(EngineFailure::Busy(_))));
     gate.open();
     stopper.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_tray_stop_wins_while_the_monitor_is_sealing_an_interruption() {
+    let h = Harness::new();
+    let (gate, stop) = Gate::new();
+    let e = h.hooked_engine(Hooks {
+        stop,
+        ..Hooks::default()
+    });
+    e.start_recording().unwrap();
+    h.session()
+        .fail_with(StopReason::DisplayLost, "the monitor is gone");
+    // The monitor is inside the recorder's stop, sealing. The tray still
+    // offered "Stop recording" when it was clicked.
+    gate.wait_entered();
+    assert_eq!(e.status().state, RecorderState::Stopping);
+    tray_toggle(&*e, &h.gate).unwrap();
+    gate.open();
+    wait_state(&e, RecorderState::Idle);
+    let st = e.status();
+    assert!(st.resuming.is_none() && st.last_error.is_none(), "{st:?}");
+    // Nothing restarts, however long it is given.
+    h.fake.awake_for(60);
+    e.tick_now();
+    thread::sleep(TICK * 3);
+    assert_eq!(h.fake.starts(), 1);
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert!(h.errors().is_empty());
+
+    // A click while the user's own stop is being saved is no error, and
+    // starts nothing.
+    e.start_recording().unwrap();
+    let stopper = {
+        let e = e.clone();
+        thread::spawn(move || e.stop_recording())
+    };
+    wait_state(&e, RecorderState::Stopping);
+    tray_toggle(&*e, &h.gate).unwrap();
+    assert_eq!(e.status().state, RecorderState::Stopping);
+    gate.open();
+    stopper.join().unwrap().unwrap();
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert_eq!(h.fake.starts(), 2);
+    assert!(h.errors().is_empty());
 }
 
 #[test]

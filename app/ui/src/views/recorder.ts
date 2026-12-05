@@ -1,6 +1,7 @@
 import { h, replace } from "../dom";
 import { bytes, plural, rate, timecode } from "../format";
 import type { App, View } from "../main";
+import { isBusy, transportCommand, transportNotice } from "../transport";
 import type { SegmentState, Status } from "../types";
 
 const TILE_LABEL: Record<SegmentState, string> = {
@@ -145,16 +146,20 @@ export function recorderView(app: App): View {
     if (busy) return;
     busy = true;
     recKey.disabled = true;
+    // A stop wins in every state with a recording to end, also while one
+    // is being saved; a start is only sent from idle (see transport.ts).
+    const before = app.status.state;
+    const command = transportCommand(before);
     try {
-      const recording = app.status.state === "recording";
-      // Stop while a restart is pending cancels the restart.
-      const resuming = app.status.state === "resuming";
-      app.status = await app.backend.invoke(recording || resuming ? "stop_recording" : "start_recording");
-      const stopped = app.status.enrolled ? "Recording stopped. Remaining segments keep uploading in the background." : "Recording stopped. Not connected to a server: the segments stay on this PC.";
-      app.say(resuming ? "The recording will not restart. Press Record to start a new one." : recording ? stopped : "Recording started.");
+      if (!command) return;
+      app.status = await app.backend.invoke(command);
+      app.say(transportNotice(before, app.status.state, app.status.enrolled));
       update(app.status);
     } catch (e) {
-      app.fail(e);
+      // The recording was already being saved because it was stopped:
+      // that is what was asked for.
+      if (command === "stop_recording" && before === "stopping" && isBusy(e)) await app.refresh();
+      else app.fail(e);
     } finally {
       busy = false;
       recKey.disabled = false;
@@ -249,7 +254,7 @@ export function recorderView(app: App): View {
 
     transport.classList.toggle("on-air", recording);
     recLabel.textContent = recording || resuming ? "Stop" : s.state === "starting" ? "Starting" : s.state === "stopping" ? "Stopping" : "Record";
-    recKey.setAttribute("aria-label", recording ? "Stop recording" : resuming ? "Stop: do not restart the recording" : "Start recording");
+    recKey.setAttribute("aria-label", recording ? "Stop recording" : resuming || s.state === "stopping" ? "Stop: do not restart the recording" : s.state === "starting" ? "Starting the recording" : "Start recording");
     sub.textContent = recording
       ? `Writing segment ${s.current_segment ?? 0}. Closing this window keeps recording in the tray.`
       : resuming

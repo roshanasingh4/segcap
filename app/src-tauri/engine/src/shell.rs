@@ -1,7 +1,7 @@
 //! Pure helpers for the app shell (tray and quit), kept next to the engine
 //! so they are tested without the window toolkit.
 
-use crate::engine::{Engine, EngineFailure, RecorderState, Status};
+use crate::engine::{Engine, EngineFailure, EngineResult, RecorderState, Status};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -219,6 +219,59 @@ impl StatusPusher {
     }
 }
 
+/// What the tray's toggle item does: stops while anything records or is
+/// about to, starts when idle.
+///
+/// A stop is sent in every state that has a recording to end, also while
+/// one is being saved (`stopping`): the recorder may have ended on its own
+/// and be about to restart, and only the engine knows. It remembers the
+/// stop and nothing restarts. If the recording is being saved because the
+/// user stopped it, the engine answers that it is busy, which is what was
+/// wanted and no error. While a recording is starting nothing is sent.
+pub fn tray_toggle<E: Engine + ?Sized>(engine: &E, gate: &Arc<ExitGate>) -> EngineResult<()> {
+    match engine.status().state {
+        // Stopping is always allowed, and stopping while a restart is
+        // pending cancels the restart.
+        RecorderState::Recording | RecorderState::Resuming => engine.stop_recording(),
+        RecorderState::Stopping => match engine.stop_recording() {
+            Err(EngineFailure::Busy(_)) => Ok(()),
+            other => other,
+        },
+        // Starting is not allowed while the app quits or installs an
+        // update.
+        RecorderState::Idle => match gate.enter_start() {
+            Ok(_permit) => engine.start_recording(),
+            Err(why) => Err(EngineFailure::Busy(why.message().into())),
+        },
+        // The menu item is disabled for this, but a click can race the
+        // refresh.
+        RecorderState::Starting => Ok(()),
+    }
+}
+
+/// The text of the tray's toggle item.
+pub fn tray_toggle_label(state: RecorderState) -> &'static str {
+    match state {
+        RecorderState::Recording => "Stop recording",
+        RecorderState::Starting => "Starting...",
+        RecorderState::Stopping => "Stopping...",
+        RecorderState::Resuming => "Stop recording (restart pending)",
+        RecorderState::Idle => "Start recording",
+    }
+}
+
+/// Whether the tray's toggle item can be clicked. Everything that stops
+/// can: see [`tray_toggle`]. A start cannot while one is under way, and
+/// the simulated recorder insists on enrollment (the real one also works
+/// without a server; recordings then stay on this PC).
+pub fn tray_toggle_enabled(status: &Status) -> bool {
+    match status.state {
+        RecorderState::Recording | RecorderState::Resuming | RecorderState::Stopping => true,
+        RecorderState::Starting => false,
+        RecorderState::Idle => status.enrolled || !status.simulated,
+    }
+}
+
 fn format_elapsed(hns: i64) -> String {
     let s = hns / 10_000_000;
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
@@ -348,9 +401,7 @@ pub fn seal_before_quit<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duration) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{
-        EngineResult, Enrollment, MockEngine, MockOptions, RecentSession, Settings,
-    };
+    use crate::engine::{Enrollment, MockEngine, MockOptions, RecentSession, Settings};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     #[test]
@@ -553,6 +604,62 @@ mod tests {
         let seen = Mutex::new(Vec::new());
         pusher.push(|| 2u64, |s| seen.lock().unwrap().push(*s));
         assert_eq!(*seen.lock().unwrap(), [2]);
+    }
+
+    #[test]
+    fn the_tray_toggle_can_be_clicked_whenever_it_would_stop() {
+        let mut st = Status::idle(&Settings::default());
+        st.enrolled = true;
+        for (state, enabled, label) in [
+            (RecorderState::Idle, true, "Start recording"),
+            (RecorderState::Starting, false, "Starting..."),
+            (RecorderState::Recording, true, "Stop recording"),
+            (RecorderState::Stopping, true, "Stopping..."),
+            (
+                RecorderState::Resuming,
+                true,
+                "Stop recording (restart pending)",
+            ),
+        ] {
+            st.state = state;
+            assert_eq!(tray_toggle_enabled(&st), enabled, "{state:?}");
+            assert_eq!(tray_toggle_label(state), label);
+        }
+        // Only the simulated recorder needs a server to start; a stop
+        // never does.
+        st.enrolled = false;
+        st.state = RecorderState::Idle;
+        st.simulated = false;
+        assert!(tray_toggle_enabled(&st));
+        st.simulated = true;
+        assert!(!tray_toggle_enabled(&st));
+        st.state = RecorderState::Stopping;
+        assert!(tray_toggle_enabled(&st));
+    }
+
+    #[test]
+    fn the_tray_toggle_starts_stops_and_respects_the_gate() {
+        let engine = MockEngine::new(
+            Arc::new(|_| {}),
+            MockOptions {
+                demo: true,
+                recovery: false,
+            },
+        );
+        let gate = Arc::new(ExitGate::default());
+        tray_toggle(&engine, &gate).unwrap();
+        assert_eq!(engine.status().state, RecorderState::Recording);
+        tray_toggle(&engine, &gate).unwrap();
+        assert_eq!(engine.status().state, RecorderState::Idle);
+        // No start while an update is being installed, and the permit of
+        // the refused start is not kept.
+        gate.begin_install().unwrap();
+        assert!(matches!(
+            tray_toggle(&engine, &gate),
+            Err(EngineFailure::Busy(_))
+        ));
+        assert_eq!(engine.status().state, RecorderState::Idle);
+        assert!(gate.wait_for_starts(Duration::ZERO));
     }
 
     /// Records, and never comes back from a stop.

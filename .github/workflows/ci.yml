@@ -186,9 +186,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: app/src-tauri
-      - name: Build UI
+      - name: Build and test UI
         working-directory: app
-        run: npm ci && npm run build
+        run: npm ci && npm test && npm run build
       # The workspace is the app shell (segcap-app, no tests of its own) and
       # its engine (app/src-tauri/engine, segcap-app-engine), where the
       # tests are.

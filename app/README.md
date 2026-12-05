@@ -38,6 +38,7 @@ anything worth testing belongs in `engine/`.
 cd app
 npm ci
 npm run build                 # typecheck + build ui/dist
+npm test                      # unit tests of the UI logic (node --test)
 npm run tauri dev -- --features mock-engine   # run with the simulated recorder
 npm run tauri build           # Windows: NSIS installer in src-tauri/target/release/bundle
 npm run dev                   # UI only, in a browser, with a simulated recorder
@@ -83,8 +84,10 @@ About section shows).
   (also if the stop fails: crash recovery covers it next launch). A second
   Quit while that runs is ignored.
 - **Tray menu:** Start recording / Stop recording, Show segcap, Quit segcap.
-  The toggle reads "Starting..." or "Stopping..." and is disabled while a
-  change is under way. Left
+  The toggle reads "Starting..." or "Stopping..." while a change is under
+  way. It is disabled while a recording starts. While one is being saved
+  it still sends a stop: the recorder may have ended on its own and be
+  about to restart, and the stop keeps it stopped. Left
   click shows the window. The tooltip shows the state, for example
   `segcap: recording 00:24:13`, `segcap: stopped, uploading 3 segments` or,
   with no server, `segcap: not recording, 3 segments on this PC`.
@@ -96,6 +99,9 @@ About section shows).
   skipped. Two threads that report a change at the same moment therefore
   cannot leave the window on the older status. No lock is held during a
   send.
+- **The Record key** sends a start only from `idle`. In every state with
+  a recording to end, `stopping` included, it sends a stop
+  (`ui/src/transport.ts`).
 - **Input logging pause.** A global shortcut (default `Ctrl+Shift+F9`,
   `tauri-plugin-global-shortcut`) pauses and resumes input logging from any
   app. Video keeps recording while input logging is paused. The window says
@@ -274,7 +280,8 @@ The plugin's own webview commands are not granted in
   that the recording stops with `Status.last_error` and an `error` event
   (`restart_budget_exhausted`, or `restart_failed` when attempts kept
   failing for 10 minutes). Stop cancels a pending restart, also when it
-  arrives while the interrupted session is still being sealed. A restart
+  arrives while the interrupted session is still being sealed, from the
+  window or from the tray. A restart
   is a start: it goes through the exit gate, so none begins while the app
   quits (the pending one is cancelled) or installs an update (it is
   held), and one that is already starting is waited for and its session
@@ -363,7 +370,7 @@ Windows; elsewhere `start_recording` returns the capture crate's
 ## Checks
 
 ```sh
-cd app && npm ci && npm run build
+cd app && npm ci && npm test && npm run build
 cd app/src-tauri
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
