@@ -44,11 +44,16 @@
 //!   practice those of two segments).
 //! - The export is built in a temporary directory beside the destination
 //!   and renamed into place, so the destination is either absent or whole.
+//!   Whatever way an export fails, an error or a panic, the temporary
+//!   directory and any parent directory made for it are removed again.
 //! - The same input gives a byte-identical export: nothing in it depends
 //!   on the time, the machine or the paths involved.
 //! - Segment and sidecar files are treated as hostile: parsing goes through
 //!   [`fmp4::probe_detailed`] (capped, checked arithmetic), sidecars are
-//!   size and line capped, and nothing here panics on bad bytes.
+//!   size and line capped, event times outside [`MIN_EVENT_HNS`] to
+//!   [`MAX_EVENT_HNS`] are refused when they are read, and every
+//!   calculation on a value that comes from a file or the journal is
+//!   checked or saturating. Nothing here panics on bad bytes.
 
 use crate::actions::{
     Action, ActionKind, ActionThresholds, RawEvent, Reducer, ReducerOptions, VideoContext,
@@ -67,13 +72,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Version of the export layout and of `manifest.json`. Bumped on any
 /// change a reader could notice.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const EVENTS_FILE: &str = "events.jsonl";
 pub const ACTIONS_FILE: &str = "actions.jsonl";
@@ -101,6 +107,18 @@ const MAX_EVENTS_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// only while a later segment could still bring an older one, which the
 /// per-segment time bound in [`load_events`] limits to about two segments.
 pub const MAX_HELD_EVENTS: usize = 400_000;
+/// Event times outside this range make a sidecar `malformed_events`. The
+/// range is 2^53 HNS either side of the session start, about 28 years:
+/// far beyond any session, small enough that the difference of two times
+/// cannot overflow, and exactly the integers every JSON reader keeps
+/// intact when it stores numbers as doubles.
+pub const MAX_EVENT_HNS: i64 = 1 << 53;
+pub const MIN_EVENT_HNS: i64 = -MAX_EVENT_HNS;
+/// How long after the end of the session's last segment an event of that
+/// segment may be stamped: this, or one segment length if that is longer.
+/// The recorder flushes what is queued when it stops, which is input from
+/// the moments after the last frame, not from hours later.
+pub const MAX_TRAILING_EVENT_HNS: i64 = 3600 * HNS_PER_SEC;
 const MAX_EVENT_LINE_BYTES: u64 = 1024 * 1024;
 const MAX_EVENT_TYPE_BYTES: usize = 64;
 /// Distinct event types counted in the manifest.
@@ -427,6 +445,9 @@ pub struct Totals {
     pub events_by_type: BTreeMap<String, u64>,
     /// Events that fall outside every clip (`frame` is null).
     pub events_without_frame: u64,
+    /// Events left out because an earlier segment's sidecar had already
+    /// brought the very same event (same time, type and fields).
+    pub duplicate_events_dropped: u64,
     /// Lines of `actions.jsonl`.
     pub actions: u64,
     pub actions_by_type: BTreeMap<String, u64>,
@@ -507,23 +528,87 @@ pub fn export_session_with_stats(
     let (Some(parent), Some(name)) = (out.parent(), out.file_name()) else {
         anyhow::bail!("output {} has no parent directory", out.display());
     };
-    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(".tmp-{}", std::process::id()));
-    let tmp = parent.join(tmp_name);
-    // The name carries our pid, so anything already there is debris from
-    // a dead process, never another export in flight.
-    remove_dir_all_if_exists(&tmp)?;
+    let mut scratch = Scratch::create(parent, name)?;
+    let built = build(&scratch.tmp, &row.meta, row.state.as_str(), &segments, opts)?;
+    publish(&scratch.tmp, &out, parent)?;
+    scratch.published = true;
+    Ok(built)
+}
 
-    let built = build(&tmp, &row.meta, row.state.as_str(), &segments, opts)
-        .and_then(|built| publish(&tmp, &out, parent).map(|()| built));
-    if built.is_err() {
-        if let Err(e) = remove_dir_all_if_exists(&tmp) {
-            tracing::warn!(dir = %tmp.display(), error = %e, "could not remove the partial export");
+/// Distinguishes the exports of one process from each other.
+static EXPORT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What an export puts on disk before it is published: the temporary
+/// directory it is built in, and the parent directories that did not
+/// exist. Dropping it takes all of that away again unless the export was
+/// published, so nothing is left behind by an error, or by a panic.
+struct Scratch {
+    tmp: PathBuf,
+    /// Directories this export created above `tmp`, deepest first.
+    created_parents: Vec<PathBuf>,
+    published: bool,
+}
+
+impl Scratch {
+    /// Create `parent` if needed and, inside it, an empty directory with
+    /// a name no other export uses.
+    fn create(parent: &Path, name: &std::ffi::OsStr) -> anyhow::Result<Self> {
+        let created_parents: Vec<PathBuf> = parent
+            .ancestors()
+            .take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists())
+            .map(Path::to_path_buf)
+            .collect();
+        let mut scratch = Self {
+            tmp: PathBuf::new(),
+            created_parents,
+            published: false,
+        };
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        // Process, export within the process, and the clock: two exports
+        // to the same destination never share a directory, whether they
+        // run in one process or in several. The name is not part of the
+        // output.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(
+            ".tmp-{}-{}-{nanos:08x}",
+            std::process::id(),
+            EXPORT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        let tmp = parent.join(tmp_name);
+        // `create_dir` fails if the name is taken, so the directory that
+        // is removed on failure is always one made here.
+        std::fs::create_dir(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        scratch.tmp = tmp;
+        Ok(scratch)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        if !self.tmp.as_os_str().is_empty() {
+            if let Err(e) = remove_dir_all_if_exists(&self.tmp) {
+                tracing::warn!(
+                    dir = %self.tmp.display(),
+                    error = %e,
+                    "could not remove the partial export"
+                );
+            }
+        }
+        // `remove_dir` only removes an empty directory: a parent that
+        // something else has started to use meanwhile stays.
+        for dir in &self.created_parents {
+            if std::fs::remove_dir(dir).is_err() {
+                break;
+            }
         }
     }
-    built
 }
 
 fn ensure_absent_or_empty(out: &Path) -> anyhow::Result<()> {
@@ -674,7 +759,7 @@ impl Timeline {
     fn frame_at(&self, tick: u64) -> u64 {
         match &self.times {
             FrameTimes::Constant { step, count } => {
-                ((tick - self.start) / (*step).max(1)).min(count.saturating_sub(1))
+                (tick.saturating_sub(self.start) / (*step).max(1)).min(count.saturating_sub(1))
             }
             FrameTimes::Table(t) => frame_in_table(t, tick),
         }
@@ -698,7 +783,7 @@ impl Timeline {
     /// Start time of frame `k` of the clip.
     fn pts(&self, k: u64) -> u64 {
         match &self.times {
-            FrameTimes::Constant { step, .. } => self.start + k * step,
+            FrameTimes::Constant { step, .. } => self.start.saturating_add(k.saturating_mul(*step)),
             FrameTimes::Table(t) => t.get(k as usize).copied().unwrap_or(self.end),
         }
     }
@@ -711,10 +796,10 @@ fn constant_step(times: &[u64], end: u64) -> Option<u64> {
     let Some(&second) = times.get(1) else {
         return Some(end.saturating_sub(first));
     };
-    let step = second - first;
+    let step = second.checked_sub(first)?;
     times
         .windows(2)
-        .all(|w| w[1] - w[0] == step)
+        .all(|w| w[1].checked_sub(w[0]) == Some(step))
         .then_some(step)
 }
 
@@ -895,11 +980,15 @@ fn prepare(
     // An event belongs to the segment that covers its time. One stamped
     // more than a segment's length past the segment's own end is not the
     // recorder's, and would have to wait in memory for video that may
-    // never come. The last segment is exempt: whatever was queued when the
-    // recorder stopped is flushed into it, and nothing waits behind it.
-    let latest_tick = (!is_last)
-        .then(|| end.saturating_add(end - start))
-        .map(|t| i64::try_from(t).unwrap_or(i64::MAX));
+    // never come. The last segment gets more room, because whatever was
+    // queued when the recorder stopped is flushed into it and nothing
+    // waits behind it, but not unlimited room.
+    let mut slack = end.saturating_sub(start);
+    if is_last {
+        let trailing = fmp4::hns_to_ticks(MAX_TRAILING_EVENT_HNS, VIDEO_TIMESCALE);
+        slack = slack.max(u64::try_from(trailing).unwrap_or(0));
+    }
+    let latest_tick = i64::try_from(end.saturating_add(slack)).unwrap_or(i64::MAX);
     let (events, dropped) = match load_events(&row.events_path, latest_tick, opts)? {
         Ok(e) => e,
         Err(p) => return Ok(Err(p)),
@@ -1116,6 +1205,11 @@ fn parse_event(
         .get("t_hns")
         .and_then(serde_json::Value::as_i64)
         .ok_or("no integer t_hns")?;
+    if !(MIN_EVENT_HNS..=MAX_EVENT_HNS).contains(&t_hns) {
+        return Err(format!(
+            "t_hns {t_hns} is outside the range of the session clock"
+        ));
+    }
     let kind = match map.get("type").and_then(serde_json::Value::as_str) {
         Some(k) if !k.is_empty() && k.len() <= MAX_EVENT_TYPE_BYTES => k.to_string(),
         _ => return Err("no usable type".into()),
@@ -1169,10 +1263,11 @@ fn parse_event(
 
 /// Read a sidecar, apply redaction and sort by time (stable, so events
 /// with equal times keep their recorded order). An event later than
-/// `latest_tick` makes the sidecar malformed.
+/// `latest_tick`, or outside [`MIN_EVENT_HNS`] to [`MAX_EVENT_HNS`],
+/// makes the sidecar malformed.
 fn load_events(
     path: &Path,
-    latest_tick: Option<i64>,
+    latest_tick: i64,
     opts: &ExportOptions,
 ) -> anyhow::Result<Result<(Vec<Event>, Dropped), Problem>> {
     use GapReason::*;
@@ -1220,13 +1315,15 @@ fn load_events(
         }
         match parse_event(&line, opts, &mut dropped) {
             Ok(Some(e)) => {
-                if latest_tick.is_some_and(|latest| e.tick > latest) {
+                if e.tick > latest_tick {
                     return problem(
                         MalformedEvents,
                         format!(
-                            "line {number}: t_hns {} is more than a segment's length \
-                             after the end of the segment",
-                            e.t_hns
+                            "line {number}: t_hns {} is too long after the end of the \
+                             segment (more than a segment's length, or for the last \
+                             segment more than {} s if that is longer)",
+                            e.t_hns,
+                            MAX_TRAILING_EVENT_HNS / HNS_PER_SEC
                         ),
                     );
                 }
@@ -1263,6 +1360,51 @@ fn merge_events(held: &mut Vec<Event>, mut new: Vec<Event>) {
         };
         held.extend(if take_a { a.next() } else { b.next() });
     }
+}
+
+/// Remove from `new` (one sidecar, ascending by time) the events that an
+/// earlier sidecar already brought and that are still waiting in `held`
+/// (ascending by time): the same time, type and fields. Each waiting
+/// event accounts for one copy, so a sidecar that really holds an event
+/// twice where the earlier one held it once keeps one. Returns how many
+/// were removed.
+///
+/// The recorder writes every event to one sidecar. The same event in two
+/// means a queue was flushed twice around a segment boundary, and left in
+/// it would become a click or a key press that never happened.
+fn drop_duplicates(held: &[Event], new: &mut Vec<Event>) -> u64 {
+    let (Some(last), Some(first)) = (held.last(), new.first()) else {
+        return 0;
+    };
+    // Only where the two runs overlap in time can there be twins.
+    let overlap = new.partition_point(|e| e.t_hns <= last.t_hns);
+    if overlap == 0 {
+        return 0;
+    }
+    let from = held.partition_point(|e| e.t_hns < first.t_hns);
+    let mut waiting: HashMap<(i64, &str, &str), u64> = HashMap::new();
+    for e in &held[from..] {
+        *waiting.entry((e.t_hns, &e.kind, &e.body)).or_insert(0) += 1;
+    }
+    let keep: Vec<bool> = new[..overlap]
+        .iter()
+        .map(
+            |e| match waiting.get_mut(&(e.t_hns, e.kind.as_str(), e.body.as_str())) {
+                Some(copies) if *copies > 0 => {
+                    *copies -= 1;
+                    false
+                }
+                _ => true,
+            },
+        )
+        .collect();
+    let before = new.len();
+    let mut at = 0;
+    new.retain(|_| {
+        at += 1;
+        keep.get(at - 1).copied().unwrap_or(true)
+    });
+    (before - new.len()) as u64
 }
 
 // ---------------------------------------------------------------------------
@@ -1383,8 +1525,9 @@ impl Builder<'_> {
             return;
         };
         let end = next_start_hns.or(g.end_hns);
+        // Both ends can come from the journal, which vouches for nothing.
         let duration_hns = match (g.start_hns, end) {
-            (Some(s), Some(e)) if e >= s => Some(e - s),
+            (Some(s), Some(e)) => e.checked_sub(s).filter(|d| *d >= 0),
             _ => None,
         };
         self.gaps.push(Gap {
@@ -1419,7 +1562,7 @@ impl Builder<'_> {
                          \"duration_ticks\":{},\"t_hns\":{hns},\"t_s\":{}}}\n",
                         c.index,
                         c.first_frame + i as u64,
-                        next - t,
+                        next.saturating_sub(t),
                         seconds(hns),
                     );
                     w.put(line.as_bytes())?;
@@ -1429,7 +1572,8 @@ impl Builder<'_> {
             }
         };
         let start_hns = ticks_to_hns(start);
-        self.totals.duration_hns += ticks_to_hns(c.end) - start_hns;
+        let duration_hns = ticks_to_hns(c.end).saturating_sub(start_hns);
+        self.totals.duration_hns = self.totals.duration_hns.saturating_add(duration_hns);
         self.clips.push(Clip {
             index: c.index,
             file: file.path.clone(),
@@ -1445,7 +1589,7 @@ impl Builder<'_> {
             start_ticks: start,
             start_hns,
             end_ticks: c.end,
-            duration_hns: ticks_to_hns(c.end) - start_hns,
+            duration_hns,
             cfr: step.is_some(),
             frame_duration_ticks: step,
             frames_file,
@@ -1576,7 +1720,7 @@ impl Builder<'_> {
         let end_hns = ticks_to_hns(p.end);
         self.known_until_hns = Some(self.known_until_hns.map_or(end_hns, |k| k.max(end_hns)));
         self.totals.segments_exported += 1;
-        self.totals.source_bytes += p.source_bytes;
+        self.totals.source_bytes = self.totals.source_bytes.saturating_add(p.source_bytes);
         let digest = hex::decode(&p.sha256).context("the journal's sha256 is not hex")?;
         let mut hasher = Sha256::new();
         hasher.update(self.chain);
@@ -1605,6 +1749,7 @@ impl Builder<'_> {
                 self.types.insert(e.kind.clone());
             }
         }
+        self.totals.duplicate_events_dropped += drop_duplicates(&self.held, &mut p.events);
         merge_events(&mut self.held, std::mem::take(&mut p.events));
         let start = i64::try_from(start).unwrap_or(i64::MAX);
         let ready = self.held.partition_point(|e| e.tick < start);
@@ -1851,7 +1996,7 @@ fn derive_episodes(
         .enumerate()
         .map(|(n, c)| EpisodeClip {
             start_hns: c.start_hns,
-            end_hns: c.start_hns + c.duration_hns,
+            end_hns: c.start_hns.saturating_add(c.duration_hns),
             after_gap: c.starts_after == "gap",
             after_hole: n > 0 && clips[n - 1].end_ticks != c.start_ticks,
         })
@@ -1940,7 +2085,6 @@ fn build(
     segments: &[SegmentRow],
     opts: &ExportOptions,
 ) -> anyhow::Result<(Manifest, ExportStats)> {
-    std::fs::create_dir(root).with_context(|| format!("create {}", root.display()))?;
     let video_dir = root.join(VIDEO_DIR);
     std::fs::create_dir(&video_dir).with_context(|| format!("create {}", video_dir.display()))?;
 
@@ -2110,7 +2254,7 @@ fn build(
     json.push(b'\n');
     write_small(root, MANIFEST_FILE, &json)?;
     if opts.keyframes {
-        extract_keyframes(root, &manifest.clips, &timelines, opts.max_keyframes)?;
+        extract_keyframes(root, &manifest.clips, opts.max_keyframes)?;
     }
     let stats = ExportStats {
         peak_held_events: peak_held,
@@ -2154,35 +2298,86 @@ const KEYFRAME_TYPES: [&str; 6] = [
     "hotkey",
 ];
 
-/// Where to seek in a clip file, in seconds from its first frame, so that
-/// the first frame decoded is frame `k`: half a frame before it starts.
-fn seek_seconds(t: &Timeline, k: u64) -> f64 {
-    if k == 0 {
-        return 0.0;
+/// Distinct frames decoded by one ffmpeg run. It keeps the command line
+/// (which lists them) a few kilobytes long.
+const KEYFRAMES_PER_RUN: usize = 200;
+
+/// A keyframe to write: action `action` wants frame `clip_frame` of clip
+/// `clip`, which is session frame `frame`.
+struct Keyframe {
+    action: u64,
+    frame: u64,
+    clip: usize,
+    clip_frame: u64,
+}
+
+/// Decode the frames `wanted` (ascending, distinct indices into the video
+/// stream of `clip_file`) with one ffmpeg run, into `frames/batch_NNNNN.png`
+/// in that order. Returns the paths, relative to `root`.
+///
+/// Frames are picked by counting decoded frames, never by timestamp:
+/// what a time seek lands on depends on the other streams of the file
+/// (ffmpeg measures `-ss` from the earliest timestamp of any stream, and
+/// audio can start before the first video frame) and on the ffmpeg
+/// version. The count does not. The price is that every run decodes the
+/// clip from its start up to the last frame it wants.
+///
+/// ffmpeg runs inside `root` and is only given paths relative to it that
+/// this exporter made up, so nothing in the destination path (a `%`, a
+/// `:`) can be taken for a pattern or a protocol.
+fn decode_frames(root: &Path, clip_file: &str, wanted: &[u64]) -> anyhow::Result<Vec<String>> {
+    use std::process::{Command, Stdio};
+    let mut select = String::from("select=");
+    for (n, k) in wanted.iter().enumerate() {
+        use std::fmt::Write as _;
+        let plus = if n == 0 { "" } else { "+" };
+        let _ = write!(select, "{plus}eq(n\\,{k})");
     }
-    let (pts, prev) = (t.pts(k), t.pts(k - 1));
-    let target = (pts - t.start) as f64 - (pts - prev) as f64 / 2.0;
-    target.max(0.0) / f64::from(VIDEO_TIMESCALE)
+    // The selected frames are restamped one second apart and written at
+    // one frame per second, so that ffmpeg's frame rate conversion has
+    // nothing to duplicate or drop, whatever its defaults are.
+    select.push_str(",setpts=N/TB");
+    let names: Vec<String> = (0..wanted.len())
+        .map(|n| format!("{FRAMES_DIR}/batch_{n:05}.png"))
+        .collect();
+    let run = Command::new(FFMPEG)
+        .current_dir(root)
+        .args(["-nostdin", "-v", "error", "-y", "-i", clip_file])
+        .args(["-map", "0:v:0", "-an", "-vf", &select, "-r", "1"])
+        .args(["-frames:v", &wanted.len().to_string()])
+        .args(["-f", "image2", "-c:v", "png", "-start_number", "0"])
+        .arg(format!("{FRAMES_DIR}/batch_%05d.png"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+        .context("run ffmpeg")?;
+    let complete = names.iter().all(|name| {
+        std::fs::metadata(root.join(name))
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+    });
+    anyhow::ensure!(
+        run.status.success() && complete,
+        "ffmpeg could not extract frames {:?} to {:?} of {clip_file} ({}): {}",
+        wanted.first(),
+        wanted.last(),
+        run.status,
+        String::from_utf8_lossy(&run.stderr).trim()
+    );
+    Ok(names)
 }
 
 /// Extract the pre-action frame of the first `max` clicks, drags and
-/// hotkeys into `frames/`, with an index. One ffmpeg run per distinct
-/// frame; consecutive actions on the same frame share the decode.
-fn extract_keyframes(
-    root: &Path,
-    clips: &[Clip],
-    timelines: &[Timeline],
-    max: u32,
-) -> anyhow::Result<()> {
-    use std::process::{Command, Stdio};
+/// hotkeys into `frames/`, with an index. The frames of a clip are
+/// decoded [`KEYFRAMES_PER_RUN`] at a time; actions on the same frame
+/// share the decode.
+fn extract_keyframes(root: &Path, clips: &[Clip], max: u32) -> anyhow::Result<()> {
     let dir = root.join(FRAMES_DIR);
     std::fs::create_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let mut index = HashingWriter::create(root, FRAMES_INDEX_FILE)?;
     let mut actions = JsonlReader::open(root.join(ACTIONS_FILE))?;
-    let mut previous: Option<(u64, PathBuf, FileEntry)> = None;
-    let mut done = 0u32;
+    let mut keyframes: Vec<Keyframe> = Vec::new();
     while let Some(a) = actions.next()? {
-        if done >= max {
+        if keyframes.len() >= max as usize {
             break;
         }
         let wanted = a["type"]
@@ -2198,55 +2393,93 @@ fn extract_keyframes(
         if !wanted {
             continue;
         }
-        let (Some(c), Some(t)) = (clips.get(clip as usize), timelines.get(clip as usize)) else {
+        let Some((clip, c)) = usize::try_from(clip)
+            .ok()
+            .and_then(|i| Some((i, clips.get(i)?)))
+        else {
             anyhow::bail!("internal error: action {n} names clip {clip}");
         };
-        let k = frame
+        let clip_frame = frame
             .checked_sub(c.first_frame)
             .filter(|k| *k < c.frame_count)
             .with_context(|| format!("internal error: action {n} names frame {frame}"))?;
-        let rel = format!("{FRAMES_DIR}/action_{n:08}.png");
-        let path = root.join(&rel);
-        let entry = match &previous {
-            Some((same, from, entry)) if *same == frame => {
-                std::fs::copy(from, &path).with_context(|| format!("write {}", path.display()))?;
-                entry.clone()
-            }
-            _ => {
-                let seek = format!("{:.6}", seek_seconds(t, k));
-                let run = Command::new(FFMPEG)
-                    .args(["-nostdin", "-v", "error", "-y", "-ss", &seek, "-i"])
-                    .arg(root.join(&c.file))
-                    .args(["-an", "-frames:v", "1", "-f", "image2", "-c:v", "png"])
-                    .arg(&path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .output()
-                    .context("run ffmpeg")?;
-                let written = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                anyhow::ensure!(
-                    run.status.success() && written > 0,
-                    "ffmpeg could not extract frame {k} of {} ({}): {}",
-                    c.file,
-                    run.status,
-                    String::from_utf8_lossy(&run.stderr).trim()
-                );
-                let mut file = File::open(&path)?;
-                FileEntry {
-                    path: rel.clone(),
-                    bytes: written,
-                    sha256: fsutil::sha256_reader(&mut file)?,
-                }
-            }
+        keyframes.push(Keyframe {
+            action: n,
+            frame,
+            clip,
+            clip_frame,
+        });
+    }
+
+    // Which actions want which frame, by clip and by frame within it.
+    let mut by_frame: BTreeMap<(usize, u64), Vec<u64>> = BTreeMap::new();
+    for k in &keyframes {
+        by_frame
+            .entry((k.clip, k.clip_frame))
+            .or_default()
+            .push(k.action);
+    }
+    let action_file = |action: u64| format!("{FRAMES_DIR}/action_{action:08}.png");
+    let mut written: BTreeMap<(usize, u64), FileEntry> = BTreeMap::new();
+    let distinct: Vec<(usize, u64)> = by_frame.keys().copied().collect();
+    for run in distinct.chunk_by(|a, b| a.0 == b.0) {
+        let Some(c) = run.first().and_then(|first| clips.get(first.0)) else {
+            continue;
         };
+        for batch in run.chunks(KEYFRAMES_PER_RUN) {
+            let wanted: Vec<u64> = batch.iter().map(|key| key.1).collect();
+            let decoded = decode_frames(root, &c.file, &wanted)?;
+            for (key, name) in batch.iter().zip(&decoded) {
+                let users = by_frame.get(key).map_or(&[][..], Vec::as_slice);
+                let Some((&first, others)) = users.split_first() else {
+                    continue;
+                };
+                let rel = action_file(first);
+                let path = root.join(&rel);
+                std::fs::rename(root.join(name), &path)
+                    .with_context(|| format!("write {}", path.display()))?;
+                for &other in others {
+                    let copy = root.join(action_file(other));
+                    std::fs::copy(&path, &copy)
+                        .with_context(|| format!("write {}", copy.display()))?;
+                }
+                let mut file =
+                    File::open(&path).with_context(|| format!("open {}", path.display()))?;
+                let bytes = file
+                    .metadata()
+                    .with_context(|| format!("stat {}", path.display()))?
+                    .len();
+                let sha256 = fsutil::sha256_reader(&mut file)
+                    .with_context(|| format!("read {}", path.display()))?;
+                written.insert(
+                    *key,
+                    FileEntry {
+                        path: rel,
+                        bytes,
+                        sha256,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut index = HashingWriter::create(root, FRAMES_INDEX_FILE)?;
+    for k in &keyframes {
+        let entry = written
+            .get(&(k.clip, k.clip_frame))
+            .with_context(|| format!("internal error: no picture for action {}", k.action))?;
         let line = format!(
-            "{{\"action\":{n},\"file\":\"{rel}\",\"frame\":{frame},\"clip\":{clip},\
-             \"clip_frame\":{k},\"bytes\":{},\"sha256\":\"{}\"}}\n",
-            entry.bytes, entry.sha256
+            "{{\"action\":{},\"file\":\"{}\",\"frame\":{},\"clip\":{},\
+             \"clip_frame\":{},\"bytes\":{},\"sha256\":\"{}\"}}\n",
+            k.action,
+            action_file(k.action),
+            k.frame,
+            k.clip,
+            k.clip_frame,
+            entry.bytes,
+            entry.sha256
         );
         index.put(line.as_bytes())?;
-        previous = Some((frame, path, entry));
-        done += 1;
     }
     index.finish()?;
     Ok(())
@@ -2313,6 +2546,7 @@ fn dataset_card(m: &Manifest) -> String {
          | Picture | {} x {}, {} fps nominal, `{}`, audio: {} |\n\
          | Gaps | {} ({lost} segments), plus {} segments not yet sealed |\n\
          | Events | {}: {} |\n\
+         | Duplicate events dropped | {} |\n\
          | Actions | {}: {} |\n\
          | Episodes | {}: {} |\n\
          | Steps | {} rows |\n\
@@ -2342,6 +2576,7 @@ fn dataset_card(m: &Manifest) -> String {
         m.skipped_recording_segments.len(),
         t.events,
         counts(&t.events_by_type),
+        t.duplicate_events_dropped,
         t.actions,
         counts(&t.actions_by_type),
         t.episodes,
@@ -2361,7 +2596,7 @@ fn dataset_card(m: &Manifest) -> String {
          recorder applied to frame times. `frame` is the last frame that starts at or before\n\
          that tick. `frame_before`, which actions use as their pre-action frame, is the last\n\
          frame that starts strictly before it, within the same clip. `frame_after` is the first\n\
-         frame at least {} s after the action's last event.\n\n\
+         frame at least {} s after the action's last event, in that event's clip.\n\n\
          Tolerance: the mapping from time to frame is exact arithmetic, up to the rounding of\n\
          event times to one tick (at most half a tick, about 5.6 microseconds). It does not\n\
          include the recorder's own latency: how long after an input reached the system the\n\
@@ -2631,6 +2866,130 @@ mod tests {
             v.to_string(),
             r#"{"a":{"Window_Title":"","b":[{"tItLe":""}]},"keep":"y","title":""}"#
         );
+    }
+
+    #[test]
+    fn event_times_outside_the_clock_are_refused() {
+        let line = |t: i64| format!("{{\"t_hns\":{t},\"type\":\"mouse_move\",\"x\":1,\"y\":2}}");
+        let parse = |t: i64| {
+            let mut dropped = Dropped::default();
+            parse_event(line(t).as_bytes(), &ExportOptions::default(), &mut dropped)
+        };
+        for t in [MIN_EVENT_HNS, -1, 0, MAX_EVENT_HNS] {
+            assert_eq!(parse(t).unwrap().unwrap().t_hns, t);
+        }
+        for t in [i64::MIN, MIN_EVENT_HNS - 1, MAX_EVENT_HNS + 1, i64::MAX] {
+            let why = parse(t).err().unwrap();
+            assert!(why.contains("outside the range"), "{why}");
+        }
+        // The difference of any two accepted times fits.
+        assert!(MAX_EVENT_HNS.checked_sub(MIN_EVENT_HNS).is_some());
+    }
+
+    #[test]
+    fn frame_arithmetic_saturates() {
+        let t = Timeline {
+            start: u64::MAX - 10,
+            end: u64::MAX,
+            first_frame: 0,
+            times: FrameTimes::Constant {
+                step: u64::MAX,
+                count: 2,
+            },
+        };
+        assert_eq!(t.frame_at(0), 0);
+        assert_eq!(t.pts(1), u64::MAX);
+        assert_eq!(t.frame_at_or_after(0), Some(0));
+        // Times that do not increase are not a constant step, and not a panic.
+        assert_eq!(constant_step(&[5, 3, 1], 9), None);
+        assert_eq!(constant_step(&[5, 3], 9), None);
+    }
+
+    #[test]
+    fn duplicates_of_waiting_events_are_dropped() {
+        let texts = |events: &[Event]| -> Vec<(i64, String)> {
+            events.iter().map(|e| (e.t_hns, e.body.clone())).collect()
+        };
+        let held = vec![event(1, "a"), event(5, "b"), event(5, "b"), event(5, "c")];
+        // One "b" too many, a "c", an "a" at another time, and news.
+        let mut new = vec![
+            event(5, "a"),
+            event(5, "b"),
+            event(5, "b"),
+            event(5, "b"),
+            event(5, "c"),
+            event(6, "b"),
+        ];
+        assert_eq!(drop_duplicates(&held, &mut new), 3);
+        let left = [(5, "a"), (5, "b"), (6, "b")];
+        assert_eq!(texts(&new), left.map(|(t, b)| (t, b.to_string())).to_vec());
+        // Nothing waiting, nothing new, or no overlap in time: untouched.
+        let mut new = vec![event(5, "b")];
+        assert_eq!(drop_duplicates(&[], &mut new), 0);
+        assert_eq!(drop_duplicates(&held, &mut Vec::new()), 0);
+        let mut new = vec![event(6, "b"), event(7, "c")];
+        assert_eq!(drop_duplicates(&held, &mut new), 0);
+        assert_eq!(new.len(), 2);
+        // The type is part of what makes two events the same.
+        let mut other = event(5, "c");
+        other.kind = "other".into();
+        let mut new = vec![other];
+        assert_eq!(drop_duplicates(&held, &mut new), 0);
+    }
+
+    #[test]
+    fn scratch_is_removed_on_error_and_on_panic_but_not_when_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = std::ffi::OsStr::new("out");
+        let hidden = |parent: &Path| -> Vec<PathBuf> {
+            std::fs::read_dir(parent)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect()
+        };
+
+        // Dropped without being published: the directory goes, and so do
+        // the parents that were made for it, but not one that was there.
+        let parent = dir.path().join("a").join("b");
+        let scratch = Scratch::create(&parent, name).unwrap();
+        let tmp = scratch.tmp.clone();
+        assert!(tmp.is_dir() && tmp.parent() == Some(parent.as_path()));
+        std::fs::write(tmp.join("partial"), b"x").unwrap();
+        drop(scratch);
+        assert!(!dir.path().join("a").exists());
+        assert!(dir.path().exists());
+
+        // A panic while the export is being built unwinds through it.
+        let parent = dir.path().join("c").join("d");
+        let caught = std::panic::catch_unwind(|| {
+            let scratch = Scratch::create(&parent, name).unwrap();
+            std::fs::create_dir(scratch.tmp.join(VIDEO_DIR)).unwrap();
+            assert!(
+                !scratch.tmp.is_dir(),
+                "stands in for a bug somewhere in the export"
+            );
+        });
+        assert!(caught.is_err());
+        assert!(!dir.path().join("c").exists());
+
+        // A parent that something else uses by then stays, without ours.
+        let parent = dir.path().join("e");
+        let scratch = Scratch::create(&parent, name).unwrap();
+        std::fs::write(parent.join("theirs"), b"x").unwrap();
+        drop(scratch);
+        assert_eq!(hidden(&parent), [parent.join("theirs")]);
+
+        // Two exports to the same place never share a directory, and a
+        // published one is left alone.
+        let parent = dir.path().join("f");
+        let mut one = Scratch::create(&parent, name).unwrap();
+        let two = Scratch::create(&parent, name).unwrap();
+        assert_ne!(one.tmp, two.tmp);
+        one.published = true;
+        let kept = one.tmp.clone();
+        drop(one);
+        drop(two);
+        assert_eq!(hidden(&parent), [kept]);
     }
 
     fn event(t_hns: i64, body: &str) -> Event {

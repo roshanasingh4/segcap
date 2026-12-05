@@ -7,7 +7,8 @@ mod common;
 use segcap_core::export::{
     export_session, export_session_with_stats, ExportError, ExportOptions, GapReason, Manifest,
     ACTIONS_FILE, CARD_FILE, EPISODES_FILE, EVENTS_FILE, FRAMES_INDEX_FILE, MANIFEST_FILE,
-    SCHEMA_VERSION, SEGMENTS_FILE, STEPS_FILE,
+    MAX_EVENT_HNS, MAX_TRAILING_EVENT_HNS, MIN_EVENT_HNS, SCHEMA_VERSION, SEGMENTS_FILE,
+    STEPS_FILE,
 };
 use segcap_core::fmp4;
 use segcap_core::fsutil::sha256_file;
@@ -373,7 +374,7 @@ fn check_export(out: &Path, m: &Manifest) -> Vec<Value> {
     let on_disk: Manifest = serde_json::from_slice(&files[MANIFEST_FILE]).unwrap();
     assert_eq!(&on_disk, m);
     assert_eq!(m.schema_version, SCHEMA_VERSION);
-    assert_eq!(m.schema_version, 2);
+    assert_eq!(m.schema_version, 3);
 
     // `files` lists everything but the manifest and the optional
     // keyframes, with true sizes and hashes.
@@ -1369,18 +1370,15 @@ fn lost_middle_segment_gives_two_clips_and_one_gap() {
     s.journal.mark_lost(s.id, 1, "test").unwrap();
     let lost = s.journal.segment(s.id, 1).unwrap().unwrap().info.unwrap();
 
-    // By default a hole is an error, and nothing is left behind.
+    // By default a hole is an error, and nothing is left behind: not the
+    // output, not the temporary directory, and not the parent directory
+    // that was created for them.
     assert_eq!(
         segment_error(s.export("strict", ExportOptions::default())),
         (1, GapReason::Lost)
     );
     assert!(!s.tmp.path().join("exports").join("strict").exists());
-    assert_eq!(
-        std::fs::read_dir(s.tmp.path().join("exports"))
-            .unwrap()
-            .count(),
-        0
-    );
+    assert!(!s.tmp.path().join("exports").exists());
 
     let m = s.export("gaps", gaps_allowed()).unwrap();
     let events = check_export(&s.out("gaps"), &m);
@@ -2074,48 +2072,221 @@ fn sealed_but_unusable_segments_are_refused_or_become_gaps() {
     }
 }
 
-/// The recipe from the export's README: seeking half a frame before
-/// `clip_frame` gives the same picture as counting frames from the start.
+/// MD5 of every frame of the video stream of `file`, decoded front to
+/// back and converted to RGB: entry `k` is frame `k`, with no seeking and
+/// no timestamps involved.
+fn frame_md5s(file: &Path) -> Vec<String> {
+    let done = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(file)
+        .args(["-map", "0:v:0", "-pix_fmt", "rgb24", "-f", "framemd5", "-"])
+        .output()
+        .unwrap();
+    assert!(done.status.success() && done.stderr.is_empty(), "{done:?}");
+    String::from_utf8(done.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.rsplit(',').next().unwrap().trim().to_string())
+        .collect()
+}
+
+/// The clicks used by the keyframe tests: some in every 4 s segment of
+/// 16 s of video, on and off frame boundaries.
+fn clicks_in_every_segment(video_offset: Hns) -> Script {
+    let sec = HNS_PER_SEC;
+    let mut script = Script::default();
+    for t in [
+        sec / 2,
+        sec + video_offset,
+        2 * sec + 300 * MS,
+        3 * sec + 900 * MS,
+        5 * sec,
+        6 * sec + 510 * MS,
+        8 * sec + 500 * MS,
+        9 * sec + video_offset,
+        12 * sec + 700 * MS,
+        13 * sec + 900 * MS,
+    ] {
+        script.button(t, MouseButton::Right, true, 5, 5).button(
+            t + 20 * MS,
+            MouseButton::Right,
+            false,
+            5,
+            5,
+        );
+    }
+    script
+}
+
+/// Audio that starts well before the first video frame of a clip must not
+/// move the keyframes: both `--keyframes` and the recipe printed in the
+/// export's README give exactly the frame with the index they name.
 #[test]
-fn readme_seek_recipe_lands_on_the_event_frame() {
-    if !common::have_tool("ffmpeg") {
-        eprintln!("note: ffmpeg not on PATH, skipping the seek check");
+fn keyframes_and_the_readme_recipe_are_exact_when_audio_leads_video() {
+    if !common::have_tool("ffmpeg") || !common::have_tool("ffprobe") {
+        eprintln!("note: ffmpeg or ffprobe not on PATH, skipping the keyframe check");
         return;
     }
-    let mut s = Session::new(true);
-    s.record(0, 420, nominal);
-    s.journal.mark_lost(s.id, 1, "test").unwrap();
-    let m = s.export("seek", gaps_allowed()).unwrap();
-    let out = s.out("seek");
-    let md5 = |clip: &str, before: &[&str], after: &[&str]| {
-        let done = std::process::Command::new("ffmpeg")
-            .args(["-v", "error"])
-            .args(before)
-            .arg("-i")
-            .arg(out.join(clip))
-            .args(after)
-            .args(["-an", "-frames:v", "1", "-f", "md5", "-"])
-            .output()
-            .unwrap();
-        assert!(done.status.success() && done.stderr.is_empty(), "{done:?}");
-        String::from_utf8(done.stdout).unwrap()
-    };
-    let events = read_events(&out);
-    let clicks: Vec<_> = events
-        .iter()
-        .filter(|e| e["type"] == "mouse_button")
-        .collect();
-    assert!(clicks.iter().any(|e| e["clip"] == 1));
-    for e in clicks {
-        let clip = &m.clips[e["clip"].as_u64().unwrap() as usize];
-        let clip_frame = e["clip_frame"].as_u64().unwrap();
-        let step = clip.frame_duration_ticks.unwrap() as f64 / 90_000.0;
-        let seek = format!("{:.6}", ((clip_frame as f64 - 0.5) * step).max(0.0));
-        let by_time = md5(&clip.file, &["-ss", &seek], &[]);
-        let select = format!("select=eq(n\\,{clip_frame})");
-        let by_index = md5(&clip.file, &[], &["-vf", &select]);
-        assert!(by_time.starts_with("MD5=") && by_time == by_index, "{e}");
+    for (lead_ms, lose_middle) in [(70, false), (70, true), (100, false), (100, true)] {
+        let lead = lead_ms * MS;
+        let mut s = Session::new(true);
+        // The audio keeps its own times; every video frame is `lead` later.
+        s.record(0, 480, |n| nominal(n) + lead);
+        clicks_in_every_segment(lead).install(&s, 4);
+        let mut opts = ExportOptions {
+            keyframes: true,
+            ..Default::default()
+        };
+        if lose_middle {
+            s.journal.mark_lost(s.id, 1, "test").unwrap();
+            opts.include_lost_gaps = true;
+        }
+        let m = s.export("lead", opts).unwrap();
+        let out = s.out("lead");
+        check_export(&out, &m);
+        assert_eq!(m.clips.len(), if lose_middle { 2 } else { 1 });
+
+        // The premise: in every clip the file starts with audio, more
+        // than half a frame before the first video frame.
+        for c in &m.clips {
+            assert!(c.has_audio);
+            let probe = std::process::Command::new("ffprobe")
+                .args(["-v", "error", "-show_entries", "format=start_time"])
+                .args(["-of", "default=nokey=1:noprint_wrappers=1"])
+                .arg(out.join(&c.file))
+                .output()
+                .unwrap();
+            let file_start: f64 = String::from_utf8(probe.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let video_start = c.start_ticks as f64 / 90_000.0;
+            assert!(
+                video_start - file_start > 0.5 / f64::from(FPS),
+                "clip {}: video starts at {video_start}, the file at {file_start}",
+                c.index
+            );
+        }
+
+        let reference: Vec<Vec<String>> = m
+            .clips
+            .iter()
+            .map(|c| frame_md5s(&out.join(&c.file)))
+            .collect();
+        for (c, frames) in m.clips.iter().zip(&reference) {
+            assert_eq!(frames.len() as u64, c.frame_count);
+        }
+        let readme = std::fs::read_to_string(out.join("README.md")).unwrap();
+        let recipe: Vec<&str> = readme
+            .lines()
+            .filter(|line| line.starts_with("    ffmpeg "))
+            .collect();
+        assert_eq!(recipe.len(), 1, "{recipe:?}");
+        let index = read_jsonl(&out, FRAMES_INDEX_FILE);
+        let wanted = if lose_middle { 8 } else { 10 };
+        assert_eq!(index.len(), wanted);
+        assert_eq!(index.iter().any(|line| line["clip"] == 1), lose_middle);
+        for line in &index {
+            let clip = line["clip"].as_u64().unwrap() as usize;
+            let k = line["clip_frame"].as_u64().unwrap() as usize;
+            let frames = &reference[clip];
+            // Neighbouring frames differ, so matching frame k is matching
+            // no other.
+            assert!(k > 0 && frames[k] != frames[k - 1] && frames[k] != frames[k + 1]);
+            let png = out.join(line["file"].as_str().unwrap());
+            assert_eq!(
+                frame_md5s(&png),
+                [frames[k].clone()],
+                "{line} (audio {lead_ms} ms early, lost segment: {lose_middle})"
+            );
+
+            // The README's command, as printed, with its three blanks
+            // filled in: the clip file, K and the name of the picture.
+            let by_recipe = s.tmp.path().join("recipe.png");
+            let args: Vec<String> = recipe[0]
+                .split_whitespace()
+                .skip(1)
+                .map(|arg| {
+                    arg.trim_matches('"')
+                        .replace("video/clip_0000.mp4", &m.clips[clip].file)
+                        .replace("K)", &format!("{k})"))
+                        .replace("frame.png", by_recipe.to_str().unwrap())
+                })
+                .collect();
+            assert!(args.iter().any(|arg| arg.contains(&format!("{k})"))));
+            let done = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y"])
+                .args(&args)
+                .current_dir(&out)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{args:?}: {done:?}");
+            assert_eq!(frame_md5s(&by_recipe), [frames[k].clone()], "{args:?}");
+        }
     }
+}
+
+/// A destination whose name looks like an image sequence pattern, and more
+/// keyframes than one ffmpeg run decodes.
+#[test]
+fn keyframes_do_not_depend_on_the_output_path_or_their_number() {
+    if !common::have_tool("ffmpeg") {
+        eprintln!("note: ffmpeg not on PATH, skipping the keyframe check");
+        return;
+    }
+    let mut s = Session::new(false);
+    s.record(0, 360, nominal);
+    // A right click on almost every frame for nine seconds.
+    let mut script = Script::default();
+    for n in 0..250i64 {
+        let t = HNS_PER_SEC + n * 350 * MS / 10;
+        script.button(t, MouseButton::Right, true, 5, 5).button(
+            t + 10 * MS,
+            MouseButton::Right,
+            false,
+            5,
+            5,
+        );
+    }
+    script.install(&s, 3);
+    let opts = ExportOptions {
+        keyframes: true,
+        ..Default::default()
+    };
+    let name = "100%d of %03d%, 5%s";
+    let m = s.export(name, opts).unwrap();
+    let out = s.out(name);
+    check_export(&out, &m);
+    let frames = frame_md5s(&out.join(&m.clips[0].file));
+    let index = read_jsonl(&out, FRAMES_INDEX_FILE);
+    assert_eq!(index.len(), 250);
+    let distinct: std::collections::BTreeSet<u64> = index
+        .iter()
+        .map(|line| line["clip_frame"].as_u64().unwrap())
+        .collect();
+    assert!(distinct.len() > 200, "{}", distinct.len());
+    let actions = read_jsonl(&out, ACTIONS_FILE);
+    for (line, a) in index.iter().zip(&actions) {
+        assert_eq!(line["action"], a["a"]);
+        assert_eq!(line["frame"], a["frame_before"]);
+        let k = line["clip_frame"].as_u64().unwrap() as usize;
+        let png = out.join(line["file"].as_str().unwrap());
+        assert_eq!(frame_md5s(&png), [frames[k].clone()], "{line}");
+    }
+    // Nothing but the pictures and their index is left in frames/.
+    let left: Vec<String> = tree(&out)
+        .into_keys()
+        .filter(|path| path.starts_with("frames/") && !path.starts_with("frames/action_"))
+        .collect();
+    assert_eq!(left, ["frames/index.jsonl"]);
+    // And nothing was written beside the export.
+    let beside: Vec<_> = std::fs::read_dir(out.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(beside, [std::ffi::OsString::from(name)]);
 }
 
 /// `keyframes` adds `frames/` and changes nothing else; each PNG is the
@@ -2333,4 +2504,183 @@ fn cli_export() {
         (summary["clips"].as_u64(), summary["gaps"].as_u64()),
         (Some(2), Some(1))
     );
+}
+
+/// The lines a reviewer used to crash the exporter: event times at the
+/// ends of the 64-bit range.
+#[test]
+fn event_times_out_of_range_are_refused_without_a_panic() {
+    let click = |t: i64, down: bool| {
+        format!(
+            "{{\"t_hns\":{t},\"type\":\"mouse_button\",\"x\":1,\"y\":1,\
+             \"button\":\"left\",\"down\":{down}}}"
+        )
+    };
+    let wheel = |t: i64| {
+        format!(
+            "{{\"t_hns\":{t},\"type\":\"mouse_wheel\",\"x\":1,\"y\":1,\
+             \"delta\":120,\"horizontal\":false}}"
+        )
+    };
+    let key = |t: i64| {
+        format!(
+            "{{\"t_hns\":{t},\"type\":\"key\",\"vk\":46,\"scan\":83,\"down\":true,\
+             \"modifiers\":{{\"ctrl\":false,\"shift\":false,\"alt\":false,\"win\":false}}}}"
+        )
+    };
+    let (lo, hi) = (i64::MIN, i64::MAX);
+    let crafted: Vec<Vec<String>> = vec![
+        vec![click(lo, true), move_at(hi)],
+        vec![wheel(lo), wheel(hi)],
+        vec![key(lo), key(hi)],
+        vec![click(lo, true), click(lo, false), click(hi, true)],
+        vec![click(lo, true)],
+        vec![move_at(hi)],
+        vec![move_at(MIN_EVENT_HNS - 1)],
+        vec![move_at(MAX_EVENT_HNS + 1)],
+    ];
+    let mut s = Session::new(false);
+    s.record(0, 240, nominal);
+    let exports = s.tmp.path().join("exports");
+    for (n, lines) in crafted.iter().enumerate() {
+        // In the first segment, where nothing older bounds an event from
+        // below, and in the last, where nothing later bounds it from above.
+        for index in [0, 1] {
+            let original = std::fs::read(s.cfg.dir.join(events_file_name(index))).unwrap();
+            s.write_sidecar(index, lines);
+            assert_eq!(
+                segment_error(s.export("strict", ExportOptions::default())),
+                (index, GapReason::MalformedEvents),
+                "case {n} in segment {index}"
+            );
+            // A failed export leaves nothing: no output, no temporary
+            // directory, no parent directory made for them.
+            assert!(!exports.exists());
+            let name = format!("gaps-{n}-{index}");
+            let m = s.export(&name, gaps_allowed()).unwrap();
+            check_export(&s.out(&name), &m);
+            assert_eq!((m.clips.len(), m.gaps.len()), (1, 1));
+            assert_eq!(m.gaps[0].segments[0].index, index);
+            assert_eq!(m.gaps[0].segments[0].reason, GapReason::MalformedEvents);
+            std::fs::remove_dir_all(&exports).unwrap();
+            std::fs::write(s.cfg.dir.join(events_file_name(index)), original).unwrap();
+        }
+    }
+
+    // The ends of the range itself are fine where the other rules allow
+    // them: long before the first frame ...
+    s.write_sidecar(0, &[click(MIN_EVENT_HNS, true), move_at(0)]);
+    // ... and, in the last segment only, up to an hour after the video.
+    let end = 8 * HNS_PER_SEC;
+    s.write_sidecar(1, &[move_at(end + MAX_TRAILING_EVENT_HNS)]);
+    let m = s.export("edges", ExportOptions::default()).unwrap();
+    assert!(m.complete);
+    // (`check_export` rebuilds the tick rule for times from zero up only.)
+    let events = read_events(&s.out("edges"));
+    assert_eq!(events.len(), 3);
+    assert_eq!(m.totals.events_without_frame, 2);
+    assert_eq!(events[0]["t_hns"], MIN_EVENT_HNS);
+    assert_eq!(events[0]["t_s"].to_string(), "-900719925.4740992");
+    assert!(events[0]["frame"].is_null());
+    assert!(events[2]["frame"].is_null());
+    let actions = read_jsonl(&s.out("edges"), ACTIONS_FILE);
+    assert_eq!(types(&actions), ["click"]);
+    assert_eq!(actions[0]["interrupted"], "timeout");
+    s.write_sidecar(1, &[move_at(end + MAX_TRAILING_EVENT_HNS + MS)]);
+    assert_eq!(
+        segment_error(s.export("late", ExportOptions::default())),
+        (1, GapReason::MalformedEvents)
+    );
+    // In any other segment the limit stays one segment length.
+    s.write_sidecar(0, &[move_at(8 * HNS_PER_SEC + MS)]);
+    assert_eq!(
+        segment_error(s.export("late", ExportOptions::default())),
+        (0, GapReason::MalformedEvents)
+    );
+}
+
+/// A journal row with an absurd start time for a segment that is lost
+/// anyway: the gap is recorded without a length, and nothing overflows.
+#[test]
+fn absurd_journal_times_do_not_overflow_the_gap() {
+    for (start_hns, duration_hns) in [
+        (i64::MIN, HNS_PER_SEC),
+        (i64::MAX, i64::MAX),
+        (i64::MIN, i64::MIN),
+    ] {
+        let mut s = Session::new(false);
+        let (path, sidecar) = (s.segment_path(0), s.cfg.dir.join(events_file_name(0)));
+        s.journal.begin_segment(s.id, 0, &path, &sidecar).unwrap();
+        std::fs::write(&path, b"not a segment").unwrap();
+        std::fs::write(&sidecar, b"").unwrap();
+        s.journal
+            .seal_segment(&SegmentInfo {
+                session_id: s.id,
+                index: 0,
+                start_hns,
+                duration_hns,
+                size_bytes: 13,
+                sha256: sha256_file(&path).unwrap(),
+                recovered: false,
+            })
+            .unwrap();
+        s.record(0, 120, nominal);
+        assert_eq!(
+            segment_error(s.export("strict", ExportOptions::default())),
+            (0, GapReason::MalformedVideo)
+        );
+        assert!(!s.tmp.path().join("exports").exists());
+        let m = s.export("gaps", gaps_allowed()).unwrap();
+        check_export(&s.out("gaps"), &m);
+        assert_eq!((m.clips.len(), m.gaps.len()), (1, 1));
+        assert_eq!(m.gaps[0].start_hns, Some(start_hns));
+        assert_eq!(m.gaps[0].duration_hns, None);
+        assert_eq!(m.totals.frames, 120);
+    }
+}
+
+/// The same press and release in the sidecars of two neighbouring
+/// segments is one click, not two.
+#[test]
+fn an_event_in_two_sidecars_is_exported_once() {
+    let mut s = Session::new(false);
+    s.record(0, 360, nominal);
+    let sec = HNS_PER_SEC;
+    let line = |t: i64, down: bool| {
+        format!(
+            "{{\"t_hns\":{t},\"type\":\"mouse_button\",\"x\":7,\"y\":9,\
+             \"button\":\"left\",\"down\":{down}}}"
+        )
+    };
+    let (down, up) = (
+        line(3 * sec + 900 * MS, true),
+        line(3 * sec + 980 * MS, false),
+    );
+    s.write_sidecar(0, &[move_at(sec), down.clone(), up.clone()]);
+    s.write_sidecar(1, &[down.clone(), up.clone(), move_at(5 * sec)]);
+    // Twice in one sidecar is what the recorder wrote, and is kept.
+    s.write_sidecar(2, &[move_at(9 * sec), move_at(9 * sec)]);
+    let m = s.export("twice", ExportOptions::default()).unwrap();
+    let events = check_export(&s.out("twice"), &m);
+    assert_eq!(m.totals.duplicate_events_dropped, 2);
+    assert_eq!(events.len(), 6);
+    assert_eq!(
+        types(&events)
+            .iter()
+            .filter(|t| **t == "mouse_button")
+            .count(),
+        2
+    );
+    let actions = read_jsonl(&s.out("twice"), ACTIONS_FILE);
+    assert_eq!(types(&actions), ["click"]);
+    assert!(actions[0].get("interrupted").is_none());
+    assert_eq!(actions[0]["t_end_hns"], 3 * sec + 980 * MS);
+
+    // An event that differs in anything is not a duplicate.
+    let other = line(3 * sec + 980 * MS, false).replace("\"y\":9", "\"y\":10");
+    s.write_sidecar(1, &[down, other, move_at(5 * sec)]);
+    let m = s.export("once", ExportOptions::default()).unwrap();
+    check_export(&s.out("once"), &m);
+    assert_eq!(m.totals.duplicate_events_dropped, 1);
+    assert_eq!(m.totals.events, 7);
 }

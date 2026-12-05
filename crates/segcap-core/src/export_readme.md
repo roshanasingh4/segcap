@@ -2,7 +2,7 @@
 
 One recorded session of a video editor's screen, packaged for training:
 what was on screen (video) and what the person did (input events), on one
-shared clock. This file describes export schema version 2.
+shared clock. This file describes export schema version 3.
 
 ## Files
 
@@ -101,12 +101,21 @@ Each line of `events.jsonl` has:
 | `frame` | Session-wide index of the frame on screen at that moment. |
 | `frame_before` | Session-wide index of the last frame that started strictly before the event, in the same clip; `null` if there is none. |
 | `clip`, `clip_frame` | Which clip file `frame` is in, and its index inside the file. |
-| `type` | `mouse_move`, `mouse_button`, `mouse_wheel`, `key`, `focus_change` or `input_logging`. |
+| `type` | `mouse_move`, `mouse_button`, `mouse_wheel`, `key`, `focus_change` or `input_logging`. An export made without any redaction can hold other types too (see below). |
 | other fields | Exactly as recorded: `x`, `y` (physical pixels on the virtual desktop), `button`, `down`, `delta`, `horizontal`, `vk`, `scan`, `modifiers`, `app`, `title`, `pid`, `enabled`. |
+
+If nothing was redacted (`redaction.allowlist` in the manifest is
+false), event types and fields that this list does not name are passed
+through as they were recorded, so that a newer recorder does not need a
+newer exporter. Skip the types you do not know. With redaction, only
+what is listed here is kept.
 
 `frame`, `frame_before`, `clip` and `clip_frame` are `null` for an event
 that falls where there is no video (in a gap, or after the last frame). Events recorded
-during a lost segment are not in the export at all.
+during a lost segment are not in the export at all. An event that the
+recorder wrote into the files of two neighbouring segments is exported
+once; `totals.duplicate_events_dropped` in the manifest counts the
+copies that were left out.
 
 An `input_logging` event with `"enabled": false` means the person paused
 input logging: until the next one with `true`, the absence of events says
@@ -120,10 +129,10 @@ Each line of `actions.jsonl` is one thing the person did:
 | --- | --- | --- |
 | `click`, `right_click`, `middle_click` | A button pressed and released in place. | `x`, `y`, `button` |
 | `double_click` | Two left clicks within 500 ms and 4 pixels. | `x`, `y`, `button` |
-| `drag` | A button held while the pointer moved more than 4 pixels. | `x`, `y`, `x_end`, `y_end`, `button`, `path` (every pointer sample as `[t_hns, x, y]`) |
+| `drag` | A button held while the pointer moved more than 4 pixels. | `x`, `y`, `x_end`, `y_end`, `button`, `path` (the pointer samples as `[t_hns, x, y]`), `path_points_recorded` (how many samples there were before any thinning), `path_truncated` (present and true only if the path was cut at 50,000 points) |
 | `scroll` | A burst of wheel movement in one direction. | `x`, `y`, `delta` (total), `direction`, `wheel_events` |
-| `hotkey` | A key combination. | `keys` such as `["ctrl","shift","k"]`, `vk`, `scan`, `key` |
-| `key_press` | A single key. | `vk`, `scan`, `key` (a name such as `enter`) |
+| `hotkey` | A key combination. | `keys` such as `["ctrl","shift","k"]`, `vk`, `scan`, `key`, `repeats` (present only if the key was held long enough to auto-repeat: how many times) |
+| `key_press` | A single key pressed on its own: a key that types nothing (such as `enter`) with no modifier held, or one lone character key, for which shift may be held (see `modifiers`). | `vk`, `scan`, `key` (a name such as `enter`), `repeats` (as for `hotkey`) |
 | `typing` | A run of typed keys. Only how many and for how long, never which. | `count` |
 | `type` | Only if the export was made with `--reconstruct-text`: a typing run with its `text`. | `count`, `text` |
 
@@ -135,11 +144,11 @@ Every action also has:
 | `t_hns`, `t_end_hns` | When it started and ended. |
 | `events` | `[first, last]`: the `i` of the raw events it was made from. |
 | `frame_before` | The last frame that started strictly before the action began. This is the picture to show a model that should predict the action. |
-| `frame_after` | The first frame at least half a second after the action ended, in the same clip; `null` if there is none. |
-| `clip` | The clip `frame_before` is in. |
+| `frame_after` | The first frame that starts at least half a second after the action's last event, in the clip that event is in; `null` if that clip ends first, or if the last event has no frame. That clip is `clip` in all but one case: an action that runs across a clip change without a hole (`starts_after: "init_change"`) ends in the next clip. |
+| `clip` | The clip the action's first event, and so `frame_before`, is in. |
 | `app` | The program that had focus, or `null` if not known. |
-| `modifiers` | Modifier keys held when it began, such as `["shift"]`; `null` if the export has no key events. |
-| `interrupted` | Present only if the end of the action was not seen: `gap`, `input_paused`, `missing_release`, `timeout` or `end`. |
+| `modifiers` | Modifier keys held when it began, such as `["shift"]`, or `[]` for none. `null` means not known: the export has no key events, or the action began after a hole in the video or a pause of input logging and before the next key event told which modifiers were down. Before the first key event of a session none is assumed to be held. |
+| `interrupted` | Present only if the end of the action was not seen. `gap`: the video stopped. `input_paused`: input logging was paused. `missing_release`: the same button or key went down again although it had not come up (for a key: more than 2 seconds after its last auto-repeat). `timeout`: cut by a limit, namely held for more than 10 minutes, more than 16 keys held at once, or too many later actions waiting behind this one. `end`: still held when the session ended. |
 
 `frame_before` and `frame_after` are session-wide frame numbers like
 `frame`. Subtract the clip's `first_frame` to get the index inside the
@@ -198,6 +207,10 @@ a long session has pictures for its first actions only.
 `frames/index.jsonl` lists what is there: `action`, `file`, `frame`,
 `clip`, `clip_frame`, `bytes` and `sha256`.
 
+Each picture is frame `clip_frame` of its clip, picked by counting
+frames from the start of the clip file, exactly as the command under
+"Loading it" does.
+
 The pictures are a convenience. They are decoded from the clips, hold
 nothing the clips do not, and are not listed in `manifest.json`: the
 rest of the export is byte for byte the same with or without them.
@@ -251,18 +264,23 @@ print(f"frame before it: frame {k} of {clip['file']}, on screen from {pts / scal
 print(f"that is {(pts - clip['start_ticks']) / scale:.4f} s into the clip file")
 ```
 
-To save that picture with the `ffmpeg` command, seek half a frame before
-it, counted from the start of the clip file, and take one frame. With
-`step` the time between two frames in seconds
-(`frame_duration_ticks / video_timescale` for a `cfr` clip):
+To save that picture with the `ffmpeg` command, pick the frame by its
+index `k` in the clip file (write the number in place of `K`):
 
-    ffmpeg -ss <(k - 0.5) * step, not below 0> -i video/clip_0000.mp4 -frames:v 1 frame.png
+    ffmpeg -i video/clip_0000.mp4 -an -vf "select=eq(n\,K)" -frames:v 1 -update 1 frame.png
 
-`-ss` before `-i` counts from the start of the clip file, which is why
-this seeks by the frame's index in the clip and not by session time.
-Decoders that address frames by number can use the index directly;
-decoders that address them by timestamp can use the session time, since
-the timestamps in the file are session times.
+This decodes the clip from its start and keeps frame `K`, counting from
+0. It is exact for every clip, and the test suite runs this very line.
+
+Do not address a frame with ffmpeg's `-ss`. The timestamps in a clip
+file are session times, and `-ss` does not take a timestamp: it counts
+from the earliest timestamp of any stream in the file. In a clip with
+audio that is usually an audio packet, which can lie several hundredths
+of a second before the first video frame (and before `start_ticks`), so
+an offset computed from the video alone can land on a neighbouring
+frame. A decoder library that hands you each frame with its timestamp
+has no such problem: there a frame's timestamp is its `pts_ticks`, and
+counting frames gives `clip_frame`.
 
 ## Checking integrity
 
