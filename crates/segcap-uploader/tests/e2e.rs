@@ -2686,9 +2686,9 @@ async fn a_segment_the_server_holds_with_other_events_ends_by_what_the_server_ho
     for i in 0..3 {
         assert!(fx.path(i).exists(), "the video of segment {i} was pruned");
     }
-    for i in 1..3usize {
+    for (i, sealed) in sealed.iter().enumerate().skip(1) {
         let on_disk = std::fs::read(fx.session_dir.join(events_file_name(i as u32))).unwrap();
-        assert_eq!(on_disk, sealed[i], "the events file of segment {i}");
+        assert_eq!(&on_disk, sealed, "the events file of segment {i}");
     }
     assert_eq!(handle.stats().borrow().pruned_segments, 0);
     // And it stays so: a new run does not say any of it again.
