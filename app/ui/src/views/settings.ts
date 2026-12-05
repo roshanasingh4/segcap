@@ -135,7 +135,7 @@ export function settingsView(app: App): View {
             ? "Works from any app. Focus the field and press the new keys."
             : `${s.pause_hotkey} is not working: another app may already use it. Press different keys and save.`,
         ), titles.row),
-      h("fieldset", null, h("legend", null, "Storage"), field("Data folder", dataDir, "Segments and the journal stay here until the server has verified them. The folder can be changed only while nothing is recording; restart segcap to record into the new folder. Segments still waiting to upload stay in the old folder, and segcap asks before leaving them there.")),
+      h("fieldset", null, h("legend", null, "Storage"), field("Data folder", dataDir, "Segments and the journal stay here until the server has verified them. The folder can be changed only while nothing is recording; restart segcap to record into the new folder. Segments still waiting to upload stay in the old folder and are no longer uploaded; segcap asks before leaving them there. A folder that holds recordings for a different server cannot be chosen.")),
       confirm,
       error,
       h("div", { class: "form-actions" }, save, h("button", { class: "key quiet", type: "button", onclick: () => app.go("recorder") }, "Cancel")),
@@ -174,7 +174,7 @@ export function settingsView(app: App): View {
       } catch (err) {
         const backlog = backlogAtRisk(err);
         if (backlog && !confirmed) {
-          const step = abandonConfirmation(backlog, "Uploads from this folder stop when segcap restarts with the new one.", "Leave them and change the folder", () => void submit(true), () => {
+          const step = abandonConfirmation(backlog, "Uploads from this folder stop now. Changing the folder back before restarting segcap resumes them.", "Leave them and change the folder", () => void submit(true), () => {
             closeConfirm();
             dataDir.focus();
           });

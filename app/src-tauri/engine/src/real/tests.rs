@@ -3,6 +3,7 @@
 //! thing (settings and enrollment files, token store, recovery, uploader).
 
 use super::*;
+use crate::shell::seal_before_quit;
 use crate::store::{FileTokenStore, SETTINGS_FILE};
 use segcap_core::fsutil::sha256_file;
 use segcap_core::model::{
@@ -160,6 +161,9 @@ struct FakeState {
     refuse: Mutex<Option<String>>,
     session: Mutex<Option<Arc<FakeSession>>>,
     config: Mutex<Option<SeenConfig>>,
+    /// Whether the session started paused, asked the way the capture
+    /// pipeline asks: at the moment it goes live.
+    paused_when_live: Mutex<Option<bool>>,
 }
 
 struct FakeBackend(Arc<FakeState>);
@@ -181,6 +185,7 @@ impl RecorderBackend for FakeBackend {
             encoder: cfg.encoder_pref,
             capture: cfg.capture_method,
         });
+        *self.0.paused_when_live.lock().unwrap() = Some(cfg.starts_paused());
         let id = SessionId::new();
         let dir = cfg.data_dir.join("sessions").join(id.to_string());
         std::fs::create_dir_all(&dir)?;
@@ -288,11 +293,18 @@ fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
 /// A tiny HTTP server that enrolls devices presenting `good-key-123` and
 /// answers 404 to everything else (which is all the uploader gets from it).
 fn fake_server(token: &'static str) -> String {
+    fake_server_with(token, Arc::new(|| {}))
+}
+
+/// The same, running `before_enrolling` before each enrollment is answered:
+/// a server that takes its time.
+fn fake_server_with(token: &'static str, before_enrolling: Arc<dyn Fn() + Send + Sync>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
+            let before_enrolling = before_enrolling.clone();
             thread::spawn(move || {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut req = Vec::new();
@@ -310,6 +322,7 @@ fn fake_server(token: &'static str) -> String {
                         r#"{"error":"not_found","message":"no such route"}"#.to_string(),
                     )
                 } else if head.contains("authorization: bearer good-key-123\r\n") {
+                    before_enrolling();
                     (
                         "201 Created",
                         format!(r#"{{"device_id":"dev-1","token":"{token}"}}"#),
@@ -1097,15 +1110,12 @@ fn quitting_waits_for_a_start_and_seals_the_recording() {
     };
     gate.wait_entered();
     // Too short a wait gives up and says so.
-    assert!(!crate::seal_before_quit(
-        e.as_ref(),
-        Duration::from_millis(100)
-    ));
+    assert!(!seal_before_quit(&e, Duration::from_millis(100)));
     assert_eq!(e.status().state, RecorderState::Starting);
 
     let quitter = {
         let e = e.clone();
-        thread::spawn(move || crate::seal_before_quit(e.as_ref(), Duration::from_secs(20)))
+        thread::spawn(move || seal_before_quit(&e, Duration::from_secs(20)))
     };
     thread::sleep(Duration::from_millis(150));
     assert!(!quitter.is_finished());
@@ -1136,7 +1146,7 @@ fn quitting_waits_for_a_stop_to_finish() {
     assert_eq!(e.status().state, RecorderState::Stopping);
     let quitter = {
         let e = e.clone();
-        thread::spawn(move || crate::seal_before_quit(e.as_ref(), Duration::from_secs(20)))
+        thread::spawn(move || seal_before_quit(&e, Duration::from_secs(20)))
     };
     thread::sleep(Duration::from_millis(150));
     assert!(!quitter.is_finished());
@@ -1321,10 +1331,40 @@ fn a_different_server_is_refused_while_recording_and_allowed_when_clear() {
     let e = h.engine();
     e.enroll(&first, "good-key-123", false).unwrap();
 
-    // Nothing recorded for the first server: moving is allowed.
+    // Nothing recorded for the first server: moving needs no confirmation.
+    // The folder still belongs to the first server (its session state and
+    // journal events were kept there), so the second gets a fresh one.
     e.enroll(&second, "good-key-123", false).unwrap();
+    let new_folder = h.dir.path().join("data-2");
     assert_eq!(e.settings().server_url, second);
+    assert_eq!(PathBuf::from(e.settings().data_dir), new_folder);
+    let st = e.status();
+    assert!(st.last_error.is_none(), "{:?}", st.last_error);
+    let restart = st.restart_required.expect("a restart is asked for");
+    assert!(restart.contains(&second), "{restart}");
+    assert!(
+        restart.contains(&new_folder.display().to_string()),
+        "{restart}"
+    );
+    // Nothing for the second server is uploaded from the first one's folder.
+    assert!(!st.enrolled);
+    assert_eq!(
+        binding::read(&h.data_dir()).unwrap().as_deref(),
+        Some(first.as_str())
+    );
+    assert_eq!(
+        binding::read(&new_folder).unwrap().as_deref(),
+        Some(second.as_str())
+    );
+    e.shutdown();
+    drop(e);
+    wait_for("the lock to be released", || {
+        InstanceLock::acquire(&h.data_dir()).is_ok()
+    });
 
+    let e = h.engine();
+    let st = e.status();
+    assert!(st.enrolled && st.restart_required.is_none());
     e.start_recording().unwrap();
     assert!(matches!(
         e.enroll(&first, "good-key-123", false),
@@ -1620,4 +1660,572 @@ fn invalid_values_in_the_settings_file_are_reset_with_a_notice() {
     let cfg = h.fake.config.lock().unwrap().clone().unwrap();
     assert_eq!((cfg.fps, cfg.segment_target), (30, 4 * HNS_PER_SEC));
     e.stop_recording().unwrap();
+}
+
+/* ------------------------------------------------------------------ */
+/* A data folder belongs to one server                                 */
+/* ------------------------------------------------------------------ */
+
+impl Harness {
+    /// Ends `e` and waits until its data folder is free again.
+    fn close(&self, e: RealEngine) {
+        let open = e.inner.core.as_ref().map(|core| core.data_dir.clone());
+        e.shutdown();
+        drop(e);
+        if let Some(dir) = open {
+            wait_for("the lock to be released", || {
+                InstanceLock::acquire(&dir).is_ok()
+            });
+        }
+    }
+
+    fn sibling(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+}
+
+fn pending(e: &RealEngine) -> usize {
+    let core = e.inner.core.as_ref().unwrap();
+    core.reads.pending_uploads().unwrap().len()
+}
+
+/// Enrolled with `server`, with two sealed segments waiting for it.
+fn engine_with_a_backlog(h: &Harness, server: &str) -> (RealEngine, SessionId) {
+    let e = h.engine();
+    e.enroll(server, "good-key-123", false).unwrap();
+    e.start_recording().unwrap();
+    let id = h.session().id;
+    h.session().seal();
+    e.stop_recording().unwrap();
+    assert_eq!(pending(&e), 2);
+    (e, id)
+}
+
+#[test]
+fn the_folder_left_at_a_server_change_cannot_be_chosen_again() {
+    let h = Harness::new();
+    let first = fake_server("sct_first_server_token_0123456789");
+    let second = fake_server("sct_second_server_token_012345678");
+    let (e, _) = engine_with_a_backlog(&h, &first);
+    e.enroll(&second, "good-key-123", true).unwrap();
+    let new_folder = h.sibling("data-2");
+    assert_eq!(PathBuf::from(e.settings().data_dir), new_folder);
+
+    // Pointing the data folder back at the first server's recordings is
+    // refused, confirmed or not: the second server's uploader would
+    // otherwise find them after the restart.
+    let back = |e: &RealEngine| Settings {
+        data_dir: h.data_dir().to_string_lossy().into_owned(),
+        ..e.settings()
+    };
+    let refused = |e: &RealEngine| {
+        for confirm in [false, true] {
+            match e.save_settings(back(e), confirm) {
+                Err(EngineFailure::Invalid(m)) => {
+                    assert!(m.contains(&format!("holds recordings for {first}")), "{m}");
+                    assert!(m.contains(&second), "{m}");
+                }
+                other => panic!("expected the folder to be refused, got {other:?}"),
+            }
+        }
+        assert_eq!(PathBuf::from(e.settings().data_dir), new_folder);
+        assert!(!h.settings_file().contains(r#"data""#));
+    };
+    refused(&e);
+    h.close(e);
+
+    // The same after the restart, when that folder is no longer the open one.
+    let e = h.engine();
+    assert_eq!(e.inner.core.as_ref().unwrap().data_dir, new_folder);
+    assert!(e.status().enrolled);
+    refused(&e);
+    // Other settings still save.
+    let mut s = e.settings();
+    s.fps = 60;
+    assert_eq!(e.save_settings(s, false).unwrap().fps, 60);
+    h.close(e);
+
+    // Even a settings file edited by hand does not get the first server's
+    // backlog uploaded to the second: no uploader runs on that folder and
+    // nothing is recorded into it.
+    h.write_settings(|s| s.server_url = second.clone());
+    let e = h.engine();
+    assert_eq!(e.inner.core.as_ref().unwrap().data_dir, h.data_dir());
+    let st = e.status();
+    assert!(!st.enrolled);
+    let notice = st.last_error.expect("a notice in status");
+    assert!(
+        notice.contains(&format!("holds recordings for {first}")),
+        "{notice}"
+    );
+    assert!(notice.contains("Uploads are off"), "{notice}");
+    match e.start_recording() {
+        Err(EngineFailure::Invalid(m)) => {
+            assert!(m.contains(&format!("holds recordings for {first}")), "{m}")
+        }
+        other => panic!("expected the start to be refused, got {other:?}"),
+    }
+    assert_eq!(h.fake.starts.load(Ordering::SeqCst), 1);
+    assert!(lock(&e.inner.uploader).is_none());
+    assert_eq!(pending(&e), 2);
+    // Enrolling with the second server from here gives it a fresh folder
+    // again, and still asks about what stays.
+    assert!(matches!(
+        e.enroll(&second, "good-key-123", false),
+        Err(EngineFailure::NeedsConfirmation { .. })
+    ));
+    h.close(e);
+}
+
+#[test]
+fn a_lost_server_setting_does_not_free_the_backlog_for_another_server() {
+    let h = Harness::new();
+    let first = fake_server("sct_first_server_token_0123456789");
+    let second = fake_server("sct_second_server_token_012345678");
+    let (e, id) = engine_with_a_backlog(&h, &first);
+    let segments_before = files_in(&h.data_dir().join("sessions"));
+    h.close(e);
+
+    // The settings file comes back with a server address that cannot be
+    // used: it is reset, and the app no longer knows a server.
+    h.write_settings(|s| s.server_url = "http://capture.example.com/x".into());
+    let e = h.engine();
+    assert_eq!(e.settings().server_url, "");
+    let st = e.status();
+    assert!(!st.enrolled);
+    assert!(st.last_error.unwrap().contains("server address"));
+
+    // The folder still knows whose recordings it holds.
+    match e.enroll(&second, "good-key-123", false) {
+        Err(EngineFailure::NeedsConfirmation { message, backlog }) => {
+            assert_eq!(backlog.pending_segments, 2);
+            assert_eq!(backlog.old_server, first);
+            assert!(
+                message.starts_with(&format!("2 segments recorded for {first}")),
+                "{message}"
+            );
+        }
+        other => panic!("expected a confirmation to be asked for, got {other:?}"),
+    }
+    assert_eq!(e.settings().server_url, "");
+    assert!(lock(&e.inner.uploader).is_none());
+
+    e.enroll(&second, "good-key-123", true).unwrap();
+    let new_folder = h.sibling("data-2");
+    assert_eq!(PathBuf::from(e.settings().data_dir), new_folder);
+    assert!(lock(&e.inner.uploader).is_none());
+    assert_eq!(pending(&e), 2);
+    let events = abandon_events(&e, id);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["server"], first.as_str());
+    assert_eq!(events[0]["new_server"], second.as_str());
+    assert_eq!(
+        events[0]["new_folder"],
+        new_folder.display().to_string().as_str()
+    );
+    assert_eq!(events[0]["uploader_stopped"], true);
+    let st = e.status();
+    let notice = st.last_error.expect("a notice in status");
+    assert!(
+        notice.contains(&format!("2 segments for {first} were left un-uploaded")),
+        "{notice}"
+    );
+    let restart = st.restart_required.expect("a restart is asked for");
+    assert!(
+        restart.contains(&second) && restart.contains("data-2"),
+        "{restart}"
+    );
+    h.close(e);
+
+    let e = h.engine();
+    let st = e.status();
+    assert!(st.enrolled && st.last_error.is_none());
+    assert_eq!(e.inner.core.as_ref().unwrap().data_dir, new_folder);
+    assert_eq!(pending(&e), 0);
+    assert_eq!(files_in(&h.data_dir().join("sessions")), segments_before);
+    h.close(e);
+}
+
+#[test]
+fn a_recording_made_while_enrolling_never_goes_to_the_new_server() {
+    let h = Harness::new();
+    let first = fake_server("sct_first_server_token_0123456789");
+    let (gate, slow) = Gate::new();
+    let second = fake_server_with("sct_second_server_token_012345678", Arc::from(slow));
+    let e = Arc::new(h.engine());
+    e.enroll(&first, "good-key-123", false).unwrap();
+    let enroll_second = |confirm: bool| {
+        let (e, second) = (e.clone(), second.clone());
+        thread::spawn(move || e.enroll(&second, "good-key-123", confirm))
+    };
+    let unchanged = || {
+        assert_eq!(e.settings().server_url, first);
+        assert_eq!(PathBuf::from(e.settings().data_dir), h.data_dir());
+        assert!(!h.settings_file().contains(&second));
+        assert!(!h.sibling("data-2").exists());
+        // Still enrolled with the first server, token included.
+        assert!(e.status().enrolled);
+        assert!(FileTokenStore::new(&h.config_dir())
+            .get(&first)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            binding::read(&h.data_dir()).unwrap().as_deref(),
+            Some(first.as_str())
+        );
+    };
+
+    // Idle and nothing waiting when the enrollment is asked for. The server
+    // takes its time, and a recording starts before it answers.
+    let enrolling = enroll_second(false);
+    gate.wait_entered();
+    e.start_recording().unwrap();
+    h.session().seal();
+    // A second enrollment cannot run next to the first.
+    assert!(matches!(
+        e.enroll(&second, "good-key-123", false),
+        Err(EngineFailure::Busy(_))
+    ));
+    gate.open();
+    match enrolling.join().unwrap() {
+        Err(EngineFailure::Busy(m)) => {
+            assert!(m.contains("started while this device was enrolling"), "{m}")
+        }
+        other => panic!("expected the enrollment to be refused, got {other:?}"),
+    }
+    unchanged();
+    assert_eq!(e.status().state, RecorderState::Recording);
+
+    // Once that recording has stopped, what it left is a backlog for the
+    // first server: asking again needs the confirmation.
+    e.stop_recording().unwrap();
+    let enrolling = enroll_second(false);
+    match enrolling.join().unwrap() {
+        Err(EngineFailure::NeedsConfirmation { backlog, .. }) => {
+            assert_eq!(backlog.pending_segments, 2);
+            assert_eq!(backlog.old_server, first);
+        }
+        other => panic!("expected a confirmation to be asked for, got {other:?}"),
+    }
+    unchanged();
+
+    // Confirmed for those two; two more are sealed while the server
+    // answers. The count that is written down is the one that stays.
+    let enrolling = enroll_second(true);
+    wait_for("the confirmed enrollment to reach the server", || {
+        gate.entered.load(Ordering::SeqCst) == 2
+    });
+    e.start_recording().unwrap();
+    let id = h.session().id;
+    h.session().seal();
+    e.stop_recording().unwrap();
+    gate.open();
+    enrolling.join().unwrap().unwrap();
+    assert_eq!(e.settings().server_url, second);
+    assert_eq!(PathBuf::from(e.settings().data_dir), h.sibling("data-2"));
+    assert!(lock(&e.inner.uploader).is_none());
+    assert_eq!(pending(&e), 4);
+    let events = abandon_events(&e, id);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["pending_segments"], 4);
+    assert_eq!(events[0]["server"], first.as_str());
+    // The old server's token is gone from the store.
+    let tokens = FileTokenStore::new(&h.config_dir());
+    assert!(tokens.get(&first).unwrap().is_none());
+    assert!(tokens.get(&second).unwrap().is_some());
+    // And nothing records into the old folder for the new server.
+    assert!(matches!(e.start_recording(), Err(EngineFailure::Busy(_))));
+    e.shutdown();
+}
+
+#[test]
+fn an_enrollment_that_finds_a_backlog_only_afterwards_asks_first() {
+    let h = Harness::new();
+    let first = fake_server("sct_first_server_token_0123456789");
+    let (gate, slow) = Gate::new();
+    let second = fake_server_with("sct_second_server_token_012345678", Arc::from(slow));
+    let e = Arc::new(h.engine());
+    e.enroll(&first, "good-key-123", false).unwrap();
+
+    let enrolling = {
+        let (e, second) = (e.clone(), second.clone());
+        thread::spawn(move || e.enroll(&second, "good-key-123", false))
+    };
+    gate.wait_entered();
+    // A whole recording fits into the wait for the server.
+    e.start_recording().unwrap();
+    e.stop_recording().unwrap();
+    gate.open();
+    match enrolling.join().unwrap() {
+        Err(EngineFailure::NeedsConfirmation { backlog, .. }) => {
+            assert_eq!(backlog.pending_segments, 1);
+            assert_eq!(backlog.old_server, first);
+        }
+        other => panic!("expected a confirmation to be asked for, got {other:?}"),
+    }
+    assert_eq!(e.settings().server_url, first);
+    assert_eq!(PathBuf::from(e.settings().data_dir), h.data_dir());
+    assert!(!h.sibling("data-2").exists());
+    assert!(e.status().enrolled);
+    e.shutdown();
+}
+
+#[test]
+fn a_confirmed_folder_change_stops_uploads_and_coming_back_resumes_them() {
+    let h = Harness::new();
+    let server = fake_server("sct_SECRET_TOKEN_VALUE_0123456789");
+    let (e, id) = engine_with_a_backlog(&h, &server);
+    let elsewhere = h.sibling("elsewhere").to_string_lossy().into_owned();
+    let here = e.settings().data_dir;
+    let moved = |to: &str| Settings {
+        data_dir: to.to_string(),
+        ..e.settings()
+    };
+
+    // The confirmation says the segments will not be uploaded: from the
+    // moment it is given, they are not.
+    e.save_settings(moved(&elsewhere), true).unwrap();
+    assert!(lock(&e.inner.uploader).is_none());
+    let st = e.status();
+    assert!(!st.enrolled);
+    assert_eq!(st.backlog_segments, 2);
+    assert!(st.last_error.unwrap().contains("were left un-uploaded"));
+    let restart = st.restart_required.expect("a restart is asked for");
+    assert!(restart.contains("elsewhere"), "{restart}");
+    let events = abandon_events(&e, id);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["uploader_stopped"], true);
+
+    // Back to the open folder before any restart: nothing is left behind
+    // after all, uploads run again and the notice goes.
+    e.save_settings(moved(&here), false).unwrap();
+    let st = e.status();
+    assert!(st.enrolled && st.restart_required.is_none());
+    assert!(st.last_error.is_none(), "{:?}", st.last_error);
+    let core = e.inner.core.as_ref().unwrap();
+    let resumed = core
+        .reads
+        .events(id)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, kind, _)| kind == "backlog_resumed")
+        .count();
+    assert_eq!(resumed, 1);
+    e.start_recording().unwrap();
+    e.stop_recording().unwrap();
+
+    // Leaving again asks again.
+    assert!(matches!(
+        e.save_settings(moved(&elsewhere), false),
+        Err(EngineFailure::NeedsConfirmation { .. })
+    ));
+    e.shutdown();
+}
+
+/* ------------------------------------------------------------------ */
+/* Smaller guarantees                                                  */
+/* ------------------------------------------------------------------ */
+
+#[test]
+fn a_pause_during_start_is_seen_before_the_recorder_goes_live() {
+    let h = Harness::new();
+    let (gate, start) = Gate::new();
+    let e = h.hooked_engine(Hooks {
+        start,
+        ..Hooks::default()
+    });
+    let starter = {
+        let e = e.clone();
+        thread::spawn(move || e.start_recording())
+    };
+    gate.wait_entered();
+    e.set_input_logging(false).unwrap();
+    gate.open();
+    starter.join().unwrap().unwrap();
+    // The recorder was configured as not paused, yet started paused: the
+    // request reached it through the flag it shares with the engine.
+    let cfg = h.fake.config.lock().unwrap().clone().unwrap();
+    assert!(!cfg.input_logging_paused);
+    assert_eq!(*h.fake.paused_when_live.lock().unwrap(), Some(true));
+    e.stop_recording().unwrap();
+
+    // A resume during the next start errs on the quiet side: the session
+    // starts paused, as it was configured, and is resumed once it exists.
+    let starter = {
+        let e = e.clone();
+        thread::spawn(move || e.start_recording())
+    };
+    wait_for("the second start to begin", || {
+        gate.entered.load(Ordering::SeqCst) == 2
+    });
+    e.set_input_logging(true).unwrap();
+    gate.open();
+    starter.join().unwrap().unwrap();
+    assert_eq!(*h.fake.paused_when_live.lock().unwrap(), Some(true));
+    assert_eq!(*h.session().input_logging.lock().unwrap(), [true]);
+    assert!(e.status().input_logging);
+    e.stop_recording().unwrap();
+}
+
+#[test]
+fn a_failed_settings_save_leaves_memory_and_recorder_as_they_were() {
+    let h = Harness::new();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    // The settings file cannot be replaced: a directory is in its place.
+    let file = h.config_dir().join(SETTINGS_FILE);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(&file).unwrap();
+
+    let mut s = e.settings();
+    assert!(s.input_logging);
+    s.input_logging = false;
+    s.fps = 60;
+    match e.save_settings(s, false) {
+        Err(EngineFailure::Internal(m)) => assert!(m.contains("could not be saved"), "{m}"),
+        other => panic!("expected the save to fail, got {other:?}"),
+    }
+    let now = e.settings();
+    assert!(now.input_logging);
+    assert_eq!(now.fps, 30);
+    assert!(e.status().input_logging);
+    assert!(!e.inner.input_paused.load(Ordering::SeqCst));
+    // The recorder was told the new choice, then the old one again.
+    assert_eq!(*h.session().input_logging.lock().unwrap(), [false, true]);
+
+    // A pause is different: it holds even when it cannot be saved.
+    assert!(matches!(
+        e.set_input_logging(false),
+        Err(EngineFailure::Internal(_))
+    ));
+    assert!(!e.settings().input_logging);
+    assert!(e.inner.input_paused.load(Ordering::SeqCst));
+    assert_eq!(
+        h.session().input_logging.lock().unwrap().last(),
+        Some(&false)
+    );
+    e.stop_recording().unwrap();
+}
+
+#[test]
+fn toggling_input_logging_is_one_step() {
+    let h = Harness::new();
+    let e = Arc::new(h.engine());
+    let before = e.settings().input_logging;
+    assert_eq!(e.toggle_input_logging().unwrap(), !before);
+    assert_eq!(e.toggle_input_logging().unwrap(), before);
+    // An even number of presses from several threads ends where it began.
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let e = e.clone();
+            thread::spawn(move || {
+                for _ in 0..10 {
+                    e.toggle_input_logging().unwrap();
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        w.join().unwrap();
+    }
+    assert_eq!(e.settings().input_logging, before);
+    assert!(h
+        .settings_file()
+        .contains(&format!(r#""input_logging": {before}"#)));
+}
+
+#[test]
+fn the_monitor_survives_a_panicking_pass() {
+    let h = Harness::new();
+    let armed = Arc::new(AtomicBool::new(false));
+    let e = h.hooked_engine(Hooks {
+        stats: panics_while(&armed),
+        ..Hooks::default()
+    });
+    e.start_recording().unwrap();
+    // The recorder's counters panic for a few passes of the monitor.
+    armed.store(true, Ordering::SeqCst);
+    thread::sleep(TICK * 3);
+    e.tick_now();
+    armed.store(false, Ordering::SeqCst);
+    assert_eq!(e.status().state, RecorderState::Recording);
+
+    // The monitor thread is still there to notice a failed recorder.
+    h.session().fail("encoder: device removed");
+    wait_for("the monitor to stop the recording", || {
+        e.status().state == RecorderState::Idle
+    });
+    let errors = h.errors();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].code, "recorder_failed");
+    assert_eq!(e.status().last_error.as_deref(), Some(&*errors[0].message));
+}
+
+#[test]
+fn the_instance_guard_is_free_as_soon_as_it_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    // No waiting between the two: dropping joins the thread that owns the
+    // named mutex, so the next holder never finds it taken.
+    for _ in 0..50 {
+        let held = InstanceGuardThread::hold(dir.path()).unwrap();
+        assert!(held.thread.is_some());
+        drop(held);
+    }
+}
+
+#[test]
+fn a_fresh_sibling_is_reserved_by_creating_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("segcap");
+    std::fs::create_dir(&base).unwrap();
+    // A file with the next name is skipped too, not overwritten.
+    std::fs::write(dir.path().join("segcap-2"), b"x").unwrap();
+    let a = fresh_sibling(&base).unwrap();
+    let b = fresh_sibling(&base).unwrap();
+    assert_eq!(a, dir.path().join("segcap-3"));
+    assert_eq!(b, dir.path().join("segcap-4"));
+    assert!(a.is_dir() && b.is_dir());
+    assert_eq!(std::fs::read(dir.path().join("segcap-2")).unwrap(), b"x");
+}
+
+#[test]
+fn a_success_body_is_never_repeated_in_an_enrollment_error() {
+    const TOKEN: &str = "sct_SECRET_TOKEN_VALUE_0123456789";
+    // A server that answers 200 instead of 201, token included.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = format!(r#"{{"device_id":"dev-1","token":"{TOKEN}"}}"#);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let h = Harness::new();
+    let e = h.engine();
+    match e.enroll(&server, "good-key-123", false) {
+        Err(EngineFailure::Network(m)) => {
+            assert!(!m.contains(TOKEN) && !m.contains("sct_"), "{m}");
+            assert!(m.contains("did not answer like a segcap server"), "{m}");
+        }
+        other => panic!("expected the answer to be refused, got {other:?}"),
+    }
+    assert!(!e.status().enrolled);
+    // And the layer below: a 2xx answer is never turned into a server
+    // error that carries its body.
+    let failure = enroll_failure(
+        &server,
+        ApiError::Server {
+            status: 200,
+            code: "http".into(),
+            message: format!("token={TOKEN}"),
+        },
+    );
+    assert!(!failure.to_string().contains(TOKEN));
 }

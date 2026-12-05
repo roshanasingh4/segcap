@@ -10,10 +10,23 @@ publish = false
 # Not part of the root workspace (see the root Cargo.toml `exclude`): it needs
 # WebView system libraries that the core crates and CI jobs do not.
 [workspace]
+members = ["engine"]
 
+# The window and tray only. Everything with logic worth testing lives in
+# `engine/` (segcap-app-engine), whose tests link no window toolkit. This
+# package has no test targets: a Tauri test binary on Windows fails to load
+# (STATUS_ENTRYPOINT_NOT_FOUND) because the common-controls v6 manifest is
+# embedded in the app executable only.
 [lib]
 name = "segcap_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+test = false
+doctest = false
+
+[[bin]]
+name = "segcap-app"
+path = "src/main.rs"
+test = false
 
 [features]
 # Use the simulated recorder by default (also selectable at run time with
@@ -29,24 +42,7 @@ tauri-plugin-single-instance = "2.5.5"
 tauri-plugin-opener = "2.7.3"
 tauri-plugin-global-shortcut = "2.4.1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-anyhow = "1"
-thiserror = "2"
-uuid = { version = "1", features = ["v7"] }
-url = "2.5.9"
-segcap-core = { path = "../../crates/segcap-core" }
-segcap-capture = { path = "../../crates/segcap-capture" }
-segcap-uploader = { path = "../../crates/segcap-uploader" }
-# The engine owns the runtime the uploader runs on.
-tokio = { version = "1", features = ["rt-multi-thread"] }
-
-# The device token lives in Windows Credential Manager. Other platforms
-# (development and CI only) use a 0600 file instead, see src/store.rs.
-[target.'cfg(windows)'.dependencies]
-keyring = { version = "3", default-features = false, features = ["windows-native"] }
-
-[dev-dependencies]
-tempfile = "3"
+segcap-app-engine = { path = "engine" }
 
 [profile.release]
 lto = "thin"

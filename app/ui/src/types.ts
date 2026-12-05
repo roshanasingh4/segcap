@@ -47,6 +47,8 @@ export interface Status {
   /** False when no server is connected: nothing uploads, backlog_* counts segments kept on this PC. */
   enrolled: boolean;
   device_name: string;
+  /** Set while a data folder or server change waits for a restart: where and for whom recording continues. */
+  restart_required: string | null;
   recovery: RecoveryReport | null;
   /** The simulated engine is running: nothing is captured or uploaded. */
   simulated: boolean;

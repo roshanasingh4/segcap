@@ -1,0 +1,34 @@
+[package]
+name = "segcap-app-engine"
+description = "segcap recorder engine: recording, journal, uploads and settings behind the tray app, without the window toolkit"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/roshanasingh4/segcap"
+publish = false
+
+# Everything the tray app does except the window and the tray. It is its own
+# crate so that its tests link no window toolkit: a Tauri test binary on
+# Windows needs the common-controls v6 manifest, which the build script only
+# embeds in the app executable, and fails to load without it.
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v7"] }
+url = "2.5.9"
+segcap-core = { path = "../../../crates/segcap-core" }
+segcap-capture = { path = "../../../crates/segcap-capture" }
+segcap-uploader = { path = "../../../crates/segcap-uploader" }
+# The engine owns the runtime the uploader runs on.
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+# The device token lives in Windows Credential Manager. Other platforms
+# (development and CI only) use a 0600 file instead, see src/store.rs.
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
+[dev-dependencies]
+tempfile = "3"

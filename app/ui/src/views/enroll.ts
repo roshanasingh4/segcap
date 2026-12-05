@@ -23,7 +23,7 @@ export function enrollView(app: App): View {
     "form",
     { class: "enroll", novalidate: true },
     h("h1", { class: "page-title" }, first ? "Connect to a segcap server" : "Enroll again"),
-    first ? steps : h("p", { class: "help" }, "Enrolling again issues a new token. Sessions already uploaded stay on the old server."),
+    first ? steps : h("p", { class: "help" }, "Enrolling again issues a new token. A different server gets a new data folder, used after segcap restarts; everything recorded so far stays in the current folder and on the old server."),
     h("div", { class: "field-row" }, h("label", { class: "lbl", for: "server-url" }, "Server address"), url),
     h("div", { class: "field-row" }, h("label", { class: "lbl", for: "enroll-key" }, "Enrollment key"), key, h("p", { id: "key-help", class: "help" }, "SEGCAP_ENROLL_KEY on the server. It is not stored on this computer.")),
     confirm,
@@ -56,12 +56,15 @@ export function enrollView(app: App): View {
       const args = { serverUrl: url.value, enrollKey: key.value };
       const r = await app.backend.invoke("enroll", confirmed ? { ...args, confirmAbandonBacklog: true } : args);
       await app.refresh();
-      app.say(confirmed ? `Enrolled as ${r.device_name}. Restart segcap to record for the new server.` : `Enrolled as ${r.device_name}. Press Record to start.`);
+      // Decided by what the engine did, not by what was asked: any change of
+      // server continues in a new data folder after a restart.
+      const restart = app.status.restart_required;
+      app.say(restart ? `Enrolled as ${r.device_name}. ${restart}` : `Enrolled as ${r.device_name}. Press Record to start.`);
       app.go("recorder");
     } catch (err) {
       const backlog = backlogAtRisk(err);
       if (backlog && !confirmed) {
-        const step = abandonConfirmation(backlog, "The new server gets a new data folder, used after segcap restarts.", "Leave them and connect", () => void enroll(true), () => {
+        const step = abandonConfirmation(backlog, "Uploads to that server stop now. The new server gets a new data folder, used after segcap restarts.", "Leave them and connect", () => void enroll(true), () => {
           closeConfirm();
           url.focus();
         });

@@ -161,17 +161,22 @@ jobs:
       - name: Build UI
         working-directory: app
         run: npm ci && npm run build
+      # The workspace is the app shell (segcap-app, no tests of its own) and
+      # its engine (app/src-tauri/engine, segcap-app-engine), where the
+      # tests are.
       - name: fmt, clippy, test
         working-directory: app/src-tauri
         run: |
-          cargo fmt --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
-          cargo clippy --locked --all-targets --features mock-engine -- -D warnings
-          cargo test --locked --features mock-engine
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets --features mock-engine -- -D warnings
 
   # The tray app only ships for Windows: compile and test it there too
   # (credential store, capture backend and shell plugins are per-platform).
+  # The engine tests live in a crate that links no window toolkit, so their
+  # test binary loads without the common-controls manifest that only the
+  # app executable carries.
   app-shell-windows:
     name: app shell (windows)
     runs-on: windows-latest
@@ -191,7 +196,7 @@ jobs:
         run: npm ci && npm run build
       - name: check
         working-directory: app/src-tauri
-        run: cargo check --locked --all-targets
-      - name: test
+        run: cargo check --locked --workspace --all-targets
+      - name: engine tests
         working-directory: app/src-tauri
-        run: cargo test --locked
+        run: cargo test --locked -p segcap-app-engine

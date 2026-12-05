@@ -12,6 +12,11 @@ const TILE_LABEL: Record<SegmentState, string> = {
   lost: "Lost",
 };
 
+/** A sealed segment only waits to upload when something will upload it. */
+function tileLabel(state: SegmentState, uploading: boolean): string {
+  return state === "sealed" && !uploading ? "Saved on this PC" : TILE_LABEL[state];
+}
+
 const METER_CELLS = 24;
 /** Percent per meter cell: 24 cells span 0 to 24 %, enough for a recorder. */
 const METER_STEP = 1;
@@ -216,8 +221,8 @@ export function recorderView(app: App): View {
       ? `Writing segment ${s.current_segment ?? 0}. Closing this window keeps recording in the tray.`
       : s.state === "stopping"
         ? "Saving the last segment."
-        : s.last_error
-          ? s.last_error
+        : s.last_error || s.restart_required
+          ? [s.last_error, s.restart_required].filter(Boolean).join(" ")
           : s.enrolled
             ? "Ready to record. Start and stop here or from the tray icon."
             : s.simulated
@@ -236,7 +241,7 @@ export function recorderView(app: App): View {
     const cells: HTMLElement[] = [];
     for (let i = 0; i < 12 - tiles.length; i++) cells.push(h("li", { class: "tile tile-empty", "aria-hidden": "true" }));
     for (const t of tiles) {
-      const label = `Segment ${t.index}: ${TILE_LABEL[t.state]}${t.recovered ? ", recovered after crash" : ""}`;
+      const label = `Segment ${t.index}: ${tileLabel(t.state, s.enrolled)}${t.recovered ? ", recovered after crash" : ""}`;
       cells.push(h("li", { class: `tile tile-${t.state}${t.recovered ? " tile-recovered" : ""}`, title: label, "aria-label": label }));
     }
     replace(strip, cells);
@@ -244,6 +249,7 @@ export function recorderView(app: App): View {
     // Never claim an upload without a server: say where the segments are.
     backlogLabel.textContent = s.enrolled ? "Backlog" : "Server";
     if (s.enrolled) backlog.textContent = s.backlog_segments ? `${plural(s.backlog_segments, "segment")}, ${bytes(s.backlog_bytes)}` : "Empty. Every sealed segment is uploaded.";
+    else if (s.restart_required) backlog.textContent = `Uploads are off until segcap restarts${s.backlog_segments ? `. ${plural(s.backlog_segments, "segment")}, ${bytes(s.backlog_bytes)}, stay in the current folder` : ""}.`;
     else backlog.textContent = `Not connected. Recordings stay on this PC${s.backlog_segments ? `: ${plural(s.backlog_segments, "segment")}, ${bytes(s.backlog_bytes)}` : ""}.`;
     upRate.textContent = s.enrolled && s.backlog_segments && s.upload_rate_bps ? `, uploading at ${rate(s.upload_rate_bps)}` : "";
     upError.hidden = !(s.enrolled && s.upload_error);

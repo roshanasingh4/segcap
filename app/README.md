@@ -9,18 +9,25 @@ Design rationale: [`docs/design.md`](../docs/design.md).
 app/
   package.json        UI build + Tauri CLI
   ui/                 window UI (vanilla TypeScript)
-  src-tauri/          Rust shell: commands, tray, hotkey, Engine boundary
-    src/engine.rs     Engine trait, types shared with the UI, MockEngine
-    src/real.rs       RealEngine: recorder, journal, recovery, uploader
-    src/store.rs      settings and enrollment files, device token store
+  src-tauri/          Rust shell: commands, tray, hotkey (crate segcap-app)
     src/lib.rs        commands, events, tray, single instance
     tauri.conf.json   identifier dev.segcap.app, NSIS bundle
     icons/            generated from icons/mark.svg (npm run icons)
+    engine/           everything behind the window (crate segcap-app-engine)
+      src/engine.rs   Engine trait, types shared with the UI, MockEngine
+      src/real.rs     RealEngine: recorder, journal, recovery, uploader
+      src/binding.rs  which server a data folder belongs to
+      src/store.rs    settings and enrollment files, device token store
+      src/shell.rs    tray tooltip and quit sequence, as plain functions
 ```
 
-`src-tauri` is excluded from the root Cargo workspace because it needs
-WebView system libraries; it depends on `segcap-core`, `segcap-capture` and
-`segcap-uploader` by path.
+`src-tauri` is a Cargo workspace of its own, excluded from the root one
+because it needs WebView system libraries; it depends on `segcap-core`,
+`segcap-capture` and `segcap-uploader` by path. The engine is a separate
+crate so that its tests link no window toolkit: a Tauri test binary on
+Windows only loads with the common-controls v6 manifest, which the build
+embeds in the app executable alone. `segcap-app` therefore has no tests;
+anything worth testing belongs in `engine/`.
 
 ## Build
 
@@ -105,7 +112,7 @@ held by another app), `?view=settings|sessions`.
 
 Invoked from the UI with `invoke(name, args)`. Argument keys are camelCase
 on the JS side (Tauri converts them). Errors reject with
-`{ "code": "invalid" | "busy" | "network" | "internal", "message": "..." }`;
+`{ "code": "invalid" | "busy" | "network" | "internal" | "needs_confirmation", "message": "..." }`;
 `message` is written for the user.
 
 | Command | Args | Returns | Notes |
@@ -115,13 +122,13 @@ on the JS side (Tauri converts them). Errors reject with
 | `stop_recording` | | `Status` | Seals the open segment; uploads continue |
 | `set_input_logging` | `{ enabled }` | `Status` | Video keeps recording |
 | `get_settings` | | `Settings` | |
-| `save_settings` | `{ settings }` | `Settings` | Validates, registers a changed pause shortcut, persists; keeps `server_url` |
-| `enroll` | `{ serverUrl, enrollKey }` | `Enrollment` | `POST /v1/devices`; the key is not stored |
+| `save_settings` | `{ settings, confirmAbandonBacklog? }` | `Settings` | Validates, registers a changed pause shortcut, persists; keeps `server_url` |
+| `enroll` | `{ serverUrl, enrollKey, confirmAbandonBacklog? }` | `Enrollment` | `POST /v1/devices`; the key is not stored; one at a time |
 | `list_recent_sessions` | | `RecentSession[]` | Last 5 |
 | `open_dashboard` | `{ sessionId? }` | `null` | Opens `<server>/#/s/<id>` in the browser |
 | `dismiss_recovery` | | `null` | Clears the recovery banner |
 
-Types are defined in `src-tauri/src/engine.rs` and mirrored in
+Types are defined in `src-tauri/engine/src/engine.rs` and mirrored in
 `ui/src/types.ts`.
 
 ## Events
@@ -136,7 +143,7 @@ Types are defined in `src-tauri/src/engine.rs` and mirrored in
 
 ## The real engine
 
-`RealEngine` (`src-tauri/src/real.rs`) is selected in default builds.
+`RealEngine` (`src-tauri/engine/src/real.rs`) is selected in default builds.
 
 - **Startup.** Loads `settings.json` from the config directory
   (`%APPDATA%\segcap`), takes the data directory's instance locks for as
@@ -171,32 +178,53 @@ Types are defined in `src-tauri/src/engine.rs` and mirrored in
   `device-token.json` in the config directory with mode 0600.
 - **Settings** are written atomically (temp file, fsync, rename), one save
   at a time. Input logging applies to a running session at once, also when
-  it is toggled while a recording is still starting; capture settings apply
-  to the next session. `settings.json` is validated when it is loaded:
+  it is toggled while a recording is still starting (the recorder reads a
+  shared pause flag at the moment its pipeline goes live, before its input
+  thread exists); capture settings apply to the next session. `settings.json` is validated when it is loaded:
   values that cannot be used are replaced by defaults and
   `Status.last_error` says which.
-- **Data folder and server changes.** Segments are only uploaded from the
-  open data folder, to the server they were recorded for. Neither can
-  change while a recording runs, and recording needs a restart once the
-  folder was changed. Without a server the folder changes freely. When
-  enrolled and segments are still waiting, a different folder or a
-  different server fails with code `needs_confirmation` and a `backlog`
-  object (`pending_segments`, `pending_bytes`, `old_server`, `folder`); the
-  window then states what stays where and repeats the call with
-  `confirmAbandonBacklog: true` only if the user agrees. A confirmed change
-  deletes nothing: the old folder and journal stay as they are, a
-  `backlog_abandoned` event is written to that journal and
-  `Status.last_error` says what was left. A confirmed server change also
-  moves the data folder setting to a new sibling folder and stops uploads
-  until the restart, so nothing recorded for one server reaches another.
+- **A data folder belongs to one server.** The first time an uploader
+  starts on a data folder (the first enrollment, for a folder that already
+  holds local recordings) the engine writes `server-binding.json` into it,
+  naming the server origin. From then on the marker, not `settings.json`,
+  decides what the folder may be used for: the uploader refuses to start on
+  a folder bound to a different server, recording into one is refused, and
+  `Status.last_error` says why. A lost, repaired or hand-edited settings
+  file therefore cannot get one server's recordings uploaded to another.
+- **Server changes.** Enrolling with a different server always continues in
+  a fresh sibling folder (`segcap-2`, `segcap-3`, ...), created and bound to
+  the new server at that moment, and used after a restart; the old folder
+  keeps its segments, session state and journal exactly as they are. The
+  old server's token is removed from the credential store. If segments
+  still wait for the old server the call fails with code
+  `needs_confirmation` and a `backlog` object (`pending_segments`,
+  `pending_bytes`, `old_server`, `folder`); the window states what stays
+  where and repeats the call with `confirmAbandonBacklog: true` only if the
+  user agrees. The check runs before the enrollment request and again when
+  the answer is committed, under the lock `start_recording` also takes: a
+  recording that began meanwhile fails the enrollment with `busy`, a
+  backlog that appeared meanwhile asks for the confirmation, and nothing is
+  changed in either case. A server change is refused while recording.
+- **Data folder changes.** The folder cannot change while a recording runs,
+  and recording needs a restart once it was changed
+  (`Status.restart_required` holds the sentence the window shows). A folder
+  bound to a different server cannot be chosen. Without a server the folder
+  changes freely. When enrolled and segments are still waiting, the save
+  fails with `needs_confirmation` as above.
+- **What a confirmation does.** Nothing is deleted. Uploads from the open
+  folder stop at once, then a `backlog_abandoned` event with the number of
+  segments that really stay is written to that folder's journal and
+  `Status.last_error` says what was left. Setting the data folder back to
+  the open one before restarting resumes uploads (`backlog_resumed`).
 - **Quit** waits up to 15 seconds for a recording that is starting, running
-  or stopping to be sealed; after that crash recovery repairs it on the
-  next launch.
+  or stopping to be sealed; the stop runs on a helper thread, so the limit
+  holds even if a device never lets it return. After that crash recovery
+  repairs the recording on the next launch.
 - **Not measured yet:** GPU load (`Status.gpu_percent` is null and the meter
   is hidden) and CPU load while idle.
 
 The recorder sits behind `RecorderBackend` / `ActiveRecorder`, so the tests
-in `src/real/tests.rs` run the engine on any platform with a fake recorder
+in `engine/src/real/tests.rs` run the engine on any platform with a fake recorder
 that seals real journal rows and files. Capture itself only works on
 Windows; elsewhere `start_recording` returns the capture crate's
 "unsupported platform" error and everything else works.
@@ -206,7 +234,7 @@ Windows; elsewhere `start_recording` returns the capture crate's
 ```sh
 cd app && npm ci && npm run build
 cd app/src-tauri
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings && cargo test
-cargo clippy --all-targets --features mock-engine -- -D warnings && cargo test --features mock-engine
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+cargo clippy --workspace --all-targets --features mock-engine -- -D warnings
 ```

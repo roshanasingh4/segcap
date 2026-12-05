@@ -128,6 +128,8 @@ pub fn save_enrollment(config_dir: &Path, enrollment: &Enrollment) -> anyhow::Re
 pub trait TokenStore: Send + Sync + 'static {
     fn get(&self, server_url: &str) -> anyhow::Result<Option<String>>;
     fn set(&self, server_url: &str, token: &str) -> anyhow::Result<()>;
+    /// Forgets the token for `server_url`. Not having one is not an error.
+    fn remove(&self, server_url: &str) -> anyhow::Result<()>;
 }
 
 /// Windows Credential Manager, through the `keyring` crate. The credential
@@ -163,6 +165,15 @@ impl TokenStore for KeyringTokenStore {
         Self::entry(server_url)?.set_password(token).map_err(|e| {
             anyhow::anyhow!("save the device token in the Windows credential store: {e}")
         })
+    }
+
+    fn remove(&self, server_url: &str) -> anyhow::Result<()> {
+        match Self::entry(server_url)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(anyhow::anyhow!(
+                "remove the device token from the Windows credential store: {e}"
+            )),
+        }
     }
 }
 
@@ -208,6 +219,18 @@ impl TokenStore for FileTokenStore {
             token: token.into(),
         })?;
         write_atomic(&self.path, &json, true)
+    }
+
+    fn remove(&self, server_url: &str) -> anyhow::Result<()> {
+        // The file holds one token: only the named server's is removed.
+        if self.get(server_url)?.is_none() {
+            return Ok(());
+        }
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("remove {}", self.path.display())),
+        }
     }
 }
 
@@ -293,6 +316,9 @@ mod tests {
         );
         // A token issued by one server is never offered to another.
         assert_eq!(store.get("https://b.example").unwrap(), None);
+        // Removing another server's token leaves this one alone.
+        store.remove("https://b.example").unwrap();
+        assert!(store.get("https://a.example").unwrap().is_some());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -302,5 +328,8 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        store.remove("https://a.example").unwrap();
+        assert_eq!(store.get("https://a.example").unwrap(), None);
+        store.remove("https://a.example").unwrap();
     }
 }

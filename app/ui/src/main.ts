@@ -156,7 +156,8 @@ async function boot() {
 
   const q = new URLSearchParams(location.search);
   const start = q.get("view") as ViewName | null;
-  app.go(!app.status.enrolled ? "enroll" : start ?? "recorder");
+  // Enrolled but waiting for a restart is not a first run.
+  app.go(!app.status.enrolled && !app.status.restart_required ? "enroll" : start ?? "recorder");
 }
 
 void boot();

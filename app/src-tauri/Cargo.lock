@@ -3351,6 +3351,19 @@ dependencies = [
 name = "segcap-app"
 version = "0.1.0"
 dependencies = [
+ "segcap-app-engine",
+ "serde",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-global-shortcut",
+ "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
+]
+
+[[package]]
+name = "segcap-app-engine"
+version = "0.1.0"
+dependencies = [
  "anyhow",
  "keyring",
  "segcap-capture",
@@ -3358,11 +3371,6 @@ dependencies = [
  "segcap-uploader",
  "serde",
  "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-global-shortcut",
- "tauri-plugin-opener",
- "tauri-plugin-single-instance",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

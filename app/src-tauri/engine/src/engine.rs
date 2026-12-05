@@ -3,7 +3,7 @@
 //! The UI only talks to an [`Engine`]. [`MockEngine`] simulates a recorder so
 //! the app can be built and demoed anywhere; it is selected only by the
 //! `mock-engine` cargo feature or `SEGCAP_MOCK=1`, and every status it returns
-//! says `simulated: true` so the window can say so. [`RealEngine`] (in
+//! says `simulated: true` so the window can say so. `RealEngine` (in
 //! `real.rs`) drives `segcap-capture` (recording), `segcap-core` (journal,
 //! recovery) and `segcap-uploader` (uploads, heartbeat).
 //!
@@ -76,6 +76,10 @@ pub struct Status {
     /// `backlog_*` counts segments kept on this PC.
     pub enrolled: bool,
     pub device_name: String,
+    /// Set while a change of data folder or server waits for a restart:
+    /// one sentence saying where and for whom recording continues. Until
+    /// then nothing can be recorded.
+    pub restart_required: Option<String>,
     /// Last crash recovery, until the user dismisses it.
     pub recovery: Option<RecoveryReport>,
     /// True when the simulated engine is running: nothing is captured or
@@ -110,6 +114,7 @@ impl Status {
             last_error: None,
             enrolled: false,
             device_name: String::new(),
+            restart_required: None,
             recovery: None,
             simulated: false,
             hotkey_registered: false,
@@ -308,6 +313,9 @@ pub trait Engine: Send + Sync + 'static {
     /// Pause or resume input logging; video keeps recording. Writes an
     /// `InputLogging` event into the stream and persists the choice.
     fn set_input_logging(&self, enabled: bool) -> EngineResult<()>;
+    /// Flip input logging and return the new choice. One step, so two
+    /// toggles that arrive together cannot both read the same old value.
+    fn toggle_input_logging(&self) -> EngineResult<bool>;
     fn settings(&self) -> Settings;
     /// Validate and persist. Capture settings apply from the next session.
     /// `server_url` is kept as it is: only `enroll` changes it. A data
@@ -320,9 +328,11 @@ pub trait Engine: Send + Sync + 'static {
         confirm_abandon_backlog: bool,
     ) -> EngineResult<Settings>;
     /// `POST /v1/devices` with the enrollment key; stores the device token.
-    /// Moving to a different server while segments wait for the current one
-    /// fails with [`EngineFailure::NeedsConfirmation`] unless
-    /// `confirm_abandon_backlog` is set.
+    /// A data folder belongs to one server: moving to a different server
+    /// always continues in a new folder after a restart (see
+    /// `Status::restart_required`), and doing so while segments wait for
+    /// the current one fails with [`EngineFailure::NeedsConfirmation`]
+    /// unless `confirm_abandon_backlog` is set.
     fn enroll(
         &self,
         server_url: &str,
@@ -660,6 +670,7 @@ impl Engine for MockEngine {
                 .as_ref()
                 .map(|e| e.device_name.clone())
                 .unwrap_or_default(),
+            restart_required: None,
             recovery: s.recovery.clone(),
             simulated: true,
             hotkey_registered: false,
@@ -729,6 +740,12 @@ impl Engine for MockEngine {
     fn set_input_logging(&self, enabled: bool) -> EngineResult<()> {
         self.state.lock().unwrap().settings.input_logging = enabled;
         Ok(())
+    }
+
+    fn toggle_input_logging(&self) -> EngineResult<bool> {
+        let mut s = self.state.lock().unwrap();
+        s.settings.input_logging = !s.settings.input_logging;
+        Ok(s.settings.input_logging)
     }
 
     fn settings(&self) -> Settings {

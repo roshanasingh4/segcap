@@ -162,6 +162,7 @@ export class PreviewBackend implements Backend {
       last_error: null,
       enrolled: this.enrolled,
       device_name: this.enrolled ? "EDIT-BAY-04" : "",
+      restart_required: null,
       recovery: this.recovery,
       simulated: true,
       hotkey_registered: this.hotkeyOk,
