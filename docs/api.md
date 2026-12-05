@@ -162,21 +162,79 @@ contract above. Fields may be added; clients must ignore unknown fields.
 
 ### Server behaviour details
 
+- Error codes added by the reference server:
+  - `rate_limited` (429): only `POST /v1/devices`, see below.
+  - `limit_exceeded`: a size cap (413) or a count quota (429), see
+    "Limits". Retrying the same request is pointless.
+  - `unavailable` (503): the server is at its concurrent request cap or the
+    request missed its deadline. Retry with backoff.
 - `POST /v1/devices` is rate limited per client address (burst 10, then one
-  attempt per 6 s, counted before the key is checked). Over the limit:
-  `429 {"error": "rate_limited", ...}`. This is the only use of that code.
+  attempt per 6 s, counted before the key is checked). IPv6 clients are
+  grouped by /64. Over the limit: `429 {"error": "rate_limited", ...}`.
 - `POST .../uploads` on resume checks that storage still has the multipart
   upload. If it was aborted (for example by a bucket lifecycle rule), the
   server creates a new one: the response's `upload_id` then differs from
   the one the client holds, and the client must discard its recorded parts.
+- Presigned PUT URLs sign the exact `Content-Length` of their part or file.
+  Storage rejects a body of any other size.
 - `POST .../complete` requires the events file to have been `PUT` first
   (`400 invalid` otherwise) and the part list to be exactly
   `1..=n` for the stored layout (`400 invalid`). A `complete` for an upload
   id that is not the active one is `404 upload_expired`. A `complete` after
   verification `failed` is `409 conflict` (start a new upload instead).
-- `POST .../uploads` for a `lost` segment is `409 conflict`.
+- `POST .../uploads` for a `lost` segment is `409 conflict`. Other `409`s
+  (a concurrent start or complete for the same segment, a different file
+  already uploaded) are not final: a client checks the segment status and
+  only gives up when the server says `lost`.
 - Device tokens get `403 forbidden` for another device's session and `401`
   on viewer-only routes.
+- Session state: `recording` may move to `stopped` or `interrupted`; a
+  final state never changes (`409 conflict`), and repeating the current
+  state is a no-op. With a final state the client may send the number of
+  segments the session produced:
+  `{"state": "stopped", "segment_count": 12}`. It is fixed once set
+  (`409` for a different value), `400 invalid` if a segment with a higher
+  index already exists, and afterwards any index at or above it is
+  rejected. It lets the playlist end at a trailing lost segment.
+
+### Limits
+
+Defaults; each is configurable (see `docs/deploy.md`).
+
+| What | Default | Over the limit |
+|---|---|---|
+| Segment file (`info.size_bytes`) | 2 GiB (at most 5 GiB) | `413 limit_exceeded` at start |
+| Events file | 64 MiB | `413 limit_exceeded` at start |
+| Parts per upload | 1000 | `413 limit_exceeded` at start (raise `part_size`) |
+| Segment index | 999999 | `400 invalid` |
+| Segments per session | 100000 | `429 limit_exceeded` |
+| New sessions per device per 24 h | 500 | `429 limit_exceeded` (re-registering an existing session is always allowed) |
+| Events per session | 100000 | `429 limit_exceeded` |
+| Event `detail` | 16 KiB | `413 limit_exceeded` |
+| JSON request body | 256 KiB (fixed) | `413 limit_exceeded` |
+| Concurrent requests per process | 512 | `503 unavailable` |
+| Request deadline | 30 s | `503 unavailable` |
+
+The verifier also enforces limits on what a file contains: at most 10000
+fragments and no fragment longer than 12 s. A file over either limit is
+`failed` with `error_code: "limit_exceeded"`.
+
+### Verification failures
+
+`failed` is definite: the server holds the bytes and they are wrong. The
+segment status then carries an `error_code`:
+
+| `error_code` | Meaning |
+|---|---|
+| `size_mismatch` | A stored object's size differs from the declared size |
+| `checksum_mismatch` | A SHA-256 differs from the declared one |
+| `malformed` | The file is not a valid fMP4 segment, its probe disagrees with `info`, or it repeatedly crashed the verifier |
+| `limit_exceeded` | Too many fragments, or a fragment longer than 12 s |
+
+Transient trouble (storage or database unavailable, a worker restart) never
+fails a segment: it stays `uploaded` and the job is retried with backoff
+(capped at 10 minutes) for as long as it takes. A client must keep polling
+an `uploaded` segment and never give up on it after a timeout.
 
 ### `POST /v1/devices` → `201`
 ```json
@@ -185,8 +243,10 @@ contract above. Fields may be added; clients must ignore unknown fields.
 
 ### `GET /v1/sessions/{id}/segments/{index}` → `200`
 ```json
-{"index": 3, "state": "failed", "error": "checksum_mismatch: video sha256 is ..., expected ..."}
+{"index": 3, "state": "failed", "error_code": "checksum_mismatch",
+ "error": "video sha256 is ..., expected ..."}
 ```
+`error_code` is `null` unless the state is `failed`.
 
 ### `GET /v1/devices` → `200`
 ```json
@@ -213,11 +273,14 @@ Ordered by `last_seen_at`, most recent first.
   "started_at": "...", "created_at": "...", "updated_at": "...",
   "width": 1920, "height": 1080, "fps": 30, "video_codec": "h264",
   "encoder_name": "NVIDIA H.264 Encoder MFT", "hardware_encoder": true,
+  "segment_count": 12,
   "segment_counts": {"total": 12, "pending": 1, "uploaded": 0, "verified": 10, "failed": 0, "lost": 1},
   "verified_duration_hns": 6000000000,
   "verified_bytes": 734003200
 }
 ```
+`segment_count` is what the client declared with its final state (`null`
+until then); `segment_counts` counts the rows the server has.
 
 ### `GET /v1/sessions/{id}` → `200` `SessionDetail`
 All `SessionSummary` fields, plus:
@@ -227,7 +290,7 @@ All `SessionSummary` fields, plus:
   "segments": [{
     "index": 0, "state": "verified",
     "start_hns": 0, "duration_hns": 600000000, "size_bytes": 73400320,
-    "sha256": "...", "recovered": false, "error": null,
+    "sha256": "...", "recovered": false, "error": null, "error_code": null,
     "fragment_count": 30, "width": 1920, "height": 1080, "has_audio": true,
     "uploaded_at": "...", "verified_at": "..."
   }],
@@ -241,8 +304,19 @@ before. `playlist_url` is relative when `SEGCAP_PUBLIC_URL` is unset.
 
 ### `GET /v1/sessions/{id}/segments/{index}/events` → `200`
 A JSON array with one element per line of the events file (`InputEvent`
-objects, passed through as stored). Only for `uploaded`/`verified`
-segments (`404 not_found` otherwise). A line torn by a crash is skipped.
+objects, passed through as stored), streamed from the verifier's copy.
+Only for `verified` segments (`404 not_found` otherwise): bytes that have
+not been checked are never served. Lines that are not JSON objects (a line
+torn by a crash) and lines over 1 MiB are skipped.
+
+### `GET /v1/sessions/{id}/segments/{index}/media` → `302`
+The stable media URI the playlist lists. Answers `302 Found` with
+`Location: <presigned GET of the verified copy>` and
+`Cache-Control: no-store`, so the playlist never changes and its links
+never expire. `404 not_found` unless the segment is `verified`.
+Players must not forward the viewer token to the storage host when
+following the redirect. Browsers and hls.js do not; a custom loader that
+copies headers must drop `Authorization` for other origins.
 
 ### `GET /v1/sessions/{id}/playlist.m3u8` → `200`
 `Content-Type: application/vnd.apple.mpegurl`, `Cache-Control: no-store`.
@@ -250,27 +324,48 @@ Example for a stopped session whose segment 1 was lost:
 ```
 #EXTM3U
 #EXT-X-VERSION:7
-#EXT-X-TARGETDURATION:2
+#EXT-X-TARGETDURATION:12
 #EXT-X-MEDIA-SEQUENCE:0
 #EXT-X-PLAYLIST-TYPE:EVENT
-#EXT-X-INDEPENDENT-SEGMENTS
-#EXT-X-MAP:URI="https://<presigned seg_000000.mp4>",BYTERANGE="700@0"
+#EXT-X-MAP:URI="segments/0/media",BYTERANGE="700@0"
 #EXTINF:2.000000,
 #EXT-X-BYTERANGE:1000@700
-https://<presigned seg_000000.mp4>
+segments/0/media
 #EXT-X-DISCONTINUITY
 #EXT-X-GAP
 #EXTINF:2.000000,
 gap-000001-0.mp4
 #EXT-X-DISCONTINUITY
-#EXT-X-MAP:URI="https://<presigned seg_000002.mp4>",BYTERANGE="700@0"
+#EXT-X-MAP:URI="segments/2/media",BYTERANGE="700@0"
 ...
 #EXT-X-ENDLIST
 ```
-Gap durations come from the nearest non-lost neighbours (previous segment's
-end, or 0, to the next segment's start), split evenly across consecutive
-tombstones; while recording, a trailing gap whose end is unknown is
-held back so it never changes length once published. Long gaps are split
-into pieces no longer than the longest fragment, which keeps
-`#EXT-X-TARGETDURATION` (the ceiling of the longest `#EXTINF`) stable. Gap
-URIs are placeholders that players never fetch.
+Rules (these supersede the playlist paragraph under "Read routes"):
+
+- Append-only: every rendering starts with the previous one; only
+  `#EXT-X-ENDLIST` is ever added at the end. A property test in
+  `server/src/playlist.rs` checks this over random histories.
+- The header is constant. `#EXT-X-TARGETDURATION` is always 12, and the
+  verifier fails any segment with a longer fragment.
+- Only the contiguous prefix of final (`verified` or `lost`) segments is
+  listed. If segment 5 verifies before 4, neither 5 nor anything after it
+  appears until 4 is final.
+- Media URIs are relative paths to the media route above, never presigned
+  URLs. Every time and byte range comes from the verifier's probe.
+- Each segment file has its own init section, so every file after the
+  first is preceded by `#EXT-X-DISCONTINUITY`. `#EXT-X-INDEPENDENT-SEGMENTS`
+  is not declared.
+- Lost segments become `#EXT-X-GAP` entries, cut into 10 s pieces plus a
+  remainder. A run of lost segments is published once the next segment is
+  verified (the hole between its neighbours' probed times is split evenly
+  across the run) or, when the run is at the end, once the session has
+  ended (the client's declared duration, else `segment_target_hns`). A
+  gap's duration is stored when first published and never recomputed.
+- A leading gap (segment 0 lost) is published together with the first
+  verified segment, and that segment's `#EXT-X-MAP` is declared before the
+  gap, so every entry has a map.
+- `#EXT-X-ENDLIST` appears once the session is `stopped` or `interrupted`
+  and every segment is final; with a declared `segment_count`, every index
+  below it must be final.
+- Browser players fetch media from the storage host, so the bucket needs a
+  CORS rule (see `docs/deploy.md`).

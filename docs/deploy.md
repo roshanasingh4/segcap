@@ -14,20 +14,45 @@ tiers and no egress fees, but nothing in the code is specific to them.
 2. Create an R2 API token with **Object Read & Write** on that bucket only.
    Note the access key id, secret, and the S3 endpoint
    `https://<account-id>.r2.cloudflarestorage.com`.
-3. Add a lifecycle rule: **abort incomplete multipart uploads after 7 days**
-   (R2 dashboard: bucket, Settings, Object lifecycle rules, "Abort
-   incomplete multipart uploads"). Clients that crash or give up leave
-   partial uploads behind; this rule reclaims them. The server notices an
-   aborted upload when a client resumes and starts a new one, so the rule
-   is safe at any age longer than a client's realistic offline period.
-   On AWS S3 the equivalent is a lifecycle rule with
-   `AbortIncompleteMultipartUpload { DaysAfterInitiation: 7 }`.
-4. CORS: not needed. The recorder is a native client, and the dashboard
-   plays video through presigned GET URLs with a `<video>`/hls.js player.
-   If you host the dashboard on a different origin and hls.js fetches
-   segments with XHR, add a rule allowing `GET` and `HEAD` from that
-   origin with the `Range` header. Presigned `PUT` from browsers is never
-   used, so do not allow it.
+3. Lifecycle rules. The bucket has two prefixes:
+   - `uploads/{session}/...`: where recorders write through presigned URLs.
+     Nothing here is ever served. The verifier deletes these objects after
+     copying them, so anything left is a partial, abandoned, or rejected
+     upload.
+   - `verified/{session}/...`: copies the verifier made and checked. Only
+     these are served (playlist media and input events).
+
+   Add:
+   - **Abort incomplete multipart uploads after 7 days** (R2 dashboard:
+     bucket, Settings, Object lifecycle rules). Recorders that crash or go
+     offline leave partial uploads behind. The server notices an aborted
+     upload when a recorder resumes and starts a new one, so any age longer
+     than a recorder's realistic offline period is safe.
+   - **Delete objects under `uploads/` after 30 days.** Leftovers of
+     failed or abandoned uploads. Keep this well above the longest time a
+     segment can wait in the verification queue during an outage.
+   - Never expire `verified/` automatically unless you mean to delete
+     recordings.
+
+   On AWS S3 the equivalents are `AbortIncompleteMultipartUpload
+   { DaysAfterInitiation: 7 }` and an `Expiration { Days: 30 }` rule with
+   prefix `uploads/`.
+4. CORS. The recorder is a native client and needs none. A browser player
+   (hls.js in the dashboard) follows each playlist entry's redirect to the
+   storage host and fetches byte ranges from it, so the bucket needs a rule
+   for the dashboard's origin:
+
+   ```json
+   [{
+     "AllowedOrigins": ["https://dashboard.example.com"],
+     "AllowedMethods": ["GET", "HEAD"],
+     "AllowedHeaders": ["Range"],
+     "ExposeHeaders": ["Content-Range", "Content-Length", "ETag"],
+     "MaxAgeSeconds": 3600
+   }]
+   ```
+
+   Presigned `PUT` from browsers is never used, so do not allow it.
 
 Settings:
 
@@ -82,24 +107,98 @@ environment variables.
 
 Health check: `GET /healthz` (no auth). The process shuts down gracefully on
 SIGTERM or Ctrl-C: it stops accepting connections, finishes in-flight
-requests, and lets each verification worker finish its current job. A job
-interrupted by a hard kill is picked up again after its 15-minute lease.
+requests, and hands each verification worker's current job back to the
+queue. A job interrupted by a hard kill is picked up again when its
+5-minute lease runs out (workers renew it every minute while they run).
 
-## 5. Scaling and operations
+## 5. Limits
+
+Every cap is an environment variable; the defaults suit a small fleet.
+See the "Limits" table in `docs/api.md` for the responses.
+
+| Variable | Default | |
+|---|---|---|
+| `SEGCAP_MAX_SEGMENT_BYTES` | 2147483648 (2 GiB) | at most 5 GiB, the single-copy limit |
+| `SEGCAP_MAX_EVENTS_BYTES` | 67108864 (64 MiB) | |
+| `SEGCAP_MAX_SESSIONS_PER_DAY` | 500 | new sessions per device per 24 h |
+| `SEGCAP_MAX_SEGMENTS_PER_SESSION` | 100000 | |
+| `SEGCAP_MAX_EVENTS_PER_SESSION` | 100000 | |
+| `SEGCAP_MAX_CONCURRENT_REQUESTS` | 512 | per process; more get `503` at once |
+| `SEGCAP_REQUEST_TIMEOUT_SECS` | 30 | per request; `503` when exceeded |
+
+The verifier streams each segment to a temp file while hashing it, so each
+worker needs disk space for one segment of the maximum size. Set
+`SEGCAP_TMP_DIR` to put those files on a volume other than the system temp
+directory.
+
+## 6. Verification semantics
+
+- `failed` is definite: the verifier read the stored bytes and they do not
+  match what the recorder declared, or they are not a valid segment, or
+  they exceed a content limit. The segment carries an `error_code`
+  (`size_mismatch`, `checksum_mismatch`, `malformed`, `limit_exceeded`)
+  and the recorder uploads it again.
+- Transient trouble (storage or Postgres unavailable, a timeout, a worker
+  restart) never fails a segment. The job is retried with exponential
+  backoff capped at 10 minutes, indefinitely; the segment stays `uploaded`
+  and recorders keep waiting. A storage outage therefore delays
+  verification but loses nothing.
+- A job that kills its worker (out of memory, a crash) five times in a row
+  is buried: its segment is marked `failed` with `malformed`, and the job
+  keeps `dead_at` and `last_error` in the `jobs` table for inspection.
+- A verifier job runs for at most one hour before it is retried.
+
+## 7. Scaling and operations
 
 - **Instances**: run as many as you like behind a load balancer. The job
-  queue uses `FOR UPDATE SKIP LOCKED`, so verification work is shared
-  without double processing. `SEGCAP_VERIFY_WORKERS` sets workers per
-  instance (default 2); each streams one segment at a time through a temp
-  file, so give the container disk space for a few segments.
-- **Rate limiting**: `POST /v1/devices` is limited per client IP in memory
-  (burst of 10, then one per 6 s). Behind a proxy every client shares the
-  proxy's address, which turns this into a global limit; that is
-  acceptable for enrollment, which is rare.
+  queue uses `FOR UPDATE SKIP LOCKED` with leases, so verification work is
+  shared without double processing. `SEGCAP_VERIFY_WORKERS` sets workers
+  per instance (default 2).
+- **Rate limiting**: `POST /v1/devices` is limited per client address in
+  memory (burst of 10, then one per 6 s; IPv6 grouped by /64). Behind a
+  reverse proxy or load balancer, set `SEGCAP_TRUSTED_PROXY=true` so the
+  address is taken from the last `X-Forwarded-For` entry (the one your
+  proxy appended). Do not set it when clients can reach the server
+  directly: they could then choose their own address.
 - **TLS**: terminate at your platform's load balancer or a reverse proxy.
   Set `SEGCAP_PUBLIC_URL` to the external URL.
 - **Presigned URL lifetime**: `SEGCAP_PRESIGN_SECS` (default 900). Clients
-  request fresh URLs when resuming, and players reload the playlist.
-- **Dead jobs**: jobs that exhausted their attempts keep `dead_at` and
-  `last_error` in the `jobs` table for inspection; their segment is marked
-  `failed`, which makes the client re-upload it.
+  request fresh URLs when resuming. The playlist lists stable
+  `segments/{index}/media` paths that redirect to a fresh presigned URL on
+  every request, so it never goes stale.
+
+## 8. Running the tests
+
+The server and uploader integration tests need a Postgres they can create
+databases in (each test gets its own). Without `TEST_DATABASE_URL` they are
+skipped, except when `CI` is set, where a missing database fails the run.
+
+```
+docker run -d --name segcap-pg -p 5432:5432 \
+  -e POSTGRES_USER=segcap -e POSTGRES_PASSWORD=segcap -e POSTGRES_DB=segcap \
+  postgres:16
+TEST_DATABASE_URL=postgres://segcap:segcap@localhost:5432/segcap cargo test --workspace
+```
+
+In GitHub Actions, the same as a service container:
+
+```yaml
+services:
+  postgres:
+    image: postgres:16
+    env:
+      POSTGRES_USER: segcap
+      POSTGRES_PASSWORD: segcap
+      POSTGRES_DB: segcap
+    ports: ["5432:5432"]
+    options: >-
+      --health-cmd "pg_isready -U segcap" --health-interval 5s
+      --health-timeout 5s --health-retries 10
+env:
+  CI: "true"
+  TEST_DATABASE_URL: postgres://segcap:segcap@localhost:5432/segcap
+```
+
+The role needs `CREATEDB` (the image's `POSTGRES_USER` is a superuser).
+Storage is an in-process S3 server, so no bucket is needed. The end to end
+playlist test decodes the result with `ffmpeg` when it is installed.
