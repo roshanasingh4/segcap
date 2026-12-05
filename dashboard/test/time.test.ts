@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SegmentRow, SegmentState } from "../src/api/types";
-import { buildMediaMap, formatClock, formatDuration, formatTimecode, mediaToSession, normalizeSegments, segmentAt, sessionToMedia } from "../src/lib/time";
+import { buildMediaMap, formatClock, formatDuration, formatTimecode, mediaToSession, normalizeSegments, resolveSeek, segmentAt, sessionToMedia } from "../src/lib/time";
 
 const S = 10_000_000;
 
@@ -24,15 +24,32 @@ describe("timecode", () => {
 });
 
 describe("normalizeSegments", () => {
+  const T = 10 * S;
   it("gives a lost tombstone the gap between its neighbours", () => {
     const rows = [seg(2, "verified"), seg(1, "lost", 0, 0), seg(0, "verified", 0, 8 * S)];
-    const n = normalizeSegments(rows);
+    const n = normalizeSegments(rows, T);
     expect(n.map((s) => s.index)).toEqual([0, 1, 2]);
     expect(n[1]).toMatchObject({ start_hns: 8 * S, duration_hns: 12 * S });
   });
-  it("keeps a trailing tombstone at the previous end with zero length", () => {
-    const n = normalizeSegments([seg(0, "verified"), seg(1, "lost", 0, 0)]);
-    expect(n[1]).toMatchObject({ start_hns: 10 * S, duration_hns: 0 });
+  it("splits the gap evenly across consecutive lost segments", () => {
+    const n = normalizeSegments([seg(0, "verified"), seg(1, "lost", 0, 0), seg(2, "lost", 0, 0), seg(3, "verified", 30 * S)], T);
+    expect(n.map((s) => [s.start_hns, s.duration_hns])).toEqual([
+      [0, 10 * S],
+      [10 * S, 10 * S],
+      [20 * S, 10 * S],
+      [30 * S, 10 * S],
+    ]);
+  });
+  it("starts a leading lost segment at zero", () => {
+    const n = normalizeSegments([seg(0, "lost", 0, 0), seg(1, "verified", 10 * S)], T);
+    expect(n[0]).toMatchObject({ start_hns: 0, duration_hns: 10 * S });
+  });
+  it("gives trailing lost segments the segment target", () => {
+    const n = normalizeSegments([seg(0, "verified"), seg(1, "lost", 0, 0), seg(2, "lost", 0, 0)], T);
+    expect(n.slice(1).map((s) => [s.start_hns, s.duration_hns])).toEqual([
+      [10 * S, T],
+      [20 * S, T],
+    ]);
   });
 });
 
@@ -69,5 +86,21 @@ describe("media map", () => {
     const segs = [seg(0, "verified"), seg(1, "verified", 10 * S, 4 * S)];
     expect(segmentAt(segs, 12 * S)?.index).toBe(1);
     expect(segmentAt(segs, 15 * S)).toBeNull();
+  });
+});
+
+describe("resolveSeek", () => {
+  const map = buildMediaMap([seg(0, "verified", 0, 4 * S), seg(1, "verified", 10 * S), seg(2, "lost", 20 * S), seg(3, "verified", 30 * S), seg(4, "pending", 40 * S)]);
+  it("plays inside a verified segment", () => {
+    expect(resolveSeek(map, 12 * S)).toEqual({ kind: "ok", t: 12 * S });
+  });
+  it("snaps out of a hole after a short segment", () => {
+    expect(resolveSeek(map, 6 * S)).toEqual({ kind: "hole", t: 10 * S });
+  });
+  it("snaps out of a lost segment to the next playable one", () => {
+    expect(resolveSeek(map, 25 * S)).toEqual({ kind: "lost", index: 2, t: 30 * S });
+  });
+  it("reports the segment holding the playlist back", () => {
+    expect(resolveSeek(map, 45 * S)).toEqual({ kind: "pending", index: 4 });
   });
 });

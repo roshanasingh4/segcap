@@ -10,6 +10,20 @@ import { CELL_STYLES, segmentLabel, type Marker } from "../lib/segments";
 import { formatClock, formatTimecode, segmentAt } from "../lib/time";
 
 const SEC = HNS_PER_SEC;
+/** In whole-session view, events load this far either side of the playhead. */
+const LOAD_AROUND = 120 * HNS_PER_SEC;
+
+/** Index of the first segment that ends after t (segments sorted by start). */
+function firstEndingAfter(segs: readonly SegmentRow[], t: Hns): number {
+  let lo = 0;
+  let hi = segs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (segs[mid].start_hns + segs[mid].duration_hns < t) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 export interface TimelineData {
@@ -91,10 +105,15 @@ export class Timeline {
   private scrubbing = false;
 
   // Lazy events
-  private loaded = new Map<number, InputEvent[]>();
+  /** Focus runs per loaded segment. Raw events are not kept. */
+  private loaded = new Map<number, FocusRun[]>();
   private inflight = new Set<number>();
   private failedAt = new Map<number, number>();
-  private queue: number[] = [];
+  private queue = new Set<number>();
+  private byIndex = new Map<number, SegmentRow>();
+  private dataVersion = 0;
+  private windowKey = "";
+  private destroyed = false;
   private keys = new Uint16Array(0);
   private clicks = new Uint16Array(0);
   private covered = new Uint8Array(0);
@@ -161,6 +180,8 @@ export class Timeline {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.queue.clear();
     this.ro.disconnect();
     this.mq.removeEventListener("change", this.onScheme);
     cancelAnimationFrame(this.frame);
@@ -169,6 +190,8 @@ export class Timeline {
   setData(d: TimelineData): void {
     const prevEnd = this.data?.end ?? 0;
     this.data = d;
+    this.byIndex = new Map(d.segments.map((s) => [s.index, s]));
+    this.dataVersion++;
     const secs = Math.ceil(d.end / SEC) + 1;
     if (secs > this.keys.length) {
       const grow = <T extends Uint16Array | Uint8Array>(a: T, n: number): T => {
@@ -230,13 +253,16 @@ export class Timeline {
     if (rec) parts.push(`${rec} recovered after a crash`);
     if (d.playableEnd < known) parts.push(`playable to ${formatClock(d.playableEnd)}; later segments are still being verified`);
     else if (d.segments.length) parts.push(`playable to ${formatClock(d.playableEnd)}`);
-    this.legendNote.textContent = parts.length ? parts.join(", ").replace(/^./, (c) => c.toUpperCase()) + "." : "";
+    const summary = parts.length ? parts.join(", ").replace(/^./, (c) => c.toUpperCase()) + ". " : "";
+    const lanes = this.zoom === "all" ? "Input and app lanes fill in two minutes either side of the playhead; zoom in to load a range." : "";
+    this.legendNote.textContent = summary + lanes;
   }
 
   private setZoom(z: Zoom): void {
     this.zoom = z;
     this.follow = true;
     for (const [k, b] of this.zoomButtons) b.setAttribute("aria-pressed", String(k === z));
+    this.updateNote();
     this.draw();
   }
 
@@ -378,7 +404,7 @@ export class Timeline {
     }
     if (!L.narrow) {
       c.font = this.labelFont(11);
-      c.fillStyle = P.faint;
+      c.fillStyle = P.muted;
       c.fillText("keys", 0, L.input[0] + 8);
       c.fillText("clicks", 0, L.input[1] - 7);
     }
@@ -398,13 +424,18 @@ export class Timeline {
     const tEnd = (this.viewStart + span) / SEC;
     c.font = `500 11px "Martian Mono Variable", Consolas, monospace`;
     c.textBaseline = "alphabetic";
+    const crashX = (this.data?.markers ?? []).filter((m) => m.kind === "crash").map((m) => this.x(m.t));
     for (let s = t0; s <= tEnd; s += minor) {
       const x = Math.round(this.x(s * SEC)) + 0.5;
       const major = Math.abs(s / step - Math.round(s / step)) < 1e-6;
       if (major) {
         c.fillStyle = P.muted;
         c.fillRect(x - 0.5, y0 + 4, 1, y1 - y0 - 4);
-        c.fillText(formatClock(s * SEC), x + 4, y0 + 13);
+        const label = formatClock(s * SEC);
+        const right = x + 4 + c.measureText(label).width;
+        // Skip labels that would run off the plot or under a crash flag.
+        const clash = crashX.some((m) => m > x - 8 && m < right + 8);
+        if (right <= L.plotX + L.plotW && !clash) c.fillText(label, x + 4, y0 + 13);
       } else if (minor * pxPerSec >= 6) {
         c.fillStyle = P.rule;
         c.fillRect(x - 0.5, y1 - 5, 1, 4);
@@ -415,7 +446,9 @@ export class Timeline {
   private visibleSegments(d: TimelineData): SegmentRow[] {
     const a = this.viewStart;
     const b = this.viewStart + this.viewSpan();
-    return d.segments.filter((s) => s.start_hns + s.duration_hns >= a && s.start_hns <= b);
+    const out: SegmentRow[] = [];
+    for (let i = firstEndingAfter(d.segments, a); i < d.segments.length && d.segments[i].start_hns <= b; i++) out.push(d.segments[i]);
+    return out;
   }
 
   private drawSegments(c: CanvasRenderingContext2D, L: Layout, P: Palette, d: TimelineData) {
@@ -637,40 +670,57 @@ export class Timeline {
   /* Lazy event loading                                            */
   /* ------------------------------------------------------------ */
 
+  /**
+   * Which time range to load events for: the visible window when zoomed to
+   * 5 minutes or tighter, otherwise about two minutes either side of the
+   * playhead. Recomputed only when that range (in whole seconds) changes.
+   */
   private requestVisibleEvents(d: TimelineData) {
+    const span = this.viewSpan();
+    const [a, b] = this.zoom === "all" ? [this.playhead - LOAD_AROUND, this.playhead + LOAD_AROUND] : [this.viewStart, this.viewStart + span];
+    const key = `${Math.floor(a / SEC)}:${Math.floor(b / SEC)}:${this.dataVersion}`;
+    if (key === this.windowKey) return;
+    this.windowKey = key;
     const now = Date.now();
-    for (const s of this.visibleSegments(d)) {
+    const wanted: SegmentRow[] = [];
+    for (let i = firstEndingAfter(d.segments, a); i < d.segments.length; i++) {
+      const s = d.segments[i];
+      if (s.start_hns > b) break;
       if (s.state !== "verified" && s.state !== "uploaded") continue;
-      if (this.loaded.has(s.index) || this.inflight.has(s.index) || this.queue.includes(s.index)) continue;
+      if (this.loaded.has(s.index) || this.inflight.has(s.index) || this.queue.has(s.index)) continue;
       const failed = this.failedAt.get(s.index);
       if (failed && now - failed < 30_000) continue;
-      this.queue.push(s.index);
+      wanted.push(s);
     }
-    // Load what is nearest to the playhead first.
-    const byIndex = new Map(d.segments.map((s) => [s.index, s]));
-    this.queue.sort((a, b) => Math.abs((byIndex.get(a)?.start_hns ?? 0) - this.playhead) - Math.abs((byIndex.get(b)?.start_hns ?? 0) - this.playhead));
+    // Nearest to the playhead first; sorted once here, not per frame.
+    wanted.sort((x, y) => Math.abs(x.start_hns - this.playhead) - Math.abs(y.start_hns - this.playhead));
+    for (const s of wanted) this.queue.add(s.index);
     this.pump();
   }
 
   private pump() {
-    while (this.inflight.size < 4 && this.queue.length) {
-      const index = this.queue.shift()!;
-      const seg = this.data?.segments.find((s) => s.index === index);
+    for (const index of this.queue) {
+      if (this.inflight.size >= 4) break;
+      this.queue.delete(index);
+      const seg = this.byIndex.get(index);
       if (!seg) continue;
       this.inflight.add(index);
       this.opts
         .loadEvents(index)
-        .then((events) => this.ingest(seg, events))
+        .then((events) => {
+          if (!this.destroyed) this.ingest(seg, events);
+        })
         .catch(() => this.failedAt.set(index, Date.now()))
         .finally(() => {
           this.inflight.delete(index);
-          this.pump();
+          if (!this.destroyed) this.pump();
         });
     }
   }
 
+  /** Keeps only per-second counts and focus runs; the raw events are dropped. */
   private ingest(seg: SegmentRow, events: InputEvent[]) {
-    this.loaded.set(seg.index, events);
+    if (this.loaded.has(seg.index)) return;
     const startSec = Math.floor(seg.start_hns / SEC);
     const end = seg.start_hns + seg.duration_hns;
     const dens = bucketDensity(events, startSec * SEC, end, SEC);
@@ -681,6 +731,7 @@ export class Timeline {
       this.clicks[s] = Math.min(0xffff, this.clicks[s] + dens.clicks[i]);
       this.covered[s] = 1;
     }
+    this.loaded.set(seg.index, focusRuns(events, end));
     this.runsDirty = true;
     this.draw();
     this.opts.onEventsLoaded?.();
@@ -688,10 +739,10 @@ export class Timeline {
 
   private rebuildRuns() {
     this.runsDirty = false;
-    const segs = (this.data?.segments ?? []).filter((s) => this.loaded.has(s.index));
+    const indices = [...this.loaded.keys()].sort((x, y) => x - y);
     const runs: FocusRun[] = [];
-    for (const s of segs) {
-      for (const r of focusRuns(this.loaded.get(s.index)!, s.start_hns + s.duration_hns)) {
+    for (const i of indices) {
+      for (const r of this.loaded.get(i)!) {
         const prev = runs[runs.length - 1];
         if (prev && prev.app === r.app && r.start - prev.end <= SEC) prev.end = r.end;
         else runs.push({ ...r });
@@ -841,8 +892,12 @@ export class Timeline {
     this.tip.replaceChildren(...lines);
     this.tip.hidden = false;
     const tw = this.tip.offsetWidth;
-    const left = Math.min(Math.max(0, px + 12), L.width - tw);
+    const th = this.tip.offsetHeight;
+    // Near the right edge the tip flips to the left of the cursor and sits
+    // above the lanes, so it never covers what is being pointed at.
+    const flip = px + 12 + tw > L.width;
+    const left = flip ? Math.max(0, px - 12 - tw) : px + 12;
     this.tip.style.left = `${left}px`;
-    this.tip.style.top = `${Math.min(py + 14, L.height - 10)}px`;
+    this.tip.style.top = flip ? `${-th - 6}px` : `${Math.min(py + 14, L.height - 10)}px`;
   }
 }

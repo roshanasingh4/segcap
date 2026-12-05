@@ -65,22 +65,39 @@ export interface MediaMap {
 const FINAL: ReadonlySet<SegmentState> = new Set(["verified", "lost"]);
 
 /**
- * Sorts by index and gives lost segments their time span. A lost segment is
- * a tombstone; its span is the gap between its neighbours (docs/api.md). A
- * trailing lost segment with no successor keeps its own span if it has one,
- * otherwise it starts where the previous segment ended and has zero length.
+ * Sorts by index and gives lost segments their time span. A lost segment is a
+ * tombstone without timing (docs/api.md): its span runs from the end of the
+ * nearest earlier non-lost segment (0 if there is none) to the start of the
+ * nearest later one. A run of several lost segments shares that gap evenly.
+ * Lost segments with no later neighbour get `segmentTarget` each.
  */
-export function normalizeSegments(segments: readonly SegmentRow[]): SegmentRow[] {
+export function normalizeSegments(segments: readonly SegmentRow[], segmentTarget: Hns): SegmentRow[] {
   const sorted = [...segments].sort((a, b) => a.index - b.index);
-  return sorted.map((seg, i) => {
-    if (seg.state !== "lost") return seg;
-    const prev = sorted[i - 1];
-    const next = sorted.slice(i + 1).find((s) => s.state !== "lost");
-    const start = prev ? prev.start_hns + prev.duration_hns : seg.start_hns;
-    if (next) return { ...seg, start_hns: start, duration_hns: Math.max(0, next.start_hns - start) };
-    if (seg.duration_hns > 0) return seg;
-    return { ...seg, start_hns: start, duration_hns: 0 };
-  });
+  const out: SegmentRow[] = [];
+  let prevEnd = 0;
+  let i = 0;
+  while (i < sorted.length) {
+    const seg = sorted[i];
+    if (seg.state !== "lost") {
+      out.push(seg);
+      prevEnd = seg.start_hns + seg.duration_hns;
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < sorted.length && sorted[j].state === "lost") j++;
+    const run = sorted.slice(i, j);
+    const next = sorted[j];
+    const each = next ? Math.max(0, next.start_hns - prevEnd) / run.length : segmentTarget;
+    run.forEach((r, k) => {
+      const start = Math.round(prevEnd + k * each);
+      const end = Math.round(prevEnd + (k + 1) * each);
+      out.push({ ...r, start_hns: start, duration_hns: end - start });
+    });
+    prevEnd = Math.round(prevEnd + run.length * each);
+    i = j;
+  }
+  return out;
 }
 
 /**
@@ -169,4 +186,23 @@ export function segmentAt(segments: readonly SegmentRow[], t: Hns): SegmentRow |
   }
   if (found && t < found.start_hns + found.duration_hns) return found;
   return null;
+}
+
+export type SeekResult =
+  | { kind: "ok"; t: Hns }
+  /** Inside a lost segment; `t` is the start of the next playable range, if any. */
+  | { kind: "lost"; index: number; t: Hns | null }
+  /** Between segments where nothing was recorded (e.g. after a crash cut a segment short). */
+  | { kind: "hole"; t: Hns | null }
+  /** After the playable prefix: the playlist does not reach this time yet. */
+  | { kind: "pending"; index: number | null };
+
+/** Decides where a seek to session time `t` can land. */
+export function resolveSeek(map: MediaMap, t: Hns): SeekResult {
+  const next = (after: Hns) => map.ranges.find((r) => !r.gap && r.sessionStart >= after)?.sessionStart ?? null;
+  if (t >= map.playableEnd) return { kind: "pending", index: map.firstPending };
+  const r = findRange(map.ranges, t, "sessionStart");
+  if (!r || t >= r.sessionStart + r.duration) return { kind: "hole", t: next(t) };
+  if (r.gap) return { kind: "lost", index: r.index, t: next(r.sessionStart + r.duration) };
+  return { kind: "ok", t };
 }

@@ -11,11 +11,19 @@ export function formatBytes(n: number): string {
   return `${v.toFixed(digits)} ${units[i]}`;
 }
 
-const dateFmt = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const dateFmt = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" });
+const dayFmt = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" });
 
 export const formatDateTime = (iso: string): string => dateFmt.format(new Date(iso));
 export const formatTime = (iso: string): string => timeFmt.format(new Date(iso));
+
+/** Time of day; prefixed with the date when it is not the session's start day. */
+export function formatEventTime(ms: number, sessionStartMs: number): string {
+  const d = new Date(ms);
+  const sameDay = d.toDateString() === new Date(sessionStartMs).toDateString();
+  return sameDay ? timeFmt.format(d) : `${dayFmt.format(d)}, ${timeFmt.format(d)}`;
+}
 
 /** "8 s ago", "3 min ago", "2 h ago", then a date. */
 export function formatAgo(iso: string, now = Date.now()): string {

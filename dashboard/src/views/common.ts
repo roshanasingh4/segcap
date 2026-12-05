@@ -75,8 +75,11 @@ export function healthText(c: SegmentCounts): string {
 export function poll(fn: () => Promise<void>, intervalMs: () => number): () => void {
   let stopped = false;
   let timer: number | undefined;
+  let running = false;
   const tick = async () => {
-    if (stopped) return;
+    if (stopped || running) return;
+    running = true;
+    window.clearTimeout(timer);
     if (!document.hidden) {
       try {
         await fn();
@@ -84,11 +87,20 @@ export function poll(fn: () => Promise<void>, intervalMs: () => number): () => v
         /* the view renders its own error */
       }
     }
+    running = false;
     if (!stopped) timer = window.setTimeout(tick, intervalMs());
   };
   void tick();
+  // Coming back to the tab refreshes at once instead of waiting a full interval.
+  const onVisible = () => {
+    if (document.hidden || stopped) return;
+    window.clearTimeout(timer);
+    void tick();
+  };
+  document.addEventListener("visibilitychange", onVisible);
   return () => {
     stopped = true;
     window.clearTimeout(timer);
+    document.removeEventListener("visibilitychange", onVisible);
   };
 }

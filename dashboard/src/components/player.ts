@@ -39,8 +39,17 @@ export interface HlsPlayerOptions {
   url: string;
   token: () => string | null;
   audio: boolean;
+  /** Whether the session is still recording (live playlist). */
+  live: () => boolean;
+  /** Recoverable problem worth telling the user about. */
   onError(message: string): void;
+  /** Playback gave up; the view offers a reload. */
+  onFatal(message: string): void;
 }
+
+/** Retries for network and expired-URL errors before giving up. */
+const MAX_RETRIES = 5;
+const MAX_MEDIA_RECOVERIES = 2;
 
 export class HlsPlayer implements Player {
   readonly el: HTMLElement;
@@ -50,7 +59,10 @@ export class HlsPlayer implements Player {
   private hls: Hls | null = null;
   private map: MediaMap = { ranges: [], playableEnd: 0, firstPending: null };
   private tick: (() => void) | null = null;
-  private lastReload = 0;
+  private retries = 0;
+  private mediaRecoveries = 0;
+  private retryTimer = 0;
+  private gaveUp = false;
   private destroyed = false;
 
   constructor(private readonly opts: HlsPlayerOptions) {
@@ -87,11 +99,17 @@ export class HlsPlayer implements Player {
       });
       this.hls = hls;
       hls.on(HlsCtor.Events.ERROR, (_e, data) => this.onHlsError(HlsCtor, data));
+      hls.on(HlsCtor.Events.FRAG_LOADED, () => (this.retries = 0));
       hls.loadSource(this.opts.url);
       hls.attachMedia(this.video);
     } else if (this.video.canPlayType("application/vnd.apple.mpegurl")) {
       // Native HLS cannot add headers, so fetch the playlist with the token
       // and hand the text over as a data: URL. Segment URLs are presigned.
+      // A data: URL never reloads, so live sessions cannot play this way.
+      if (this.opts.live()) {
+        this.opts.onFatal("This browser cannot play sessions that are still recording. Use Chrome, Edge or Firefox, or open the session after it stops.");
+        return;
+      }
       try {
         const res = await fetch(this.opts.url, { headers: { Authorization: `Bearer ${this.opts.token() ?? ""}` } });
         if (!res.ok) throw new Error(`${res.status}`);
@@ -111,43 +129,63 @@ export class HlsPlayer implements Player {
    * stay fresh. A finished (VOD) playlist is loaded once, so a fragment
    * request after expiry fails with 403. On that error we reload the
    * playlist, which re-signs every URL, and resume from the same position.
-   * Reloads are rate limited to one per 20 s so a real permission error does
-   * not loop.
+   *
+   * Every retry (expired URL or network error) counts against MAX_RETRIES
+   * with exponential backoff; a successfully loaded fragment resets the
+   * count. Media errors get MAX_MEDIA_RECOVERIES attempts. Past either limit
+   * loading stops and the view offers a reload.
    */
   private onHlsError(HlsCtor: typeof Hls, data: ErrorData) {
     const hls = this.hls;
-    if (!hls) return;
+    if (!hls || this.gaveUp) return;
     const status = (data.response as { code?: number } | undefined)?.code;
+    if (data.details === HlsCtor.ErrorDetails.MANIFEST_LOAD_ERROR && status === 401) {
+      this.giveUp("The server rejected the viewer token for the playlist. Change the token, then reload.");
+      return;
+    }
     const fragLike =
       data.details === HlsCtor.ErrorDetails.FRAG_LOAD_ERROR ||
       data.details === HlsCtor.ErrorDetails.FRAG_LOAD_TIMEOUT ||
       data.details === HlsCtor.ErrorDetails.KEY_LOAD_ERROR;
-    if (fragLike && (status === 403 || status === 401 || status === 400) && Date.now() - this.lastReload > 20_000) {
-      this.lastReload = Date.now();
+    const expired = fragLike && (status === 403 || status === 401 || status === 400);
+    if (expired || (data.fatal && data.type === HlsCtor.ErrorTypes.NETWORK_ERROR)) {
+      if (this.retries >= MAX_RETRIES) {
+        this.giveUp("Playback stopped. Reload to try again.");
+        return;
+      }
+      const delay = 1000 * 2 ** this.retries;
+      this.retries++;
       const at = this.video.currentTime;
       const wasPlaying = !this.video.paused;
       hls.stopLoad();
-      hls.once(HlsCtor.Events.LEVEL_LOADED, () => {
-        this.video.currentTime = at;
-        if (wasPlaying) void this.video.play().catch(() => {});
-      });
-      hls.loadSource(this.opts.url);
-      hls.startLoad(at);
-      return;
-    }
-    if (data.details === HlsCtor.ErrorDetails.MANIFEST_LOAD_ERROR && status === 401) {
-      this.opts.onError("The server rejected the viewer token for the playlist. Change the token and reload.");
+      window.clearTimeout(this.retryTimer);
+      this.retryTimer = window.setTimeout(() => {
+        if (this.destroyed) return;
+        if (expired) {
+          hls.once(HlsCtor.Events.LEVEL_LOADED, () => {
+            this.video.currentTime = at;
+            if (wasPlaying) void this.video.play().catch(() => {});
+          });
+          hls.loadSource(this.opts.url);
+        }
+        hls.startLoad(at);
+      }, delay);
       return;
     }
     if (!data.fatal) return;
-    if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR) {
+    if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR && this.mediaRecoveries < MAX_MEDIA_RECOVERIES) {
+      this.mediaRecoveries++;
       hls.recoverMediaError();
-    } else if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR) {
-      // Usually an empty playlist on a brand-new session; try again shortly.
-      window.setTimeout(() => !this.destroyed && hls.startLoad(), 3000);
-    } else {
-      this.opts.onError(`Playback stopped: ${data.details}. Reload the page to try again.`);
+      return;
     }
+    this.giveUp("Playback stopped. Reload to try again.");
+  }
+
+  private giveUp(message: string) {
+    this.gaveUp = true;
+    window.clearTimeout(this.retryTimer);
+    this.hls?.stopLoad();
+    this.opts.onFatal(message);
   }
 
   time(): Hns {
@@ -182,7 +220,9 @@ export class HlsPlayer implements Player {
   }
   destroy(): void {
     this.destroyed = true;
+    window.clearTimeout(this.retryTimer);
     this.hls?.destroy();
+    this.hls = null;
     this.video.removeAttribute("src");
     this.video.load();
   }

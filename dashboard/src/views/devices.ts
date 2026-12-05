@@ -11,12 +11,15 @@ export function isOnline(d: Device, now = Date.now()): boolean {
   return !!d.last_heartbeat && now - new Date(d.last_heartbeat.at).getTime() <= OFFLINE_AFTER_MS;
 }
 
-/** Step meter: 20 cells, 1 cell per 2.5 %, so 50 % fills it. Overhead above that is clipped and marked. */
+/**
+ * Step meter, same scale as the recorder window: 24 cells of 1 % each, amber
+ * from 18 %. A recorder should stay well inside it; higher values clip.
+ */
 export function meter(label: string, pct: number): HTMLElement {
-  const cells = 20;
-  const lit = Math.min(cells, Math.round(pct / 2.5));
-  const m = h("span", { class: `meter${pct > 50 ? " meter-clip" : ""}`, role: "img", "aria-label": `${label} ${formatPercent(pct)}` });
-  for (let i = 0; i < cells; i++) m.append(h("span", { class: i < lit ? "on" : "" }));
+  const cells = 24;
+  const lit = Math.min(cells, Math.round(pct));
+  const m = h("span", { class: "meter", role: "img", "aria-label": `${label} ${formatPercent(pct)}` });
+  for (let i = 0; i < cells; i++) m.append(h("span", { class: i < lit ? (i >= 18 ? "on hot" : "on") : "" }));
   return h("span", { class: "meter-row" }, h("span", { class: "lbl" }, label), m, h("span", { class: "num" }, formatPercent(pct)));
 }
 
@@ -25,6 +28,7 @@ export function mountDevices(root: HTMLElement, ctx: Ctx): Cleanup {
   const body = h("div", { class: "page-body" }, loading("devices"));
   root.append(h("div", { class: "page-head" }, h("h1", { class: "title" }, "Devices"), sub), body);
   let loaded = false;
+  let disposed = false;
 
   const render = (devices: Device[]) => {
     const now = Date.now();
@@ -47,7 +51,7 @@ export function mountDevices(root: HTMLElement, ctx: Ctx): Cleanup {
         "tr",
         { class: on ? "row" : "row row-offline" },
         h("td", { class: "c-device" }, h("span", { class: "device-name" }, d.name), h("span", { class: "muted small" }, d.os_version)),
-        h("td", { class: "c-status" }, h("span", { class: "state" }, lamp(on ? (hb?.session_id ? "rec" : "online") : "offline"), on ? (hb?.session_id ? "Recording" : "Online") : "Offline")),
+        h("td", { class: "c-status" }, h("span", { class: on && hb?.session_id ? "state state-recording" : "state" }, lamp(on ? (hb?.session_id ? "rec" : "online") : "offline"), on ? (hb?.session_id ? "Recording" : "Online") : "Offline")),
         h("td", { class: "c-hb num" }, hb ? formatAgo(hb.at, now) : "Never"),
         h("td", { class: "c-backlog num" }, hb ? (hb.backlog_segments ? `${hb.backlog_segments} segments, ${formatBytes(hb.backlog_bytes)}` : "Empty") : "Unknown"),
         h("td", { class: "c-overhead" }, hb ? [meter("CPU", hb.cpu_percent), meter("GPU", hb.gpu_percent), on ? null : h("span", { class: "muted small" }, "Last reported")] : "Unknown"),
@@ -77,17 +81,23 @@ export function mountDevices(root: HTMLElement, ctx: Ctx): Cleanup {
     );
   };
 
-  return poll(
+  const stop = poll(
     async () => {
       try {
         const devices = await ctx.api.listDevices();
+        if (disposed) return;
         loaded = true;
         render(devices);
       } catch (err) {
+        if (disposed) return;
         const el = failure(ctx, err, "devices");
         if (el && !loaded) replace(body, el);
       }
     },
     () => 5000,
   );
+  return () => {
+    disposed = true;
+    stop();
+  };
 }

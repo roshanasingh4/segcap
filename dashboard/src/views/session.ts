@@ -2,9 +2,9 @@ import { HNS_PER_SEC, type ClientEvent, type Hns, type SessionDetail } from "../
 import { DemoPlayer, HlsPlayer, type Player } from "../components/player";
 import { Timeline } from "../components/timeline";
 import { h, replace } from "../dom";
-import { formatAgo, formatBytes, formatDateTime, formatPercent, formatTime } from "../lib/format";
+import { formatAgo, formatBytes, formatDateTime, formatEventTime, formatPercent } from "../lib/format";
 import { CELL_STYLES, countSegments, eventLabel, markers, segmentsEnd } from "../lib/segments";
-import { buildMediaMap, formatClock, formatDuration, formatTimecode, normalizeSegments, type MediaMap } from "../lib/time";
+import { buildMediaMap, formatClock, formatDuration, formatTimecode, normalizeSegments, resolveSeek, type MediaMap } from "../lib/time";
 import type { Cleanup, Ctx } from "../main";
 import { failure, loading, poll, stateTag } from "./common";
 
@@ -52,6 +52,13 @@ function fact(label: string, value: string | Node, cls = ""): HTMLElement[] {
   return [h("dt", null, label), h("dd", { class: cls }, value)];
 }
 
+/** Cheap change detector for polled session detail. */
+function sessionSignature(d: SessionDetail): string {
+  const counts: Record<string, number> = {};
+  for (const s of d.segments) counts[s.state] = (counts[s.state] ?? 0) + 1;
+  return [d.state, d.segments.length, d.events.length, JSON.stringify(counts), d.last_heartbeat?.at ?? ""].join("|");
+}
+
 export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: URLSearchParams): Cleanup {
   const head = h("div", { class: "page-head" }, h("a", { class: "back", href: "#/" }, "Sessions"), loading("session"));
   root.append(head);
@@ -62,6 +69,8 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
   let map: MediaMap = { ranges: [], playableEnd: 0, firstPending: null };
   let started = false;
   let stopPoll: () => void = () => {};
+  let disposed = false;
+  let signature = "";
   const startAt = Number(params.get("t"));
 
   const status = h("p", { class: "transport-status", role: "status", "aria-live": "polite" });
@@ -77,17 +86,39 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
 
   const seek = (t: Hns) => {
     if (!player) return;
-    if (!player.seek(t)) {
-      const pending = map.firstPending;
-      status.textContent =
-        pending !== null
-          ? `${formatClock(t)} is not playable yet. Segment ${pending} is not final, so the playlist stops at ${formatClock(map.playableEnd)}.`
-          : `${formatClock(t)} has not been uploaded yet.`;
-      timeline?.setPlayhead(player.time());
-      return;
+    const r = resolveSeek(map, t);
+    const from = (x: Hns | null) => (x !== null ? ` Playing from ${formatClock(x)}.` : "");
+    let target: Hns | null = null;
+    let message = "";
+    switch (r.kind) {
+      case "ok":
+        target = r.t;
+        break;
+      case "lost":
+        target = r.t;
+        message = `Lost segment ${r.index}: nothing playable survived.${from(r.t)}`;
+        break;
+      case "hole":
+        target = r.t;
+        message = `Nothing was recorded at ${formatClock(t)}.${from(r.t)}`;
+        break;
+      case "pending":
+        message =
+          r.index !== null
+            ? `${formatClock(t)} is not playable yet. Segment ${r.index} is not final, so the playlist stops at ${formatClock(map.playableEnd)}.`
+            : `${formatClock(t)} has not been uploaded yet.`;
+        break;
     }
-    status.textContent = "";
-    timeline?.setPlayhead(t);
+    if (!fatalShown) status.textContent = message;
+    if (target !== null && player.seek(target)) timeline?.setPlayhead(target);
+    else timeline?.setPlayhead(player.time());
+  };
+
+  let fatalShown = false;
+  const fatal = (message: string) => {
+    fatalShown = true;
+    status.setAttribute("role", "alert");
+    replace(status, message, " ", h("button", { class: "key", type: "button", onclick: () => location.reload() }, "Reload"));
   };
 
   const syncButtons = () => {
@@ -105,7 +136,16 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
     });
     const url = ctx.api.playlistUrl(id);
     player = url
-      ? new HlsPlayer({ url, token: () => ctx.api.token(), audio: d.meta.audio, onError: (m) => (status.textContent = m) })
+      ? new HlsPlayer({
+          url,
+          token: () => ctx.api.token(),
+          audio: d.meta.audio,
+          live: () => detail?.state === "recording",
+          onError: (m) => {
+            if (!fatalShown) status.textContent = m;
+          },
+          onFatal: fatal,
+        })
       : new DemoPlayer(fps, (t) => timeline!.appAt(t));
     player.onTick(() => {
       timeline?.setPlayhead(player!.time());
@@ -153,11 +193,16 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
 
   const update = (d: SessionDetail) => {
     detail = d;
-    const segments = normalizeSegments(d.segments);
+    const target = d.meta.segment_target_hns;
+    const segments = normalizeSegments(d.segments, target);
     map = buildMediaMap(segments);
     const live = d.state === "recording";
     const known = segmentsEnd(segments);
-    const elapsed = live ? Math.max(known, (Date.now() - new Date(d.meta.started_at).getTime()) * 10_000) : known;
+    // A live session's tail is what the wall clock says has been recorded, but
+    // never more than two segments past the last known one: a session stuck
+    // in "recording" (recorder gone) must not grow forever.
+    const wall = (Date.now() - new Date(d.meta.started_at).getTime()) * 10_000;
+    const elapsed = live ? Math.max(known, Math.min(wall, known + 2 * target)) : known;
 
     titleEl.textContent = d.meta.device_name;
     replace(
@@ -198,6 +243,7 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
     const countRow = (k: string, label: string, n: number) => (n ? [h("dt", null, swatch(k), label), h("dd", { class: "num" }, String(n))] : []);
     const hb = d.last_heartbeat;
     const evs = [...d.events].sort((a, b) => a.client_event_id - b.client_event_id);
+    const started = Date.parse(m.started_at);
 
     replace(
       facts,
@@ -259,9 +305,12 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
                 return h(
                   "li",
                   { class: `event event-${e.kind}` },
+                  // One clock for every row: local wall-clock time. Events with a
+                  // session time are placed on the session's clock; the others use
+                  // the time the server received them.
                   typeof t === "number"
-                    ? h("span", { class: "tc event-time", title: "Session timecode" }, formatTimecode(t, m.fps))
-                    : h("span", { class: "event-time event-wall", title: "Received by the server" }, formatTime(e.received_at)),
+                    ? h("span", { class: "event-time num", title: `Session time ${formatTimecode(t, m.fps)}` }, formatEventTime(started + t / 10_000, started))
+                    : h("span", { class: "event-time num", title: "Time the server received it" }, formatEventTime(Date.parse(e.received_at), started)),
                   h("span", { class: "event-label" }, eventLabel(e)),
                   detailText ? h("span", { class: "event-detail" }, detailText) : null,
                 );
@@ -276,14 +325,20 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
     async () => {
       try {
         const d = await ctx.api.getSession(id);
+        if (disposed) return;
         if (!timeline) build(d);
+        // Skip the redraw when nothing changed, except to advance a live tail.
+        const sig = sessionSignature(d);
+        if (sig === signature && d.state !== "recording") return;
+        signature = sig;
         update(d);
       } catch (err) {
+        if (disposed) return;
         const el = failure(ctx, err, "session");
         if (el && !detail) replace(head, h("a", { class: "back", href: "#/" }, "Sessions"), el);
       }
     },
-    () => (detail?.state === "recording" ? 3000 : 60_000),
+    () => (detail?.state === "recording" ? 5000 : 60_000),
   );
 
   const onKey = (e: KeyboardEvent) => {
@@ -297,6 +352,7 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
   document.addEventListener("keydown", onKey);
 
   return () => {
+    disposed = true;
     stopPoll();
     document.removeEventListener("keydown", onKey);
     player?.destroy();

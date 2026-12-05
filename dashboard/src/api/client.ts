@@ -28,37 +28,78 @@ export class ApiFailure extends Error {
   }
 }
 
-const TOKEN_KEY = "segcap.viewer_token";
-const BASE_KEY = "segcap.api_base";
+const AUTH_KEY = "segcap.auth";
 
-export const tokenStore = {
-  get: (): string | null => localStorage.getItem(TOKEN_KEY),
-  set: (t: string) => localStorage.setItem(TOKEN_KEY, t.trim()),
-  clear: () => localStorage.removeItem(TOKEN_KEY),
-};
+/** The viewer token and the server it belongs to, stored as one record. */
+export interface AuthRecord {
+  /** Origin of the API server, or "" for the same origin as the dashboard. */
+  base: string;
+  token: string;
+}
+
+/** Build-time API base (`VITE_API_BASE`); same origin when unset. */
+export const DEFAULT_BASE: string = normalizeBase(import.meta.env.VITE_API_BASE ?? "") ?? "";
 
 /**
- * API base URL. Same origin by default (the server serves this dashboard).
- * Override once with `?api=https://host:port`; it is remembered. `?api=`
- * with an empty value resets to same origin.
+ * Validates a server address and returns its origin. https is required,
+ * except plain http on the local machine. "" means same origin. Returns null
+ * when invalid. The base is never read from the page URL, so a crafted link
+ * cannot send the token to another host.
  */
-export function resolveApiBase(search = location.search): string {
-  const q = new URLSearchParams(search);
-  if (q.has("api")) {
-    const v = (q.get("api") ?? "").replace(/\/+$/, "");
-    if (v) localStorage.setItem(BASE_KEY, v);
-    else localStorage.removeItem(BASE_KEY);
-    return v;
+export function normalizeBase(raw: string): string | null {
+  const t = raw.trim();
+  if (!t) return "";
+  let u: URL;
+  try {
+    u = new URL(t);
+  } catch {
+    return null;
   }
-  return localStorage.getItem(BASE_KEY) ?? "";
+  const loopback = u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]";
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback)) return null;
+  if (u.username || u.password) return null;
+  return u.origin;
 }
+
+/**
+ * Session storage by default; local storage only when the user ticks
+ * "Keep me signed in on this browser". Changing the base always drops the
+ * token, because a token is only ever sent to the server it was entered for.
+ */
+export const authStore = {
+  get(): AuthRecord | null {
+    for (const store of [sessionStorage, localStorage]) {
+      const raw = store.getItem(AUTH_KEY);
+      if (!raw) continue;
+      try {
+        const r = JSON.parse(raw) as AuthRecord;
+        if (typeof r.token === "string" && r.token && normalizeBase(r.base) === r.base) return r;
+      } catch {
+        /* corrupt record */
+      }
+      store.removeItem(AUTH_KEY);
+    }
+    return null;
+  },
+  set(r: AuthRecord, keep: boolean): void {
+    authStore.clear();
+    (keep ? localStorage : sessionStorage).setItem(AUTH_KEY, JSON.stringify({ base: r.base, token: r.token.trim() }));
+  },
+  clear(): void {
+    sessionStorage.removeItem(AUTH_KEY);
+    localStorage.removeItem(AUTH_KEY);
+  },
+};
 
 export class HttpApi implements Api {
   readonly demo = false;
-  constructor(private readonly base: string) {}
+
+  private get base(): string {
+    return authStore.get()?.base ?? DEFAULT_BASE;
+  }
 
   token(): string | null {
-    return tokenStore.get();
+    return authStore.get()?.token ?? null;
   }
 
   private async get<T>(path: string): Promise<T> {

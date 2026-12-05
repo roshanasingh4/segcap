@@ -3,7 +3,7 @@ import "@fontsource-variable/martian-mono/wdth.css";
 import "../../design/tokens.css";
 import "./styles/app.css";
 
-import { HttpApi, resolveApiBase, tokenStore, type Api } from "./api/client";
+import { authStore, HttpApi, type Api } from "./api/client";
 import { DemoApi } from "./api/demo";
 import { h, replace, svg } from "./dom";
 import { MARK_SVG } from "./mark";
@@ -21,7 +21,7 @@ export interface Ctx {
 export type Cleanup = () => void;
 
 const demo = new URLSearchParams(location.search).get("demo") === "1";
-const api: Api = demo ? new DemoApi() : new HttpApi(resolveApiBase());
+const api: Api = demo ? new DemoApi() : new HttpApi();
 
 const root = document.getElementById("app")!;
 const main = h("main", { id: "main", tabindex: "-1" });
@@ -43,7 +43,8 @@ if (demo) {
         class: "key quiet",
         type: "button",
         onclick: () => {
-          tokenStore.clear();
+          lastBase = authStore.get()?.base ?? null;
+          authStore.clear();
           route();
         },
       },
@@ -60,11 +61,13 @@ root.append(
 
 let cleanup: Cleanup | null = null;
 let authError: string | null = null;
+let lastBase: string | null = null;
 
 const ctx: Ctx = {
   api,
   unauthorized() {
-    tokenStore.clear();
+    lastBase = authStore.get()?.base ?? null;
+    authStore.clear();
     authError = "The server rejected this token. Check SEGCAP_VIEWER_TOKEN on the server and enter it again.";
     route();
   },
@@ -83,10 +86,10 @@ function route(): void {
     else a.removeAttribute("aria-current");
   }
 
-  if (!api.demo && !tokenStore.get()) {
+  if (!api.demo && !authStore.get()) {
     nav.hidden = true;
     status.hidden = true;
-    cleanup = mountAuth(main, authError, () => {
+    cleanup = mountAuth(main, authError, lastBase, () => {
       authError = null;
       route();
     });

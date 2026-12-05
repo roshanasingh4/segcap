@@ -516,9 +516,7 @@ th.c-duration {
 .meter > span.on {
   background: var(--cobalt);
 }
-.meter > span.on:nth-child(n + 17) {
-  background: var(--amber);
-}
+
 
 /* ---------- auth ---------- */
 
@@ -658,13 +656,13 @@ th.c-duration {
 }
 .event {
   display: grid;
-  grid-template-columns: auto 1fr;
+  grid-template-columns: 6.6em minmax(0, 1fr);
   gap: 0 var(--space-3);
 }
 .event-time {
-  font-size: 11px;
+  font-size: var(--step-xs);
   color: var(--ink-muted);
-  padding-top: 2px;
+  padding-top: 1px;
 }
 .event-label {
   font-weight: 560;
@@ -939,7 +937,7 @@ th.c-duration {
 
 .session-meta .id {
   font-size: 11px;
-  color: var(--ink-faint);
+  color: var(--ink-muted);
   overflow-wrap: anywhere;
 }
 
@@ -953,7 +951,41 @@ th.c-duration {
   opacity: 0.55;
 }
 
-.event-wall {
-  font-size: var(--step-xs);
-  padding-top: 1px;
+
+
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: var(--space-2) 0;
+}
+.check input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--cobalt);
+}
+
+/* On wide screens the facts column scrolls inside the player's height
+   instead of pushing the timeline down and leaving a hole under the
+   transport. */
+@media (min-width: 1081px) {
+  .facts {
+    contain: size;
+    overflow-y: auto;
+  }
+}
+
+.meter > span.on.hot {
+  background: var(--amber);
+}
+
+@media (max-width: 720px) {
+  .devices .c-version::before {
+    content: "App version ";
+    color: var(--ink-muted);
+  }
+  .devices .c-encoder,
+  .devices .c-version {
+    font-size: var(--step-s);
+  }
 }
