@@ -34,4 +34,8 @@ export function duration(hns: number): string {
 const dateFmt = new Intl.DateTimeFormat(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" });
 export const when = (iso: string): string => dateFmt.format(new Date(iso));
 
+const stampFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+/** A date and time from Unix seconds. */
+export const stamp = (unix: number): string => stampFmt.format(new Date(unix * 1000));
+
 export const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;

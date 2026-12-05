@@ -153,6 +153,13 @@ async function boot() {
   await backend.listen("recovery_report", () => void app.refresh());
   await backend.listen("error", (e) => app.fail(e));
   await backend.listen("segment_sealed", () => void app.refresh());
+  // Said once per version, wherever the user is; the rest lives in Settings.
+  let announced = "";
+  await backend.listen("update", (u) => {
+    if (u.phase !== "ready" || !u.available || u.available.version === announced) return;
+    announced = u.available.version;
+    if (current !== "settings") app.say(`Version ${announced} is ready to install. Open Settings to install it.`);
+  });
 
   const q = new URLSearchParams(location.search);
   const start = q.get("view") as ViewName | null;

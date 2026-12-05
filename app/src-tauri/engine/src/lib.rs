@@ -8,9 +8,14 @@
 //! * [`store`]: settings, the enrollment record and the device token.
 //! * [`binding`]: which server a data folder's recordings belong to.
 //! * [`shell`]: pure helpers for the tray and for quitting.
+//! * [`update`]: update decisions (channel, downgrade refusal, staged
+//!   rollout, halt, schedule) and the update state the window shows.
+//! * [`update_sig`]: the bundle signature check the release pipeline runs.
 
 pub mod binding;
 pub mod engine;
 pub mod real;
 pub mod shell;
 pub mod store;
+pub mod update;
+pub mod update_sig;

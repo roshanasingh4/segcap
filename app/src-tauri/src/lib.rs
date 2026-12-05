@@ -22,6 +22,8 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
+mod updater;
+
 const MAIN: &str = "main";
 
 struct AppState {
@@ -362,7 +364,11 @@ fn quit_app(app: &AppHandle) {
     let engine = state.engine.clone();
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        seal_before_quit(&engine, QUIT_SEAL_TIMEOUT);
+        if seal_before_quit(&engine, QUIT_SEAL_TIMEOUT) {
+            // A downloaded update is installed now, without starting the
+            // app again. On Windows this exits the process when it works.
+            updater::install_on_quit(&app);
+        }
         // Uploads stop here and resume from the journal on the next launch.
         engine.shutdown();
         app.exit(0);
@@ -482,13 +488,25 @@ fn event_sink(app: AppHandle) -> EventSink {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let context = tauri::generate_context!();
+    // `segcap-app --version` prints the version and channel and exits
+    // without opening a window; the release smoke test relies on it.
+    if std::env::args().skip(1).any(|a| a == "--version") {
+        println!(
+            "{}",
+            updater::version_line(&context.package_info().version.to_string())
+        );
+        return;
+    }
+    let builder = tauri::Builder::default()
         // Must be the first plugin: a second launch focuses this window and exits.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             show_main(app)
         }))
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    // The updater plugin, only in a build that updates itself.
+    updater::plugin(builder)
         .setup(|app| {
             let handle = app.handle().clone();
             // The simulated recorder only when asked for, at build time
@@ -509,6 +527,9 @@ pub fn run() {
                 hotkey: Mutex::new(None),
                 quitting: AtomicBool::new(false),
             });
+            app.manage(updater::Updates::new(
+                &app.package_info().version.to_string(),
+            ));
             build_tray(&handle)?;
             // On failure the shortcut stays unregistered, `hotkey_registered`
             // is false and the window says so.
@@ -517,7 +538,8 @@ pub fn run() {
                 Err(e) => eprintln!("{}", e.message),
             }
             refresh_tray(&handle, &handle.state::<AppState>().status());
-            spawn_status_loop(handle);
+            spawn_status_loop(handle.clone());
+            updater::spawn_loop(handle);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -540,7 +562,10 @@ pub fn run() {
             list_recent_sessions,
             dismiss_recovery,
             open_dashboard,
+            updater::get_update_status,
+            updater::check_for_updates,
+            updater::install_update,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running segcap");
 }

@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window may call segcap's own commands and listen to its events. Opening URLs and global shortcuts are done from Rust, not from the webview.",
+  "description": "The main window may call segcap's own commands and listen to its events. Opening URLs, global shortcuts and updates are done from Rust, not from the webview: the updater plugin's own commands are not granted here, the window uses segcap's get_update_status, check_for_updates and install_update.",
   "windows": ["main"],
   "permissions": ["core:default"]
 }

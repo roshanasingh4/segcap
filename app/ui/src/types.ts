@@ -128,7 +128,45 @@ export interface CommandError {
   backlog?: BacklogAtRisk;
 }
 
+/** Mirrors app/src-tauri/engine/src/update.rs (serde snake_case). */
+export type Channel = "canary" | "dev" | "stable";
+export type UpdatePhase = "idle" | "checking" | "downloading" | "ready" | "installing";
+export type UpdateOutcomeKind = "up_to_date" | "available" | "held" | "halted" | "refused" | "failed";
+
+export interface UpdateOutcome {
+  kind: UpdateOutcomeKind;
+  /** One or two sentences for the window. */
+  message: string;
+}
+
+export interface AvailableUpdate {
+  version: string;
+  notes: string | null;
+  /** The installed version is older than the channel still supports. */
+  required: boolean;
+}
+
+export interface UpdateStatus {
+  /** The running version. */
+  version: string;
+  /** null for a local build. */
+  channel: Channel | null;
+  /** Short commit id the build was made from. */
+  commit: string | null;
+  /** Whether this build updates itself. */
+  enabled: boolean;
+  disabled_reason: string | null;
+  phase: UpdatePhase;
+  /** Unix seconds of the last check that got an answer. */
+  last_check: number | null;
+  outcome: UpdateOutcome | null;
+  available: AvailableUpdate | null;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+}
+
 export interface Events {
+  update: UpdateStatus;
   status: Status;
   segment_sealed: SegmentSealed;
   upload_progress: UploadProgress;
@@ -148,4 +186,9 @@ export interface Commands {
   list_recent_sessions: { args: undefined; result: RecentSession[] };
   dismiss_recovery: { args: undefined; result: null };
   open_dashboard: { args: { sessionId: string | null }; result: null };
+  get_update_status: { args: undefined; result: UpdateStatus };
+  /** Resolves when the channel manifest is answered; a download continues and reports through `update` events. */
+  check_for_updates: { args: undefined; result: UpdateStatus };
+  /** Only while the recorder is idle. On success the app exits and the installer starts the new version. */
+  install_update: { args: undefined; result: null };
 }

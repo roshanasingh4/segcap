@@ -5,10 +5,12 @@
  * Query flags: `demo=1` starts enrolled with two past sessions,
  * `recording=<seconds>` starts already recording (implies demo),
  * `recovery=1` shows a crash recovery report, `paused=1` starts with input
- * logging paused, `hotkey=0` simulates a shortcut another app holds.
+ * logging paused, `hotkey=0` simulates a shortcut another app holds,
+ * `update=ready|required|downloading|held|halted|failed|local` sets what the
+ * About section shows (default: a stable build that is up to date).
  */
 import type { Backend } from "./backend";
-import type { Commands, Events, RecentSession, SegmentTile, Settings, Status } from "./types";
+import type { Commands, Events, RecentSession, SegmentTile, Settings, Status, UpdateStatus } from "./types";
 
 const HNS = 10_000_000;
 const SEGMENT_MS = 4000;
@@ -40,6 +42,19 @@ export class PreviewBackend implements Backend {
   private verifyAt: { index: number; at: number }[] = [];
   private rate = 0;
   private recovery: Status["recovery"] = null;
+  private update: UpdateStatus = {
+    version: "0.1.0",
+    channel: "stable",
+    commit: "1a2b3c4",
+    enabled: true,
+    disabled_reason: null,
+    phase: "idle",
+    last_check: Math.floor(Date.now() / 1000) - 5400,
+    outcome: { kind: "up_to_date", message: "segcap is up to date." },
+    available: null,
+    downloaded_bytes: 0,
+    total_bytes: null,
+  };
   private seed = 7;
   private sessions: RecentSession[] = [
     { session_id: "0193a3b0-1f52-7c88-8e21-94d0b6f3a210", started_at: new Date(Date.now() - 20 * 3600e3).toISOString(), duration_hns: 868 * HNS, state: "interrupted", segments: 87, verified_segments: 86, lost_segments: 1 },
@@ -55,6 +70,7 @@ export class PreviewBackend implements Backend {
       this.sessions = [];
     }
     if (q.get("hotkey") === "0") this.hotkeyOk = false;
+    this.previewUpdate(q.get("update"));
     if (q.get("paused") === "1") this.settings.input_logging = false;
     if (q.get("recovery") === "1") {
       this.recovery = { session_id: this.sessions[0].session_id, kept_segments: 6, repaired_segments: 1, lost_segments: 0, recovered_at: new Date().toISOString() };
@@ -77,6 +93,34 @@ export class PreviewBackend implements Backend {
     }
     setInterval(() => this.tick(), 250);
     setInterval(() => (this.recording || this.queue.length) && this.emit("status", this.status()), 500);
+  }
+
+  private previewUpdate(flag: string | null) {
+    const u = this.update;
+    const offer = { version: "0.2.0", notes: "Faster recovery after a crash.\nFixes the pause shortcut on some keyboards.", required: false };
+    switch (flag) {
+      case "ready":
+      case "required":
+        Object.assign(u, { phase: "ready", available: { ...offer, required: flag === "required" } });
+        u.outcome = { kind: "available", message: flag === "required" ? "Version 0.2.0 is available. This version is no longer supported; install the update soon." : "Version 0.2.0 is available." };
+        break;
+      case "downloading":
+        Object.assign(u, { phase: "downloading", available: offer, downloaded_bytes: 4_200_000, total_bytes: 9_800_000 });
+        u.outcome = { kind: "available", message: "Version 0.2.0 is available." };
+        break;
+      case "held":
+        u.outcome = { kind: "held", message: "Version 0.2.0 is rolling out gradually (25 % of installs so far). This PC gets it later." };
+        break;
+      case "halted":
+        u.outcome = { kind: "halted", message: "Updates on this channel are paused by the publisher. Nothing was installed." };
+        break;
+      case "failed":
+        u.outcome = { kind: "failed", message: "Version 0.2.0 could not be downloaded or verified (the signature verification failed). Nothing was installed; segcap keeps running this version and tries again later." };
+        break;
+      case "local":
+        Object.assign(u, { channel: null, commit: null, enabled: false, disabled_reason: "This is a local build. It does not update itself.", last_check: null, outcome: null });
+        break;
+    }
   }
 
   private rand() {
@@ -231,6 +275,22 @@ export class PreviewBackend implements Backend {
         return null;
       case "open_dashboard":
         window.open(this.settings.server_url || "about:blank", "_blank", "noopener");
+        return null;
+      case "get_update_status":
+        return { ...this.update };
+      case "check_for_updates":
+        if (!this.update.enabled || this.update.phase !== "idle") return { ...this.update };
+        this.update.phase = "checking";
+        this.emit("update", { ...this.update });
+        await new Promise((r) => setTimeout(r, 900));
+        Object.assign(this.update, { phase: "idle", last_check: Math.floor(Date.now() / 1000), outcome: { kind: "up_to_date", message: "segcap is up to date." } });
+        this.emit("update", { ...this.update });
+        return { ...this.update };
+      case "install_update":
+        if (this.recording) throw { code: "busy", message: "Stop recording to install the update. It is also installed when you quit segcap." };
+        if (this.update.phase !== "ready") throw { code: "invalid", message: "No update is ready to install." };
+        this.update.phase = "installing";
+        this.emit("update", { ...this.update });
         return null;
     }
   }

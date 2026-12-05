@@ -1,6 +1,7 @@
 import { h } from "../dom";
 import { abandonConfirmation, backlogAtRisk, type App, type View } from "../main";
 import type { CaptureMethod, EncoderPreference, Settings } from "../types";
+import { aboutSection } from "./about";
 
 let uid = 0;
 const id = (p: string) => `${p}-${++uid}`;
@@ -48,7 +49,9 @@ export function comboFromEvent(e: KeyboardEvent): string | null {
 
 export function settingsView(app: App): View {
   const form = h("form", { class: "settings", novalidate: true });
-  const el = h("div", { class: "page" }, h("h1", { class: "page-title", tabindex: "-1" }, "Settings"), form);
+  // Not part of the form: nothing in it is saved with the settings.
+  const about = aboutSection(app);
+  const el = h("div", { class: "page" }, h("h1", { class: "page-title", tabindex: "-1" }, "Settings"), form, about.el);
   const save = h("button", { class: "key primary", type: "submit" }, "Save settings");
   const error = h("p", { class: "form-error", role: "alert", hidden: true });
   // Holds the confirmation step when a save would leave segments behind.
@@ -195,5 +198,5 @@ export function settingsView(app: App): View {
     });
   })();
 
-  return { el, focus: el.querySelector("h1") ?? undefined };
+  return { el, focus: el.querySelector("h1") ?? undefined, update: about.update, destroy: about.destroy };
 }

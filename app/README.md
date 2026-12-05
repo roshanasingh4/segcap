@@ -11,6 +11,7 @@ app/
   ui/                 window UI (vanilla TypeScript)
   src-tauri/          Rust shell: commands, tray, hotkey (crate segcap-app)
     src/lib.rs        commands, events, tray, single instance
+    src/updater.rs    self-update glue around tauri-plugin-updater
     tauri.conf.json   identifier dev.segcap.app, NSIS bundle
     icons/            generated from icons/mark.svg (npm run icons)
     engine/           everything behind the window (crate segcap-app-engine)
@@ -19,6 +20,8 @@ app/
       src/binding.rs  which server a data folder belongs to
       src/store.rs    settings and enrollment files, device token store
       src/shell.rs    tray tooltip and quit sequence, as plain functions
+      src/update.rs   update decisions: channel, rollout, halt, schedule
+      src/update_sig.rs  bundle signature check used by the release pipeline
 ```
 
 `src-tauri` is a Cargo workspace of its own, excluded from the root one
@@ -65,7 +68,9 @@ The browser preview (`npm run dev`, then open http://localhost:1420) uses
 `ui/src/preview.ts`, a TypeScript mirror of `MockEngine`. It starts
 unenrolled. Flags: `?demo=1` (enrolled, two past sessions),
 `?recording=<seconds>`, `?recovery=1`, `?paused=1`, `?hotkey=0` (shortcut
-held by another app), `?view=settings|sessions`.
+held by another app), `?view=settings|sessions`,
+`?update=ready|required|downloading|held|halted|failed|local` (what the
+About section shows).
 
 ## Behaviour
 
@@ -127,6 +132,9 @@ on the JS side (Tauri converts them). Errors reject with
 | `list_recent_sessions` | | `RecentSession[]` | Last 5 |
 | `open_dashboard` | `{ sessionId? }` | `null` | Opens `<server>/#/s/<id>` in the browser |
 | `dismiss_recovery` | | `null` | Clears the recovery banner |
+| `get_update_status` | | `UpdateStatus` | Version, channel, last check, what is on offer |
+| `check_for_updates` | | `UpdateStatus` | Resolves when the manifest is answered; a download continues and reports through `update` |
+| `install_update` | | `null` | Idle only (`busy` otherwise). Seals, then runs the installer; on success the app exits |
 
 Types are defined in `src-tauri/engine/src/engine.rs` and mirrored in
 `ui/src/types.ts`.
@@ -140,6 +148,51 @@ Types are defined in `src-tauri/engine/src/engine.rs` and mirrored in
 | `upload_progress` | `{ index, state, bytes_sent, bytes_total, backlog_segments, backlog_bytes, rate_bps }` | During uploads (simulated engine only; the real one reports uploads through `status`) |
 | `recovery_report` | `{ session_id, kept_segments, repaired_segments, lost_segments, recovered_at }` | After crash recovery on launch (also kept in `Status.recovery`) |
 | `error` | `{ code, message }` | Engine, tray or shortcut failures |
+| `update` | `UpdateStatus` | Every change of the update state, including download progress |
+
+## Updates
+
+How releases are built, signed, rolled out and halted is in
+[`docs/release.md`](../docs/release.md). In the app:
+
+- **A build belongs to one channel** (`canary`, `dev` or `stable`), baked in
+  at build time from `SEGCAP_CHANNEL`, together with the public key
+  (`SEGCAP_UPDATER_PUBKEY`), optionally the manifest address
+  (`SEGCAP_UPDATE_ENDPOINT`) and the commit (`SEGCAP_BUILD_SHA`). A build
+  without a channel is a local build; a build without a key cannot verify
+  anything. Neither registers the updater plugin, neither ever asks for
+  updates, and Settings says so under About.
+- **Checks** run 45 to 105 seconds after launch (not within ten minutes of
+  the previous check) and then every four to five hours; after a failed
+  check, 20 minutes plus the same jitter. "Check for updates" under
+  Settings, About checks at once.
+- **What is taken.** `engine/src/update.rs` decides, in this order: the
+  offered version must belong to this build's channel, and must be newer
+  (an older one is refused whatever the manifest says); a manifest with
+  `halted: true` stops everyone; installs older than `min_supported` take
+  the update at once; everyone else takes it when their rollout bucket is
+  below `rollout_percent`. The bucket (0 to 99) is a SHA-256 of a random
+  install id and the offered version. The install id lives in
+  `update.json` in the config directory, is created on first use, is not
+  the device id or the device token, and is never sent anywhere.
+- **Verification.** The bundle is downloaded in the background, also while
+  recording, and verified by the plugin against the baked key; the
+  signature must also name the announced version (`requireSignedVersion`),
+  so a manifest cannot pass an old bundle off as a new version. A bundle
+  that fails is dropped and the window says so; the app keeps running.
+- **Installing never interrupts a recording.** "Install and restart" is
+  enabled only while the recorder is idle. It runs the quit sequence
+  (`seal_before_quit`), then the installer in passive mode, which starts
+  the new version. If a verified bundle is waiting when the user quits,
+  it is installed after the recording is sealed and the app is not
+  started again. A later check that finds the channel halted, or a newer
+  offer, drops a bundle that was downloaded but not yet installed.
+- **`segcap-app --version`** prints, for example,
+  `segcap 0.2.0-canary.57 (canary, 1a2b3c4)` and exits without opening a
+  window.
+
+The plugin's own webview commands are not granted in
+`capabilities/default.json`; the window only uses the three commands above.
 
 ## The real engine
 

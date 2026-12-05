@@ -17,13 +17,20 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 thiserror = "2"
-uuid = { version = "1", features = ["v7"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 url = "2.5.9"
 segcap-core = { path = "../../../crates/segcap-core" }
 segcap-capture = { path = "../../../crates/segcap-capture" }
 segcap-uploader = { path = "../../../crates/segcap-uploader" }
 # The engine owns the runtime the uploader runs on.
 tokio = { version = "1", features = ["rt-multi-thread"] }
+# Update decisions (src/update.rs): version ordering and rollout buckets.
+semver = "1"
+sha2 = "0.10"
+# The release pipeline's signature check (src/update_sig.rs), the same
+# verification the updater plugin does in the app.
+minisign-verify = "0.3"
+base64 = "0.23"
 
 # The device token lives in Windows Credential Manager. Other platforms
 # (development and CI only) use a 0600 file instead, see src/store.rs.
@@ -31,4 +38,6 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 
 [dev-dependencies]
+# Signs test data with a key pair made in memory for that test.
+minisign = "0.10"
 tempfile = "3"

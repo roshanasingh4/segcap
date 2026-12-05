@@ -625,6 +625,61 @@ legend {
   font-weight: 560;
 }
 
+/* About and updates, after the settings form. A region of its own tone,
+   like the next unit in the rack. */
+.about {
+  margin: var(--space-5) calc(-1 * var(--space-4)) calc(-1 * var(--space-4));
+  padding: var(--space-4);
+  background: var(--panel);
+  display: grid;
+  gap: var(--space-3);
+}
+.about-title {
+  font-size: var(--step-s);
+  font-weight: 680;
+}
+.about-facts {
+  display: grid;
+  grid-template-columns: 76px 1fr;
+  gap: 6px var(--space-3);
+  align-items: baseline;
+}
+.about-facts dd {
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.about-version {
+  font-size: 12px;
+}
+.about-cue {
+  padding-left: 10px;
+  box-shadow: inset 3px 0 0 var(--amber);
+}
+.update-offer {
+  padding: 10px var(--space-3) var(--space-3) calc(var(--space-3) + 3px);
+  background: var(--cobalt-soft);
+  box-shadow: inset 3px 0 0 var(--cobalt);
+  display: grid;
+  gap: var(--space-2);
+}
+.update-head {
+  font-weight: 560;
+}
+.update-notes {
+  max-height: 120px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--step-s);
+  max-width: 72ch;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.key.blocked:disabled {
+  cursor: not-allowed;
+}
+
 .enroll {
   display: grid;
   gap: var(--space-3);
