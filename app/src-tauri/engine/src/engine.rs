@@ -179,19 +179,74 @@ impl Default for Settings {
     }
 }
 
-/// `%LOCALAPPDATA%\\segcap` on Windows. Elsewhere (development and CI only)
-/// the XDG data directory.
+/// The default data folder's name under `%LOCALAPPDATA%`.
+pub const DATA_FOLDER: &str = "segcap-data";
+/// The default data folder of earlier versions. Under `%LOCALAPPDATA%` it
+/// is also the folder the installer puts the program in.
+pub const LEGACY_DATA_FOLDER: &str = "segcap";
+
+/// What is known about a folder that may hold recordings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FolderFacts {
+    /// The folder exists.
+    pub exists: bool,
+    /// It holds the server binding marker (`binding::BINDING_FILE`).
+    pub has_binding: bool,
+    /// It holds a journal.
+    pub has_journal: bool,
+}
+
+impl FolderFacts {
+    /// Looks at `dir`. Anything that cannot be read counts as absent.
+    pub fn of(dir: &Path) -> Self {
+        Self {
+            exists: dir.is_dir(),
+            has_binding: dir.join(crate::binding::BINDING_FILE).is_file(),
+            has_journal: dir.join(segcap_core::journal::JOURNAL_FILE_NAME).is_file(),
+        }
+    }
+
+    /// Whether segcap has recorded into the folder. The program files of an
+    /// install in the same folder do not count.
+    pub fn holds_recordings(self) -> bool {
+        self.exists && (self.has_binding || self.has_journal)
+    }
+}
+
+/// The default data folder under `local_app_data` (`%LOCALAPPDATA%`).
+///
+/// New installs record into `segcap-data`, a folder of their own: the
+/// installer puts the program into `segcap`, and recordings do not belong
+/// between program files. An install from before that separation, whose
+/// `segcap` folder already holds a journal or a server binding, keeps
+/// using it: nothing is moved and nothing is deleted.
+pub fn pick_default_data_dir(local_app_data: &Path, legacy: FolderFacts) -> PathBuf {
+    if legacy.holds_recordings() {
+        local_app_data.join(LEGACY_DATA_FOLDER)
+    } else {
+        local_app_data.join(DATA_FOLDER)
+    }
+}
+
+/// Where recordings go unless the user chooses a folder. On Windows
+/// `%LOCALAPPDATA%\\segcap-data` (see [`pick_default_data_dir`] for
+/// installs that already record into `%LOCALAPPDATA%\\segcap`). Elsewhere
+/// (development and CI only) `segcap` in the XDG data directory, where no
+/// installer puts anything.
 pub fn default_data_dir() -> PathBuf {
     let var = |k: &str| {
         std::env::var_os(k)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     };
-    var("LOCALAPPDATA")
-        .or_else(|| var("XDG_DATA_HOME"))
+    if let Some(local) = var("LOCALAPPDATA") {
+        let legacy = FolderFacts::of(&local.join(LEGACY_DATA_FOLDER));
+        return pick_default_data_dir(&local, legacy);
+    }
+    var("XDG_DATA_HOME")
         .or_else(|| var("HOME").map(|h| h.join(".local").join("share")))
         .unwrap_or_else(std::env::temp_dir)
-        .join("segcap")
+        .join(LEGACY_DATA_FOLDER)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -856,7 +911,7 @@ pub fn validate_settings(s: &Settings) -> EngineResult<()> {
         ));
     }
     if !Path::new(s.data_dir.trim()).is_absolute() {
-        return Err(EngineFailure::Invalid("Enter the data folder as a full path, for example C:\\Users\\you\\AppData\\Local\\segcap.".into()));
+        return Err(EngineFailure::Invalid("Enter the data folder as a full path, for example C:\\Users\\you\\AppData\\Local\\segcap-data.".into()));
     }
     if !s.server_url.is_empty() {
         normalize_server_url(&s.server_url)?;
@@ -912,6 +967,81 @@ pub fn repair_settings(s: &mut Settings) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_install_records_next_to_the_program_not_inside_it() {
+        let local = Path::new("local");
+        // Nothing there yet.
+        assert_eq!(
+            pick_default_data_dir(local, FolderFacts::default()),
+            local.join("segcap-data")
+        );
+        // The installer has put the program into `segcap`: program files
+        // are not recordings.
+        let installed = FolderFacts {
+            exists: true,
+            ..FolderFacts::default()
+        };
+        assert_eq!(
+            pick_default_data_dir(local, installed),
+            local.join("segcap-data")
+        );
+    }
+
+    #[test]
+    fn an_existing_data_folder_keeps_being_used() {
+        let local = Path::new("local");
+        for (has_binding, has_journal) in [(true, false), (false, true), (true, true)] {
+            let legacy = FolderFacts {
+                exists: true,
+                has_binding,
+                has_journal,
+            };
+            assert_eq!(
+                pick_default_data_dir(local, legacy),
+                local.join("segcap"),
+                "binding {has_binding}, journal {has_journal}"
+            );
+        }
+        // Facts about a folder that is not there mean nothing.
+        let gone = FolderFacts {
+            exists: false,
+            has_binding: true,
+            has_journal: true,
+        };
+        assert_eq!(
+            pick_default_data_dir(local, gone),
+            local.join("segcap-data")
+        );
+    }
+
+    #[test]
+    fn folder_facts_are_read_from_disk_and_nothing_is_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join(LEGACY_DATA_FOLDER);
+        assert_eq!(FolderFacts::of(&legacy), FolderFacts::default());
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("segcap-app.exe"), b"MZ").unwrap();
+        assert!(!FolderFacts::of(&legacy).holds_recordings());
+        assert_eq!(
+            pick_default_data_dir(dir.path(), FolderFacts::of(&legacy)),
+            dir.path().join(DATA_FOLDER)
+        );
+        std::fs::write(legacy.join(crate::binding::BINDING_FILE), b"{}").unwrap();
+        assert!(FolderFacts::of(&legacy).holds_recordings());
+        std::fs::remove_file(legacy.join(crate::binding::BINDING_FILE)).unwrap();
+        std::fs::write(
+            legacy.join(segcap_core::journal::JOURNAL_FILE_NAME),
+            b"journal",
+        )
+        .unwrap();
+        assert_eq!(
+            pick_default_data_dir(dir.path(), FolderFacts::of(&legacy)),
+            legacy
+        );
+        // Looking never makes the new folder.
+        assert!(!dir.path().join(DATA_FOLDER).exists());
+    }
 
     #[test]
     fn repair_resets_only_what_is_invalid() {

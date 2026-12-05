@@ -1,11 +1,12 @@
-//! Checks an update bundle against its signature the way the app will.
+//! Checks an update bundle against its signature.
 //!
-//! The updater plugin verifies a downloaded bundle with the public key
-//! baked into the running build. The release pipeline runs the same check
-//! (`segcap-verify-update`, see src/bin) on what it just built, with the
-//! public key it baked into that very build, before anything is published:
-//! a key pair that does not match would otherwise ship an app that can
-//! never update again.
+//! Used in two places. The app runs it on every downloaded bundle, in
+//! addition to the updater plugin's own check (`update::check_download`):
+//! the version binding then does not depend on a configuration switch.
+//! The release pipeline runs it (`segcap-verify-update`, see src/bin) on
+//! what it just signed, with the public key it baked into that very build,
+//! before anything is published: a key pair that does not match would
+//! otherwise ship an app that can never update again.
 //!
 //! Formats are the Tauri CLI's: the public key and the `.sig` file are each
 //! the base64 of a minisign text file, and the signature's trusted comment
@@ -30,9 +31,9 @@ fn signed_version(trusted_comment: &str) -> Option<&str> {
 }
 
 /// Verifies `bundle` against `signature` (the contents of the `.sig` file)
-/// with `pubkey`, and that the signature was made for `version`. The app
-/// requires the signed version (`requireSignedVersion`), so a signature
-/// without one fails here too.
+/// with `pubkey`, and that the signature was made for `version`. A
+/// signature that names no version always fails, whatever the updater
+/// plugin is configured to accept (`requireSignedVersion`).
 pub fn verify_bundle(
     bundle: &[u8],
     signature: &str,
@@ -66,18 +67,19 @@ pub fn verify_bundle(
     }
 }
 
+/// Signing for tests, here and in `update`.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod testkit {
+    use base64::Engine;
     use std::io::Cursor;
 
-    fn b64(s: String) -> String {
+    pub fn b64(s: String) -> String {
         base64::engine::general_purpose::STANDARD.encode(s)
     }
 
-    /// A key pair that exists for this test only, and a signature made the
-    /// way `tauri build` makes one.
-    fn signed(data: &[u8], comment: &str) -> (String, String) {
+    /// A key pair that exists for one test only, and a signature made the
+    /// way the Tauri CLI makes one. Returns (public key, signature).
+    pub fn signed(data: &[u8], comment: &str) -> (String, String) {
         let pair = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
         let sig = minisign::sign(
             None,
@@ -92,6 +94,12 @@ mod tests {
             b64(sig.to_string()),
         )
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testkit::{b64, signed};
+    use super::*;
 
     const COMMENT: &str =
         "timestamp:1800000000\tfile:segcap_0.2.0-canary.7_x64-setup.exe\tversion:0.2.0-canary.7";

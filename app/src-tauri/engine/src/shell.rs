@@ -2,8 +2,127 @@
 //! so they are tested without the window toolkit.
 
 use crate::engine::{Engine, EngineFailure, RecorderState, Status};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+/// Why no recording may start right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leaving {
+    /// The app is quitting.
+    Quitting,
+    /// An update is being installed; the app restarts when it works.
+    Installing,
+}
+
+impl Leaving {
+    /// A sentence for the window.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Quitting => "segcap is quitting.",
+            Self::Installing => {
+                "segcap is installing an update. Start recording again after the restart."
+            }
+        }
+    }
+}
+
+/// Keeps recordings from starting once the app is on its way out.
+///
+/// Quitting and installing an update both seal the open recording and then
+/// end the process. A recording that started after the seal would be cut
+/// off, so starts go through this gate: once the gate is closed no new
+/// start is let in, and whoever closed it waits for the starts already
+/// inside (`wait_for_starts`) before sealing.
+///
+/// Quitting closes the gate for good. An install closes it until the
+/// installer runs or the attempt is given up (`end_install`); a quit asked
+/// for meanwhile is not lost, it is its own flag.
+#[derive(Debug, Default)]
+pub struct ExitGate {
+    quitting: AtomicBool,
+    installing: AtomicBool,
+    starts: AtomicUsize,
+}
+
+/// One start in progress. Dropping it tells the gate the start returned.
+#[derive(Debug)]
+pub struct StartPermit(Arc<ExitGate>);
+
+impl Drop for StartPermit {
+    fn drop(&mut self) {
+        self.0.starts.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl ExitGate {
+    /// Why starts are refused, if they are.
+    pub fn leaving(&self) -> Option<Leaving> {
+        if self.quitting.load(Ordering::SeqCst) {
+            Some(Leaving::Quitting)
+        } else if self.installing.load(Ordering::SeqCst) {
+            Some(Leaving::Installing)
+        } else {
+            None
+        }
+    }
+
+    pub fn quitting(&self) -> bool {
+        self.quitting.load(Ordering::SeqCst)
+    }
+
+    /// The app starts to quit. False if it already was.
+    pub fn begin_quit(&self) -> bool {
+        !self.quitting.swap(true, Ordering::SeqCst)
+    }
+
+    /// An install starts. Refused while quitting (the quit installs a
+    /// downloaded update itself) and while another install runs.
+    pub fn begin_install(&self) -> Result<(), Leaving> {
+        if self.quitting() {
+            return Err(Leaving::Quitting);
+        }
+        if self.installing.swap(true, Ordering::SeqCst) {
+            return Err(Leaving::Installing);
+        }
+        Ok(())
+    }
+
+    /// The install was given up: recordings may start again, unless the
+    /// app is quitting by now.
+    pub fn end_install(&self) {
+        self.installing.store(false, Ordering::SeqCst);
+    }
+
+    /// Asks to start a recording. Hold the permit until the start
+    /// returned.
+    pub fn enter_start(self: &Arc<Self>) -> Result<StartPermit, Leaving> {
+        // Counted first, then checked: whoever closes the gate sets its
+        // flag first and reads the count second, so either this start sees
+        // the flag or the closer sees this start.
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        let permit = StartPermit(self.clone());
+        match self.leaving() {
+            Some(why) => Err(why),
+            None => Ok(permit),
+        }
+    }
+
+    /// Waits until no start is in progress, for at most `timeout`. Call
+    /// after closing the gate and before sealing. Returns whether all
+    /// starts returned; a start that hangs is left to `seal_before_quit`,
+    /// which is bounded too.
+    pub fn wait_for_starts(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while self.starts.load(Ordering::SeqCst) > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+}
 
 fn format_elapsed(hns: i64) -> String {
     let s = hns / 10_000_000;
@@ -120,6 +239,63 @@ mod tests {
         EngineResult, Enrollment, MockEngine, MockOptions, RecentSession, Settings,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn no_recording_starts_once_the_app_is_quitting() {
+        let gate = Arc::new(ExitGate::default());
+        assert_eq!(gate.leaving(), None);
+        drop(gate.enter_start().unwrap());
+        assert!(gate.begin_quit());
+        assert!(!gate.begin_quit(), "quitting happens once");
+        assert_eq!(gate.enter_start().unwrap_err(), Leaving::Quitting);
+        // A refused start is not counted as in progress.
+        assert!(gate.wait_for_starts(Duration::ZERO));
+        // Nothing reopens the gate.
+        gate.end_install();
+        assert_eq!(gate.leaving(), Some(Leaving::Quitting));
+    }
+
+    #[test]
+    fn an_install_closes_the_gate_until_it_is_given_up() {
+        let gate = Arc::new(ExitGate::default());
+        gate.begin_install().unwrap();
+        assert_eq!(gate.begin_install(), Err(Leaving::Installing));
+        assert_eq!(gate.enter_start().unwrap_err(), Leaving::Installing);
+        gate.end_install();
+        drop(gate.enter_start().unwrap());
+        gate.begin_install().unwrap();
+    }
+
+    #[test]
+    fn a_quit_during_an_install_is_kept_and_blocks_the_next_install() {
+        let gate = Arc::new(ExitGate::default());
+        gate.begin_install().unwrap();
+        // Quit is clicked while the installer is being prepared.
+        assert!(gate.begin_quit(), "the quit is accepted, not dropped");
+        // The install fails and is given up: the app is still quitting.
+        gate.end_install();
+        assert!(gate.quitting());
+        assert_eq!(gate.enter_start().unwrap_err(), Leaving::Quitting);
+        assert_eq!(gate.begin_install(), Err(Leaving::Quitting));
+    }
+
+    #[test]
+    fn closing_the_gate_waits_for_a_start_already_inside() {
+        let gate = Arc::new(ExitGate::default());
+        let permit = gate.enter_start().unwrap();
+        assert!(gate.begin_quit());
+        assert!(
+            !gate.wait_for_starts(Duration::from_millis(30)),
+            "the start has not returned yet"
+        );
+        let waiter = {
+            let gate = gate.clone();
+            std::thread::spawn(move || gate.wait_for_starts(Duration::from_secs(10)))
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        drop(permit);
+        assert!(waiter.join().unwrap());
+    }
 
     #[test]
     fn tray_never_claims_to_upload_while_uploads_fail() {

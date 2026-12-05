@@ -123,7 +123,7 @@ on the JS side (Tauri converts them). Errors reject with
 | Command | Args | Returns | Notes |
 | --- | --- | --- | --- |
 | `get_status` | | `Status` | Cheap; also pushed as the `status` event |
-| `start_recording` | | `Status` | Works without a server (recordings stay on this PC); `busy` if one is running |
+| `start_recording` | | `Status` | Works without a server (recordings stay on this PC); `busy` if one is running, or while the app quits or installs an update |
 | `stop_recording` | | `Status` | Seals the open segment; uploads continue |
 | `set_input_logging` | `{ enabled }` | `Status` | Video keeps recording |
 | `get_settings` | | `Settings` | |
@@ -134,7 +134,7 @@ on the JS side (Tauri converts them). Errors reject with
 | `dismiss_recovery` | | `null` | Clears the recovery banner |
 | `get_update_status` | | `UpdateStatus` | Version, channel, last check, what is on offer |
 | `check_for_updates` | | `UpdateStatus` | Resolves when the manifest is answered; a download continues and reports through `update` |
-| `install_update` | | `null` | Idle only (`busy` otherwise). Seals, then runs the installer; on success the app exits |
+| `install_update` | | `null` | Idle only (`busy` otherwise). Seals, asks the channel again, then runs the installer; on success the app exits |
 
 Types are defined in `src-tauri/engine/src/engine.rs` and mirrored in
 `ui/src/types.ts`.
@@ -176,17 +176,36 @@ How releases are built, signed, rolled out and halted is in
   `update.json` in the config directory, is created on first use, is not
   the device id or the device token, and is never sent anywhere.
 - **Verification.** The bundle is downloaded in the background, also while
-  recording, and verified by the plugin against the baked key; the
-  signature must also name the announced version (`requireSignedVersion`),
-  so a manifest cannot pass an old bundle off as a new version. A bundle
+  recording, and verified twice against the baked key: by the plugin, and
+  by the engine's own check (`update::check_download`). The signature must
+  also name the announced version, so a manifest cannot pass an old bundle
+  off as a new version. The plugin enforces that while tauri.conf.json
+  says `requireSignedVersion`; the engine's check has no switch. A bundle
   that fails is dropped and the window says so; the app keeps running.
 - **Installing never interrupts a recording.** "Install and restart" is
-  enabled only while the recorder is idle. It runs the quit sequence
-  (`seal_before_quit`), then the installer in passive mode, which starts
-  the new version. If a verified bundle is waiting when the user quits,
-  it is installed after the recording is sealed and the app is not
-  started again. A later check that finds the channel halted, or a newer
-  offer, drops a bundle that was downloaded but not yet installed.
+  enabled only while the recorder is idle. It closes the exit gate
+  (`shell::ExitGate`: from then on `start_recording` and the tray's start
+  answer `busy`), runs the quit sequence (`seal_before_quit`), then the
+  installer in passive mode, which starts the new version. If a verified
+  bundle is waiting when the user quits, it is installed after the
+  recording is sealed and the app is not started again. Quit clicked
+  while an install is under way is not lost: it runs as soon as the
+  install has either ended the process or given up.
+- **The channel is asked again right before the installer runs**
+  (`update::install_gate`), with a ten second limit. The bundle is
+  installed only if the channel still offers exactly that version to this
+  install. Halted, rollout narrowed, replaced by a newer version or
+  withdrawn: the bundle is dropped. If the channel cannot be reached,
+  nothing is installed, neither on "Install and restart" (the bundle
+  stays and the window says why) nor on quit (the app just quits; the
+  bundle is downloaded again after the next launch). There is no
+  unattended install path, and the same rule would apply to one. An
+  answer from a check that was already under way when the install began
+  is ignored.
+- **If the installer cannot be started** after the app has already shut
+  its uploader and tray down for it, the app restarts itself in the
+  installed version (or simply exits, if it was quitting). Earlier
+  failures leave the app running and the window says so.
 - **`segcap-app --version`** prints, for example,
   `segcap 0.2.0-canary.57 (canary, 1a2b3c4)` and exits without opening a
   window.
@@ -200,12 +219,22 @@ The plugin's own webview commands are not granted in
 
 - **Startup.** Loads `settings.json` from the config directory
   (`%APPDATA%\segcap`), takes the data directory's instance locks for as
-  long as the app runs (default data directory `%LOCALAPPDATA%\segcap`),
+  long as the app runs (default data directory
+  `%LOCALAPPDATA%\segcap-data`; see below),
   opens the journal and runs crash recovery. A session that was interrupted
   shows in the recovery banner (`Status.recovery`, until dismissed) and as
   "Interrupted" in recent sessions. If the data directory is in use or
   cannot be opened the app still starts; `Status.last_error` says why and
   recording fails with the same message.
+- **Default data directory.** `%LOCALAPPDATA%\segcap-data`, next to and
+  not inside `%LOCALAPPDATA%\segcap`, where the installer puts the
+  program. Versions before this separation recorded into
+  `%LOCALAPPDATA%\segcap` itself: if that folder already holds a journal
+  or the server binding marker, it stays the default
+  (`engine::pick_default_data_dir`). Nothing is moved or deleted, and a
+  data directory chosen in Settings is used as it is. On other platforms
+  (development and CI only) the default is `segcap` in the XDG data
+  directory.
 - **Recording.** `start_recording` builds a `RecorderConfig` from the
   settings (frame rate, bitrate, 4 second segments by default, encoder,
   capture method, audio, window titles, input logging) and blocks while

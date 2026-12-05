@@ -11,23 +11,32 @@
 //! A recording is never interrupted: bundles are downloaded and verified in
 //! the background, and the installer only runs while the recorder is idle,
 //! either when the user asks for it or when the app quits, in both cases
-//! after `seal_before_quit`.
+//! after `seal_before_quit` and with the app's exit gate closed, so no
+//! recording starts between the seal and the installer.
+//!
+//! A downloaded bundle is installed only after the channel was asked again,
+//! immediately before, and still offers exactly that version to this
+//! install (`update::install_gate`). If the channel cannot be reached,
+//! nothing is installed: not on quit, and not on "Install and restart".
 
 use super::{AppState, CmdResult, CommandError, QUIT_SEAL_TIMEOUT};
-use segcap_app_engine::shell::seal_before_quit;
+use segcap_app_engine::shell::{seal_before_quit, Leaving};
 use segcap_app_engine::store::default_config_dir;
 use segcap_app_engine::update::{
-    self, AfterCheck, BuildInputs, BuildUpdater, Schedule, UpdateRecord, UpdateStatus, UpdateStore,
-    UpdateTracker,
+    self, AfterCheck, BuildInputs, BuildUpdater, InstallGate, Recheck, Schedule, UpdateRecord,
+    UpdateStatus, UpdateStore, UpdateTracker, UpdaterSetup,
 };
-use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// How long one request for the manifest may take.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long asking the manifest again may take right before an install.
+/// Shorter than a normal check: the user, or a quit, is waiting for it.
+const RECHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the download of one bundle may take.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -67,6 +76,9 @@ pub struct Updates {
     store: UpdateStore,
     record: Mutex<UpdateRecord>,
     downloaded: Mutex<Option<Downloaded>>,
+    /// Set by the plugin's `on_before_exit` hook: the recorder and the
+    /// tray were shut down because the installer is about to start.
+    torn_down: Arc<AtomicBool>,
 }
 
 impl Updates {
@@ -88,6 +100,7 @@ impl Updates {
             store,
             record: Mutex::new(record),
             downloaded: Mutex::new(None),
+            torn_down: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -131,6 +144,37 @@ struct Asked {
     take: Option<Update>,
 }
 
+/// Fetches the channel manifest once. `Ok(None)` when it offers nothing.
+async fn fetch(
+    app: &AppHandle,
+    setup: &UpdaterSetup,
+    timeout: Duration,
+) -> Result<Option<Update>, String> {
+    let engine = app.state::<AppState>().engine.clone();
+    let torn_down = app.state::<Updates>().torn_down.clone();
+    let exit_app = app.clone();
+    let updater = app
+        .updater_builder()
+        .pubkey(setup.pubkey.clone())
+        .timeout(timeout)
+        // Every offer comes back, also an older one: what happens with it
+        // is decided, and said, by `update::decide`.
+        .version_comparator(|_, _| true)
+        // Windows only: runs after the bundle was verified and unpacked,
+        // right before the installer is started and the process exits. If
+        // the installer then fails to start, `run_installer` sees the flag
+        // and knows the app cannot simply carry on.
+        .on_before_exit(move || {
+            torn_down.store(true, Ordering::SeqCst);
+            engine.shutdown();
+            exit_app.cleanup_before_exit();
+        })
+        .endpoints(vec![setup.endpoint.clone()])
+        .and_then(|b| b.build())
+        .map_err(|e| e.to_string())?;
+    updater.check().await.map_err(|e| e.to_string())
+}
+
 /// Asks the channel manifest once and decides. Never fails: every problem
 /// ends up in the status the window shows.
 async fn ask(app: &AppHandle) -> Asked {
@@ -138,40 +182,22 @@ async fn ask(app: &AppHandle) -> Asked {
     let BuildUpdater::Enabled(setup) = &updates.build else {
         return Asked::default();
     };
-    if app.state::<AppState>().quitting.load(Ordering::SeqCst)
+    if app.state::<AppState>().gate.leaving().is_some()
         || !updates.tracker.lock().unwrap().begin_check()
     {
         return Asked::default();
     }
     publish(app);
 
-    let engine = app.state::<AppState>().engine.clone();
-    let exit_app = app.clone();
-    let updater = app
-        .updater_builder()
-        .pubkey(setup.pubkey.clone())
-        .timeout(CHECK_TIMEOUT)
-        // Every offer comes back, also an older one: what happens with it
-        // is decided, and said, by `update::decide`.
-        .version_comparator(|_, _| true)
-        // Windows only: runs when the installer is about to start and the
-        // process is about to exit.
-        .on_before_exit(move || {
-            engine.shutdown();
-            exit_app.cleanup_before_exit();
-        })
-        .endpoints(vec![setup.endpoint.clone()])
-        .and_then(|b| b.build());
-    let offer = match updater {
-        Ok(updater) => updater.check().await,
-        Err(e) => Err(e),
-    };
+    let offer = fetch(app, setup, CHECK_TIMEOUT).await;
 
     let answered = offer.is_ok();
+    // If an install began while the request was under way, the tracker
+    // ignores the answer: the install asks the channel itself.
     let mut tracker = updates.tracker.lock().unwrap();
     let (after, update) = match offer {
         Err(e) => {
-            tracker.check_failed(&e.to_string());
+            tracker.check_failed(&e);
             (AfterCheck::Nothing, None)
         }
         Ok(None) => (tracker.check_found_nothing(now_unix()), None),
@@ -219,9 +245,14 @@ async fn ask(app: &AppHandle) -> Asked {
 
 /// Downloads and verifies `update` in the background of whatever the
 /// recorder is doing. The plugin checks the signature against the baked
-/// key, and that the signature was made for the announced version.
+/// key and, as long as tauri.conf.json says `requireSignedVersion`, that
+/// the signature was made for the announced version. `check_download`
+/// then makes both checks again without that switch.
 async fn download(app: &AppHandle, mut update: Update) {
     let updates = app.state::<Updates>();
+    let BuildUpdater::Enabled(setup) = &updates.build else {
+        return;
+    };
     update.timeout = Some(DOWNLOAD_TIMEOUT);
     let mut last_push = Instant::now();
     let result = update
@@ -239,17 +270,18 @@ async fn download(app: &AppHandle, mut update: Update) {
             },
             || {},
         )
-        .await;
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| {
+            update::check_download(setup, &update.version, &update.signature, &bytes)?;
+            Ok(bytes)
+        });
     match result {
         Ok(bytes) => {
             *updates.downloaded.lock().unwrap() = Some(Downloaded { update, bytes });
             updates.tracker.lock().unwrap().download_finished();
         }
-        Err(e) => updates
-            .tracker
-            .lock()
-            .unwrap()
-            .download_failed(&e.to_string()),
+        Err(e) => updates.tracker.lock().unwrap().download_failed(&e),
     }
     publish(app);
 }
@@ -293,20 +325,81 @@ fn refuse(code: &'static str, message: impl Into<String>) -> CommandError {
     }
 }
 
+/// Asks the channel again whether the downloaded bundle may still be
+/// installed: not halted, still inside the rollout, still the current
+/// version. Blocks for at most `RECHECK_TIMEOUT`.
+fn confirm_install(app: &AppHandle) -> InstallGate {
+    let updates = app.state::<Updates>();
+    let BuildUpdater::Enabled(setup) = &updates.build else {
+        return InstallGate::Drop("this build does not update itself".into());
+    };
+    let downloaded = updates
+        .downloaded
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|d| d.update.version.clone());
+    let Some(downloaded) = downloaded else {
+        return InstallGate::Drop("no downloaded update was found".into());
+    };
+    let offer = tauri::async_runtime::block_on(fetch(app, setup, RECHECK_TIMEOUT));
+    let decision;
+    let recheck = match &offer {
+        Err(e) => Recheck::Unreachable(e),
+        Ok(None) => Recheck::Nothing,
+        Ok(Some(update)) => {
+            decision = update::decide_from_manifest(
+                &update.current_version,
+                setup.channel,
+                &updates.record.lock().unwrap().install_id,
+                &update.version,
+                &update.raw_json,
+            );
+            Recheck::Offer {
+                version: &update.version,
+                decision: &decision,
+            }
+        }
+    };
+    update::install_gate(&downloaded, recheck)
+}
+
+/// Why the installer did not run.
+struct NotInstalled {
+    error: String,
+    /// The recorder and the tray were already shut down for the installer
+    /// (`on_before_exit` ran) when starting it failed: the app cannot just
+    /// carry on.
+    torn_down: bool,
+}
+
 /// Runs the installer for the downloaded bundle. On Windows this does not
 /// return when it works: the process exits and the installer takes over
 /// (and starts the new version when `restart` is set). The caller has
-/// brought the recorder to idle.
-fn run_installer(app: &AppHandle, restart: bool) -> Result<(), String> {
+/// brought the recorder to idle and asked the channel again.
+fn run_installer(app: &AppHandle, restart: bool) -> Result<(), NotInstalled> {
     let updates = app.state::<Updates>();
-    let Some(Downloaded { update, bytes }) = updates.downloaded.lock().unwrap().take() else {
-        return Err("no downloaded update was found".into());
+    let before = |error: String| NotInstalled {
+        error,
+        torn_down: false,
     };
-    // Verifies the bytes once more before anything is run.
+    let Some(Downloaded { update, bytes }) = updates.downloaded.lock().unwrap().take() else {
+        return Err(before("no downloaded update was found".into()));
+    };
+    // The bytes are verified once more before anything is run, here and
+    // again by the plugin.
+    if let BuildUpdater::Enabled(setup) = &updates.build {
+        update::check_download(setup, &update.version, &update.signature, &bytes)
+            .map_err(before)?;
+    }
+    updates.torn_down.store(false, Ordering::SeqCst);
     update
         .restart_after_install(restart)
         .install(&bytes)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| NotInstalled {
+            error: e.to_string(),
+            torn_down: updates.torn_down.load(Ordering::SeqCst),
+        })?;
     // Only platforms other than Windows get here (development builds).
     app.state::<AppState>().engine.shutdown();
     if restart {
@@ -322,41 +415,88 @@ fn install_now(app: &AppHandle) -> CmdResult<()> {
     if let Some(why) = update::install_blocker(state.engine.status().state) {
         return Err(refuse("busy", why));
     }
-    if state.quitting.swap(true, Ordering::SeqCst) {
-        return Err(refuse("busy", "segcap is already quitting."));
+    // From here until the attempt ends no recording starts. This is not
+    // the quit flag: a Quit clicked while this runs is accepted and waits
+    // for `exit`.
+    if let Err(why) = state.gate.begin_install() {
+        return Err(refuse(
+            "busy",
+            match why {
+                Leaving::Quitting => "segcap is already quitting.",
+                Leaving::Installing => "The update is already being installed.",
+            },
+        ));
     }
+    let exit = state.exit.lock().unwrap_or_else(|e| e.into_inner());
     if !updates.tracker.lock().unwrap().begin_install() {
-        state.quitting.store(false, Ordering::SeqCst);
+        state.gate.end_install();
         return Err(refuse("invalid", "No update is ready to install."));
     }
     publish(app);
-    // A recording that started since the check above is sealed, not cut.
-    let failure = if !seal_before_quit(&state.engine, QUIT_SEAL_TIMEOUT) {
-        Some(("the recorder did not come to rest".to_string(), true))
-    } else {
-        run_installer(app, true).err().map(|e| (e, false))
+
+    // (what went wrong, keep the bundle, the app was already torn down)
+    let (error, keep, torn_down) = 'attempt: {
+        // A start that got in before the gate closed returns first; its
+        // recording, like one that began since the check above, is sealed,
+        // not cut.
+        state.gate.wait_for_starts(QUIT_SEAL_TIMEOUT);
+        if !seal_before_quit(&state.engine, QUIT_SEAL_TIMEOUT) {
+            break 'attempt ("the recorder did not come to rest".to_string(), true, false);
+        }
+        match confirm_install(app) {
+            InstallGate::Go => {}
+            InstallGate::Keep(why) => break 'attempt (why, true, false),
+            InstallGate::Drop(why) => {
+                *updates.downloaded.lock().unwrap() = None;
+                break 'attempt (why, false, false);
+            }
+        }
+        match run_installer(app, true) {
+            Ok(()) => return Ok(()),
+            Err(e) => (e.error, false, e.torn_down),
+        }
     };
-    let Some((error, keep)) = failure else {
-        return Ok(());
-    };
+
+    if torn_down && !state.gate.quitting() {
+        // The installer did not start, but the uploader is stopped and the
+        // tray icon is gone: this process is no longer a working segcap.
+        // Start it again, in the version that is installed.
+        eprintln!("the installer could not be started ({error}); restarting segcap");
+        updates
+            .tracker
+            .lock()
+            .unwrap()
+            .install_failed_restarting(&error);
+        publish(app);
+        app.restart();
+    }
     updates.tracker.lock().unwrap().install_failed(&error, keep);
-    state.quitting.store(false, Ordering::SeqCst);
+    state.gate.end_install();
     let status = publish(app);
+    // A quit asked for meanwhile runs now (and exits a torn down app).
+    drop(exit);
     let message = status.outcome.map(|o| o.message).unwrap_or(error);
     Err(refuse("internal", message))
 }
 
-/// Called while quitting, after the recording was sealed: installs a
-/// downloaded update without starting the app again. Returns only if there
-/// was nothing to install or the installer could not be started.
+/// Called while quitting, after the recording was sealed and with the exit
+/// gate closed: installs a downloaded update without starting the app
+/// again, if the channel still offers it. Returns only if there was
+/// nothing to install, the channel said no or could not be asked, or the
+/// installer could not be started; the caller then exits the app.
 pub fn install_on_quit(app: &AppHandle) {
     let updates = app.state::<Updates>();
     if !updates.tracker.lock().unwrap().begin_install() {
         return;
     }
-    if let Err(e) = run_installer(app, false) {
-        eprintln!("the downloaded update was not installed on quit: {e}");
-    }
+    let why = match confirm_install(app) {
+        InstallGate::Go => match run_installer(app, false) {
+            Ok(()) => return,
+            Err(e) => e.error,
+        },
+        InstallGate::Keep(why) | InstallGate::Drop(why) => why,
+    };
+    eprintln!("the downloaded update was not installed on quit: {why}");
 }
 
 /* ------------------------------------------------------------------ */

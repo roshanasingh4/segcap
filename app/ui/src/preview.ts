@@ -26,7 +26,7 @@ export class PreviewBackend implements Backend {
     encoder: "auto",
     capture_method: "auto",
     audio: true,
-    data_dir: "C:\\Users\\editor\\AppData\\Local\\segcap",
+    data_dir: "C:\\Users\\editor\\AppData\\Local\\segcap-data",
     input_logging: true,
     record_window_titles: true,
     pause_hotkey: "Ctrl+Shift+F9",
@@ -253,7 +253,7 @@ export class PreviewBackend implements Backend {
         const s = a?.settings as Settings;
         if (![15, 24, 30, 60].includes(s.fps)) throw { code: "invalid", message: "Frame rate must be 15, 24, 30 or 60 fps." };
         if (!s.data_dir.trim()) throw { code: "invalid", message: "Choose a data folder for segments and the journal." };
-        if (!/^([a-z]:\\|\\\\|\/)/i.test(s.data_dir.trim())) throw { code: "invalid", message: "Enter the data folder as a full path, for example C:\\Users\\you\\AppData\\Local\\segcap." };
+        if (!/^([a-z]:\\|\\\\|\/)/i.test(s.data_dir.trim())) throw { code: "invalid", message: "Enter the data folder as a full path, for example C:\\Users\\you\\AppData\\Local\\segcap-data." };
         if (!s.pause_hotkey.trim()) throw { code: "invalid", message: "Set a shortcut for pausing input logging, for example Ctrl+Shift+F9." };
         if (s.pause_hotkey !== this.settings.pause_hotkey) this.hotkeyOk = true;
         // Only enroll changes the server.

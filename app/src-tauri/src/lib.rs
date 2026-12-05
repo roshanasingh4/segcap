@@ -11,9 +11,8 @@ use segcap_app_engine::engine::{
     MockOptions, RecentSession, RecorderState, Settings, Status,
 };
 use segcap_app_engine::real::RealEngine;
-use segcap_app_engine::shell::{seal_before_quit, tray_tooltip};
+use segcap_app_engine::shell::{seal_before_quit, tray_tooltip, ExitGate};
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -31,7 +30,14 @@ struct AppState {
     tray: Mutex<Option<TrayHandles>>,
     /// The pause shortcut currently registered with the OS, if any.
     hotkey: Mutex<Option<String>>,
-    quitting: AtomicBool,
+    /// Closed while the app quits or installs an update: no recording
+    /// starts then.
+    gate: Arc<ExitGate>,
+    /// Held by whoever is about to end the process (an install the user
+    /// asked for, or quit), from before the seal until the process ends or
+    /// the attempt is given up. A quit clicked during an install waits
+    /// here and then runs.
+    exit: Mutex<()>,
 }
 
 impl AppState {
@@ -111,8 +117,19 @@ fn get_status(state: State<'_, AppState>) -> Status {
 
 #[tauri::command]
 async fn start_recording(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Status> {
+    // Not while quitting or installing an update: the recording would be
+    // cut off when the process ends.
+    let permit = state.gate.enter_start().map_err(|why| CommandError {
+        code: "busy",
+        message: why.message().into(),
+        backlog: None,
+    })?;
     let engine = state.engine.clone();
-    blocking(move || engine.start_recording()).await?;
+    blocking(move || {
+        let _permit = permit;
+        engine.start_recording()
+    })
+    .await?;
     after_state_change(&app);
     Ok(state.status())
 }
@@ -290,11 +307,17 @@ fn after_state_change(app: &AppHandle) {
 
 fn toggle_recording(app: &AppHandle) {
     let engine = app.state::<AppState>().engine.clone();
+    let gate = app.state::<AppState>().gate.clone();
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let result = match engine.status().state {
             RecorderState::Recording => engine.stop_recording(),
-            RecorderState::Idle => engine.start_recording(),
+            // Stopping is always allowed; starting is not while the app
+            // quits or installs an update.
+            RecorderState::Idle => match gate.enter_start() {
+                Ok(_permit) => engine.start_recording(),
+                Err(why) => Err(EngineFailure::Busy(why.message().into())),
+            },
             // A start or stop is already under way; the menu item is disabled
             // for this, but a click can race the refresh.
             RecorderState::Starting | RecorderState::Stopping => return,
@@ -355,7 +378,8 @@ const QUIT_SEAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// handles an unsealed segment on the next launch.
 fn quit_app(app: &AppHandle) {
     let state = app.state::<AppState>();
-    if state.quitting.swap(true, Ordering::SeqCst) {
+    // From here on no recording starts.
+    if !state.gate.begin_quit() {
         return;
     }
     if let Some(w) = app.get_webview_window(MAIN) {
@@ -364,9 +388,17 @@ fn quit_app(app: &AppHandle) {
     let engine = state.engine.clone();
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        // An install the user started a moment ago either ends the process
+        // or gives up; then this quit runs. It is never dropped.
+        let _exit = state.exit.lock().unwrap_or_else(|e| e.into_inner());
+        // A start that got in before the gate closed returns first, so the
+        // seal below sees its recording.
+        state.gate.wait_for_starts(QUIT_SEAL_TIMEOUT);
         if seal_before_quit(&engine, QUIT_SEAL_TIMEOUT) {
             // A downloaded update is installed now, without starting the
-            // app again. On Windows this exits the process when it works.
+            // app again, if the channel still offers it. On Windows this
+            // exits the process when it works.
             updater::install_on_quit(&app);
         }
         // Uploads stop here and resume from the journal on the next launch.
@@ -525,7 +557,8 @@ pub fn run() {
                 engine,
                 tray: Mutex::new(None),
                 hotkey: Mutex::new(None),
-                quitting: AtomicBool::new(false),
+                gate: Arc::new(ExitGate::default()),
+                exit: Mutex::new(()),
             });
             app.manage(updater::Updates::new(
                 &app.package_info().version.to_string(),

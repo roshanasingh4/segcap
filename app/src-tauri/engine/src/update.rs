@@ -463,6 +463,100 @@ pub fn install_blocker(state: RecorderState) -> Option<&'static str> {
     }
 }
 
+/// Checks a downloaded bundle before it is kept: the bytes must verify
+/// against `signature` (from the manifest) with the key baked into this
+/// build, and the signature must have been made for exactly the version
+/// the manifest announced.
+///
+/// The updater plugin makes the same check, but only binds the version
+/// while `requireSignedVersion` is set in tauri.conf.json. This one has no
+/// switch: without the binding, a manifest could offer an old, validly
+/// signed bundle under a newer version number, which is a downgrade that
+/// `decide` cannot see.
+pub fn check_download(
+    setup: &UpdaterSetup,
+    announced_version: &str,
+    signature: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    crate::update_sig::verify_bundle(bytes, signature, &setup.pubkey, announced_version)
+}
+
+/// What asking the channel again, right before installing, came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recheck<'a> {
+    /// The manifest could not be fetched or read.
+    Unreachable(&'a str),
+    /// The channel offers nothing.
+    Nothing,
+    /// The channel offers `version`, and `decision` was made about it.
+    Offer {
+        version: &'a str,
+        decision: &'a Decision,
+    },
+}
+
+/// Whether a bundle downloaded earlier may be installed now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallGate {
+    /// The channel still offers exactly this bundle to this install.
+    Go,
+    /// Not now, but the bundle stays: nothing said it is wrong. The reason
+    /// completes "The update could not be installed (...)".
+    Keep(String),
+    /// Not this bundle any more: drop it.
+    Drop(String),
+}
+
+/// Decides whether the bundle downloaded for `downloaded` may be installed,
+/// from a check of the channel made immediately before.
+///
+/// A bundle can wait a long time between download and install (until the
+/// recorder is idle, or until quit). In that time the channel may have been
+/// halted, its rollout narrowed, or the version replaced. So an install
+/// needs a fresh answer that still says "take this version".
+///
+/// Without an answer nothing is installed, whoever asked: not on quit, not
+/// on "Install and restart", and not on any unattended path. Being offline
+/// is exactly when a halt cannot be seen, and waiting costs little: the
+/// bundle is kept (or downloaded again after a restart) and installs the
+/// next time the channel can be asked.
+pub fn install_gate(downloaded: &str, recheck: Recheck<'_>) -> InstallGate {
+    let same_version = |offered: &str| match (
+        Version::parse(offered.trim_start_matches('v')),
+        Version::parse(downloaded.trim_start_matches('v')),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => offered == downloaded,
+    };
+    match recheck {
+        Recheck::Unreachable(why) => InstallGate::Keep(format!(
+            "the update channel could not be asked whether version {downloaded} is still current: {why}"
+        )),
+        Recheck::Nothing => InstallGate::Drop(format!(
+            "the update channel no longer offers version {downloaded}"
+        )),
+        Recheck::Offer { version, decision } => match decision {
+            Decision::Take { .. } if same_version(version) => InstallGate::Go,
+            Decision::Take { .. } => InstallGate::Drop(format!(
+                "version {version} has replaced version {downloaded}; it is downloaded at the next check"
+            )),
+            Decision::Halted => InstallGate::Drop(
+                "updates on this channel were paused by the publisher".into(),
+            ),
+            Decision::Held { percent, .. } => InstallGate::Drop(format!(
+                "the rollout of version {version} was narrowed to {percent} % of installs and no longer includes this PC"
+            )),
+            Decision::UpToDate => InstallGate::Drop(format!(
+                "the update channel no longer offers version {downloaded}"
+            )),
+            Decision::Refused(_) => InstallGate::Drop(
+                "the update channel's answer could not be used".into(),
+            ),
+        },
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* What is kept on disk                                                */
 /* ------------------------------------------------------------------ */
@@ -670,6 +764,9 @@ impl UpdateTracker {
     /// The manifest could not be fetched or read. A bundle downloaded
     /// earlier stays: nothing said it should not be installed.
     pub fn check_failed(&mut self, error: &str) {
+        if self.status.phase == UpdatePhase::Installing {
+            return;
+        }
         self.settle();
         self.status.outcome = Some(Outcome {
             kind: OutcomeKind::Failed,
@@ -685,6 +782,11 @@ impl UpdateTracker {
     }
 
     /// The manifest was read and `decision` was made about `offered`.
+    ///
+    /// A check that was already under way when an install began reports
+    /// into the void: the install asks the channel itself, right before the
+    /// installer runs, and the answer of an older request must not take the
+    /// status out of `Installing` or drop the bundle under it.
     pub fn check_answered(
         &mut self,
         now: u64,
@@ -692,6 +794,9 @@ impl UpdateTracker {
         notes: Option<&str>,
         decision: &Decision,
     ) -> AfterCheck {
+        if self.status.phase == UpdatePhase::Installing {
+            return AfterCheck::Nothing;
+        }
         self.status.last_check = Some(now);
         let had = self.status.available.take();
         let (kind, message, after) = match decision {
@@ -811,8 +916,22 @@ impl UpdateTracker {
         true
     }
 
-    /// The installer could not be started. With `keep` the bundle is still
-    /// offered (the recorder was busy); without it the bundle is dropped.
+    /// The installer could not be started after the app had already shut
+    /// its recorder and tray down for it, so the app starts itself again.
+    pub fn install_failed_restarting(&mut self, error: &str) {
+        self.status.available = None;
+        self.status.phase = UpdatePhase::Idle;
+        self.status.outcome = Some(Outcome {
+            kind: OutcomeKind::Failed,
+            message: format!(
+                "The installer could not be started ({error}). Nothing was installed. segcap is restarting in this version and downloads the update again later."
+            ),
+        });
+    }
+
+    /// The update was not installed and the app carries on. With `keep`
+    /// the bundle is still offered (the recorder was busy, or the channel
+    /// could not be asked); without it the bundle is dropped.
     pub fn install_failed(&mut self, error: &str, keep: bool) {
         if !keep {
             self.status.available = None;
@@ -1419,5 +1538,170 @@ mod tests {
         let s = t.status();
         assert!(!s.enabled && s.channel.is_none() && s.commit.is_none());
         assert!(s.disabled_reason.unwrap().contains("local build"));
+    }
+
+    /// A tracker with version 0.2.0 downloaded and ready to install.
+    fn ready() -> UpdateTracker {
+        let mut t = UpdateTracker::new("0.1.0", None, &enabled(), Some(5));
+        assert!(t.begin_check());
+        t.check_answered(100, "0.2.0", None, &Decision::Take { required: false });
+        t.download_finished();
+        assert_eq!(t.status().phase, UpdatePhase::Ready);
+        t
+    }
+
+    #[test]
+    fn a_check_in_flight_does_not_disturb_an_install() {
+        // The check starts while the bundle is ready; the install begins
+        // before the answer is back.
+        for answer in ["failed", "halted", "newer", "same", "nothing"] {
+            let mut t = ready();
+            assert!(t.begin_check());
+            assert!(t.begin_install());
+            let before = t.status();
+            let after = match answer {
+                "failed" => {
+                    t.check_failed("timed out");
+                    AfterCheck::Nothing
+                }
+                "halted" => t.check_answered(200, "0.2.0", None, &Decision::Halted),
+                "newer" => {
+                    t.check_answered(200, "0.3.0", None, &Decision::Take { required: false })
+                }
+                "same" => t.check_answered(200, "0.2.0", None, &Decision::Take { required: true }),
+                _ => t.check_found_nothing(200),
+            };
+            // Nothing for the shell to do (in particular: no dropping of
+            // the bundle that is being installed), and nothing changed.
+            assert_eq!(after, AfterCheck::Nothing, "{answer}");
+            assert_eq!(t.status(), before, "{answer}");
+            assert_eq!(t.status().phase, UpdatePhase::Installing, "{answer}");
+            // No new check starts while installing either.
+            assert!(!t.begin_check(), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_failed_install_says_what_happens_next() {
+        // The app carries on: the message says so.
+        let mut t = ready();
+        assert!(t.begin_install());
+        t.install_failed("the recorder did not come to rest", true);
+        let s = t.status();
+        assert_eq!(s.phase, UpdatePhase::Ready);
+        assert!(s.outcome.unwrap().message.contains("keeps running"));
+        // The app had already shut down for the installer: it restarts,
+        // and the message does not claim it keeps running.
+        let mut t = ready();
+        assert!(t.begin_install());
+        t.install_failed_restarting("ShellExecuteW failed with code 5");
+        let s = t.status();
+        assert_eq!(s.phase, UpdatePhase::Idle);
+        assert!(s.available.is_none());
+        let message = s.outcome.unwrap().message;
+        assert!(message.contains("restarting") && !message.contains("keeps running"));
+        assert!(message.contains("code 5"), "{message}");
+    }
+
+    #[test]
+    fn a_downloaded_bundle_installs_only_if_the_channel_still_offers_it() {
+        let take = Decision::Take { required: false };
+        let offer = |version, decision| Recheck::Offer { version, decision };
+        assert_eq!(
+            install_gate("0.2.0", offer("0.2.0", &take)),
+            InstallGate::Go
+        );
+        assert_eq!(
+            install_gate("0.2.0", offer("v0.2.0", &take)),
+            InstallGate::Go
+        );
+        assert_eq!(
+            install_gate("0.2.0", offer("0.2.0", &Decision::Take { required: true })),
+            InstallGate::Go
+        );
+
+        // Halted, narrowed, replaced, withdrawn or unusable since the
+        // download: the bundle is dropped.
+        let held = Decision::Held {
+            bucket: 60,
+            percent: 5,
+        };
+        let refused = Decision::Refused(Refusal::Invalid("rollout_percent".into()));
+        for (recheck, needle) in [
+            (offer("0.2.0", &Decision::Halted), "paused"),
+            (offer("0.2.0", &held), "5 %"),
+            (offer("0.3.0", &take), "0.3.0 has replaced version 0.2.0"),
+            (offer("0.2.0", &Decision::UpToDate), "no longer offers"),
+            (
+                offer("0.1.0", &Decision::Refused(Refusal::Downgrade)),
+                "could not be used",
+            ),
+            (offer("0.2.0", &refused), "could not be used"),
+            (Recheck::Nothing, "no longer offers"),
+        ] {
+            match install_gate("0.2.0", recheck) {
+                InstallGate::Drop(why) => assert!(why.contains(needle), "{why}"),
+                other => panic!("{recheck:?} gave {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_installed_without_a_fresh_answer_from_the_channel() {
+        // Offline is when a halt cannot be seen. The bundle is kept for
+        // the next attempt.
+        match install_gate("0.2.0", Recheck::Unreachable("dns error")) {
+            InstallGate::Keep(why) => {
+                assert!(
+                    why.contains("could not be asked") && why.contains("dns error"),
+                    "{why}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn setup_with(pubkey: &str) -> UpdaterSetup {
+        match resolve_build(BuildInputs {
+            channel: Some("canary"),
+            pubkey: Some(pubkey),
+            endpoint: None,
+        }) {
+            BuildUpdater::Enabled(setup) => setup,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_download_is_kept_only_if_it_was_signed_for_the_announced_version() {
+        use crate::update_sig::testkit::signed;
+        let bytes = b"installer bytes";
+        let (pubkey, sig) = signed(
+            bytes,
+            "timestamp:1800000000\tfile:segcap_0.2.0-canary.7_x64-setup.exe\tversion:0.2.0-canary.7",
+        );
+        let setup = setup_with(&pubkey);
+        check_download(&setup, "0.2.0-canary.7", &sig, bytes).unwrap();
+
+        // An old bundle with its own good signature, announced under a
+        // newer version number: the downgrade a manifest could attempt.
+        let e = check_download(&setup, "0.2.0-canary.9", &sig, bytes).unwrap_err();
+        assert!(e.contains("made for version 0.2.0-canary.7"), "{e}");
+        // Other bytes, or a signature by another key.
+        assert!(check_download(&setup, "0.2.0-canary.7", &sig, b"other bytes").is_err());
+        let (other_key, _) = signed(bytes, "version:0.2.0-canary.7");
+        assert!(check_download(&setup_with(&other_key), "0.2.0-canary.7", &sig, bytes).is_err());
+    }
+
+    #[test]
+    fn a_download_whose_signature_names_no_version_is_refused() {
+        // This is what the updater plugin lets through when
+        // `requireSignedVersion` is missing from tauri.conf.json. Here
+        // there is no switch.
+        use crate::update_sig::testkit::signed;
+        let bytes = b"installer bytes";
+        let (pubkey, sig) = signed(bytes, "timestamp:1800000000\tfile:segcap-setup.exe");
+        let e = check_download(&setup_with(&pubkey), "0.2.0-canary.7", &sig, bytes).unwrap_err();
+        assert!(e.contains("names no version"), "{e}");
     }
 }
