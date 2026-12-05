@@ -573,7 +573,8 @@ mod tests {
                 .unwrap()
                 .lines()
                 .map(|l| serde_json::from_str::<InputEvent>(l).unwrap())
-                .count()
+                .collect::<Vec<_>>()
+                .len()
         };
         // Segment 0 holds the early event plus frames 0..=29; the keyframe at
         // frame 30 opened segment 1 before its event was pushed.

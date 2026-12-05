@@ -81,12 +81,10 @@ pub fn recover(journal: &Journal) -> anyhow::Result<RecoveryReport> {
                         lost.push(seg.index);
                     }
                 },
-                SegmentState::Sealed | SegmentState::Uploading => {
-                    if !exists(&seg.path)? {
-                        lose_segment(journal, &seg, "segment file missing")?;
-                        report.segments_lost.push((id, seg.index));
-                        lost.push(seg.index);
-                    }
+                SegmentState::Sealed | SegmentState::Uploading if !exists(&seg.path)? => {
+                    lose_segment(journal, &seg, "segment file missing")?;
+                    report.segments_lost.push((id, seg.index));
+                    lost.push(seg.index);
                 }
                 _ => {}
             }
@@ -227,11 +225,13 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
 
+    // Field order matters on Windows: the journal must close before the
+    // temp dir is removed, and fields drop in declaration order.
     struct Fixture {
-        _dir: tempfile::TempDir,
         journal: Journal,
         id: SessionId,
         sdir: PathBuf,
+        _dir: tempfile::TempDir,
     }
 
     fn fixture() -> Fixture {
@@ -257,10 +257,10 @@ mod tests {
         };
         journal.create_session(&meta, &sdir).unwrap();
         Fixture {
-            _dir: dir,
             journal,
             id,
             sdir,
+            _dir: dir,
         }
     }
 

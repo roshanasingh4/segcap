@@ -774,7 +774,10 @@ impl<'a> Rd<'a> {
 }
 
 /// Iterate the child boxes of an in-memory payload.
-fn children(payload: &[u8]) -> Result<Vec<([u8; 4], &[u8])>, FormatError> {
+/// A child box: type and payload.
+type ChildBox<'a> = ([u8; 4], &'a [u8]);
+
+fn children(payload: &[u8]) -> Result<Vec<ChildBox<'_>>, FormatError> {
     let mut out = Vec::new();
     let mut r = Rd::new(payload);
     while r.p < payload.len() {
@@ -1375,7 +1378,7 @@ mod tests {
         let r = probe(&p).unwrap();
         assert_eq!(r.fragments, 3);
         assert_eq!(r.video_samples, 90);
-        assert_eq!(r.audio_samples, (3 * 48000 + 1023) / 1024);
+        assert_eq!(r.audio_samples, (3u32 * 48000).div_ceil(1024));
         assert_eq!(r.complete_len, len);
         assert_eq!(r.start_hns, 0);
         assert_eq!(r.duration_hns, 3 * HNS_PER_SEC);
