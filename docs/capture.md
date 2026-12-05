@@ -23,6 +23,18 @@ is in [api.md](api.md).
   input. An audio device is identified by a short hash tag (`ep-` and
   eight hex digits), never by its name, which usually contains the
   owner's name.
+  Two of them say a little about the person while logging is paused,
+  and are recorded all the same because a reader needs them:
+  - `input_restored` is written at the first input the hooks receive
+    after a blind stretch, so its `t_hns` is the time of one mouse
+    movement or key press (not which, and not where). It also means the
+    blind stretch ends at the first input after it, which can be later
+    than the moment the elevated window lost the focus.
+  - `display_geometry` carries `keyboard_layout`, the input locale of
+    the foreground window's thread when the event was written (a
+    language and layout setting, for example `04090409`). It is a
+    snapshot, taken when the geometry is published, not a log of layout
+    switches.
 
 With input logging switched off for a whole session
 (`RecorderConfig::input_events = false`, `segcap-rec record --no-input`)

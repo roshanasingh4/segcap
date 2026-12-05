@@ -1043,7 +1043,8 @@ them as `unknown`.)
   (`wgc` or `dxgi_duplication`), `cursor_in_video`, `keyboard_layout`
   (the input locale of the foreground window's thread as eight hex
   digits, for example `04090409`: language id in the low half, keyboard
-  layout in the high half), `utc_offset_minutes`, and `topology`: every attached monitor as
+  layout in the high half; a snapshot from when the event was written,
+  recorded also while input logging is paused), `utc_offset_minutes`, and `topology`: every attached monitor as
   `{id, name, rect, primary}`. To map an event at `(x, y)` to a video
   pixel: if the point is outside `monitor_rect` it is not in the video;
   otherwise `px = content_rect.left + (x - monitor_rect.left) *
@@ -1053,7 +1054,9 @@ them as `unknown`.)
 - `input_blind`: the OS reports user input that the recorder's hooks do
   not receive, typically because a window of an elevated process is in
   the foreground. Input events are missing from here until
-  `input_restored`.
+  `input_restored`, which is written at the first input the hooks
+  receive again: its `t_hns` is the time of that input, also while input
+  logging is paused (the event says nothing else about it).
 - `audio_endpoint`: the system audio device feeding the audio track.
   `unavailable` at the start means no output device existed; the track
   then holds silence until `restored`. Between `lost` and `restored` the
