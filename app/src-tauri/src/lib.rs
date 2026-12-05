@@ -13,7 +13,7 @@ use segcap_app_engine::engine::{
 use segcap_app_engine::real::RealEngine;
 use segcap_app_engine::shell::{
     seal_before_quit, tray_toggle, tray_toggle_enabled, tray_toggle_label, tray_tooltip, ExitGate,
-    StatusPusher,
+    StatusPusher, TrayShown,
 };
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -31,6 +31,9 @@ const MAIN: &str = "main";
 struct AppState {
     engine: Arc<dyn Engine>,
     tray: Mutex<Option<TrayHandles>>,
+    /// What the tray's toggle item reads, as last set. A click is taken
+    /// for what the item said, not for what the recorder is doing by then.
+    tray_shown: TrayShown,
     /// The pause shortcut currently registered with the OS, if any.
     hotkey: Mutex<Option<String>>,
     /// Closed while the app quits or installs an update: no recording
@@ -289,7 +292,9 @@ fn refresh_tray(app: &AppHandle, status: &Status) {
         return;
     };
     let _ = t.icon.set_tooltip(Some(tray_tooltip(status)));
-    let _ = t.toggle.set_text(tray_toggle_label(status.state));
+    if t.toggle.set_text(tray_toggle_label(status.state)).is_ok() {
+        app.state::<AppState>().tray_shown.set(status.state);
+    }
     let _ = t.toggle.set_enabled(tray_toggle_enabled(status));
 }
 
@@ -310,14 +315,18 @@ fn push_status(app: &AppHandle) {
 }
 
 fn toggle_recording(app: &AppHandle) {
+    // Taken now, on the thread the click arrived on: what the item read.
+    // An item that read "Stopping..." or "Stop recording" can only stop,
+    // also if the recorder is idle by the time the click is acted on.
+    let intent = app.state::<AppState>().tray_shown.clicked();
     let engine = app.state::<AppState>().engine.clone();
     let gate = app.state::<AppState>().gate.clone();
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        // Stops in every state that has a recording to end, also one the
-        // monitor is saving after an interruption: the engine remembers
-        // the stop and does not restart.
-        if let Err(e) = tray_toggle(&*engine, &gate) {
+        // A stop goes out in every state that has a recording to end, also
+        // one the monitor is saving after an interruption: the engine
+        // remembers the stop and does not restart.
+        if let Err(e) = tray_toggle(&*engine, &gate, intent) {
             let _ = app.emit(
                 "error",
                 engine::EngineError {
@@ -553,6 +562,7 @@ pub fn run() {
             app.manage(AppState {
                 engine,
                 tray: Mutex::new(None),
+                tray_shown: TrayShown::default(),
                 hotkey: Mutex::new(None),
                 gate,
                 exit: Mutex::new(()),

@@ -87,7 +87,14 @@ About section shows).
   The toggle reads "Starting..." or "Stopping..." while a change is under
   way. It is disabled while a recording starts. While one is being saved
   it still sends a stop: the recorder may have ended on its own and be
-  about to restart, and the stop keeps it stopped. Left
+  about to restart, and the stop keeps it stopped. A click is taken for
+  what the item read (`shell::TrayShown`), not for what the recorder is
+  doing by the time the click is handled: an item that read "Stop
+  recording" or "Stopping..." can only stop, and does nothing if the
+  recording is already over; an item that read "Start recording" can only
+  start, does nothing if a recording is running by then, and must have
+  read that for 750 ms, so a click aimed at "Stopping..." that lands just
+  after the label changed starts nothing. Left
   click shows the window. The tooltip shows the state, for example
   `segcap: recording 00:24:13`, `segcap: stopped, uploading 3 segments` or,
   with no server, `segcap: not recording, 3 segments on this PC`.

@@ -5,6 +5,7 @@
 use super::*;
 use crate::shell::{
     resume_after_install, seal_before_install, seal_before_quit, tray_toggle, ExitGate, Sealed,
+    TrayIntent,
 };
 use crate::store::{FileTokenStore, SETTINGS_FILE};
 use segcap_core::fsutil::sha256_file;
@@ -2796,7 +2797,7 @@ fn a_tray_stop_wins_while_the_monitor_is_sealing_an_interruption() {
     // offered "Stop recording" when it was clicked.
     gate.wait_entered();
     assert_eq!(e.status().state, RecorderState::Stopping);
-    tray_toggle(&*e, &h.gate).unwrap();
+    tray_toggle(&*e, &h.gate, TrayIntent::Stop).unwrap();
     gate.open();
     wait_state(&e, RecorderState::Idle);
     let st = e.status();
@@ -2817,7 +2818,7 @@ fn a_tray_stop_wins_while_the_monitor_is_sealing_an_interruption() {
         thread::spawn(move || e.stop_recording())
     };
     wait_state(&e, RecorderState::Stopping);
-    tray_toggle(&*e, &h.gate).unwrap();
+    tray_toggle(&*e, &h.gate, TrayIntent::Stop).unwrap();
     assert_eq!(e.status().state, RecorderState::Stopping);
     gate.open();
     stopper.join().unwrap().unwrap();
