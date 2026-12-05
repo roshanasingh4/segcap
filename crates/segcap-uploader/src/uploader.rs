@@ -7,8 +7,8 @@
 //! Sealed ----start----> Uploading --parts, events, complete--> Uploaded --poll--> Verified
 //!   |  ^                   |  ^                                   |
 //!   |  +---reset_upload----+  +-- same upload id: resume          +-- server `failed`:
-//!   |      (upload gone)         skipping journaled parts             reset and re-upload,
-//!   |                                                                 then Lost after
+//!   |      (upload gone, or      skipping journaled parts             reset and re-upload,
+//!   |       file went missing)                                        then Lost after
 //!   +-- file missing or changed --> Lost (+ `segment_lost` event)     max_retries
 //! ```
 //!
@@ -20,6 +20,14 @@
 //! server's verifier returned a definite verdict (`failed`) on
 //! `max_retries + 1` uploads in a row. Everything else (network trouble,
 //! conflicts, rejected or expired uploads) is retried with backoff, forever.
+//!
+//! "Gone" is decided in one place, the check before a `Sealed` segment's
+//! first byte leaves, and only when the session directory is there and the
+//! file is not. If the directory itself cannot be seen (an unplugged or
+//! not yet mounted volume, a network share that is down) the files may
+//! well come back, so that is retried like any other transient trouble. A
+//! file that disappears in the middle of an upload sends the segment back
+//! to `Sealed`, where the same check decides.
 
 use crate::client::{ApiClient, ApiError, Heartbeat, PartUrl, StartUpload};
 use crate::throttle::{RateMeter, Throttle};
@@ -677,7 +685,37 @@ pub fn completed_parts(layout: &[PartUrl], done: &[PartRow]) -> HashMap<u32, Str
 enum StepError {
     /// Presigned URLs were refused: fetch fresh ones and continue.
     RefreshUrls,
+    /// The segment file is no longer there to read.
+    FileMissing,
     Fail(String),
+}
+
+/// Whether a path is certainly absent. Any doubt (permission trouble, an
+/// I/O error) counts as "may exist".
+async fn is_missing(path: &Path) -> bool {
+    matches!(tokio::fs::try_exists(path).await, Ok(false))
+}
+
+/// What a `NotFound` on a sealed segment's file means.
+#[derive(Debug, PartialEq, Eq)]
+enum Absence {
+    /// The session directory is there and the file is not: it is gone.
+    Gone,
+    /// The directory cannot be seen either, or the file is back: the
+    /// storage may only be away for now.
+    Unsure,
+}
+
+async fn classify_absence(path: &Path) -> Absence {
+    let dir_present = match path.parent() {
+        Some(dir) => matches!(tokio::fs::try_exists(dir).await, Ok(true)),
+        None => false,
+    };
+    if dir_present && is_missing(path).await {
+        Absence::Gone
+    } else {
+        Absence::Unsure
+    }
 }
 
 /// Body of one part: `size` bytes of `path` from `offset`, read from disk
@@ -815,7 +853,15 @@ impl Inner {
             let path = row.path.clone();
             match tokio::task::spawn_blocking(move || digest_file(&path)).await? {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return self.lose(row, "segment file is missing".into()).await;
+                    return match classify_absence(&row.path).await {
+                        Absence::Gone => self.lose(row, "segment file is missing".into()).await,
+                        // Transient: retried with backoff until the
+                        // directory is back, then decided again.
+                        Absence::Unsure => Err(anyhow::anyhow!(
+                            "segment file and its session directory {} are not reachable",
+                            row.path.parent().unwrap_or(&row.path).display()
+                        )),
+                    };
                 }
                 Err(e) => return Err(e.into()),
                 Ok((size, sha)) if size != info.size_bytes || sha != info.sha256 => {
@@ -888,6 +934,17 @@ impl Inner {
                     tracing::info!(session = %id, index = idx, "presigned URLs refused; refreshing");
                     continue;
                 }
+                Err(StepError::FileMissing) => {
+                    // Without the file this upload can never finish, and
+                    // retrying its parts would go on forever. Back to
+                    // `Sealed`: the check there decides between lost and
+                    // "the volume is away", and a file that comes back is
+                    // uploaded from scratch.
+                    let m = "segment file went missing during the upload";
+                    tracing::warn!(session = %id, index = idx, "{m}");
+                    self.j(move |j| j.reset_upload(id, idx, m)).await?;
+                    return Ok(Outcome::Progress);
+                }
                 Err(StepError::Fail(e)) => anyhow::bail!(e),
             }
 
@@ -952,8 +1009,14 @@ impl Inner {
     }
 
     async fn put_part(&self, path: &Path, part: &PartUrl) -> Result<String, StepError> {
-        let etag = self
-            .with_retries("part PUT", || {
+        // The body is read from disk while it is sent, so a missing file
+        // shows up as a failed request, which looks transient. Check for it
+        // directly, before sending and after any failure.
+        if is_missing(path).await {
+            return Err(StepError::FileMissing);
+        }
+        let sent = self
+            .with_retries("part PUT", || async {
                 let body = part_body(
                     path.to_owned(),
                     part.offset,
@@ -961,9 +1024,16 @@ impl Inner {
                     self.throttle.clone(),
                     self.meter.clone(),
                 );
-                self.api.put_presigned(&part.url, body, part.size)
+                let r = self.api.put_presigned(&part.url, body, part.size).await;
+                if r.is_err() && is_missing(path).await {
+                    return Ok(None); // no point in retrying
+                }
+                r.map(Some)
             })
             .await?;
+        let Some(etag) = sent else {
+            return Err(StepError::FileMissing);
+        };
         if etag.is_empty() {
             return Err(StepError::Fail("storage returned no ETag".into()));
         }
@@ -1063,6 +1133,30 @@ async fn read_events(path: &Path) -> std::io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn absence_is_only_definite_inside_an_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("session");
+        let file = session_dir.join("seg_000000.mp4");
+
+        // Directory missing (volume away): not a verdict.
+        assert_eq!(classify_absence(&file).await, Absence::Unsure);
+        assert!(!is_missing(dir.path()).await);
+
+        // Directory there, file not: gone.
+        std::fs::create_dir(&session_dir).unwrap();
+        assert_eq!(classify_absence(&file).await, Absence::Gone);
+        assert!(is_missing(&file).await);
+
+        // The file is (back) there.
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(classify_absence(&file).await, Absence::Unsure);
+        assert!(!is_missing(&file).await);
+
+        // A path with no parent can never be called gone.
+        assert_eq!(classify_absence(Path::new("")).await, Absence::Unsure);
+    }
 
     #[test]
     fn gate_backs_off_and_recovers() {

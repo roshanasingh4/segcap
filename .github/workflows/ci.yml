@@ -59,6 +59,15 @@ jobs:
           $svc = Get-Service 'postgresql*' | Select-Object -First 1
           Set-Service -Name $svc.Name -StartupType Manual
           Start-Service -Name $svc.Name
+          # The service reports "running" before the server accepts connections.
+          $ready = Join-Path $env:PGBIN 'pg_isready.exe'
+          $deadline = (Get-Date).AddSeconds(30)
+          do {
+            & $ready -h localhost
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds 1
+          } while ((Get-Date) -lt $deadline)
+          if ($LASTEXITCODE -ne 0) { throw 'postgres did not become ready within 30 s' }
           $psql = Join-Path $env:PGBIN 'psql.exe'
           & $psql -U postgres -h localhost -v ON_ERROR_STOP=1 -c "CREATE ROLE segcap LOGIN SUPERUSER PASSWORD 'segcap'"
           if ($LASTEXITCODE -ne 0) { throw 'create role failed' }

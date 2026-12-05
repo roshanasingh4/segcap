@@ -70,11 +70,23 @@ impl Fixture {
 
     /// Write and seal segment `index` (2 fragments of 2 s each).
     fn seal(&self, index: u32, sample_size: u32) -> (SegmentInfo, Vec<u8>) {
+        self.begin(index);
+        self.finish(index, sample_size)
+    }
+
+    /// Open segment `index` in the journal (`Recording`).
+    fn begin(&self, index: u32) {
         let path = self.session_dir.join(segment_file_name(index));
         let events_path = self.session_dir.join(events_file_name(index));
         self.journal
             .begin_segment(self.session, index, &path, &events_path)
             .unwrap();
+    }
+
+    /// Write and seal a segment opened with [`Fixture::begin`].
+    fn finish(&self, index: u32, sample_size: u32) -> (SegmentInfo, Vec<u8>) {
+        let path = self.session_dir.join(segment_file_name(index));
+        let events_path = self.session_dir.join(events_file_name(index));
         let data = synth::simple_segment(2, 60, sample_size, index as u64 * 360_000);
         std::fs::write(&path, &data).unwrap();
         std::fs::write(
@@ -354,6 +366,219 @@ async fn missing_or_modified_file_is_lost() {
     task.await.unwrap().unwrap();
 }
 
+async fn session_detail(srv: &TestServer, session: SessionId) -> serde_json::Value {
+    reqwest::Client::new()
+        .get(srv.url(&format!("/v1/sessions/{session}")))
+        .bearer_auth(VIEWER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+/// A session can reach its final state while its last segment is still
+/// being sealed. The final state then goes out without a segment count, and
+/// the server keeps the playlist open; once the count is known the state is
+/// sent again with it, and only then does the playlist end.
+#[tokio::test]
+async fn segment_count_follows_a_final_state_sent_without_it() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    fx.seal(0, 1000);
+    fx.begin(1);
+    fx.journal
+        .set_session_state(fx.session, SessionState::Stopped)
+        .unwrap();
+    let playlist = || async {
+        reqwest::Client::new()
+            .get(srv.url(&format!("/v1/sessions/{}/playlist.m3u8", fx.session)))
+            .bearer_auth(VIEWER_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    };
+
+    let (stop, task, handle) = start_uploader(&srv, &token, &fx.journal, 3);
+    wait_for("segment 0 verified", || {
+        fx.state(0) == SegmentState::Verified
+    })
+    .await;
+    let mut detail = serde_json::Value::Null;
+    for _ in 0..200 {
+        detail = session_detail(&srv, fx.session).await;
+        if detail["state"] == "stopped" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(detail["state"], "stopped");
+    assert_eq!(detail["segment_count"], serde_json::Value::Null);
+    let open = playlist().await;
+    assert!(open.contains("segments/0/media"), "{open}");
+    assert!(!open.contains("#EXT-X-ENDLIST"), "{open}");
+
+    // The last segment is sealed: the count goes out, the playlist ends.
+    fx.finish(1, 1000);
+    handle.notify();
+    wait_for("segment 1 verified", || {
+        fx.state(1) == SegmentState::Verified
+    })
+    .await;
+    let mut text = String::new();
+    for _ in 0..200 {
+        text = playlist().await;
+        if text.ends_with("#EXT-X-ENDLIST\n") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(text.ends_with("#EXT-X-ENDLIST\n"), "{text}");
+    assert!(text.starts_with(&open), "{text}");
+    assert_eq!(session_detail(&srv, fx.session).await["segment_count"], 2);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// The session directory itself is unreachable (an unplugged volume): that
+/// says nothing about the file, so the segment is retried, not tombstoned,
+/// and uploads once the directory is back.
+#[tokio::test]
+async fn unreachable_session_directory_is_retried_not_lost() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    fx.seal(0, 1000);
+    let away = fx.session_dir.with_extension("away");
+    std::fs::rename(&fx.session_dir, &away).unwrap();
+
+    let (stop, task, _handle) = start_uploader(&srv, &token, &fx.journal, 3);
+    // Several tries, each recorded, none of them a verdict.
+    wait_for("retries while the directory is away", || {
+        let row = fx.journal.segment(fx.session, 0).unwrap().unwrap();
+        assert_eq!(row.state, SegmentState::Sealed, "{:?}", row.last_error);
+        row.attempts >= 2
+    })
+    .await;
+    let row = fx.journal.segment(fx.session, 0).unwrap().unwrap();
+    assert!(
+        row.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("not reachable"),
+        "{:?}",
+        row.last_error
+    );
+    let lost_events = fx
+        .journal
+        .events(fx.session)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.1 == "segment_lost")
+        .count();
+    assert_eq!(lost_events, 0);
+
+    std::fs::rename(&away, &fx.session_dir).unwrap();
+    wait_for("segment verified", || fx.state(0) == SegmentState::Verified).await;
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// Puts segment `index` in `Uploading`, as a previous run that got as far as
+/// starting the upload would have left it.
+async fn begin_upload(srv: &TestServer, token: &str, fx: &Fixture, info: &SegmentInfo) {
+    let api = ApiClient::new(&srv.base_url, token);
+    api.register_session(&meta(fx.session)).await.unwrap();
+    fx.journal.mark_session_registered(fx.session).unwrap();
+    let events = std::fs::read(fx.session_dir.join(events_file_name(info.index))).unwrap();
+    let start = api
+        .start_upload(
+            info,
+            events.len() as u64,
+            &hex::encode(Sha256::digest(&events)),
+            5 * MIB,
+        )
+        .await
+        .unwrap();
+    fx.journal
+        .start_upload(fx.session, info.index, &start.upload_id)
+        .unwrap();
+    assert_eq!(fx.state(info.index), SegmentState::Uploading);
+}
+
+/// A file that disappears while its segment is `Uploading` must not be
+/// retried forever: the upload is reset and the sealed-file check decides.
+#[tokio::test]
+async fn file_missing_while_uploading_is_lost() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    let (info, _) = fx.seal(0, 1000);
+    begin_upload(&srv, &token, &fx, &info).await;
+    std::fs::remove_file(fx.path(0)).unwrap();
+
+    let (stop, task, _handle) = start_uploader(&srv, &token, &fx.journal, 3);
+    wait_for("segment lost", || fx.state(0) == SegmentState::Lost).await;
+    let row = fx.journal.segment(fx.session, 0).unwrap().unwrap();
+    assert_eq!(row.upload_id, None, "the upload was reset first");
+    let api = ApiClient::new(&srv.base_url, &token);
+    let mut state = String::new();
+    for _ in 0..100 {
+        state = api.segment_status(fx.session, 0).await.unwrap().state;
+        if state == "lost" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(state, "lost");
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// The same, but the whole directory is away: reset, retried, and uploaded
+/// from scratch when it returns.
+#[tokio::test]
+async fn directory_missing_while_uploading_recovers() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    let (info, _) = fx.seal(0, 1000);
+    begin_upload(&srv, &token, &fx, &info).await;
+    let away = fx.session_dir.with_extension("away");
+    std::fs::rename(&fx.session_dir, &away).unwrap();
+
+    let (stop, task, _handle) = start_uploader(&srv, &token, &fx.journal, 3);
+    wait_for("upload reset, then retried as sealed", || {
+        let row = fx.journal.segment(fx.session, 0).unwrap().unwrap();
+        assert_ne!(row.state, SegmentState::Lost, "{:?}", row.last_error);
+        row.state == SegmentState::Sealed
+            && row
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("not reachable")
+    })
+    .await;
+
+    std::fs::rename(&away, &fx.session_dir).unwrap();
+    wait_for("segment verified", || fx.state(0) == SegmentState::Verified).await;
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn recorder_to_playlist() {
     use segcap_core::model::HNS_PER_SEC;
@@ -504,8 +729,10 @@ async fn recorder_to_playlist() {
         .await
         .unwrap()
         .unwrap();
+        // Only the exit status: ffmpeg builds differ in what they print at
+        // `-v error` for streams that decode fine.
         assert!(
-            out.status.success() && out.stderr.is_empty(),
+            out.status.success(),
             "ffmpeg: {}",
             String::from_utf8_lossy(&out.stderr)
         );
