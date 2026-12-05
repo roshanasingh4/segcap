@@ -207,7 +207,11 @@ How releases are built, signed, rolled out and halted is in
   bundle is waiting when the user quits, it is installed after the
   recording is sealed and the app is not started again. Quit clicked
   while an install is under way is not lost: it runs as soon as the
-  install has either ended the process or given up.
+  install has either ended the process or given up. If the install is
+  given up and its seal had ended a recording (one that began just
+  before the gate closed, or a restart that was pending), recording
+  starts again in a new session (`shell::resume_after_install`), unless
+  the app is quitting.
 - **The channel is asked again right before the installer runs**
   (`update::install_gate`), with a ten second limit. The bundle is
   installed only if the channel still offers exactly that version to this
@@ -284,8 +288,8 @@ The plugin's own webview commands are not granted in
   window or from the tray. A restart
   is a start: it goes through the exit gate, so none begins while the app
   quits (the pending one is cancelled) or installs an update (it is
-  held), and one that is already starting is waited for and its session
-  sealed. The new session
+  held, then cancelled by the installer's seal), and one that is already
+  starting is waited for and its session sealed. The new session
   carries a `session_continues` event naming the one it continues, and
   says so in `Status.notices`, next to the recorder's own notices (an
   encoder fallback, an applied size or rate limit). `Status.fps` is the

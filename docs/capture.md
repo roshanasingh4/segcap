@@ -213,8 +213,12 @@ and waits for an application restart.
 A restart also goes through the app's exit gate, like a start by the
 user. Once the app is quitting, a pending restart is cancelled and an
 interruption leaves nothing pending. While an update is being installed
-a pending restart is held; the installer's seal then cancels it, and if
-the install is given up first the restart goes ahead. A restart that is
+a pending restart is held, and the installer's seal then cancels it, as
+it ends a recording that began just before the gate closed. If the
+install is given up after the seal (the channel no longer offers the
+update, the installer does not start), the app starts recording again in
+a new session; only if it is given up before the seal does the held
+restart itself go ahead. A restart that is
 already inside the recorder's start when the gate closes is waited for,
 and the session it started is sealed before the process ends. An update
 is never installed over a pending restart: "Install and restart" is

@@ -1651,10 +1651,11 @@ impl Inner {
         //
         //     The restart is a start like any other, so it asks the exit
         //     gate. While an update is being installed it is held: it
-        //     stays pending and is looked at again on the next pass (the
+        //     stays pending and is looked at again on the next pass. The
         //     installer's seal cancels it; if the install is given up
-        //     first, it goes ahead). While the app is quitting it is
-        //     cancelled: nothing starts any more.
+        //     after that, the app starts recording again itself
+        //     (`shell::resume_after_install`). While the app is quitting
+        //     it is cancelled: nothing starts any more.
         enum Due {
             No,
             Go(StartPermit),

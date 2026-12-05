@@ -26,7 +26,7 @@
 //! nothing is installed: not on quit, and not on "Install and restart".
 
 use super::{AppState, CmdResult, CommandError, QUIT_SEAL_TIMEOUT};
-use segcap_app_engine::shell::{seal_before_quit, Leaving};
+use segcap_app_engine::shell::{resume_after_install, seal_before_install, Leaving, Sealed};
 use segcap_app_engine::store::default_config_dir;
 use segcap_app_engine::update::{
     self, AfterCheck, BuildInputs, BuildUpdater, InstallGate, Recheck, Schedule, UpdateRecord,
@@ -440,13 +440,17 @@ fn install_now(app: &AppHandle) -> CmdResult<()> {
     }
     publish(app);
 
+    // How the seal below left the recorder: a recording it ended is
+    // started again if the install is given up.
+    let sealed: Sealed;
     // (what went wrong, keep the bundle, the app was already torn down)
     let (error, keep, torn_down) = 'attempt: {
         // A start that got in before the gate closed returns first; its
         // recording, like one that began since the check above, is sealed,
         // not cut.
         state.gate.wait_for_starts(QUIT_SEAL_TIMEOUT);
-        if !seal_before_quit(&state.engine, QUIT_SEAL_TIMEOUT) {
+        sealed = seal_before_install(&state.engine, QUIT_SEAL_TIMEOUT);
+        if !sealed.idle {
             break 'attempt ("the recorder did not come to rest".to_string(), true, false);
         }
         match confirm_install(app) {
@@ -481,6 +485,23 @@ fn install_now(app: &AppHandle) -> CmdResult<()> {
     }
     updates.tracker.lock().unwrap().install_failed(&error, keep);
     state.gate.end_install();
+    // The update did not happen. A recording the seal ended goes on, in a
+    // new session, unless the app was torn down or is quitting. Still
+    // under `exit`: a quit asked for meanwhile seals this one too.
+    if !torn_down {
+        if let Err(e) = resume_after_install(&*state.engine, &state.gate, sealed) {
+            let _ = app.emit(
+                "error",
+                segcap_app_engine::engine::EngineError {
+                    code: "install".into(),
+                    message: format!(
+                        "The recording that was stopped for the update could not be started again: {e}"
+                    ),
+                },
+            );
+        }
+        super::push_status(app);
+    }
     let status = publish(app);
     // A quit asked for meanwhile runs now (and exits a torn down app).
     drop(exit);

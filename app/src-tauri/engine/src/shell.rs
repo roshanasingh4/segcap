@@ -38,11 +38,14 @@ impl Leaving {
 /// Every start goes through it: the user's (the window and the tray) and
 /// the engine's own restart of an interrupted recording. A restart whose
 /// moment comes while the gate is closed does not begin: it is cancelled
-/// when the app is quitting and held while an update is being installed
-/// (the seal then cancels it; if the install is given up before that, it
-/// goes ahead). A restart already inside the recorder's start holds a
-/// permit like any start, so the closer waits for it and seals the session
-/// it started.
+/// when the app is quitting and held while an update is being installed.
+/// The installer's seal then cancels it, like it stops a recording that
+/// got in before the gate closed. If the install is given up after that
+/// (the channel withdrew the update, the installer did not start), a
+/// recording the seal ended is started again, as a new session: see
+/// [`resume_after_install`]. A restart already inside the recorder's
+/// start holds a permit like any start, so the closer waits for it and
+/// seals the session it started.
 ///
 /// Quitting closes the gate for good. An install closes it until the
 /// installer runs or the attempt is given up (`end_install`); a quit asked
@@ -345,12 +348,37 @@ pub fn tray_tooltip(status: &Status) -> String {
 /// time allowed here. A helper that is still running at the deadline is
 /// left behind; the process is about to exit.
 pub fn seal_before_quit<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duration) -> bool {
+    seal_before_install(engine, timeout).idle
+}
+
+/// How [`seal_before_install`] left the recorder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sealed {
+    /// The recorder is idle.
+    pub idle: bool,
+    /// The seal itself ended a recording, or cancelled a restart that was
+    /// pending: one that got in between the check that nothing records
+    /// and the closing of the gate. A stop the user had already asked for
+    /// does not count.
+    pub ended_recording: bool,
+}
+
+/// [`seal_before_quit`] for an install, which unlike a quit can be given
+/// up: also says whether the seal ended a recording, so that it can be
+/// started again then ([`resume_after_install`]).
+pub fn seal_before_install<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duration) -> Sealed {
     let deadline = Instant::now() + timeout;
     let left = || deadline.saturating_duration_since(Instant::now());
     let mut stopping: Option<mpsc::Receiver<()>> = None;
+    let mut ended_recording = false;
     loop {
         match engine.status().state {
-            RecorderState::Idle => return true,
+            RecorderState::Idle => {
+                return Sealed {
+                    idle: true,
+                    ended_recording,
+                }
+            }
             // A pending restart is cancelled the same way a recording is
             // stopped; an attempt that is under way is stopped as soon as
             // it has started.
@@ -368,7 +396,10 @@ pub fn seal_before_quit<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duration) 
                         let _ = done_tx.send(());
                     });
                 match spawned {
-                    Ok(_) => stopping = Some(done),
+                    Ok(_) => {
+                        stopping = Some(done);
+                        ended_recording = true;
+                    }
                     Err(e) => eprintln!("stop on quit could not start: {e}"),
                 }
             }
@@ -378,8 +409,11 @@ pub fn seal_before_quit<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duration) 
             | RecorderState::Stopping => {}
         }
         if left().is_zero() {
-            eprintln!("quitting before the recording was sealed; it is repaired on the next start");
-            return false;
+            eprintln!("the recording was not sealed in time; if the app exits now it is repaired on the next start");
+            return Sealed {
+                idle: false,
+                ended_recording,
+            };
         }
         let pause = Duration::from_millis(50).min(left());
         match &stopping {
@@ -395,6 +429,31 @@ pub fn seal_before_quit<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duration) 
             }
             None => std::thread::sleep(pause),
         }
+    }
+}
+
+/// An install was given up after its seal: starts recording again if the
+/// seal ended a recording (or cancelled a pending restart), so that an
+/// update that does not happen costs a few seconds of recording and not
+/// the rest of it. Call after [`ExitGate::end_install`]. Returns whether a
+/// recording was started.
+///
+/// Nothing starts when the seal ended nothing, when the recorder did not
+/// come to rest (it is not known what a start would meet), or when the
+/// app is quitting by now. The recording is a new session, started like
+/// one by the user and through the same gate.
+pub fn resume_after_install<E: Engine + ?Sized>(
+    engine: &E,
+    gate: &Arc<ExitGate>,
+    sealed: Sealed,
+) -> EngineResult<bool> {
+    if !(sealed.idle && sealed.ended_recording) {
+        return Ok(false);
+    }
+    match gate.enter_start() {
+        Ok(_permit) => engine.start_recording().map(|()| true),
+        // Quitting, or the next install has begun: either seals for itself.
+        Err(_) => Ok(false),
     }
 }
 

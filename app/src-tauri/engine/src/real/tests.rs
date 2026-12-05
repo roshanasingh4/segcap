@@ -3,7 +3,9 @@
 //! thing (settings and enrollment files, token store, recovery, uploader).
 
 use super::*;
-use crate::shell::{seal_before_quit, tray_toggle, ExitGate};
+use crate::shell::{
+    resume_after_install, seal_before_install, seal_before_quit, tray_toggle, ExitGate, Sealed,
+};
 use crate::store::{FileTokenStore, SETTINGS_FILE};
 use segcap_core::fsutil::sha256_file;
 use segcap_core::model::{
@@ -2977,6 +2979,98 @@ fn a_suspend_notice_without_sleep_counts_against_the_budget() {
 /* ------------------------------------------------------------------ */
 
 #[test]
+fn a_recording_sealed_for_an_install_goes_on_when_the_install_is_given_up() {
+    let h = Harness::new();
+    let e = Arc::new(h.engine());
+    let seal = |e: &Arc<RealEngine>| seal_before_install(e, Duration::from_secs(20));
+    let recording = Sealed {
+        idle: true,
+        ended_recording: true,
+    };
+
+    // A recording got in between the installer's check and the gate
+    // closing. The seal ends it.
+    e.start_recording().unwrap();
+    let first = h.session().id;
+    h.gate.begin_install().unwrap();
+    assert!(h.gate.wait_for_starts(Duration::from_secs(5)));
+    let sealed = seal(&e);
+    assert_eq!(sealed, recording);
+    assert_eq!(e.status().state, RecorderState::Idle);
+    // While the install is under way nothing starts, also not this.
+    assert!(matches!(
+        resume_after_install(&*e, &h.gate, sealed),
+        Ok(false)
+    ));
+    assert_eq!(h.fake.starts(), 1);
+    // The channel withdraws the update: the install is given up, and the
+    // recording goes on in a new session.
+    h.gate.end_install();
+    assert!(matches!(
+        resume_after_install(&*e, &h.gate, sealed),
+        Ok(true)
+    ));
+    assert_eq!(e.status().state, RecorderState::Recording);
+    assert_eq!(h.fake.starts(), 2);
+    assert_ne!(h.session().id, first);
+    assert!(h.gate.wait_for_starts(Duration::ZERO));
+
+    // The same for a restart that was pending and held at the gate: the
+    // seal cancels it, the give-up starts a recording in its place.
+    h.session()
+        .fail_with(StopReason::DisplayLost, "the monitor is gone");
+    wait_state(&e, RecorderState::Resuming);
+    h.gate.begin_install().unwrap();
+    h.fake.awake_for(60);
+    e.tick_now();
+    thread::sleep(TICK * 3);
+    assert_eq!(h.fake.starts(), 2, "held while the update is installed");
+    let sealed = seal(&e);
+    assert_eq!(sealed, recording);
+    assert!(lock(&e.inner.rec).pending.is_none());
+    h.gate.end_install();
+    assert!(matches!(
+        resume_after_install(&*e, &h.gate, sealed),
+        Ok(true)
+    ));
+    assert_eq!(e.status().state, RecorderState::Recording);
+    assert_eq!(h.fake.starts(), 3);
+    e.stop_recording().unwrap();
+
+    // Nothing was recording: giving up starts nothing.
+    h.gate.begin_install().unwrap();
+    let sealed = seal(&e);
+    assert_eq!(
+        sealed,
+        Sealed {
+            idle: true,
+            ended_recording: false
+        }
+    );
+    h.gate.end_install();
+    assert!(matches!(
+        resume_after_install(&*e, &h.gate, sealed),
+        Ok(false)
+    ));
+    assert_eq!(e.status().state, RecorderState::Idle);
+
+    // Quit was clicked while the install ran: the recording stays ended.
+    e.start_recording().unwrap();
+    h.gate.begin_install().unwrap();
+    let sealed = seal(&e);
+    assert_eq!(sealed, recording);
+    assert!(h.gate.begin_quit());
+    h.gate.end_install();
+    assert!(matches!(
+        resume_after_install(&*e, &h.gate, sealed),
+        Ok(false)
+    ));
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert_eq!(h.fake.starts(), 4);
+    assert!(h.errors().is_empty());
+}
+
+#[test]
 fn a_pending_restart_does_not_start_once_the_gate_is_closed() {
     let h = Harness::new();
     let e = h.engine();
@@ -2998,7 +3092,8 @@ fn a_pending_restart_does_not_start_once_the_gate_is_closed() {
     let st = e.status();
     assert_eq!(st.state, RecorderState::Resuming);
     assert!(st.last_error.is_none() && h.errors().is_empty());
-    // The install is given up: the restart goes ahead.
+    // The install is given up before its seal (nothing was ready to
+    // install after all): the restart goes ahead.
     h.gate.end_install();
     wait_state(&e, RecorderState::Recording);
     assert_eq!(h.fake.starts(), 2);
