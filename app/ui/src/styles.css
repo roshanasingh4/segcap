@@ -178,6 +178,9 @@ legend {
   padding-left: 10px;
   box-shadow: inset 3px 0 0 var(--amber);
 }
+.redacting {
+  font-weight: 560;
+}
 .link {
   font: inherit;
   color: var(--cobalt);
@@ -556,6 +559,16 @@ legend {
 }
 .field[aria-invalid="true"] {
   border-color: var(--tally);
+}
+textarea.field {
+  min-height: 76px;
+  padding: 7px 10px;
+  line-height: 1.45;
+  resize: vertical;
+}
+.switch:disabled {
+  cursor: default;
+  opacity: 0.6;
 }
 .mono-field {
   font-family: var(--font-tc);

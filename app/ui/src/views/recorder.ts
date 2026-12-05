@@ -2,7 +2,7 @@ import { h, replace } from "../dom";
 import { bytes, plural, rate, timecode } from "../format";
 import type { App, View } from "../main";
 import { isBusy, transportCommand, transportNotice } from "../transport";
-import type { SegmentState, Status } from "../types";
+import type { RedactionReason, SegmentState, Status } from "../types";
 
 const TILE_LABEL: Record<SegmentState, string> = {
   recording: "Recording",
@@ -17,6 +17,17 @@ const TILE_LABEL: Record<SegmentState, string> = {
 function tileLabel(state: SegmentState, uploading: boolean): string {
   return state === "sealed" && !uploading ? "Saved on this PC" : TILE_LABEL[state];
 }
+
+/** What is being left out right now, and why, in one line. */
+const REDACTING: Record<RedactionReason, string> = {
+  blocked_app: "Not recording this window: the program is on your never-recorded list. Video is black, audio is silent, input is not saved.",
+  not_allowed_app: "Not recording this window: the program is not on your list of programs to record. Video is black, audio is silent, input is not saved.",
+  secure_desktop: "Not recording: the PC is locked or a Windows security prompt is open.",
+  unknown_app: "Not recording this window: segcap cannot tell which program it belongs to.",
+  password_field: "Leaving out keys: a password field has the focus.",
+  unknown_focus: "Leaving out keys: segcap cannot tell whether this is a password field.",
+  other: "Part of the recording is being left out.",
+};
 
 const METER_CELLS = 24;
 /** Percent per meter cell: 24 cells span 0 to 24 %, enough for a recorder. */
@@ -63,7 +74,9 @@ export function recorderView(app: App): View {
   const sub = h("p", { class: "sub" });
   // What the running session wants known that is not an error.
   const notes = h("p", { class: "priv-warn", hidden: true });
-  const transport = h("section", { class: "unit transport", "aria-label": "Recording" }, recKey, h("div", { class: "readout" }, tc, tcLive, sub, notes));
+  // What is being left out of the recording right now.
+  const redacting = h("p", { class: "priv-warn redacting", role: "status", hidden: true });
+  const transport = h("section", { class: "unit transport", "aria-label": "Recording" }, recKey, h("div", { class: "readout" }, tc, tcLive, sub, redacting, notes));
 
   /* Overhead */
   const cpu = meter("CPU");
@@ -272,6 +285,10 @@ export function recorderView(app: App): View {
 
     notes.hidden = !s.notices.length;
     notes.textContent = s.notices.join(" ");
+    const leftOut = recording && s.redaction ? (REDACTING[s.redaction] ?? REDACTING.other) : "";
+    redacting.hidden = !leftOut;
+    // Only on a change: a status arrives twice a second.
+    if (redacting.textContent !== leftOut) redacting.textContent = leftOut;
 
     cpu.set(s.cpu_percent);
     gpu.set(s.gpu_percent);

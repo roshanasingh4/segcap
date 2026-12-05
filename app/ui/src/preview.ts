@@ -31,6 +31,11 @@ export class PreviewBackend implements Backend {
     input_logging: true,
     record_window_titles: true,
     pause_hotkey: "Ctrl+Shift+F9",
+    redaction: {
+      blocklist: [{ exe: "1Password.exe" }, { exe: "Bitwarden.exe" }, { exe: "KeePassXC.exe" }, { exe: "msedge.exe", title: "[InPrivate]" }, { exe: "firefox.exe", title: "Private Browsing" }],
+      allow_only: false,
+      allowlist: [],
+    },
   };
   private enrolled = false;
   private hotkeyOk = true;
@@ -200,6 +205,7 @@ export class PreviewBackend implements Backend {
       encoder_name: this.settings.encoder === "software" ? "Microsoft H.264 Video Encoder MFT" : "NVIDIA H.264 Encoder MFT",
       hardware_encoder: this.settings.encoder !== "software",
       input_logging: this.settings.input_logging,
+      redaction: null,
       backlog_segments: this.queue.length,
       backlog_bytes: this.queue.reduce((a, q) => a + q.size - q.sent, 0),
       upload_rate_bps: this.rate,
@@ -264,6 +270,7 @@ export class PreviewBackend implements Backend {
         if (!s.data_dir.trim()) throw { code: "invalid", message: "Choose a data folder for segments and the journal." };
         if (!/^([a-z]:\\|\\\\|\/)/i.test(s.data_dir.trim())) throw { code: "invalid", message: "Enter the data folder as a full path, for example C:\\Users\\you\\AppData\\Local\\segcap-data." };
         if (!s.pause_hotkey.trim()) throw { code: "invalid", message: "Set a shortcut for pausing input logging, for example Ctrl+Shift+F9." };
+        if (s.redaction.allow_only && !s.redaction.allowlist.length) throw { code: "invalid", message: "Add at least one program to record, or turn off recording only listed programs: with an empty list nothing would be recorded." };
         if (s.pause_hotkey !== this.settings.pause_hotkey) this.hotkeyOk = true;
         // Only enroll changes the server.
         this.settings = { ...s, server_url: this.settings.server_url };

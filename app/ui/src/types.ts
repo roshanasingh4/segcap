@@ -42,6 +42,8 @@ export interface Status {
   encoder_name: string;
   hardware_encoder: boolean;
   input_logging: boolean;
+  /** Why the recording is being redacted right now; null while nothing is. */
+  redaction: RedactionReason | null;
   backlog_segments: number;
   backlog_bytes: number;
   /** Bytes per second. */
@@ -77,6 +79,27 @@ export interface Status {
   hotkey_registered: boolean;
 }
 
+/**
+ * segcap_core::redaction::RedactionReason. "password_field" and
+ * "unknown_focus" leave out keys only; the others also black the video and
+ * silence the audio.
+ */
+export type RedactionReason = "password_field" | "blocked_app" | "not_allowed_app" | "secure_desktop" | "unknown_app" | "unknown_focus" | "other";
+
+/** One program, optionally only the windows whose title contains `title`. */
+export interface AppRule {
+  exe: string;
+  title?: string;
+}
+
+export interface RedactionRules {
+  /** Programs that are never recorded. */
+  blocklist: AppRule[];
+  /** Record only the programs on `allowlist`. */
+  allow_only: boolean;
+  allowlist: AppRule[];
+}
+
 export type EncoderPreference = "auto" | "hardware" | "software";
 export type CaptureMethod = "auto" | "graphics_capture" | "desktop_duplication";
 
@@ -93,6 +116,7 @@ export interface Settings {
   input_logging: boolean;
   record_window_titles: boolean;
   pause_hotkey: string;
+  redaction: RedactionRules;
 }
 
 export interface Enrollment {
