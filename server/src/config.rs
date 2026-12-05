@@ -51,6 +51,14 @@ pub struct Limits {
     pub max_concurrent_requests: usize,
     /// Per-request deadline; slower requests are cut off with 503.
     pub request_timeout: Duration,
+    /// Watermark long polls waiting at once in this process. A waiting
+    /// long poll holds no request slot; this is its own cap. Over it, a
+    /// long poll is answered at once with the current state.
+    pub max_long_polls: usize,
+    /// Of those, how many one device may hold.
+    pub max_long_polls_per_device: usize,
+    /// Of those, how many the viewer token may hold.
+    pub max_long_polls_per_viewer: usize,
 }
 
 /// Segment indexes are formatted with six digits in object keys.
@@ -68,6 +76,9 @@ impl Default for Limits {
             max_events_per_session: 100_000,
             max_concurrent_requests: 512,
             request_timeout: Duration::from_secs(30),
+            max_long_polls: 4096,
+            max_long_polls_per_device: 8,
+            max_long_polls_per_viewer: 256,
         }
     }
 }
@@ -229,6 +240,21 @@ impl Config {
                 d.request_timeout.as_secs(),
                 1..=3600,
             )?),
+            max_long_polls: num(
+                "SEGCAP_MAX_LONG_POLLS",
+                d.max_long_polls as u64,
+                0..=1_000_000,
+            )? as usize,
+            max_long_polls_per_device: num(
+                "SEGCAP_MAX_LONG_POLLS_PER_DEVICE",
+                d.max_long_polls_per_device as u64,
+                0..=1_000_000,
+            )? as usize,
+            max_long_polls_per_viewer: num(
+                "SEGCAP_MAX_LONG_POLLS_PER_VIEWER",
+                d.max_long_polls_per_viewer as u64,
+                0..=1_000_000,
+            )? as usize,
         };
 
         let stale_after =

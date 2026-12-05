@@ -15,7 +15,9 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::Router;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::OwnedSemaphorePermit;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
@@ -79,32 +81,52 @@ where
     }
 }
 
+/// A request's place under the global concurrency cap. Handlers that are
+/// about to wait for a long time without doing work (the watermark long
+/// poll) take it from the request extensions and give it back early.
+#[derive(Clone)]
+pub struct RequestSlot(Arc<Mutex<Option<OwnedSemaphorePermit>>>);
+
+impl RequestSlot {
+    /// Give the place back now instead of when the request ends.
+    pub fn release(&self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+    }
+}
+
 /// Global concurrency cap and per-request deadline for the API. Excess
-/// load is refused at once with 503 rather than queued.
-async fn admission(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let Ok(_permit) = state.request_slots.clone().try_acquire_owned() else {
+/// load is refused at once with 503 rather than queued. A waiting long
+/// poll gives its slot back while it waits (see [`RequestSlot`]); the
+/// deadline still applies to it.
+async fn admission(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let Ok(permit) = state.request_slots.clone().try_acquire_owned() else {
         tracing::warn!("request refused: concurrency limit reached");
         return ApiError::unavailable("server is busy; retry later").into_response();
     };
-    match tokio::time::timeout(state.config.limits.request_timeout, next.run(req)).await {
+    let slot = RequestSlot(Arc::new(Mutex::new(Some(permit))));
+    req.extensions_mut().insert(slot.clone());
+    let res = tokio::time::timeout(state.config.limits.request_timeout, next.run(req)).await;
+    slot.release();
+    match res {
         Ok(res) => res,
         Err(_) => ApiError::unavailable("request timed out").into_response(),
     }
 }
 
-/// Per-request counter for `/metrics`, labelled with the route template
-/// (never the raw path: ids would make the label set unbounded).
+/// Per-request counter for `/metrics`. It runs before authentication and
+/// for paths that match nothing, so every label comes from a closed set:
+/// the route template (never the raw path), a fixed list of methods and a
+/// fixed list of statuses (see [`crate::metrics`]).
 async fn count_requests(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let method = req.method().as_str().to_owned();
+    let method = req.method().clone();
     let route = req
         .extensions()
         .get::<axum::extract::MatchedPath>()
-        .map(|p| p.as_str().to_owned())
-        .unwrap_or_else(|| "unmatched".to_owned());
+        .map(|p| p.as_str().to_owned());
     let res = next.run(req).await;
     state
         .metrics
-        .request(&method, &route, res.status().as_u16());
+        .request(&method, route.as_deref(), res.status().as_u16());
     res
 }
 
@@ -140,6 +162,10 @@ pub fn router(state: AppState) -> Router {
             get(watermark::device_watermark),
         )
         .route("/sessions/{session_id}/playlist.m3u8", get(read::playlist))
+        .route(
+            "/sessions/{session_id}/segments",
+            get(read::session_segments),
+        )
         .route(
             "/sessions/{session_id}/segments/{index}",
             get(read::segment_status),

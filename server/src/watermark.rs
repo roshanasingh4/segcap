@@ -28,7 +28,11 @@
 //! Long polling uses `LISTEN/NOTIFY`: [`advance`] sends the session id on
 //! [`CHANNEL`] (delivered at commit, to every server process), one listener
 //! task per process fans it out on a broadcast channel, and a waiting
-//! request holds no database connection while it waits.
+//! request holds no database connection and no API request slot while it
+//! waits. Waiting requests have their own caps instead ([`LongPolls`]).
+//! Every change of a session's watermark view sends a notification: an
+//! advance, a segment that starts or finishes uploading, a verdict, a
+//! tombstone, a session state change.
 
 use crate::AppState;
 use chrono::{DateTime, Utc};
@@ -291,17 +295,128 @@ pub async fn load(state: &AppState, session: Uuid) -> sqlx::Result<Option<Waterm
     Ok(row.map(Into::into))
 }
 
-/// Long poll: return the session's watermark as soon as `final_through`
-/// is above `after`, the view changes in any other way (the blocking
-/// segment failed, the session ended, ...), or `wait` runs out, whichever
-/// is first. `None`: no such session. No database connection is held
-/// between looks.
+/// Who holds a long poll, for the per-caller caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Waiter {
+    Device(Uuid),
+    /// The viewer token (there is one).
+    Viewer,
+    /// Server-internal callers; only the process-wide cap applies.
+    Internal,
+}
+
+#[derive(Default)]
+struct LongPollCounts {
+    total: usize,
+    viewer: usize,
+    devices: std::collections::HashMap<Uuid, usize>,
+}
+
+/// Admission for waiting long polls. A waiting long poll holds no API
+/// request slot (it would starve heartbeats and uploads for up to
+/// [`MAX_WAIT`]); it is counted here instead: per device, for the viewer
+/// token, and in total. The map holds an entry only for devices that are
+/// waiting right now, so it is bounded by the total cap.
+#[derive(Default)]
+pub struct LongPolls {
+    counts: std::sync::Mutex<LongPollCounts>,
+}
+
+/// One waiting long poll; gives its place back when dropped.
+pub struct LongPollPermit {
+    polls: std::sync::Arc<LongPolls>,
+    who: Waiter,
+}
+
+impl LongPolls {
+    /// Take a place for `who`, or `None` if a cap is reached.
+    pub fn try_enter(
+        self: &std::sync::Arc<Self>,
+        who: Waiter,
+        limits: &crate::config::Limits,
+    ) -> Option<LongPollPermit> {
+        let mut c = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+        if c.total >= limits.max_long_polls {
+            return None;
+        }
+        match who {
+            Waiter::Device(id) => {
+                let n = c.devices.get(&id).copied().unwrap_or(0);
+                if n >= limits.max_long_polls_per_device {
+                    return None;
+                }
+                c.devices.insert(id, n + 1);
+            }
+            Waiter::Viewer => {
+                if c.viewer >= limits.max_long_polls_per_viewer {
+                    return None;
+                }
+                c.viewer += 1;
+            }
+            Waiter::Internal => {}
+        }
+        c.total += 1;
+        Some(LongPollPermit {
+            polls: self.clone(),
+            who,
+        })
+    }
+
+    /// Long polls waiting right now.
+    pub fn waiting(&self) -> usize {
+        self.counts.lock().unwrap_or_else(|p| p.into_inner()).total
+    }
+}
+
+impl Drop for LongPollPermit {
+    fn drop(&mut self) {
+        let mut c = self.polls.counts.lock().unwrap_or_else(|p| p.into_inner());
+        c.total = c.total.saturating_sub(1);
+        match self.who {
+            Waiter::Device(id) => {
+                if let Some(n) = c.devices.get_mut(&id) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        c.devices.remove(&id);
+                    }
+                }
+            }
+            Waiter::Viewer => c.viewer = c.viewer.saturating_sub(1),
+            Waiter::Internal => {}
+        }
+    }
+}
+
+/// [`wait_for_advance_as`] for a server-internal caller.
 pub async fn wait_for_advance(
     state: &AppState,
     session: Uuid,
     after: u32,
     wait: Duration,
     known: &[String],
+) -> sqlx::Result<Option<Watermark>> {
+    wait_for_advance_as(state, session, after, wait, known, Waiter::Internal, || {}).await
+}
+
+/// Long poll: return the session's watermark as soon as `final_through`
+/// is above `after`, the view changes in any other way (the blocking
+/// segment failed, the session ended, ...), or `wait` runs out, whichever
+/// is first. `None`: no such session. No database connection is held
+/// between looks.
+///
+/// Waiting is capped per caller and in total ([`LongPolls`]): over a cap
+/// the current view is returned at once, as if `wait` had run out, never
+/// an error. `about_to_wait` is called once, just before the first wait:
+/// the HTTP handler gives back its request slot there, so idle long polls
+/// do not count against the API's concurrency limit.
+pub async fn wait_for_advance_as(
+    state: &AppState,
+    session: Uuid,
+    after: u32,
+    wait: Duration,
+    known: &[String],
+    who: Waiter,
+    about_to_wait: impl FnOnce(),
 ) -> sqlx::Result<Option<Watermark>> {
     // Subscribe before the first look, so nothing is missed in between.
     let mut rx = state.watermark_tx.subscribe();
@@ -320,13 +435,19 @@ pub async fn wait_for_advance(
             !known.contains(&etag)
         }
     };
+    let done = |v: &Watermark| v.final_through > after || v.complete || changed(v);
+    if done(&view) {
+        return Ok(Some(view));
+    }
+    let Some(_permit) = state.long_polls.try_enter(who, &state.config.limits) else {
+        state.metrics.long_poll_over_cap();
+        return Ok(Some(view));
+    };
+    about_to_wait();
     let deadline = tokio::time::Instant::now() + wait.min(MAX_WAIT);
     state.metrics.long_poll_started();
     let _guard = LongPollGuard(state);
     loop {
-        if view.final_through > after || view.complete || changed(&view) {
-            return Ok(Some(view));
-        }
         let recheck = tokio::time::sleep(RECHECK_EVERY);
         tokio::pin!(recheck);
         loop {
@@ -347,6 +468,9 @@ pub async fn wait_for_advance(
         match load(state, session).await? {
             Some(v) => view = v,
             None => return Ok(None),
+        }
+        if done(&view) {
+            return Ok(Some(view));
         }
     }
 }

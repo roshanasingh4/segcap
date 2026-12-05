@@ -94,31 +94,145 @@ pub struct Job {
 /// then the oldest job. The chosen device's turn is recorded in the same
 /// statement.
 pub async fn claim(db: &sqlx::PgPool) -> sqlx::Result<Option<Job>> {
-    sqlx::query_as(
-        "WITH pick AS (
-                SELECT j.id, j.device_id
-                  FROM jobs j
-                  LEFT JOIN devices d ON d.id = j.device_id
-                 WHERE j.dead_at IS NULL AND j.run_at <= now()
-                   AND j.attempts < j.max_attempts
-                   AND (j.locked_until IS NULL OR j.locked_until < now())
-                 ORDER BY j.priority, d.verify_claimed_at NULLS FIRST, j.run_at, j.id
-                 LIMIT 1
-                 FOR UPDATE OF j SKIP LOCKED),
-              turn AS (
-                UPDATE devices SET verify_claimed_at = clock_timestamp()
-                 WHERE id = (SELECT device_id FROM pick))
-         UPDATE jobs
-            SET lock_token = $1, attempts = attempts + 1,
-                locked_until = now() + make_interval(secs => $2)
-          WHERE id = (SELECT id FROM pick)
-      RETURNING id, kind, payload, attempts, max_attempts, retries, lock_token",
-    )
-    .bind(Uuid::new_v4())
-    .bind(LEASE.as_secs_f64())
-    .fetch_optional(db)
-    .await
+    #[derive(sqlx::FromRow)]
+    struct Claimed {
+        candidates: i64,
+        id: Option<i64>,
+        kind: Option<String>,
+        payload: Option<serde_json::Value>,
+        attempts: Option<i32>,
+        max_attempts: Option<i32>,
+        retries: Option<i32>,
+        lock_token: Option<Uuid>,
+    }
+    for priority in [PRIORITY_LIVE, PRIORITY_BACKFILL] {
+        // Each round either claims a job, finds the class empty, or lost
+        // every candidate to claims running at this instant. Those commit
+        // at once and their jobs then no longer rank, so the next round
+        // sees the jobs behind them. Bounded all the same: a worker that
+        // keeps losing goes back to its idle wait.
+        for _ in 0..MAX_CLAIM_ROUNDS {
+            let c: Claimed = sqlx::query_as(CLAIM_SQL)
+                .bind(Uuid::new_v4())
+                .bind(LEASE.as_secs_f64())
+                .bind(priority)
+                .fetch_one(db)
+                .await?;
+            if let (
+                Some(id),
+                Some(kind),
+                Some(payload),
+                Some(attempts),
+                Some(max_attempts),
+                Some(retries),
+                Some(lock_token),
+            ) = (
+                c.id,
+                c.kind,
+                c.payload,
+                c.attempts,
+                c.max_attempts,
+                c.retries,
+                c.lock_token,
+            ) {
+                return Ok(Some(Job {
+                    id,
+                    kind,
+                    payload,
+                    attempts,
+                    max_attempts,
+                    retries,
+                    lock_token,
+                }));
+            }
+            if c.candidates == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    Ok(None)
 }
+
+/// Rounds one [`claim`] spends on a priority class whose candidates are
+/// all being claimed by other workers at that moment.
+const MAX_CLAIM_ROUNDS: usize = 64;
+
+/// Claim one job of the priority class `$3` (`$1`: the new lock token,
+/// `$2`: the lease in seconds).
+///
+/// The cost of a claim does not grow with the number of queued jobs. Every
+/// read of `jobs` is a probe of the index `jobs_claim (priority,
+/// device_id, run_at, id) WHERE dead_at IS NULL`:
+///
+/// - `dev` lists the devices that have live jobs in the class with a loose
+///   index scan: one probe for the smallest device id, then one probe per
+///   device for the next larger id. Jobs without a device (their session
+///   is gone) form one more group.
+/// - `ranked` takes, per listed device, its oldest runnable job: one probe
+///   each, reading that device's jobs in `run_at` order until the first
+///   one that is not leased (at most the number of workers are).
+/// - Only those rows, one per device with queued work, are joined to
+///   `devices` and sorted by whose turn it is. The sort is over devices
+///   with a backlog, never over jobs.
+///
+/// `pick` then locks the first ranked job that nobody else is claiming
+/// (`SKIP LOCKED`), re-checking that it is still runnable. Two workers
+/// claiming at once therefore take the jobs of different devices instead
+/// of waiting for each other. The statement always returns one row: the
+/// claimed job (or NULLs) and how many candidates were ranked, so the
+/// caller can tell an empty class from one whose candidates were all
+/// taken by concurrent claims.
+///
+/// The plan is checked in `server/tests/jobs.rs`.
+pub const CLAIM_SQL: &str = "
+WITH RECURSIVE dev(id) AS (
+        (SELECT j.device_id FROM jobs j
+          WHERE j.dead_at IS NULL AND j.priority = $3 AND j.device_id IS NOT NULL
+          ORDER BY j.device_id LIMIT 1)
+      UNION ALL
+        SELECT (SELECT j.device_id FROM jobs j
+                 WHERE j.dead_at IS NULL AND j.priority = $3 AND j.device_id > dev.id
+                 ORDER BY j.device_id LIMIT 1)
+          FROM dev WHERE dev.id IS NOT NULL),
+     ranked AS (
+        SELECT r.id, r.run_at, c.id AS device_id, d.verify_claimed_at
+          FROM dev c
+          LEFT JOIN devices d ON d.id = c.id
+         CROSS JOIN LATERAL (
+                SELECT j.id, j.run_at FROM jobs j
+                 WHERE j.dead_at IS NULL AND j.priority = $3 AND j.device_id = c.id
+                   AND j.run_at <= now() AND j.attempts < j.max_attempts
+                   AND (j.locked_until IS NULL OR j.locked_until < now())
+                 ORDER BY j.run_at, j.id LIMIT 1) r
+         WHERE c.id IS NOT NULL
+        UNION ALL
+        (SELECT j.id, j.run_at, NULL::UUID, NULL::TIMESTAMPTZ FROM jobs j
+          WHERE j.dead_at IS NULL AND j.priority = $3 AND j.device_id IS NULL
+            AND j.run_at <= now() AND j.attempts < j.max_attempts
+            AND (j.locked_until IS NULL OR j.locked_until < now())
+          ORDER BY j.run_at, j.id LIMIT 1)),
+     pick AS (
+        SELECT j.id, r.device_id
+          FROM ranked r
+          JOIN jobs j ON j.id = r.id
+         WHERE j.dead_at IS NULL AND j.run_at <= now()
+           AND j.attempts < j.max_attempts
+           AND (j.locked_until IS NULL OR j.locked_until < now())
+         ORDER BY r.verify_claimed_at NULLS FIRST, r.run_at, r.id
+         LIMIT 1
+           FOR UPDATE OF j SKIP LOCKED),
+     turn AS (
+        UPDATE devices SET verify_claimed_at = clock_timestamp()
+         WHERE id = (SELECT device_id FROM pick)),
+     claimed AS (
+        UPDATE jobs
+           SET lock_token = $1, attempts = attempts + 1,
+               locked_until = now() + make_interval(secs => $2)
+         WHERE id = (SELECT id FROM pick)
+     RETURNING id, kind, payload, attempts, max_attempts, retries, lock_token)
+SELECT (SELECT count(*) FROM ranked) AS candidates, c.*
+  FROM (SELECT 1) one LEFT JOIN claimed c ON true";
 
 /// Extend the lease. `false`: the job is no longer ours.
 pub async fn renew(db: &sqlx::PgPool, job: &Job) -> sqlx::Result<bool> {
@@ -213,16 +327,28 @@ pub async fn bury_crashed(state: &AppState) -> anyhow::Result<u64> {
     .await?;
     // (session, index, upload id) of the segments failed here.
     let mut failed = Vec::new();
-    // Session rows are locked before segment rows, in id order, like
-    // everywhere else.
     let mut verify: Vec<(VerifyPayload, i32)> = dead
         .iter()
         .filter(|d| d.1 == KIND_VERIFY_SEGMENT)
         .filter_map(|d| Some((serde_json::from_value(d.2.clone()).ok()?, d.3)))
         .collect();
     verify.sort_by_key(|(p, _)| (p.session_id, p.index));
+    // Lock order: every session row this transaction will touch, in id
+    // order, before any segment row and before the feed lock that
+    // `advance` takes and holds until commit. Locking them one at a time
+    // while advancing would hold the feed lock and then wait for a session
+    // row, the reverse of what a verifier does (session row, then feed
+    // lock): a deadlock.
+    let mut sessions: Vec<Uuid> = verify.iter().map(|(p, _)| p.session_id).collect();
+    sessions.dedup();
+    let mut present = std::collections::HashSet::new();
+    for id in sessions {
+        if crate::watermark::lock_session(&mut tx, id).await? {
+            present.insert(id);
+        }
+    }
     for (p, attempts) in &verify {
-        if !crate::watermark::lock_session(&mut tx, p.session_id).await? {
+        if !present.contains(&p.session_id) {
             continue;
         }
         let reason = format!(

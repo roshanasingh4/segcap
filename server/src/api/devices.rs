@@ -103,6 +103,11 @@ pub struct Heartbeat {
     /// Sessions the uploader stopped retrying, with the reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parked: Vec<ParkedSession>,
+    /// Segments the server refused as they are (too large, over the
+    /// index limit, invalid), with the reason. The uploader keeps their
+    /// files and carries on with the rest of the session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<RefusedSegment>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -111,8 +116,17 @@ pub struct ParkedSession {
     pub reason: String,
 }
 
-/// Most parked sessions kept from one heartbeat, and the longest reason.
+#[derive(Deserialize, Serialize)]
+pub struct RefusedSegment {
+    pub session_id: Uuid,
+    pub index: u32,
+    pub reason: String,
+}
+
+/// Most parked sessions and refused segments kept from one heartbeat,
+/// and the longest reason.
 const MAX_PARKED: usize = 16;
+const MAX_REFUSED: usize = 16;
 const MAX_PARKED_REASON: usize = 300;
 
 pub async fn heartbeat(
@@ -121,9 +135,15 @@ pub async fn heartbeat(
     Json(mut hb): Json<Heartbeat>,
 ) -> ApiResult<StatusCode> {
     hb.parked.truncate(MAX_PARKED);
-    for p in &mut hb.parked {
-        if p.reason.len() > MAX_PARKED_REASON {
-            p.reason = p.reason.chars().take(MAX_PARKED_REASON).collect();
+    hb.refused.truncate(MAX_REFUSED);
+    let reasons = hb
+        .parked
+        .iter_mut()
+        .map(|p| &mut p.reason)
+        .chain(hb.refused.iter_mut().map(|r| &mut r.reason));
+    for reason in reasons {
+        if reason.len() > MAX_PARKED_REASON {
+            *reason = reason.chars().take(MAX_PARKED_REASON).collect();
         }
     }
     if hb.sealed_hns.is_some_and(|h| h < 0) {

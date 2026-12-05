@@ -54,6 +54,11 @@ pub struct AppState {
     /// Ids of sessions whose watermark changed, fanned out from Postgres
     /// `NOTIFY` by [`watermark::spawn_listener`] to waiting long polls.
     pub watermark_tx: broadcast::Sender<uuid::Uuid>,
+    /// Admission for waiting watermark long polls (they hold no request
+    /// slot while they wait).
+    pub long_polls: Arc<watermark::LongPolls>,
+    /// The last `/readyz` result, reused for a short while.
+    pub readiness: Arc<api::watermark::ReadinessCache>,
 }
 
 impl AppState {
@@ -71,6 +76,8 @@ impl AppState {
             request_slots,
             metrics: Arc::new(Metrics::default()),
             watermark_tx: broadcast::channel(1024).0,
+            long_polls: Arc::new(watermark::LongPolls::default()),
+            readiness: Arc::new(api::watermark::ReadinessCache::default()),
         }
     }
 }

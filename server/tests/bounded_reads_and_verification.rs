@@ -114,6 +114,116 @@ async fn session_detail_and_events_are_bounded() {
     srv.stop().await;
 }
 
+/// The device list and a session's segment rows are paged: no response
+/// grows with the fleet or with the length of a session.
+#[tokio::test]
+async fn devices_and_segment_rows_are_paged() {
+    let Some(srv) = no_workers().await else {
+        return;
+    };
+    let viewer = Api::viewer(&srv);
+    let mut tokens = Vec::new();
+    for i in 0..5 {
+        tokens.push(srv.enroll(&format!("D{i}")).await);
+    }
+    // Two of them have been seen; the others never.
+    let dev = Api::new(&srv, &tokens[3].1);
+    let other = Api::new(&srv, &tokens[1].1);
+    let sid = SessionId::new();
+    dev.register(sid).await;
+    other.register(SessionId::new()).await;
+
+    let mut names = Vec::new();
+    let mut after: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let q = match &after {
+            Some(a) => format!("/v1/devices?limit=2&after={a}"),
+            None => "/v1/devices?limit=2".to_owned(),
+        };
+        let (st, v) = viewer.get(&q).await;
+        assert_eq!(st, 200, "{v}");
+        let page = v["devices"].as_array().unwrap();
+        assert!(page.len() <= 2);
+        for d in page {
+            assert!(d["watermark"]["sessions_behind"].is_i64(), "{d}");
+            names.push(d["name"].as_str().unwrap().to_owned());
+        }
+        pages += 1;
+        match v["next_after"].as_str() {
+            Some(a) => after = Some(a.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    // Most recently seen first, then never seen ones, newest first.
+    assert_eq!(names, ["D1", "D3", "D4", "D2", "D0"]);
+    let (_, v) = viewer.get("/v1/devices").await;
+    assert_eq!(v["devices"].as_array().unwrap().len(), 5);
+    assert!(v["next_after"].is_null());
+    for q in ["?limit=0", "?limit=501", "?after=nonsense", "?after=1.2.3"] {
+        assert_eq!(viewer.get(&format!("/v1/devices{q}")).await.0, 400, "{q}");
+    }
+
+    // 1203 segment rows.
+    sqlx::query(
+        "INSERT INTO segments (session_id, idx, state, sha256, size_bytes)
+         SELECT $1, g, 'pending', repeat('ab', 32), 1000 + g FROM generate_series(0, 1202) g",
+    )
+    .bind(sid.0)
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
+    let (st, d) = viewer.get(&format!("/v1/sessions/{sid}")).await;
+    assert_eq!(st, 200);
+    let embedded = d["segments"].as_array().unwrap();
+    assert_eq!(embedded.len(), 500);
+    assert_eq!(embedded[499]["index"], 499);
+    assert_eq!(d["segments_next_from"], 500);
+    assert_eq!(d["segment_counts"]["total"], 1203);
+
+    // The paged route reaches every row, in order, for the viewer and
+    // for the device that owns the session.
+    let path = format!("/v1/sessions/{sid}/segments");
+    for api in [&viewer, &dev] {
+        let mut seen = Vec::new();
+        let mut from = Some(0u64);
+        while let Some(f) = from {
+            let (st, v) = api.get(&format!("{path}?from={f}&limit=400")).await;
+            assert_eq!(st, 200, "{v}");
+            assert_eq!(v["session_id"], sid.to_string());
+            assert_eq!(v["device_id"], tokens[3].0.to_string());
+            let page = v["segments"].as_array().unwrap();
+            assert!(page.len() <= 400);
+            for s in page {
+                assert_eq!(s["state"], "pending");
+                assert_eq!(s["sha256"], "ab".repeat(32));
+                seen.push(s["index"].as_u64().unwrap());
+            }
+            from = v["next_from"].as_u64();
+        }
+        assert_eq!(seen, (0..1203).collect::<Vec<u64>>());
+    }
+    let (_, v) = viewer.get(&path).await;
+    assert_eq!(v["segments"].as_array().unwrap().len(), 200);
+    assert_eq!(v["next_from"], 200);
+    let (_, v) = viewer.get(&format!("{path}?from=1200")).await;
+    assert_eq!(v["segments"].as_array().unwrap().len(), 3);
+    assert!(v["next_from"].is_null());
+    for q in ["?limit=0", "?limit=1001", "?from=1000000"] {
+        assert_eq!(viewer.get(&format!("{path}{q}")).await.0, 400, "{q}");
+    }
+    assert_eq!(other.get(&path).await.0, 403, "another device's session");
+    assert_eq!(
+        viewer
+            .get(&format!("/v1/sessions/{}/segments", SessionId::new()))
+            .await
+            .0,
+        404
+    );
+    srv.stop().await;
+}
+
 #[tokio::test]
 async fn playlist_pages_start_at_a_verified_segment() {
     let Some(srv) = no_workers().await else {

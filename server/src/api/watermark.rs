@@ -2,14 +2,15 @@
 //! been processed. See [`crate::watermark`] for how the numbers are kept
 //! and `docs/api.md` ("Processed watermark") for the contract.
 
-use super::{parse_session_id, Json, Path, Query};
+use super::{parse_session_id, Json, Path, Query, RequestSlot};
 use crate::auth::{ViewerAuth, ViewerOrDevice};
 use crate::error::{ApiError, ApiResult};
-use crate::watermark::{self, BlockedOn, Watermark, WatermarkRow, MAX_WAIT};
+use crate::watermark::{self, BlockedOn, Waiter, Watermark, WatermarkRow, MAX_WAIT};
 use crate::AppState;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -42,17 +43,26 @@ fn none_match(headers: &HeaderMap, etag: &str) -> bool {
 
 /// `GET /v1/sessions/{id}/watermark`. Viewer, or the device that owns the
 /// session.
+///
+/// With `after` and `wait` it is a long poll. While it waits it holds no
+/// request slot; it counts against the long-poll caps instead, and over a
+/// cap it is answered at once with the current state.
 pub async fn session_watermark(
     auth: ViewerOrDevice,
     State(state): State<AppState>,
+    slot: Option<Extension<RequestSlot>>,
     Path(raw_id): Path<String>,
     Query(q): Query<WatermarkQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let id = parse_session_id(&raw_id)?;
-    if let ViewerOrDevice::Device(device) = auth {
-        super::check_owner(&state.db, id, device).await?;
-    }
+    let who = match auth {
+        ViewerOrDevice::Device(device) => {
+            super::check_owner(&state.db, id, device).await?;
+            Waiter::Device(device)
+        }
+        ViewerOrDevice::Viewer => Waiter::Viewer,
+    };
     let wait = match q.wait {
         None => Duration::ZERO,
         Some(w) if w.is_finite() && (0.0..=MAX_WAIT.as_secs_f64()).contains(&w) => {
@@ -80,7 +90,12 @@ pub async fn session_watermark(
                 .into_iter()
                 .filter(|v| v != "*")
                 .collect();
-            watermark::wait_for_advance(&state, id, after, wait, &known)
+            let release = || {
+                if let Some(Extension(slot)) = &slot {
+                    slot.release();
+                }
+            };
+            watermark::wait_for_advance_as(&state, id, after, wait, &known, who, release)
                 .await?
                 .ok_or_else(not_found)?
         }
@@ -252,14 +267,15 @@ const INCOMPLETE: &str = "NOT (s.state <> 'recording' AND s.segment_count IS NOT
           AND s.final_through >= s.segment_count)";
 
 /// `SELECT` list (after the caller's own device columns) and joins that
-/// produce a [`DeviceWatermarkRow`] for each `devices d` row.
-pub(crate) fn device_watermark_sql() -> String {
+/// produce a [`DeviceWatermarkRow`] for each row of `devices`: the table
+/// `devices d`, or a subquery aliased `d` that cuts a page of it first.
+pub(crate) fn device_watermark_sql(devices: &str) -> String {
     format!(
         "o.id AS o_session, o.state AS o_state, o.segment_count AS o_count,
                 o.final_through AS o_final_through, o.watermark_hns AS o_hns,
                 COALESCE(b.n, 0) AS sessions_behind,
                 hs.watermark_hns AS head_watermark_hns
-           FROM devices d
+           FROM {devices}
            LEFT JOIN LATERAL (
                 SELECT s.id, s.state, s.segment_count, s.final_through, s.watermark_hns
                   FROM sessions s WHERE s.device_id = d.id AND {INCOMPLETE}
@@ -350,7 +366,7 @@ pub async fn device_watermark(
     }
     let row: Option<Row> = sqlx::query_as(&format!(
         "SELECT d.last_heartbeat, {} WHERE d.id = $1",
-        device_watermark_sql()
+        device_watermark_sql("devices d")
     ))
     .bind(id)
     .fetch_optional(&state.db)
@@ -371,32 +387,68 @@ pub async fn device_watermark(
     }))
 }
 
+/// How long a `/readyz` result is reused.
+pub const READY_TTL: Duration = Duration::from_secs(1);
+
+/// The last readiness result. `/readyz` needs no token, and each probe
+/// costs a database round trip and a storage request, so the result is
+/// kept for [`READY_TTL`] and concurrent requests share one probe: however
+/// often the route is called, the dependencies see about one probe a
+/// second.
+#[derive(Default)]
+pub struct ReadinessCache {
+    last: tokio::sync::Mutex<Option<(std::time::Instant, bool, bool)>>,
+    probes: std::sync::atomic::AtomicU64,
+}
+
+impl ReadinessCache {
+    /// Probes run so far (as opposed to answers served from the cache).
+    pub fn probes(&self) -> u64 {
+        self.probes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// `GET /readyz`: can this process do its job right now? Checks Postgres
 /// and the bucket, each with a short timeout. No auth, no detail beyond
-/// which dependency failed.
+/// which dependency failed. Cached for [`READY_TTL`].
 pub async fn readyz(State(state): State<AppState>) -> Response {
     const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-    let db = async {
-        matches!(
-            tokio::time::timeout(
-                PROBE_TIMEOUT,
-                sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&state.db)
-            )
-            .await,
-            Ok(Ok(1))
-        )
-    };
-    let bucket = async {
-        match tokio::time::timeout(PROBE_TIMEOUT, state.storage.reachable()).await {
-            Ok(Ok(())) => true,
-            Ok(Err(e)) => {
-                tracing::warn!(error = %format!("{e:#}"), "readiness: bucket check failed");
-                false
-            }
-            Err(_) => false,
+    // Held across the probe: requests arriving meanwhile wait for its
+    // result instead of starting their own.
+    let mut last = state.readiness.last.lock().await;
+    let (db, bucket) = match *last {
+        Some((at, db, bucket)) if at.elapsed() < READY_TTL => (db, bucket),
+        _ => {
+            state
+                .readiness
+                .probes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let db = async {
+                matches!(
+                    tokio::time::timeout(
+                        PROBE_TIMEOUT,
+                        sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&state.db)
+                    )
+                    .await,
+                    Ok(Ok(1))
+                )
+            };
+            let bucket = async {
+                match tokio::time::timeout(PROBE_TIMEOUT, state.storage.reachable()).await {
+                    Ok(Ok(())) => true,
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %format!("{e:#}"), "readiness: bucket check failed");
+                        false
+                    }
+                    Err(_) => false,
+                }
+            };
+            let (db, bucket) = tokio::join!(db, bucket);
+            *last = Some((std::time::Instant::now(), db, bucket));
+            (db, bucket)
         }
     };
-    let (db, bucket) = tokio::join!(db, bucket);
+    drop(last);
     let status = if db && bucket {
         StatusCode::OK
     } else {

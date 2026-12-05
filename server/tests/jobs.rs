@@ -173,3 +173,123 @@ async fn storage_outage_keeps_the_segment_uploaded() {
         Verdict::Skipped
     );
 }
+
+/// Collect every plan node of an `EXPLAIN (FORMAT JSON)` tree.
+fn plan_nodes<'a>(node: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+    out.push(node);
+    for child in node["Plans"].as_array().into_iter().flatten() {
+        plan_nodes(child, out);
+    }
+}
+
+/// Claiming reads the queue through the `jobs_claim` index: with a long
+/// queue it neither scans nor sorts the runnable jobs, and it still serves
+/// the live class first and the device whose turn it is.
+#[tokio::test]
+async fn claiming_probes_an_index_whatever_the_queue_length() {
+    let Some(srv) = no_workers().await else {
+        return;
+    };
+    let db = &srv.state.db;
+    let devices: Vec<uuid::Uuid> = (0..3).map(|_| uuid::Uuid::now_v7()).collect();
+    for (i, id) in devices.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO devices (id, name, os_version, token_hash, verify_claimed_at)
+             VALUES ($1, $2, 'test', $3, now() - make_interval(secs => $4))",
+        )
+        .bind(id)
+        .bind(format!("D{i}"))
+        .bind(id.as_bytes().as_slice())
+        // D2 was served longest ago, D0 most recently.
+        .bind(10.0 * (i as f64 + 1.0))
+        .execute(db)
+        .await
+        .unwrap();
+    }
+    // 30000 backfill jobs over the three devices, 300 live ones for the
+    // first two, some jobs in backoff, some leased, some without a device.
+    sqlx::query(
+        "INSERT INTO jobs (kind, payload, priority, device_id, run_at, locked_until, lock_token)
+         SELECT 'test_noop', jsonb_build_object('n', g),
+                CASE WHEN g % 100 = 0 AND g % 3 < 2 THEN 0 ELSE 1 END,
+                CASE WHEN g % 1000 = 7 THEN NULL ELSE ($1::UUID[])[g % 3 + 1] END,
+                now() - make_interval(secs => 30000 - g)
+                      + CASE WHEN g % 50 = 1 THEN interval '1 day' ELSE interval '0' END,
+                CASE WHEN g % 50 = 2 THEN now() + interval '5 minutes' END,
+                CASE WHEN g % 50 = 2 THEN gen_random_uuid() END
+           FROM generate_series(1, 30000) g",
+    )
+    .bind(&devices)
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE jobs").execute(db).await.unwrap();
+    sqlx::query("ANALYZE devices").execute(db).await.unwrap();
+
+    for priority in [jobs::PRIORITY_LIVE, jobs::PRIORITY_BACKFILL] {
+        let plan: serde_json::Value = sqlx::query_scalar(&format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+            jobs::CLAIM_SQL
+        ))
+        .bind(uuid::Uuid::new_v4())
+        .bind(300.0f64)
+        .bind(priority)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        let mut nodes = Vec::new();
+        plan_nodes(&plan[0]["Plan"], &mut nodes);
+        let mut rows_read = 0.0;
+        for n in &nodes {
+            let kind = n["Node Type"].as_str().unwrap_or_default();
+            let rows = n["Actual Rows"].as_f64().unwrap_or(0.0)
+                * n["Actual Loops"].as_f64().unwrap_or(1.0);
+            // (The update of the claimed row is a ModifyTable node.)
+            if n["Relation Name"] == "jobs" && kind != "ModifyTable" {
+                assert!(
+                    kind.contains("Index"),
+                    "jobs is read with a {kind}, not through an index:\n{plan:#}"
+                );
+                rows_read += rows
+                    + n["Rows Removed by Filter"].as_f64().unwrap_or(0.0)
+                        * n["Actual Loops"].as_f64().unwrap_or(1.0);
+            }
+            if kind == "Sort" {
+                assert!(rows <= 8.0, "a sort over {rows} rows:\n{plan:#}");
+            }
+        }
+        // A handful of probes per device with queued work, out of 30000 jobs.
+        assert!(
+            rows_read <= 100.0,
+            "the claim read {rows_read} job rows:\n{plan:#}"
+        );
+    }
+    // The two EXPLAIN ANALYZE runs claimed one job each. From here on:
+    // the live class first, devices by whose turn it is.
+    let device_of = |id: i64| {
+        let db = db.clone();
+        async move {
+            sqlx::query_as::<_, (i16, Option<uuid::Uuid>)>(
+                "SELECT priority, device_id FROM jobs WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        let job = jobs::claim(db).await.unwrap().expect("a runnable job");
+        seen.push(device_of(job.id).await);
+    }
+    assert!(
+        seen.iter().all(|(p, _)| *p == jobs::PRIORITY_LIVE),
+        "{seen:?}"
+    );
+    let turns: Vec<_> = seen.iter().map(|(_, d)| d.unwrap()).collect();
+    assert_ne!(turns[0], turns[1], "devices take turns: {turns:?}");
+    assert_eq!(turns[0], turns[2], "{turns:?}");
+    assert_eq!(turns[1], turns[3], "{turns:?}");
+    assert!(!turns.contains(&devices[2]), "D2 has no live jobs");
+}

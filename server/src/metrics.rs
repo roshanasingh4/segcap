@@ -8,22 +8,114 @@ use std::fmt::Write;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 
+/// Label used for a request whose route matched no template.
+pub const ROUTE_UNMATCHED: &str = "unmatched";
+/// Label for anything outside a dimension's fixed values.
+pub const LABEL_OTHER: &str = "other";
+
+/// Most request series kept. Every label dimension is a closed set (see
+/// [`method_label`], [`status_label`]; routes are the router's templates),
+/// so this is never reached; it is a second line of defence that keeps
+/// the map bounded whatever a future route or layer does.
+pub const MAX_REQUEST_SERIES: usize = 2048;
+
+/// The request method as a label: the standard methods, or `other`. A
+/// client can send any token as a method, so the raw value is never used.
+pub fn method_label(method: &axum::http::Method) -> &'static str {
+    match method.as_str() {
+        "GET" => "GET",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "PATCH" => "PATCH",
+        "HEAD" => "HEAD",
+        "OPTIONS" => "OPTIONS",
+        _ => LABEL_OTHER,
+    }
+}
+
+/// The response status as a label: the codes this API answers with, or
+/// the status class (`2xx`, ...) for any other.
+pub fn status_label(status: u16) -> &'static str {
+    const KNOWN: [(u16, &str); 20] = [
+        (200, "200"),
+        (201, "201"),
+        (202, "202"),
+        (204, "204"),
+        (206, "206"),
+        (302, "302"),
+        (304, "304"),
+        (400, "400"),
+        (401, "401"),
+        (403, "403"),
+        (404, "404"),
+        (405, "405"),
+        (408, "408"),
+        (409, "409"),
+        (413, "413"),
+        (415, "415"),
+        (422, "422"),
+        (429, "429"),
+        (500, "500"),
+        (503, "503"),
+    ];
+    if let Some((_, label)) = KNOWN.iter().find(|(code, _)| *code == status) {
+        return label;
+    }
+    match status {
+        100..=199 => "1xx",
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        500..=599 => "5xx",
+        _ => LABEL_OTHER,
+    }
+}
+
+type RequestKey = (&'static str, String, &'static str);
+
 #[derive(Default)]
 pub struct Metrics {
-    /// (method, route template, status) -> requests answered.
-    requests: Mutex<BTreeMap<(String, String, u16), u64>>,
+    /// (method, route template, status) -> requests answered. Bounded:
+    /// see [`MAX_REQUEST_SERIES`].
+    requests: Mutex<BTreeMap<RequestKey, u64>>,
     /// Verdict (`verified`, or the failure code) -> segments.
     verdicts: Mutex<BTreeMap<String, u64>>,
     watermark_advances: AtomicU64,
     long_polls: AtomicI64,
+    long_polls_over_cap: AtomicU64,
     stale_copies_deleted: AtomicU64,
 }
 
 impl Metrics {
-    pub fn request(&self, method: &str, route: &str, status: u16) {
+    /// Count one answered request. `route` is the matched route template
+    /// (never the raw path), `None` when no route matched.
+    pub fn request(&self, method: &axum::http::Method, route: Option<&str>, status: u16) {
+        let key = (
+            method_label(method),
+            route.unwrap_or(ROUTE_UNMATCHED).to_owned(),
+            status_label(status),
+        );
         let mut m = self.requests.lock().unwrap_or_else(|p| p.into_inner());
-        *m.entry((method.to_owned(), route.to_owned(), status))
-            .or_default() += 1;
+        if m.len() >= MAX_REQUEST_SERIES && !m.contains_key(&key) {
+            *m.entry((LABEL_OTHER, LABEL_OTHER.to_owned(), LABEL_OTHER))
+                .or_default() += 1;
+            return;
+        }
+        *m.entry(key).or_default() += 1;
+    }
+
+    /// Request series held right now.
+    pub fn request_series(&self) -> usize {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
+    /// A long poll was answered at once because a long-poll cap was full.
+    pub fn long_poll_over_cap(&self) {
+        self.long_polls_over_cap.fetch_add(1, Ordering::Relaxed);
     }
 
     /// `result`: `verified` or a failure code such as `checksum_mismatch`.
@@ -104,7 +196,11 @@ pub async fn render(state: &AppState) -> sqlx::Result<String> {
     gauge(
         "segcap_http_requests_in_flight",
         "API requests running right now.",
-        (state.config.limits.max_concurrent_requests - state.request_slots.available_permits())
+        state
+            .config
+            .limits
+            .max_concurrent_requests
+            .saturating_sub(state.request_slots.available_permits())
             .to_string(),
     );
 
@@ -143,6 +239,11 @@ pub async fn render(state: &AppState) -> sqlx::Result<String> {
             m.watermark_advances.load(Ordering::Relaxed),
         ),
         (
+            "segcap_watermark_long_polls_over_cap_total",
+            "Long polls answered at once because a long-poll cap was reached.",
+            m.long_polls_over_cap.load(Ordering::Relaxed),
+        ),
+        (
             "segcap_stale_verified_copies_deleted_total",
             "Verified copies of superseded uploads deleted.",
             m.stale_copies_deleted.load(Ordering::Relaxed),
@@ -163,7 +264,7 @@ pub async fn render(state: &AppState) -> sqlx::Result<String> {
         let _ = writeln!(
             out,
             "segcap_http_requests_total{{method=\"{}\",route=\"{}\",status=\"{status}\"}} {n}",
-            label(&method),
+            label(method),
             label(&route)
         );
     }
@@ -181,12 +282,49 @@ mod tests {
 
     #[test]
     fn counters_accumulate() {
+        use axum::http::Method;
         let m = Metrics::default();
-        m.request("GET", "/v1/sessions", 200);
-        m.request("GET", "/v1/sessions", 200);
+        m.request(&Method::GET, Some("/v1/sessions"), 200);
+        m.request(&Method::GET, Some("/v1/sessions"), 200);
         m.verdict("verified");
         let r = m.requests.lock().unwrap();
-        assert_eq!(r[&("GET".into(), "/v1/sessions".into(), 200)], 2);
+        assert_eq!(r[&("GET", "/v1/sessions".to_owned(), "200")], 2);
         assert_eq!(m.verdicts.lock().unwrap()["verified"], 1);
+    }
+
+    #[test]
+    fn every_label_is_from_a_closed_set() {
+        use axum::http::Method;
+        let m = Metrics::default();
+        // Any token is a valid HTTP method; none of them becomes a label.
+        for i in 0..10_000 {
+            let method = Method::from_bytes(format!("X{i}").as_bytes()).unwrap();
+            m.request(&method, None, 404);
+            m.request(&method, Some("/v1/sessions/{session_id}"), 405);
+        }
+        assert_eq!(m.request_series(), 2);
+        // Unusual status codes fold into their class.
+        for status in 100..=999u16 {
+            m.request(&Method::GET, None, status);
+        }
+        assert!(m.request_series() < 40, "{}", m.request_series());
+        assert_eq!(method_label(&Method::CONNECT), LABEL_OTHER);
+        assert_eq!(status_label(418), "4xx");
+        assert_eq!(status_label(999), LABEL_OTHER);
+    }
+
+    #[test]
+    fn the_series_map_is_capped_even_for_unexpected_routes() {
+        use axum::http::Method;
+        let m = Metrics::default();
+        for i in 0..(MAX_REQUEST_SERIES * 3) {
+            m.request(&Method::GET, Some(&format!("/route/{i}")), 200);
+        }
+        assert_eq!(m.request_series(), MAX_REQUEST_SERIES + 1);
+        let r = m.requests.lock().unwrap();
+        assert_eq!(
+            r[&(LABEL_OTHER, LABEL_OTHER.to_owned(), LABEL_OTHER)],
+            (MAX_REQUEST_SERIES * 2) as u64
+        );
     }
 }

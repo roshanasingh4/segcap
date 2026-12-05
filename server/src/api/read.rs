@@ -2,9 +2,11 @@
 //! owning device may poll. Response shapes are documented in `docs/api.md`
 //! ("Response shapes"). The watermark routes are in [`super::watermark`].
 //!
-//! Every response here is bounded: the session detail carries at most
-//! [`DETAIL_EVENTS`] client events (the rest through the paged events
-//! route), and one playlist response lists at most
+//! Every response here is bounded: the device list is paged
+//! ([`MAX_DEVICES_PAGE`]), the session detail carries at most
+//! [`DETAIL_SEGMENTS`] segment rows (the rest through the paged segments
+//! route) and at most [`DETAIL_EVENTS`] client events (the rest through
+//! the paged events route), and one playlist response lists at most
 //! [`MAX_PLAYLIST_FRAGMENTS`] fragments (the rest through `?from=`).
 
 use super::watermark::{device_watermark_sql, DeviceWatermark, DeviceWatermarkRow};
@@ -40,12 +42,82 @@ pub struct DeviceView {
 #[derive(Serialize, Deserialize)]
 pub struct DeviceList {
     pub devices: Vec<DeviceView>,
+    /// Pass as `after` for the next page; `null` on the last one.
+    pub next_after: Option<String>,
 }
 
+/// Devices in one `GET /v1/devices` response: the default and the most.
+pub const DEFAULT_DEVICES_PAGE: i64 = 100;
+pub const MAX_DEVICES_PAGE: i64 = 500;
+
+#[derive(Deserialize)]
+pub struct DevicesQuery {
+    pub limit: Option<i64>,
+    /// `next_after` of the previous page.
+    pub after: Option<String>,
+}
+
+/// Position in the device list: the sort key of the last row of a page
+/// (`last_seen_at`, `created_at`, id). Opaque to clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceCursor {
+    pub last_seen_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub id: Uuid,
+}
+
+impl DeviceCursor {
+    pub fn encode(&self) -> String {
+        format!(
+            "{}.{}.{}",
+            self.last_seen_at
+                .map_or_else(|| "-".to_owned(), |t| t.timestamp_micros().to_string()),
+            self.created_at.timestamp_micros(),
+            self.id.simple()
+        )
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let mut parts = s.split('.');
+        let (seen, created, id) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        let micros = |v: &str| DateTime::from_timestamp_micros(v.parse().ok()?);
+        Some(Self {
+            last_seen_at: match seen {
+                "-" => None,
+                v => Some(micros(v)?),
+            },
+            created_at: micros(created)?,
+            id: Uuid::parse_str(id).ok()?,
+        })
+    }
+}
+
+/// `GET /v1/devices`: most recently seen first, paged.
+///
+/// The page of devices is cut first, by an index on the sort key, and the
+/// per-device watermark is computed only for the rows of that page, so
+/// the cost of a request does not grow with the fleet.
 pub async fn list_devices(
     _auth: ViewerAuth,
     State(state): State<AppState>,
+    Query(q): Query<DevicesQuery>,
 ) -> ApiResult<Json<DeviceList>> {
+    let limit = q.limit.unwrap_or(DEFAULT_DEVICES_PAGE);
+    if !(1..=MAX_DEVICES_PAGE).contains(&limit) {
+        return Err(ApiError::invalid(format!(
+            "limit must be between 1 and {MAX_DEVICES_PAGE}"
+        )));
+    }
+    let cursor = match q.after.as_deref().filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => Some(
+            DeviceCursor::parse(raw)
+                .ok_or_else(|| ApiError::invalid("after is not a cursor from this list"))?,
+        ),
+    };
     #[derive(sqlx::FromRow)]
     struct Row {
         device_id: Uuid,
@@ -57,14 +129,40 @@ pub async fn list_devices(
         #[sqlx(flatten)]
         wm: DeviceWatermarkRow,
     }
-    let rows: Vec<Row> = sqlx::query_as(&format!(
+    const ORDER: &str = "d.last_seen_at DESC NULLS LAST, d.created_at DESC, d.id DESC";
+    let page = format!(
+        "(SELECT * FROM devices d
+           WHERE NOT $1
+              OR CASE WHEN $2::TIMESTAMPTZ IS NULL
+                      THEN d.last_seen_at IS NULL AND (d.created_at, d.id) < ($3, $4)
+                      ELSE d.last_seen_at IS NULL
+                           OR (d.last_seen_at, d.created_at, d.id) < ($2, $3, $4)
+                 END
+           ORDER BY {ORDER} LIMIT $5) d"
+    );
+    let mut rows: Vec<Row> = sqlx::query_as(&format!(
         "SELECT d.id AS device_id, d.name, d.os_version, d.created_at, d.last_seen_at,
                 d.last_heartbeat, {}
-          ORDER BY d.last_seen_at DESC NULLS LAST, d.created_at DESC",
-        device_watermark_sql()
+          ORDER BY {ORDER}",
+        device_watermark_sql(&page)
     ))
+    .bind(cursor.is_some())
+    .bind(cursor.and_then(|c| c.last_seen_at))
+    .bind(cursor.map(|c| c.created_at).unwrap_or_default())
+    .bind(cursor.map(|c| c.id).unwrap_or_default())
+    .bind(limit + 1)
     .fetch_all(&state.db)
     .await?;
+    let more = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
+    let next_after = rows.last().filter(|_| more).map(|r| {
+        DeviceCursor {
+            last_seen_at: r.last_seen_at,
+            created_at: r.created_at,
+            id: r.device_id,
+        }
+        .encode()
+    });
     let devices = rows
         .into_iter()
         .map(|r| DeviceView {
@@ -77,7 +175,10 @@ pub async fn list_devices(
             last_heartbeat: r.last_heartbeat,
         })
         .collect();
-    Ok(Json(DeviceList { devices }))
+    Ok(Json(DeviceList {
+        devices,
+        next_after,
+    }))
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq, Eq)]
@@ -307,12 +408,40 @@ struct SegmentDbRow {
     events_status: Option<String>,
 }
 
+/// One page of a session's segment rows, by index: `$2` is the first
+/// index, `$3` the row limit. Walks the primary key.
 const SEGMENTS_SQL: &str = "SELECT idx, state, start_hns, duration_hns, size_bytes, sha256,
         recovered, error, error_code,
         CASE WHEN jsonb_typeof(fragments) = 'array'
              THEN jsonb_array_length(fragments) END AS fragment_count,
         probe, uploaded_at, verified_at, events_count, events_status
-   FROM segments WHERE session_id = $1 ORDER BY idx";
+   FROM segments WHERE session_id = $1 AND idx >= $2 ORDER BY idx LIMIT $3";
+
+/// Segment rows embedded in the session detail: the first ones.
+pub const DETAIL_SEGMENTS: i64 = 500;
+/// Segment rows in one `GET /v1/sessions/{id}/segments` response: the
+/// default and the most.
+pub const DEFAULT_SEGMENTS_PAGE: i64 = 200;
+pub const MAX_SEGMENTS_PAGE: i64 = 1000;
+
+/// Read up to `limit` segment rows from index `from`, and the index the
+/// next page starts at if there are more.
+async fn segments_page(
+    state: &AppState,
+    session: Uuid,
+    from: u32,
+    limit: i64,
+) -> ApiResult<(Vec<SegmentView>, Option<u32>)> {
+    let mut rows: Vec<SegmentDbRow> = sqlx::query_as(SEGMENTS_SQL)
+        .bind(session)
+        .bind(from as i32)
+        .bind(limit + 1)
+        .fetch_all(&state.db)
+        .await?;
+    let next_from = (rows.len() as i64 > limit).then(|| rows[limit as usize].idx as u32);
+    rows.truncate(limit as usize);
+    Ok((rows.iter().map(SegmentView::from).collect(), next_from))
+}
 
 /// A segment as the playlist needs it.
 #[derive(sqlx::FromRow)]
@@ -376,7 +505,12 @@ pub struct SessionDetail {
     #[serde(flatten)]
     pub summary: SessionSummary,
     pub meta: SessionMeta,
+    /// The first [`DETAIL_SEGMENTS`] segment rows, by index. The rest are
+    /// read from `GET /v1/sessions/{id}/segments`.
     pub segments: Vec<SegmentView>,
+    /// Where the next page of segment rows starts (`from` of the paged
+    /// route); `null` when `segments` holds them all.
+    pub segments_next_from: Option<u32>,
     /// The newest [`DETAIL_EVENTS`] client events, oldest first. Older
     /// ones are read from `GET /v1/sessions/{id}/events`.
     pub events: Vec<EventView>,
@@ -407,10 +541,7 @@ pub async fn session_detail(
         .bind(id)
         .fetch_one(&state.db)
         .await?;
-    let segs: Vec<SegmentDbRow> = sqlx::query_as(SEGMENTS_SQL)
-        .bind(id)
-        .fetch_all(&state.db)
-        .await?;
+    let (segments, segments_next_from) = segments_page(&state, id, 0, DETAIL_SEGMENTS).await?;
     // Newest first from the index, then turned around: never the whole log.
     let mut events: Vec<EventView> = sqlx::query_as(
         "SELECT id, client_event_id, kind, detail, created_at FROM session_events
@@ -429,11 +560,71 @@ pub async fn session_detail(
     Ok(Json(SessionDetail {
         summary: row.into(),
         meta: meta.0,
-        segments: segs.iter().map(SegmentView::from).collect(),
+        segments,
+        segments_next_from,
         events_total: i64::from(events_total).max(events.len() as i64),
         events,
         last_heartbeat,
         playlist_url,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct SegmentsQuery {
+    /// First segment index of the page (default 0).
+    pub from: Option<u64>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SegmentPage {
+    pub session_id: Uuid,
+    /// The device that owns the session.
+    pub device_id: Uuid,
+    /// Segment rows with index >= `from`, by index.
+    pub segments: Vec<SegmentView>,
+    /// Pass as `from` for the next page; `null` at the end.
+    pub next_from: Option<u32>,
+}
+
+/// `GET /v1/sessions/{id}/segments`: a range of a session's segment rows
+/// (state, sha256, size, verdict), keyset-paged on the index. Viewer, or
+/// the device that owns the session: the uploader reads it to confirm,
+/// segment by segment, what the server holds before it deletes anything
+/// locally.
+pub async fn session_segments(
+    auth: ViewerOrDevice,
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    Query(q): Query<SegmentsQuery>,
+) -> ApiResult<Json<SegmentPage>> {
+    let id = parse_session_id(&raw_id)?;
+    let from = match q.from {
+        Some(raw) => parse_index(raw)?,
+        None => 0,
+    };
+    let limit = q.limit.unwrap_or(DEFAULT_SEGMENTS_PAGE);
+    if !(1..=MAX_SEGMENTS_PAGE).contains(&limit) {
+        return Err(ApiError::invalid(format!(
+            "limit must be between 1 and {MAX_SEGMENTS_PAGE}"
+        )));
+    }
+    let owner: Option<Uuid> = sqlx::query_scalar("SELECT device_id FROM sessions WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?;
+    let owner = owner.ok_or_else(|| ApiError::not_found("session not found"))?;
+    if let ViewerOrDevice::Device(device) = auth {
+        if device != owner {
+            return Err(ApiError::forbidden("session belongs to another device"));
+        }
+    }
+    let (segments, next_from) = segments_page(&state, id, from, limit).await?;
+    Ok(Json(SegmentPage {
+        session_id: id,
+        device_id: owner,
+        segments,
+        next_from,
     }))
 }
 

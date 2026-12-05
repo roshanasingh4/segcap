@@ -424,6 +424,9 @@ async fn try_start(
             (upload_id, req.part_size, req.info.size_bytes, old_upload)
         }
     };
+    // The index may be what the session's watermark waits on: its state
+    // there just became `pending` (from absent or failed).
+    crate::watermark::notify(&mut *tx, session).await?;
     tx.commit().await?;
     abandon(replaced).await;
 
@@ -611,6 +614,9 @@ pub async fn complete(
         },
     )
     .await?;
+    // `pending` -> `uploaded` changes what a watermark blocked on this
+    // index reports: wake its long polls.
+    crate::watermark::notify(&mut *tx, session).await?;
     tx.commit().await?;
     state.jobs_notify.notify_one();
     tracing::info!(%session, index, "segment uploaded, verification queued");

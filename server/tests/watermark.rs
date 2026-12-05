@@ -895,3 +895,59 @@ async fn sessions_gone_quiet_are_flagged_stale() {
     assert_eq!(StatusCode::OK, viewer.get("/v1/sessions").await.0);
     srv.stop().await;
 }
+
+/// A segment that starts or finishes uploading changes what a watermark
+/// blocked on it reports, and wakes its long polls right away (not at the
+/// next periodic look, five seconds later).
+#[tokio::test]
+async fn upload_progress_wakes_a_long_poll() {
+    let Some(srv) = no_workers().await else {
+        return;
+    };
+    let (_, token) = srv.enroll("A").await;
+    let dev = Arc::new(Api::new(&srv, &token));
+    let sid = SessionId::new();
+    dev.register(sid).await;
+    let path = format!("/v1/sessions/{sid}/watermark?after=0&wait=20");
+    assert_eq!(wm(&dev, sid).await["blocked_on"]["state"], "absent");
+
+    let poll = |dev: &Arc<Api>| {
+        let (dev, path) = (dev.clone(), path.clone());
+        tokio::spawn(async move { dev.get(&path).await })
+    };
+    let waiter = poll(&dev);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiter.is_finished());
+    let (data, info) = segment(sid, 0, 1, 300);
+    let base = format!("/v1/sessions/{sid}/segments/0");
+    let t = Instant::now();
+    let (st, start) = dev
+        .post(
+            &format!("{base}/uploads"),
+            start_body(&info, &events_jsonl(), 5 * MIB),
+        )
+        .await;
+    assert_eq!(st, 200, "{start}");
+    let (st, v) = waiter.await.unwrap();
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["blocked_on"]["state"], "pending");
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+
+    let waiter = poll(&dev);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiter.is_finished());
+    let (upload_id, parts) = upload_all(&start, &data, &events_jsonl()).await;
+    let t = Instant::now();
+    let (st, v) = dev
+        .post(
+            &format!("{base}/complete"),
+            json!({"upload_id": upload_id, "parts": parts}),
+        )
+        .await;
+    assert_eq!(st, 202, "{v}");
+    let (st, v) = waiter.await.unwrap();
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["blocked_on"]["state"], "uploaded");
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    srv.stop().await;
+}

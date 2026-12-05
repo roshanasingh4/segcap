@@ -35,11 +35,12 @@ UPDATE sessions s
    SET final_through = pre.ft,
        lost_in_prefix = (SELECT count(*) FROM segments g
                           WHERE g.session_id = s.id AND g.idx < pre.ft AND g.state = 'lost'),
+       -- As `advance()` computes it: the largest end time among the
+       -- verified segments of the prefix (not that of the last one).
        watermark_hns = COALESCE(
-           (SELECT g.start_hns + g.duration_hns FROM segments g
+           (SELECT max(g.start_hns + g.duration_hns) FROM segments g
              WHERE g.session_id = s.id AND g.idx < pre.ft AND g.state = 'verified'
-               AND g.start_hns IS NOT NULL AND g.duration_hns IS NOT NULL
-             ORDER BY g.idx DESC LIMIT 1), 0),
+               AND g.start_hns IS NOT NULL AND g.duration_hns IS NOT NULL), 0),
        -- Distinct, increasing values in id order.
        watermark_at = now() - interval '1 second'
                       + (row_number_by_id.n * interval '1 microsecond')
@@ -63,8 +64,14 @@ ALTER TABLE jobs
     ADD COLUMN priority  SMALLINT NOT NULL DEFAULT 1,
     ADD COLUMN device_id UUID;
 
+-- Claiming probes this index per priority class and device, in `run_at`
+-- order (see `CLAIM_SQL` in `server/src/jobs.rs`): no claim reads or sorts
+-- the whole queue.
 DROP INDEX jobs_runnable;
-CREATE INDEX jobs_runnable ON jobs (priority, run_at) WHERE dead_at IS NULL;
+CREATE INDEX jobs_claim ON jobs (priority, device_id, run_at, id) WHERE dead_at IS NULL;
+
+-- The device list is paged on this order.
+CREATE INDEX devices_last_seen ON devices (last_seen_at DESC NULLS LAST, created_at DESC, id DESC);
 
 ALTER TABLE segments
     -- JSON Lines count the client declared for the events file, replaced by
