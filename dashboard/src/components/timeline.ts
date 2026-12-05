@@ -196,7 +196,7 @@ export class Timeline {
   /* ------------------------------------------------------------ */
 
   private legend(): HTMLElement {
-    const item = (cls: string, label: string) => h("li", null, h("span", { class: `sw sw-${cls}`, "aria-hidden": "true" }), label);
+    const item = (cls: string, label: string) => h("li", { "data-k": cls }, h("span", { class: `sw sw-${cls}`, "aria-hidden": "true" }), label);
     return h(
       "ul",
       { class: "tl-legend", "aria-label": "Legend" },
@@ -204,6 +204,7 @@ export class Timeline {
       item("uploaded", "Uploaded, verifying"),
       item("pending", "Uploading"),
       item("waiting", "Not playable yet"),
+      item("failed", "Failed verification, re-uploading"),
       item("lost", "Lost"),
       item("recovered", "Recovered after crash"),
       item("rec", "Recording"),
@@ -213,13 +214,20 @@ export class Timeline {
   private updateNote(): void {
     const d = this.data;
     if (!d) return;
+    // The legend lists only what this session's timeline actually shows.
+    const known = d.segments.length ? d.segments[d.segments.length - 1].start_hns + d.segments[d.segments.length - 1].duration_hns : 0;
+    const present = new Set<string>(d.segments.map((s) => s.state));
+    if (d.segments.some((s) => s.recovered)) present.add("recovered");
+    if (d.segments.some((s) => s.state === "verified" && s.start_hns >= d.playableEnd)) present.add("waiting");
+    if (d.liveTailFrom !== null) present.add("rec");
+    present.add("verified");
+    for (const li of this.el.querySelectorAll<HTMLElement>(".tl-legend li")) li.hidden = !present.has(li.dataset.k ?? "");
     const lost = d.segments.filter((s) => s.state === "lost");
     const lostTime = lost.reduce((a, s) => a + s.duration_hns, 0);
     const parts: string[] = [];
     if (lost.length) parts.push(`${lost.length} lost ${lost.length === 1 ? "segment" : "segments"} (${(lostTime / SEC).toFixed(1)} s missing)`);
     const rec = d.segments.filter((s) => s.recovered).length;
     if (rec) parts.push(`${rec} recovered after a crash`);
-    const known = d.segments.length ? d.segments[d.segments.length - 1].start_hns + d.segments[d.segments.length - 1].duration_hns : 0;
     if (d.playableEnd < known) parts.push(`playable to ${formatClock(d.playableEnd)}; later segments are still being verified`);
     else if (d.segments.length) parts.push(`playable to ${formatClock(d.playableEnd)}`);
     this.legendNote.textContent = parts.length ? parts.join(", ").replace(/^./, (c) => c.toUpperCase()) + "." : "";
