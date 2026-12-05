@@ -27,6 +27,8 @@ pub mod geometry;
 pub mod instance;
 pub mod pacing;
 pub mod pcm;
+pub mod pipeline;
+pub mod probe;
 pub mod stats;
 pub mod timeline;
 
@@ -41,17 +43,22 @@ mod dxgi_dup;
 #[cfg(windows)]
 mod encoder;
 #[cfg(windows)]
+mod input;
+#[cfg(windows)]
 mod mf;
 #[cfg(windows)]
 mod source;
 #[cfg(windows)]
 mod sysinfo;
 #[cfg(windows)]
+mod video;
+#[cfg(windows)]
 mod wgc;
 #[cfg(windows)]
 mod winerr;
 
 pub use config::{CaptureMethod, CodecChoice, EncoderPreference, MonitorSelector, RecorderConfig};
+pub use pipeline::{Recorder, RecorderHandle, RecorderSummary};
 pub use stats::RecorderStats;
 
 /// Returned by every entry point on platforms other than Windows.
