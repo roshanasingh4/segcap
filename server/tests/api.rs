@@ -345,16 +345,18 @@ async fn multipart_upload_verify_and_serve() {
         .await
         .unwrap()
         .is_some());
-    assert!(storage
-        .head_size(&segment_key(s, 0))
-        .await
-        .unwrap()
-        .is_none());
-    assert!(storage
-        .head_size(&events_key(s, 0))
-        .await
-        .unwrap()
-        .is_none());
+    // The verifier commits its verdict first and deletes the originals right
+    // after, so "verified" can be read a moment before they are gone.
+    for key in [segment_key(s, 0), events_key(s, 0)] {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while storage.head_size(&key).await.unwrap().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the uploaded original {key} is still there 10 s after the verdict"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
 
     // An old presigned URL can still write to the upload key, but nothing
     // is served from there.
