@@ -1,0 +1,584 @@
+name: release
+
+# Three channels of the Windows app, described in docs/release.md:
+#
+#   canary  every push to main            0.1.0-canary.<run number>
+#   dev     tags vX.Y.Z-dev.N, or by hand vX.Y.Z-dev.N
+#   stable  tags vX.Y.Z                   X.Y.Z, as a draft release
+#
+# plan -> checks -> build -> smoke -> attest -> publish. Publishing a
+# stable draft (a person does that) runs `promote`, which starts the
+# staged rollout.
+#
+# The checks are ci.yml itself, called as a reusable workflow, so a build
+# is gated on the checks of exactly the commit it is made from, for pushes
+# and for tags alike, inside one run.
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-dev.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Channel to build. Canary only from main. Stable is cut by pushing a vX.Y.Z tag.
+        type: choice
+        options: [canary, dev]
+        default: canary
+  release:
+    types: [published]
+
+# Nothing by default; each job states what it needs.
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # Which channel, which version, which release tag. No secrets, no write
+  # access. The helper's own tests run first: a broken helper should stop
+  # the run here, not while publishing.
+  plan:
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      channel: ${{ steps.plan.outputs.channel }}
+      version: ${{ steps.plan.outputs.version }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      tag_made_here: ${{ steps.plan.outputs.tag_made_here }}
+      short_sha: ${{ steps.plan.outputs.short_sha }}
+      installer: ${{ steps.plan.outputs.installer }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the release helpers
+        run: python3 scripts/release/test_release.py
+      - name: Plan
+        id: plan
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: python3 scripts/release/release.py plan --conf app/src-tauri/tauri.conf.json
+
+  checks:
+    needs: plan
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  # Compiles and bundles the NSIS installer. Third-party code (npm
+  # packages, cargo build scripts) runs in the compile step, which sees no
+  # secret; the signing keys only exist for the bundle step, which runs
+  # the installer compiler and the signers.
+  build:
+    name: build (${{ needs.plan.outputs.channel }})
+    needs: [plan, checks]
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      signed: ${{ steps.signing.outputs.updater }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      INSTALLER: ${{ needs.plan.outputs.installer }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      # Keep in step with rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@1.97.0
+      # Canary builds reuse compiled dependencies. Dev and stable builds
+      # start from nothing.
+      - uses: Swatinem/rust-cache@v2
+        if: needs.plan.outputs.channel == 'canary'
+        with:
+          workspaces: app/src-tauri
+          key: release
+
+      # Secrets cannot be read in `if:`; this step turns "is it set" into
+      # outputs without the values ever reaching a process.
+      - name: What can be signed
+        id: signing
+        shell: bash
+        env:
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          HAS_UPDATER_PUBKEY: ${{ vars.SEGCAP_UPDATER_PUBKEY != '' }}
+          HAS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE != '' }}
+          HAS_TRUSTED_SIGNING: ${{ secrets.AZURE_CLIENT_SECRET != '' && vars.AZURE_TRUSTED_SIGNING_ACCOUNT != '' }}
+        run: |
+          updater=false
+          if [ "$HAS_UPDATER_KEY" = true ] && [ "$HAS_UPDATER_PUBKEY" = true ]; then
+            updater=true
+          elif [ "$HAS_UPDATER_KEY" = true ]; then
+            echo "::warning title=Updater public key missing::The secret TAURI_SIGNING_PRIVATE_KEY is set but the repository variable SEGCAP_UPDATER_PUBKEY is not. Building an unsigned installer; nothing will be published. See docs/release.md."
+          else
+            echo "::notice title=Unsigned build::No updater signing key in this repository (a fork, or the key has not been added yet). The installer is built without self-update and kept as a workflow artifact; no release and no update manifest are published. See docs/release.md."
+          fi
+          authenticode=none
+          if [ "$HAS_CERTIFICATE" = true ]; then
+            authenticode=certificate
+          elif [ "$HAS_TRUSTED_SIGNING" = true ]; then
+            authenticode=trusted-signing
+          else
+            echo "::notice title=No code signing::No Authenticode certificate is configured. Windows SmartScreen will warn when this installer is started. See docs/release.md."
+          fi
+          {
+            echo "updater=$updater"
+            echo "authenticode=$authenticode"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install UI dependencies
+        working-directory: app
+        run: npm ci
+
+      # The version, and the updater public key if there is one, are laid
+      # over tauri.conf.json. The channel and key are also baked into the
+      # app (src/updater.rs); without a key the app is built with updates
+      # off, so an installer that cannot be updated never looks for one.
+      - name: Write build configuration
+        shell: bash
+        env:
+          SEGCAP_UPDATER_PUBKEY: ${{ steps.signing.outputs.updater == 'true' && vars.SEGCAP_UPDATER_PUBKEY || '' }}
+        run: python scripts/release/release.py overlay --version "$VERSION" --out "$RUNNER_TEMP/tauri.compile.json"
+
+      - name: Compile
+        working-directory: app
+        shell: bash
+        env:
+          SEGCAP_CHANNEL: ${{ needs.plan.outputs.channel }}
+          SEGCAP_BUILD_SHA: ${{ needs.plan.outputs.short_sha }}
+          SEGCAP_UPDATE_ENDPOINT: https://github.com/${{ github.repository }}/releases/download/channel-${{ needs.plan.outputs.channel }}/latest.json
+          SEGCAP_UPDATER_PUBKEY: ${{ steps.signing.outputs.updater == 'true' && vars.SEGCAP_UPDATER_PUBKEY || '' }}
+        run: npx tauri build --no-bundle --ci --config "$RUNNER_TEMP/tauri.compile.json" -- --locked
+
+      # Built now, while no secret is around: the tool that checks the
+      # update signature after bundling.
+      - name: Build the signature check
+        if: steps.signing.outputs.updater == 'true'
+        working-directory: app/src-tauri
+        run: cargo build --locked --release -p segcap-app-engine --bin segcap-verify-update
+
+      # Option 1: a certificate file (PFX, base64) in a secret. It goes
+      # into the runner's certificate store and Tauri signs with signtool.
+      - name: Import code signing certificate
+        id: certificate
+        if: steps.signing.outputs.authenticode == 'certificate'
+        shell: powershell
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+          [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          try {
+            $password = New-Object System.Security.SecureString
+            foreach ($c in "$env:WINDOWS_CERTIFICATE_PASSWORD".ToCharArray()) { $password.AppendChar($c) }
+            $imported = @(Import-PfxCertificate -FilePath $path -CertStoreLocation Cert:\CurrentUser\My -Password $password)
+          } finally {
+            Remove-Item -LiteralPath $path -Force
+          }
+          $cert = $imported | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+          if (-not $cert) { throw 'the certificate file holds no certificate with a private key' }
+          Write-Host "Imported certificate for $($cert.Subject), valid until $($cert.NotAfter.ToString('yyyy-MM-dd'))"
+          "thumbprint=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      # Option 2: Azure Trusted Signing through a sign command. Not yet
+      # exercised on a real account; see docs/release.md.
+      - name: Install Trusted Signing client
+        if: steps.signing.outputs.authenticode == 'trusted-signing'
+        run: cargo install trusted-signing-cli --locked
+
+      - name: Write bundle configuration
+        shell: bash
+        env:
+          SEGCAP_UPDATER_PUBKEY: ${{ steps.signing.outputs.updater == 'true' && vars.SEGCAP_UPDATER_PUBKEY || '' }}
+          CERTIFICATE_THUMBPRINT: ${{ steps.certificate.outputs.thumbprint }}
+          TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+          TRUSTED_SIGNING: ${{ steps.signing.outputs.authenticode == 'trusted-signing' }}
+          TRUSTED_SIGNING_ENDPOINT: ${{ vars.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          TRUSTED_SIGNING_ACCOUNT: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          TRUSTED_SIGNING_PROFILE: ${{ vars.AZURE_TRUSTED_SIGNING_PROFILE }}
+        run: python scripts/release/release.py overlay --version "$VERSION" --out "$RUNNER_TEMP/tauri.bundle.json"
+
+      # The only step that holds signing secrets. Tauri signs the program,
+      # the uninstaller and the installer (Authenticode, if configured)
+      # and then writes the updater signature over the finished installer,
+      # so the two signatures cannot invalidate each other.
+      - name: Bundle and sign
+        working-directory: app
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ steps.signing.outputs.updater == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.signing.outputs.updater == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          AZURE_TENANT_ID: ${{ steps.signing.outputs.authenticode == 'trusted-signing' && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_CLIENT_ID: ${{ steps.signing.outputs.authenticode == 'trusted-signing' && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_CLIENT_SECRET: ${{ steps.signing.outputs.authenticode == 'trusted-signing' && secrets.AZURE_CLIENT_SECRET || '' }}
+        run: npx tauri bundle --ci --config "$RUNNER_TEMP/tauri.bundle.json"
+
+      - name: Remove code signing certificate
+        if: always() && steps.certificate.outputs.thumbprint != ''
+        shell: powershell
+        env:
+          THUMBPRINT: ${{ steps.certificate.outputs.thumbprint }}
+        run: Remove-Item -LiteralPath "Cert:\CurrentUser\My\$env:THUMBPRINT" -DeleteKey -ErrorAction SilentlyContinue
+
+      - name: Collect installer
+        shell: bash
+        env:
+          SIGNED: ${{ steps.signing.outputs.updater }}
+        run: python scripts/release/release.py collect --bundle-dir app/src-tauri/target/release/bundle/nsis --version "$VERSION" --out-dir dist --signed "$SIGNED"
+
+      # The app will verify updates with the public key that was just
+      # baked into it. If that key and the private key are not a pair, or
+      # the signature does not name this version, this build could never
+      # be updated and no later build could update it: stop here.
+      - name: Verify update signature with the baked key
+        if: steps.signing.outputs.updater == 'true'
+        shell: bash
+        env:
+          SEGCAP_UPDATER_PUBKEY: ${{ vars.SEGCAP_UPDATER_PUBKEY }}
+        run: app/src-tauri/target/release/segcap-verify-update.exe "dist/$INSTALLER" "dist/$INSTALLER.sig" "$VERSION"
+
+      - name: Check Authenticode signature
+        if: steps.signing.outputs.authenticode != 'none'
+        shell: powershell
+        run: |
+          $sig = Get-AuthenticodeSignature -LiteralPath (Join-Path 'dist' $env:INSTALLER)
+          Write-Host "Authenticode: $($sig.Status), $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw "the installer's Authenticode signature is $($sig.Status)" }
+
+      # Always kept, also for an unsigned build: this is how a fork, or
+      # this repository before its key exists, gets an installer to try.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: segcap-installer
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  # The installer on a clean Windows machine: silent install, version
+  # checks, a short run, silent uninstall. Nothing is attested or
+  # published unless this passes.
+  smoke:
+    name: smoke test
+    needs: [plan, build]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      INSTALLER: ${{ needs.plan.outputs.installer }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: segcap-installer
+          path: dist
+      - name: Install, run, uninstall
+        shell: bash
+        run: python scripts/release/smoke.py --installer "dist/$INSTALLER" --version "$VERSION" --channel "$CHANNEL"
+
+  # Build provenance for the installer: a signed statement, kept by
+  # GitHub, that this file was built by this workflow from this commit.
+  # A job of its own so that the token that can mint attestations is not
+  # in the job that can write releases, and neither is in the build.
+  attest:
+    needs: [plan, build, smoke]
+    if: needs.build.outputs.signed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: segcap-installer
+          path: dist
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*-setup.exe
+
+  # Uploads the files and, for canary and dev, moves the channel manifest.
+  # One publish per channel at a time; a channel's manifest only ever
+  # moves to a newer version.
+  publish:
+    name: publish (${{ needs.plan.outputs.channel }})
+    needs: [plan, build, smoke, attest]
+    if: needs.build.outputs.signed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: release-publish-${{ needs.plan.outputs.channel }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+      TAG_MADE_HERE: ${{ needs.plan.outputs.tag_made_here }}
+      INSTALLER: ${{ needs.plan.outputs.installer }}
+      # Share of installs a stable release starts with once it is
+      # published. Canary and dev builds go to everyone on the channel.
+      STABLE_INITIAL_ROLLOUT: ${{ vars.STABLE_INITIAL_ROLLOUT || '10' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: segcap-installer
+          path: dist
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          test -s "$INSTALLER"
+          test -s "$INSTALLER.sig"
+          sha256sum "$INSTALLER" "$INSTALLER.sig" > SHA256SUMS
+          cat SHA256SUMS
+
+      # Refuses to announce a version that is not newer than what the
+      # channel serves. For canary that is normal (a slower run finishing
+      # after a newer one) and ends the job quietly; for dev and stable it
+      # is a mistake in the tag and fails.
+      - name: Compare with the channel
+        id: guard
+        run: |
+          set -euo pipefail
+          . scripts/release/channel.sh
+          mkdir -p work
+          channel_fetch "$CHANNEL" work/current.json
+          rollout=100
+          if [ "$CHANNEL" = stable ]; then rollout="$STABLE_INITIAL_ROLLOUT"; fi
+          echo "rollout=$rollout" >> "$GITHUB_OUTPUT"
+          python3 scripts/release/release.py manifest \
+            --version "$VERSION" --channel "$CHANNEL" --repository "$GH_REPO" \
+            --release-tag "$RELEASE_TAG" --signature-file "dist/$INSTALLER.sig" \
+            --commit "$GITHUB_SHA" --rollout-percent "$rollout" \
+            --current work/current.json --out work/probe.json
+          python3 scripts/release/release.py guard --new work/probe.json --current work/current.json | tee work/guard.txt
+          verdict="$(sed -n 's/^verdict=//p' work/guard.txt)"
+          served="$(sed -n 's/^served=//p' work/guard.txt)"
+          case "$verdict:$CHANNEL" in
+            newer:*)
+              echo "go=true" >> "$GITHUB_OUTPUT"
+              ;;
+            same:*)
+              echo "::notice title=Already published::The $CHANNEL channel already serves $VERSION. Nothing to do."
+              echo "go=false" >> "$GITHUB_OUTPUT"
+              ;;
+            older:canary)
+              echo "::notice title=Superseded::The canary channel already serves $served, which is newer than $VERSION. This build is not published."
+              echo "go=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error title=Not newer::The $CHANNEL channel serves $served; $VERSION is not newer. A channel never moves backwards. See Rollback in docs/release.md."
+              exit 1
+              ;;
+          esac
+
+      - name: Upload release files
+        if: steps.guard.outputs.go == 'true'
+        run: |
+          set -euo pipefail
+          files=("dist/$INSTALLER" "dist/$INSTALLER.sig" dist/SHA256SUMS)
+          case "$CHANNEL" in
+            canary)
+              # One rolling pre-release. Old builds are pruned after the
+              # manifest has moved, further down.
+              printf 'Canary build %s from commit %s.\n\nhttps://github.com/%s/commit/%s\n\nBuilt from every push to main. It updates itself; expect rough edges.\n' \
+                "$VERSION" "$GITHUB_SHA" "$GH_REPO" "$GITHUB_SHA" > work/notes.md
+              if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+                gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+              else
+                gh release create "$RELEASE_TAG" "${files[@]}" --prerelease --target "$GITHUB_SHA" \
+                  --title "Canary $VERSION" --notes-file work/notes.md
+              fi
+              ;;
+            dev)
+              if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+                gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+              elif [ "$TAG_MADE_HERE" = true ]; then
+                gh release create "$RELEASE_TAG" "${files[@]}" --prerelease --generate-notes \
+                  --target "$GITHUB_SHA" --title "segcap $VERSION (dev)"
+              else
+                gh release create "$RELEASE_TAG" "${files[@]}" --prerelease --generate-notes \
+                  --verify-tag --title "segcap $VERSION (dev)"
+              fi
+              gh release view "$RELEASE_TAG" --json body --jq .body > work/notes.md
+              ;;
+            stable)
+              # A draft: nothing is public and no install is offered
+              # anything until a person publishes it.
+              if gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft > work/draft.txt 2> /dev/null; then
+                if [ "$(cat work/draft.txt)" != true ]; then
+                  echo "::error title=Already released::Release $RELEASE_TAG is published. The files of a published release are never replaced; cut a new version."
+                  exit 1
+                fi
+                gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+              else
+                gh release create "$RELEASE_TAG" "${files[@]}" --draft --generate-notes \
+                  --verify-tag --title "segcap $VERSION"
+              fi
+              gh release view "$RELEASE_TAG" --json body --jq .body > work/notes.md
+              ;;
+          esac
+
+      # Built from a fresh read of the channel, moments before it is
+      # written: a halt set while this job ran is carried into the new
+      # manifest instead of being overwritten.
+      - name: Write the update manifest
+        if: steps.guard.outputs.go == 'true'
+        env:
+          ROLLOUT: ${{ steps.guard.outputs.rollout }}
+        run: |
+          set -euo pipefail
+          . scripts/release/channel.sh
+          channel_fetch "$CHANNEL" work/current.json
+          python3 scripts/release/release.py manifest \
+            --version "$VERSION" --channel "$CHANNEL" --repository "$GH_REPO" \
+            --release-tag "$RELEASE_TAG" --signature-file "dist/$INSTALLER.sig" \
+            --commit "$GITHUB_SHA" --rollout-percent "$ROLLOUT" --notes-file work/notes.md \
+            --current work/current.json --out dist/latest.json
+          gh release upload "$RELEASE_TAG" dist/latest.json --clobber
+          if [ "$CHANNEL" != stable ]; then
+            channel_publish "$CHANNEL" dist/latest.json
+          fi
+
+      - name: Tidy the canary release
+        if: steps.guard.outputs.go == 'true' && needs.plan.outputs.channel == 'canary'
+        run: |
+          set -euo pipefail
+          # The tag follows the build, so "canary" names the commit the
+          # files were built from.
+          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA" -F force=true > /dev/null \
+            || echo "::warning title=Canary tag::The canary tag could not be moved to $GITHUB_SHA."
+          gh release edit "$RELEASE_TAG" --prerelease --title "Canary $VERSION" --notes-file work/notes.md
+          # Keep this build and the one before it (an install that read
+          # the previous manifest a moment ago can still fetch it).
+          previous="$(sed -n 's/^served=//p' work/guard.txt)"
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' > work/assets.txt
+          while IFS= read -r name; do
+            case "$name" in
+              "$INSTALLER" | "$INSTALLER.sig" | SHA256SUMS | latest.json) ;;
+              "segcap_${previous}_x64-setup.exe" | "segcap_${previous}_x64-setup.exe.sig") ;;
+              *) gh release delete-asset "$RELEASE_TAG" "$name" --yes ;;
+            esac
+          done < work/assets.txt
+
+      - name: Summary
+        if: steps.guard.outputs.go == 'true'
+        run: |
+          {
+            echo "### Published $VERSION ($CHANNEL)"
+            echo
+            if [ "$CHANNEL" = stable ]; then
+              echo "A draft release **$RELEASE_TAG** was created. Nothing is offered to installs yet."
+              echo "Review it, then publish it: the stable channel then starts at $STABLE_INITIAL_ROLLOUT % of installs."
+              echo "Raise the percentage, or halt, with the rollout workflow."
+            else
+              echo "- Files: https://github.com/$GH_REPO/releases/tag/$RELEASE_TAG"
+              echo "- Manifest: https://github.com/$GH_REPO/releases/download/channel-$CHANNEL/latest.json"
+            fi
+            echo
+            echo '```json'
+            cat dist/latest.json
+            echo '```'
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # A person published a stable draft: from now on the stable channel
+  # offers it, to the first share of installs. Only releases this
+  # workflow built carry a latest.json; anything else is left alone.
+  promote:
+    name: promote stable
+    if: github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release-publish-stable
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      # Names and text written by people: only ever used as data.
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      RELEASE_BODY: ${{ github.event.release.body }}
+      STABLE_INITIAL_ROLLOUT: ${{ vars.STABLE_INITIAL_ROLLOUT || '10' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Move the stable channel to this release
+        run: |
+          set -euo pipefail
+          . scripts/release/channel.sh
+          if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::notice title=Not a stable release::This release's tag is not vX.Y.Z; the stable channel is unchanged."
+            exit 0
+          fi
+          mkdir -p work files
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' > work/assets.txt
+          if ! grep -qx 'latest.json' work/assets.txt; then
+            echo "::notice title=Nothing to promote::Release $RELEASE_TAG has no latest.json, so it was not built by the release workflow with a signing key. The stable channel is unchanged."
+            exit 0
+          fi
+          gh release download "$RELEASE_TAG" --dir files \
+            --pattern latest.json --pattern SHA256SUMS --pattern '*-setup.exe' --pattern '*-setup.exe.sig'
+          # The files are the ones that were built, and the manifest's
+          # signature is the one that was built with them.
+          (cd files && sha256sum --check --strict SHA256SUMS)
+          python3 - <<'PY'
+          import glob, json
+          signature = open(glob.glob("files/*-setup.exe.sig")[0], encoding="utf-8").read().strip()
+          manifest = json.load(open("files/latest.json", encoding="utf-8"))
+          assert manifest["platforms"]["windows-x86_64"]["signature"] == signature, "latest.json carries a different signature"
+          PY
+          printf '%s\n' "$RELEASE_BODY" > work/notes.md
+          channel_fetch stable work/current.json
+          python3 scripts/release/release.py promote \
+            --release-manifest files/latest.json --rollout-percent "$STABLE_INITIAL_ROLLOUT" \
+            --notes-file work/notes.md --current work/current.json --out work/latest.json
+          python3 scripts/release/release.py guard --new work/latest.json --current work/current.json | tee work/guard.txt
+          verdict="$(sed -n 's/^verdict=//p' work/guard.txt)"
+          served="$(sed -n 's/^served=//p' work/guard.txt)"
+          case "$verdict" in
+            newer)
+              channel_publish stable work/latest.json
+              {
+                echo "### Stable channel now offers $RELEASE_TAG"
+                echo
+                echo "It starts at $STABLE_INITIAL_ROLLOUT % of installs. Raise the percentage, or halt, with the rollout workflow."
+                echo
+                echo '```json'
+                cat work/latest.json
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            same)
+              echo "::notice title=Already promoted::The stable channel already serves this version; its rollout settings are unchanged."
+              ;;
+            *)
+              echo "::error title=Not newer::The stable channel serves $served, which is newer than $RELEASE_TAG. A channel never moves backwards. See Rollback in docs/release.md."
+              exit 1
+              ;;
+          esac

@@ -1,0 +1,100 @@
+name: rollout
+
+# Changes what a channel's update manifest lets through, without building
+# anything: the rollout percentage, a halt, or the oldest supported
+# version. Only fields outside the signed installer are touched; what
+# that means for trust is in docs/release.md.
+#
+# A halt is meant to be fast, so this workflow does not queue behind a
+# release. Instead it reads the manifest back afterwards: if a release
+# replaced it in the same moment, a halt is applied again to the new
+# manifest, and any other change fails and asks to be repeated.
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Channel to change
+        type: choice
+        options: [canary, dev, stable]
+        required: true
+      action:
+        description: What to do
+        type: choice
+        options: [set-percent, halt, resume, set-min-supported, clear-min-supported]
+        required: true
+      percent:
+        description: "set-percent: share of installs that may take the update, 0 to 100"
+        type: string
+        required: false
+      version:
+        description: "Optional: only act if the channel serves exactly this version"
+        type: string
+        required: false
+      min_supported:
+        description: "set-min-supported: installs older than this version update at once"
+        type: string
+        required: false
+
+permissions: {}
+
+jobs:
+  rollout:
+    name: ${{ inputs.action }} (${{ inputs.channel }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      # Typed by a person: only ever used as data, and checked by the
+      # helper before anything is written.
+      INPUT_CHANNEL: ${{ inputs.channel }}
+      INPUT_ACTION: ${{ inputs.action }}
+      INPUT_PERCENT: ${{ inputs.percent }}
+      INPUT_VERSION: ${{ inputs.version }}
+      INPUT_MIN_SUPPORTED: ${{ inputs.min_supported }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Change the channel manifest
+        run: |
+          set -euo pipefail
+          . scripts/release/channel.sh
+          case "$INPUT_CHANNEL" in
+            canary | dev | stable) ;;
+            *) echo "::error::unknown channel"; exit 1 ;;
+          esac
+          mkdir -p work
+          channel_fetch "$INPUT_CHANNEL" work/current.json
+          python3 scripts/release/release.py rollout --current work/current.json --out work/latest.json
+          channel_publish "$INPUT_CHANNEL" work/latest.json
+
+          # Read it back. A release that published in the same moment
+          # built its manifest from the old state.
+          for attempt in 1 2 3; do
+            sleep 20
+            channel_fetch "$INPUT_CHANNEL" work/served.json
+            python3 scripts/release/release.py check --wanted work/latest.json --served work/served.json | tee work/check.txt
+            state="$(sed -n 's/^state=//p' work/check.txt)"
+            case "$state" in
+              kept)
+                echo "The $INPUT_CHANNEL channel serves the change (read back, attempt $attempt)."
+                exit 0
+                ;;
+              replaced)
+                if [ "$INPUT_ACTION" != halt ]; then
+                  echo "::error title=Replaced by a release::A new version was published on $INPUT_CHANNEL while this ran, so the change was not kept. Run the workflow again if it should apply to the new version."
+                  exit 1
+                fi
+                echo "::warning title=Halt applied again::A new version was published on $INPUT_CHANNEL while this ran. Halting the new manifest."
+                INPUT_VERSION='' python3 scripts/release/release.py rollout --current work/served.json --out work/latest.json
+                channel_publish "$INPUT_CHANNEL" work/latest.json
+                ;;
+              *)
+                echo "::error title=Changed meanwhile::The $INPUT_CHANNEL manifest was changed by something else while this ran. Look at it and run the workflow again."
+                exit 1
+                ;;
+            esac
+          done
+          echo "::error title=Not confirmed::The change could not be confirmed after three attempts."
+          exit 1

@@ -5,12 +5,17 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # release.yml runs these same checks before it builds anything.
+  workflow_call:
 
 permissions:
   contents: read
 
+# When release.yml calls this workflow, github.workflow is "release": its
+# checks then do not share a group with, and cannot cancel, the plain ci
+# run of the same push.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
