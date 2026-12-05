@@ -1,0 +1,61 @@
+name: runner-probe
+
+# Answers one question early: can a GitHub-hosted Windows runner capture the
+# screen (Windows.Graphics.Capture / Desktop Duplication) and encode with
+# Media Foundation? The answer decides how much of the capture pipeline the
+# end-to-end job can exercise without real hardware.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/runner-probe.yml]
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    steps:
+      - name: Session and display facts
+        shell: pwsh
+        run: |
+          "whoami: $(whoami)"
+          "session id: $([System.Diagnostics.Process]::GetCurrentProcess().SessionId)"
+          "interactive: $([Environment]::UserInteractive)"
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber | Format-List
+          Get-CimInstance Win32_VideoController | Select-Object Name, VideoModeDescription, CurrentHorizontalResolution, CurrentVerticalResolution | Format-List
+          query session 2>$null
+      - name: Windows.Graphics.Capture support
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Runtime.WindowsRuntime
+          $null = [Windows.Graphics.Capture.GraphicsCaptureSession, Windows.Graphics.Capture, ContentType = WindowsRuntime]
+          "GraphicsCaptureSession.IsSupported: $([Windows.Graphics.Capture.GraphicsCaptureSession]::IsSupported())"
+      - name: Media Foundation H.264 encoders
+        shell: pwsh
+        run: |
+          Get-ChildItem 'HKLM:\SOFTWARE\Classes\MediaFoundation\Transforms' -ErrorAction SilentlyContinue |
+            ForEach-Object { (Get-ItemProperty $_.PSPath).'(default)' } |
+            Where-Object { $_ -match 'H264|H.264|AAC' } | Sort-Object -Unique
+      - name: Screenshot via GDI (proves a desktop exists)
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          "primary screen: $($b.Width)x$($b.Height)"
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("$env:RUNNER_TEMP\screen.png")
+          "saved"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runner-screen
+          path: ${{ runner.temp }}/screen.png
+          if-no-files-found: warn
+      - name: Tooling
+        shell: pwsh
+        run: |
+          "ffmpeg: $((Get-Command ffmpeg -ErrorAction SilentlyContinue).Source)"
+          "psql: $((Get-Command psql -ErrorAction SilentlyContinue).Source)"
+          "PGBIN: $env:PGBIN"
+          Get-Service postgresql* -ErrorAction SilentlyContinue | Format-Table Name, Status
