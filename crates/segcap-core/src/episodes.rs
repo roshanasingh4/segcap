@@ -167,7 +167,7 @@ impl FocusTotals {
             // what had focus.
             if clip == now && e.t_hns > t {
                 if let Some(total) = self.totals.get_mut(app) {
-                    *total += e.t_hns - t;
+                    *total = total.saturating_add(e.t_hns.saturating_sub(t));
                 }
             }
         }
@@ -217,11 +217,12 @@ impl Acc {
 
     fn add_time(&mut self, app: &str, t: Hns) {
         if let Some(total) = self.app_time.get_mut(app) {
-            *total += t;
+            *total = total.saturating_add(t);
         } else if self.app_time.len() < MAX_EPISODE_APPS || app == OTHER_APPS {
             self.app_time.insert(app.to_string(), t);
         } else {
-            *self.app_time.entry(OTHER_APPS.to_string()).or_insert(0) += t;
+            let other = self.app_time.entry(OTHER_APPS.to_string()).or_insert(0);
+            *other = other.saturating_add(t);
         }
     }
 
@@ -353,7 +354,7 @@ impl<'a> Segmenter<'a> {
         reason: Option<&'static str>,
         out: &mut Vec<Episode>,
     ) {
-        let duration = (end - start).max(0);
+        let duration = end.saturating_sub(start).max(0);
         let frames = clip.map(|c| (self.frames)(c, start, end));
         let per = |t: Hns| {
             if duration > 0 {
@@ -410,7 +411,7 @@ impl<'a> Segmenter<'a> {
         let app = self.app.as_deref().unwrap_or(UNKNOWN_APP);
         if let Some(o) = &mut self.open {
             if t > o.clock {
-                o.tail.add_time(app, t - o.clock);
+                o.tail.add_time(app, t.saturating_sub(o.clock));
                 o.clock = t;
             }
         }
@@ -424,7 +425,7 @@ impl<'a> Segmenter<'a> {
         self.advance(t);
         let mut o = self.open.take()?;
         let clip = Some(self.cur as u32);
-        if o.kind != SpanKind::InputPaused && t - o.anchor >= self.idle {
+        if o.kind != SpanKind::InputPaused && t.saturating_sub(o.anchor) >= self.idle {
             if o.anchor > o.start || o.eventful {
                 let (g, p) = (o.gap_at_start, o.paused_at_start);
                 self.emit(
@@ -493,6 +494,15 @@ impl<'a> Segmenter<'a> {
         };
         let ending = Ending { gap, paused: false };
         self.close(clip.end_hns, ending, out);
+        if self
+            .clips
+            .get(self.cur + 1)
+            .is_some_and(|next| next.after_gap || next.after_hole)
+        {
+            // Focus may move while nothing is recorded. What is known
+            // after the hole is only what an event stamped inside it says.
+            self.app = None;
+        }
     }
 
     /// Move on to clip `to`, writing whatever lies between.
@@ -521,8 +531,6 @@ impl<'a> Segmenter<'a> {
                     Some(reason),
                     out,
                 );
-                // Focus may have moved while nothing was recorded.
-                self.app = None;
             }
             self.cur += 1;
             self.open_clip();
@@ -535,15 +543,17 @@ impl<'a> Segmenter<'a> {
         match e.clip {
             Some(c) => self.enter_clip((c as usize).min(last), out),
             None => {
-                // Outside every clip: before the first one, after the last
-                // one (both are counted with the nearest clip), or in the
-                // hole after the current one.
-                let past = self
-                    .clips
-                    .get(self.cur)
-                    .is_some_and(|c| e.t_hns >= c.start_hns);
-                if self.open.is_some() && past && self.cur < last {
-                    self.leave_clip(out);
+                // Outside every clip. Before the first clip or after the
+                // last one, it is counted with that clip. Otherwise it is
+                // in the hole after the last clip that starts at or before
+                // it. That need not be the current clip: clips without a
+                // single event may lie in between, and are passed first.
+                let started = self.clips.partition_point(|c| c.start_hns <= e.t_hns);
+                if let Some(k) = started.checked_sub(1) {
+                    self.enter_clip(k, out);
+                    if self.open.is_some() && self.cur == k && k < last {
+                        self.leave_clip(out);
+                    }
                 }
             }
         }
@@ -952,6 +962,56 @@ mod tests {
         assert_eq!(
             (eps[6].first_frame, eps[6].last_frame),
             (Some(1600), Some(2099))
+        );
+    }
+
+    #[test]
+    fn an_event_in_a_hole_belongs_to_that_hole() {
+        // Three clips with lost video in between. The middle clip has no
+        // event at all, and the next thing that happens is stamped in the
+        // hole after it.
+        let clips = vec![clip(0, 10, false), clip(20, 30, true), clip(40, 50, true)];
+        let mut f = Feed::new(clips.clone());
+        f.focus(0, "editor.exe")
+            .act(5 * S, Click)
+            .act(35 * S, Drag)
+            .act(45 * S, Click);
+        let (eps, given) = f.run(false);
+        assert_eq!(
+            shape(&eps),
+            [
+                ("active", 0, 10),
+                ("gap", 10, 20),
+                ("active", 20, 30),
+                ("gap", 30, 40),
+                ("active", 40, 50),
+            ]
+        );
+        // The drag is counted in the hole it happened in, not in the one
+        // after the clip that was current when it arrived.
+        assert_eq!(given, [0, 3, 4]);
+        let actions: Vec<u64> = eps.iter().map(|e| e.actions).collect();
+        assert_eq!(actions, [1, 0, 0, 1, 1]);
+        assert_eq!(eps[3].actions_by_type, BTreeMap::from([("drag", 1)]));
+        // The clip that was passed over is whole, and cut off at both ends.
+        assert_eq!((eps[2].clip, eps[2].touches_gap), (Some(1), true));
+
+        // Focus reported in that hole is what the next clip starts with;
+        // focus from before the hole would have been forgotten.
+        let mut f = Feed::new(clips);
+        f.focus(0, "editor.exe")
+            .act(5 * S, Click)
+            .focus(35 * S, "browser.exe")
+            .act(45 * S, Click);
+        let (eps, _) = f.run(false);
+        assert_eq!(eps.len(), 5);
+        assert_eq!(
+            eps[4].app_share,
+            BTreeMap::from([("browser.exe".to_string(), 1.0)])
+        );
+        assert_eq!(
+            eps[2].app_share,
+            BTreeMap::from([(UNKNOWN_APP.to_string(), 1.0)])
         );
     }
 
