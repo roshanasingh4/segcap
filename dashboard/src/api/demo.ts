@@ -13,7 +13,7 @@ import { toDetail, toDevice, toSummary, type Api } from "./client";
 import {
   HNS_PER_SEC,
   type ClientEvent,
-  type Device,
+  type DeviceList,
   type Hns,
   type InputEvent,
   type SegmentRow,
@@ -423,7 +423,7 @@ export class DemoApi implements Api {
     return eventsFor(s, seg, sched);
   }
 
-  async listDevices(): Promise<Device[]> {
+  async listDevices(): Promise<DeviceList> {
     await delay(100);
     const now = Date.now();
     const live = this.sessions()[0];
@@ -431,7 +431,7 @@ export class DemoApi implements Api {
     const liveMark = this.watermarkOf(live, liveSegs);
     const sealed = segmentsEnd(liveSegs);
     const colorSeen = new Date(now - 2 * 3600_000 - 17 * 60_000).toISOString();
-    return [
+    const devices = [
       {
         device_id: DEVICE_EDIT,
         name: "EDIT-BAY-04",
@@ -467,5 +467,6 @@ export class DemoApi implements Api {
         watermark: { sessions_behind: 0, lag_seconds: 0, recorded_head: null, blocked_on: null },
       },
     ].map((d) => toDevice(d));
+    return { devices, truncated: false };
   }
 }

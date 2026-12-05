@@ -1,4 +1,4 @@
-import type { ApiError, BlockedOn, Device, DeviceWatermark, Heartbeat, InputEvent, RefusedSegment, SegmentRow, SegmentState, SessionDetail, SessionState, SessionSummary, Watermark } from "./types";
+import type { ApiError, BlockedOn, Device, DeviceList, DeviceWatermark, Heartbeat, InputEvent, RefusedSegment, SegmentRow, SegmentState, SessionDetail, SessionState, SessionSummary, Watermark } from "./types";
 
 export interface Api {
   readonly demo: boolean;
@@ -15,7 +15,11 @@ export interface Api {
    * "no events yet" and try again later.
    */
   segmentEvents(id: string, index: number): Promise<InputEvent[]>;
-  listDevices(): Promise<Device[]>;
+  /**
+   * Every device, read page by page. `truncated` says the fleet has more
+   * devices than were read; the view has to say so too.
+   */
+  listDevices(): Promise<DeviceList>;
   /** Absolute playlist URL, or null when there is no real video (demo mode). */
   playlistUrl(d: SessionDetail): string | null;
   /** Bearer token for media requests made by hls.js. */
@@ -419,13 +423,13 @@ export class HttpApi implements Api {
     return Array.isArray(r) ? (r as InputEvent[]) : [];
   }
 
-  async listDevices(): Promise<Device[]> {
+  async listDevices(): Promise<DeviceList> {
     const all = await readPages<Device, string>("", async (cursor) => {
       const after = cursor ? `&after=${encodeURIComponent(cursor)}` : "";
       const r = await this.get<Loose>(`/v1/devices?limit=${DEVICES_PAGE}${after}`);
       return { items: objects(r.devices).map(toDevice), next: typeof r.next_after === "string" && r.next_after ? r.next_after : null };
     });
-    return all.items;
+    return { devices: all.items, truncated: all.truncated };
   }
 
   /**

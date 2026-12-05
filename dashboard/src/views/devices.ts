@@ -1,4 +1,4 @@
-import type { Device } from "../api/types";
+import type { Device, DeviceList } from "../api/types";
 import { h, replace } from "../dom";
 import { formatAgo, formatBytes, formatPercent } from "../lib/format";
 import { lagDetail, lagText } from "../lib/watermark";
@@ -13,6 +13,23 @@ export function isOnline(d: Device, now = Date.now()): boolean {
   return !!seen && now - new Date(seen).getTime() <= OFFLINE_AFTER_MS;
 }
 
+/** When a device was last heard from, in ms; 0 when never. */
+function lastSeenMs(d: Device): number {
+  const seen = d.last_heartbeat?.received_at ?? d.last_seen_at;
+  const t = seen ? new Date(seen).getTime() : 0;
+  return Number.isFinite(t) ? t : 0;
+}
+
+/**
+ * The order devices are shown in: most recently heard from first, then
+ * those never heard from, newest enrollment first. The server pages the
+ * list in enrollment order, which never changes while it is being read;
+ * the order for reading it is made here.
+ */
+export function byLastSeen(devices: Device[]): Device[] {
+  return [...devices].sort((a, b) => lastSeenMs(b) - lastSeenMs(a) || b.created_at.localeCompare(a.created_at) || b.device_id.localeCompare(a.device_id));
+}
+
 /**
  * Step meter, same scale as the recorder window: 24 cells of 1 % each, amber
  * from 18 %. A recorder should stay well inside it; higher values clip.
@@ -25,17 +42,27 @@ export function meter(label: string, pct: number): HTMLElement {
   return h("span", { class: "meter-row" }, h("span", { class: "lbl" }, label), m, h("span", { class: "num" }, formatPercent(pct)));
 }
 
+/** Shown when the fleet has more devices than the client read. */
+export function truncatedNote(shown: number): string {
+  return `There are more devices than one view loads. The ${shown} enrolled most recently are shown and counted here.`;
+}
+
 export function mountDevices(root: HTMLElement, ctx: Ctx): Cleanup {
   const sub = h("p", { class: "page-sub" });
+  const cut = h("p", { class: "page-sub", hidden: true });
   const body = h("div", { class: "page-body" }, loading("devices"));
-  root.append(h("div", { class: "page-head" }, h("h1", { class: "title" }, "Devices"), sub), body);
+  root.append(h("div", { class: "page-head" }, h("h1", { class: "title" }, "Devices"), sub, cut), body);
   let loaded = false;
   let disposed = false;
 
-  const render = (devices: Device[]) => {
+  const render = (list: DeviceList) => {
     const now = Date.now();
+    const devices = byLastSeen(list.devices);
     const online = devices.filter((d) => isOnline(d, now)).length;
     sub.textContent = devices.length ? `${online} of ${devices.length} online. Offline means no heartbeat for 45 seconds.` : "";
+    // Same wording as a session with more segments than one view loads.
+    cut.hidden = !list.truncated;
+    cut.textContent = list.truncated ? truncatedNote(devices.length) : "";
     if (!devices.length) {
       replace(
         body,
@@ -104,10 +131,10 @@ export function mountDevices(root: HTMLElement, ctx: Ctx): Cleanup {
   const stop = poll(
     async () => {
       try {
-        const devices = await ctx.api.listDevices();
+        const list = await ctx.api.listDevices();
         if (disposed) return;
         loaded = true;
-        render(devices);
+        render(list);
       } catch (err) {
         if (disposed) return;
         const el = failure(ctx, err, "devices");

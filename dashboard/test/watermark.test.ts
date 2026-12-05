@@ -208,7 +208,7 @@ describe("sample data", () => {
       // The sentence always renders.
       expect(processedLine(w!, d.segments.length - 1)).toMatch(/^(Processed through \d\d:\d\d:\d\d|Nothing processed yet)/);
     }
-    const devices = await api.listDevices();
+    const { devices } = await api.listDevices();
     expect(devices[0].watermark?.sessions_behind).toBe(1);
     expect(devices[1].watermark?.lag_seconds).toBe(0);
   });

@@ -153,6 +153,9 @@ export interface SegmentRow {
   events_count?: number | null;
   /** `ok`, `missing`, `paused`, `dropped:<n>`, `invalid:<n>` or `count_mismatch`. */
   events_status?: string | null;
+  /** SHA-256 (hex) and size in bytes of the events file the row is about. */
+  events_sha256?: string | null;
+  events_size?: number | null;
 }
 
 /**
@@ -216,6 +219,14 @@ export interface Device {
   last_heartbeat: Heartbeat | null;
   /** null from a server that does not report it. */
   watermark: DeviceWatermark | null;
+}
+
+/** Every page of `GET /v1/devices` the client read, joined. */
+export interface DeviceList {
+  /** In the server's order: most recently enrolled first. */
+  devices: Device[];
+  /** True when the fleet has more devices than the client is willing to read. */
+  truncated: boolean;
 }
 
 export type MouseButton = "left" | "right" | "middle" | "x1" | "x2";

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiFailure, HttpApi, normalizeBase, readPages, toDetail, toDevice, toSummaries, toSummary } from "../src/api/client";
 import { formatDateTime } from "../src/lib/format";
+import { byLastSeen, truncatedNote } from "../src/views/devices";
 import { CELL_STYLES, countSegments, segmentLabel } from "../src/lib/segments";
 import { liveElapsed } from "../src/lib/time";
 
@@ -195,7 +196,9 @@ describe("paged reads", () => {
     });
     try {
       const api = new HttpApi();
-      expect((await api.listDevices()).map((d) => d.device_id)).toEqual(["a", "b"]);
+      const list = await api.listDevices();
+      expect(list.devices.map((d) => d.device_id)).toEqual(["a", "b"]);
+      expect(list.truncated).toBe(false);
 
       urls.length = 0;
       const d = await api.getSession("s");
@@ -218,6 +221,42 @@ describe("paged reads", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("says when the device list was cut short", async () => {
+    const store = new Map<string, string>();
+    const storage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) };
+    vi.stubGlobal("sessionStorage", storage);
+    vi.stubGlobal("localStorage", storage);
+    vi.stubGlobal("location", { origin: "http://localhost" });
+    let requests = 0;
+    // A server whose cursor never ends: the client stops and reports it.
+    vi.stubGlobal("fetch", async () => {
+      requests++;
+      const body = { devices: [{ device_id: `d${requests}`, name: "D" }], next_after: "same" };
+      return { ok: true, status: 200, statusText: "OK", json: async () => body };
+    });
+    try {
+      const list = await new HttpApi().listDevices();
+      expect(list.truncated).toBe(true);
+      expect(list.devices.map((d) => d.device_id)).toEqual(["d1", "d2"]);
+      expect(truncatedNote(list.devices.length)).toBe("There are more devices than one view loads. The 2 enrolled most recently are shown and counted here.");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows devices most recently heard from first, whatever order they were paged in", () => {
+    const dev = (id: string, created: string, seen: string | null, heartbeat: string | null) =>
+      toDevice({ device_id: id, created_at: created, last_seen_at: seen, last_heartbeat: heartbeat ? { received_at: heartbeat } : null });
+    const paged = [
+      dev("new-never-seen", "2026-12-04T00:00:00Z", null, null),
+      dev("seen-long-ago", "2026-12-03T00:00:00Z", "2026-12-03T01:00:00Z", null),
+      dev("old-never-seen", "2026-12-02T00:00:00Z", null, null),
+      dev("just-seen", "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z", "2026-12-05T09:00:00Z"),
+    ];
+    expect(byLastSeen(paged).map((d) => d.device_id)).toEqual(["just-seen", "seen-long-ago", "new-never-seen", "old-never-seen"]);
+    expect(paged[0].device_id).toBe("new-never-seen");
   });
 
   it("reads refused segments from a heartbeat", () => {
