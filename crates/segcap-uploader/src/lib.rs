@@ -1,1 +1,1 @@
-//! Resumable uploader. Implemented by the backend agent.
+//! Resumable uploader. Not yet implemented.

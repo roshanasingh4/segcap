@@ -42,7 +42,7 @@ pub struct Segmenter {
 
 impl Segmenter {
     pub fn new(_cfg: SegmenterConfig, _journal: Journal) -> anyhow::Result<Self> {
-        todo!("implemented by core agent")
+        todo!("not yet implemented")
     }
 
     /// Returns `Some` when this push sealed a segment.

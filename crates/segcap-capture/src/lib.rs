@@ -1,1 +1,1 @@
-//! Native Windows capture pipeline. Implemented by the capture agent.
+//! Native Windows capture pipeline. Not yet implemented.

@@ -57,8 +57,10 @@ pub struct EncodedSample {
 /// dropped. If several SPS or PPS appear, the last of each wins: segcap
 /// encoders are configured to emit a single parameter set pair.
 ///
-/// Errors if the buffer does not begin with a start code, which is how an
-/// AVCC buffer passed by mistake is caught instead of silently mangled.
+/// Errors if the buffer does not begin with a start code. This is a sanity
+/// check only: it does not reliably detect AVCC input (an AVCC length prefix
+/// such as `00 00 01 xx` looks like a start code), so callers must know the
+/// encoder's output format instead of relying on this function to sniff it.
 pub fn annexb_to_avcc(input: &[u8]) -> Result<AvccAccessUnit, AnnexBError> {
     let mut out = AvccAccessUnit {
         data: Vec::with_capacity(input.len() + 16),

@@ -1,3 +1,3 @@
 fn main() {
-    println!("segcap-server: implemented by the backend agent");
+    println!("segcap-server: not yet implemented");
 }

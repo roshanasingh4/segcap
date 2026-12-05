@@ -11,7 +11,9 @@ Every `/v1` request carries `Authorization: Bearer <token>`.
 - **Device token**: issued by `POST /v1/devices` using the enrollment key
   (`SEGCAP_ENROLL_KEY` on the server). Stored by the client in its config.
   Device tokens are write-scoped: a device can only write to sessions it
-  created (`403 forbidden` otherwise) and cannot use the read routes.
+  created (`403 forbidden` otherwise) and cannot use the read routes below.
+  The only GET a device may call is the segment status route, for its own
+  sessions.
   The server stores only SHA-256 hashes of tokens and compares in constant
   time.
 - **Viewer token** (`SEGCAP_VIEWER_TOKEN`): read-only routes only. This is
@@ -24,6 +26,7 @@ short-lived presigned URLs (default 15 minutes).
 ## Errors
 
 Non-2xx responses have body `{"error": "<code>", "message": "<human text>"}`.
+Clients branch on `error`, not on the HTTP status.
 Codes: `unauthorized`, `forbidden`, `not_found`, `conflict`, `invalid`, `upload_expired`,
 `checksum_mismatch`, `internal`.
 
@@ -69,7 +72,8 @@ Body:
 - Calling again with the same `info.sha256` returns the existing upload id
   and fresh URLs (resume). If the segment is already `uploaded`/`verified`
   the response has `already_uploaded: true` and empty URLs.
-- A different `sha256` for an existing index is `409 conflict`.
+- A different `sha256` or `events_sha256` for an existing index is
+  `409 conflict`.
 - `info.session_id` and `info.index` must match the path (`400 invalid`).
 - `part_size` must be at least 5 MiB (`400 invalid`). The server stores the
   part size with the upload; on resume it returns the stored layout and
@@ -100,8 +104,13 @@ Idempotent on `(session_id, client_event_id)`.
 
 Kind `segment_lost` with detail `{"index": 7, "reason": "..."}` is a
 tombstone: the server records segment 7 as `lost` (creating the row if
-needed) so the dashboard and playlist show the gap. A lost segment's time
-span is the gap between its neighbours' `start_hns`/`duration_hns`.
+needed) so the dashboard and playlist show the gap. The tombstone is ignored
+if the server state is `uploaded` or `verified`: the server holds the bytes,
+so its own verification decides. A client only gives up on an uploaded
+segment after the server reported `failed`, never after a poll timeout.
+A lost segment's time span is the gap between its neighbours'
+`start_hns`/`duration_hns`; when it has no later neighbour, the session's
+`segment_target_hns` is used.
 
 ### `POST /v1/heartbeat`
 Body:
@@ -112,7 +121,7 @@ Body:
 ```
 → `204`
 
-### Read routes (device or viewer token)
+### Read routes (viewer token only)
 - `GET /v1/sessions?limit=50` → `{"sessions": [SessionSummary]}`
 - `GET /v1/sessions/{id}` → `SessionDetail` (meta, state, segments with states,
   events, last heartbeat)

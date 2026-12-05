@@ -43,8 +43,9 @@ impl std::str::FromStr for SessionId {
     }
 }
 
-/// Zero-based, contiguous within a session. Gaps only appear when a segment
-/// was unrecoverable after a crash, and those are recorded as `Lost`.
+/// Zero-based, contiguous within a session. A segment that could not be
+/// kept (crash, missing file, repeated server rejection) stays in the
+/// sequence as a `Lost` tombstone.
 pub type SegmentIndex = u32;
 
 /// Lifecycle of one segment on the client.

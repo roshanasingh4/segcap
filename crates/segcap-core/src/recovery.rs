@@ -30,5 +30,5 @@ pub struct RecoveryReport {
 }
 
 pub fn recover(_journal: &Journal) -> anyhow::Result<RecoveryReport> {
-    todo!("implemented by core agent")
+    todo!("not yet implemented")
 }
