@@ -39,9 +39,121 @@ pub fn events_key(session: SessionId, index: SegmentIndex) -> String {
     format!("uploads/{session}/{}", events_file_name(index))
 }
 
+/// Prefix of every key clients write to.
+pub const UPLOADS_PREFIX: &str = "uploads/";
+/// Prefix of every verified copy.
+pub const VERIFIED_PREFIX: &str = "verified/";
+
+/// Which of a segment's two files an object is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileKind {
+    Video,
+    Events,
+}
+
+/// What an object key names, for keys of the two key spaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedKey {
+    pub session: SessionId,
+    pub index: SegmentIndex,
+    pub kind: FileKind,
+    /// `verified/` keys only: the upload tag (see [`upload_tag`]).
+    pub tag: Option<String>,
+}
+
+/// `seg_000012.mp4` or `seg_000012.events.jsonl`, exactly as
+/// [`segment_file_name`] and [`events_file_name`] write them.
+fn parse_file_name(name: &str) -> Option<(SegmentIndex, FileKind)> {
+    let rest = name.strip_prefix("seg_")?;
+    let (digits, kind) = if let Some(d) = rest.strip_suffix(".events.jsonl") {
+        (d, FileKind::Events)
+    } else {
+        (rest.strip_suffix(".mp4")?, FileKind::Video)
+    };
+    if digits.len() < 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let index: SegmentIndex = digits.parse().ok()?;
+    let canonical = match kind {
+        FileKind::Video => segment_file_name(index),
+        FileKind::Events => events_file_name(index),
+    };
+    (canonical == name).then_some((index, kind))
+}
+
+/// Parse a key of either key space. `None` for anything this server would
+/// not have written itself: such keys are never touched by the storage
+/// job. A key parses only if formatting the parsed value gives the same
+/// key back.
+pub fn parse_key(key: &str) -> Option<ParsedKey> {
+    let (rest, verified) = match key.strip_prefix(UPLOADS_PREFIX) {
+        Some(r) => (r, false),
+        None => (key.strip_prefix(VERIFIED_PREFIX)?, true),
+    };
+    let mut parts = rest.split('/');
+    let session = SessionId(uuid::Uuid::parse_str(parts.next()?).ok()?);
+    let tag = if verified {
+        let t = parts.next()?;
+        if t.len() != 16 || !t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        Some(t.to_owned())
+    } else {
+        None
+    };
+    let (index, kind) = parse_file_name(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let parsed = ParsedKey {
+        session,
+        index,
+        kind,
+        tag,
+    };
+    (parsed.format() == key).then_some(parsed)
+}
+
+impl ParsedKey {
+    fn format(&self) -> String {
+        let file = match self.kind {
+            FileKind::Video => segment_file_name(self.index),
+            FileKind::Events => events_file_name(self.index),
+        };
+        match &self.tag {
+            Some(tag) => format!("{VERIFIED_PREFIX}{}/{tag}/{file}", self.session),
+            None => format!("{UPLOADS_PREFIX}{}/{file}", self.session),
+        }
+    }
+}
+
+/// One object of a listing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListedObject {
+    pub key: String,
+    pub size: u64,
+    /// `None` if storage did not say; such an object is never old enough
+    /// to delete.
+    pub last_modified: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// One multipart upload that has not been completed or aborted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListedUpload {
+    pub key: String,
+    pub upload_id: String,
+    /// `None` if storage did not say; such an upload is never old enough
+    /// to abort.
+    pub initiated: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+fn to_chrono(t: &aws_sdk_s3::primitives::DateTime) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::from_timestamp(t.secs(), t.subsec_nanos())
+}
+
 /// Key component naming one upload attempt. Upload ids are chosen by the
 /// storage service and may hold any characters, so a digest is used.
-fn upload_tag(upload_id: &str) -> String {
+pub fn upload_tag(upload_id: &str) -> String {
     hex::encode(&Sha256::digest(upload_id.as_bytes())[..8])
 }
 
@@ -217,6 +329,151 @@ impl Storage {
         Ok(req.uri().to_owned())
     }
 
+    /// Abort a multipart upload and report failure. Aborting an upload
+    /// that no longer exists is an error (`NoSuchUpload`), which is what
+    /// the storage job wants: it then knows it freed nothing.
+    pub async fn try_abort_multipart(&self, key: &str, upload_id: &str) -> anyhow::Result<()> {
+        self.client
+            .abort_multipart_upload()
+            .bucket(&self.bucket)
+            .key(key)
+            .upload_id(upload_id)
+            .send()
+            .await
+            .with_context(|| format!("AbortMultipartUpload {key}"))?;
+        Ok(())
+    }
+
+    /// Bytes held by the parts of a multipart upload (first page of the
+    /// part list: up to 1000 parts, which is every part this server ever
+    /// hands out). `None` if the upload does not exist.
+    pub async fn multipart_bytes(&self, key: &str, upload_id: &str) -> anyhow::Result<Option<u64>> {
+        match self
+            .client
+            .list_parts()
+            .bucket(&self.bucket)
+            .key(key)
+            .upload_id(upload_id)
+            .send()
+            .await
+        {
+            Ok(out) => Ok(Some(
+                out.parts()
+                    .iter()
+                    .map(|p| p.size().unwrap_or(0).max(0) as u64)
+                    .sum(),
+            )),
+            Err(e) if e.code() == Some("NoSuchUpload") => Ok(None),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("ListParts {key}"))),
+        }
+    }
+
+    /// One page of the objects under `prefix`, in key order. `token` is
+    /// the continuation token of the previous page. Returns the page and
+    /// the token of the next one, if there is one.
+    pub async fn list_objects(
+        &self,
+        prefix: &str,
+        token: Option<String>,
+    ) -> anyhow::Result<(Vec<ListedObject>, Option<String>)> {
+        let out = self
+            .client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .set_continuation_token(token)
+            .send()
+            .await
+            .with_context(|| format!("ListObjectsV2 {prefix}"))?;
+        let objects = out
+            .contents()
+            .iter()
+            .filter_map(|o| {
+                Some(ListedObject {
+                    key: o.key()?.to_owned(),
+                    size: o.size().unwrap_or(0).max(0) as u64,
+                    last_modified: o.last_modified().and_then(to_chrono),
+                })
+            })
+            .collect();
+        let next = match (out.is_truncated(), out.next_continuation_token()) {
+            (Some(true), Some(t)) => Some(t.to_owned()),
+            _ => None,
+        };
+        Ok((objects, next))
+    }
+
+    /// One page of the multipart uploads in progress under `prefix`.
+    /// `marker` is what the previous page returned.
+    pub async fn list_multipart_uploads(
+        &self,
+        prefix: &str,
+        marker: Option<(String, String)>,
+    ) -> anyhow::Result<(Vec<ListedUpload>, Option<(String, String)>)> {
+        let (key_marker, id_marker) = marker.unzip();
+        let out = self
+            .client
+            .list_multipart_uploads()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .set_key_marker(key_marker)
+            .set_upload_id_marker(id_marker)
+            .send()
+            .await
+            .with_context(|| format!("ListMultipartUploads {prefix}"))?;
+        let uploads = out
+            .uploads()
+            .iter()
+            .filter_map(|u| {
+                Some(ListedUpload {
+                    key: u.key()?.to_owned(),
+                    upload_id: u.upload_id()?.to_owned(),
+                    initiated: u.initiated().and_then(to_chrono),
+                })
+            })
+            .collect();
+        let next = match (
+            out.is_truncated(),
+            out.next_key_marker(),
+            out.next_upload_id_marker(),
+        ) {
+            (Some(true), Some(k), Some(u)) => Some((k.to_owned(), u.to_owned())),
+            _ => None,
+        };
+        Ok((uploads, next))
+    }
+
+    /// Size and modification time of an object, or `None` if it does not
+    /// exist.
+    pub async fn head(&self, key: &str) -> anyhow::Result<Option<ListedObject>> {
+        match self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+        {
+            Ok(out) => Ok(Some(ListedObject {
+                key: key.to_owned(),
+                size: out.content_length.unwrap_or(0).max(0) as u64,
+                last_modified: out.last_modified().and_then(to_chrono),
+            })),
+            Err(e) => {
+                let not_found = e
+                    .as_service_error()
+                    .map(|s| s.is_not_found())
+                    .unwrap_or(false)
+                    || e.raw_response().map(|r| r.status().as_u16()) == Some(404);
+                if not_found {
+                    Ok(None)
+                } else {
+                    Err(anyhow::Error::new(e).context(format!("HeadObject {key}")))
+                }
+            }
+        }
+    }
+
     /// `parts` must already be sorted by part number.
     pub async fn complete_multipart(
         &self,
@@ -345,6 +602,55 @@ impl Storage {
             Ok(out) => Ok(Some(out.body)),
             Err(e) if e.code() == Some("NoSuchKey") => Ok(None),
             Err(e) => Err(anyhow::Error::new(e).context(format!("GetObject {key}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_round_trip_through_the_parser() {
+        let sid = SessionId(uuid::Uuid::new_v4());
+        for index in [0, 7, 999_999] {
+            let p = parse_key(&segment_key(sid, index)).unwrap();
+            assert_eq!((p.session, p.index, p.kind), (sid, index, FileKind::Video));
+            assert_eq!(p.tag, None);
+            let p = parse_key(&events_key(sid, index)).unwrap();
+            assert_eq!((p.index, p.kind), (index, FileKind::Events));
+            let p = parse_key(&verified_segment_key(sid, index, "upload-1")).unwrap();
+            assert_eq!((p.index, p.kind), (index, FileKind::Video));
+            assert_eq!(p.tag.as_deref(), Some(upload_tag("upload-1").as_str()));
+            let p = parse_key(&verified_events_key(sid, index, "upload-1")).unwrap();
+            assert_eq!((p.index, p.kind), (index, FileKind::Events));
+        }
+    }
+
+    #[test]
+    fn foreign_keys_do_not_parse() {
+        let sid = uuid::Uuid::new_v4();
+        let upper = sid.to_string().to_uppercase();
+        for key in [
+            String::new(),
+            "uploads/".to_owned(),
+            format!("uploads/{sid}"),
+            format!("uploads/{sid}/"),
+            format!("uploads/{sid}/seg_1.mp4"),
+            format!("uploads/{sid}/seg_0000001.mp4"),
+            format!("uploads/{sid}/seg_000001.mp4.bak"),
+            format!("uploads/{sid}/seg_000001.mov"),
+            format!("uploads/{sid}/sub/seg_000001.mp4"),
+            format!("uploads/{upper}/seg_000001.mp4"),
+            "uploads/not-a-uuid/seg_000001.mp4".to_owned(),
+            format!("verified/{sid}/seg_000001.mp4"),
+            format!("verified/{sid}/XYZ/seg_000001.mp4"),
+            format!("verified/{sid}/0123456789ABCDEF/seg_000001.mp4"),
+            format!("verified/{sid}/0123456789abcdef/x/seg_000001.mp4"),
+            format!("backups/{sid}/seg_000001.mp4"),
+            format!("/uploads/{sid}/seg_000001.mp4"),
+        ] {
+            assert_eq!(parse_key(&key), None, "{key}");
         }
     }
 }
