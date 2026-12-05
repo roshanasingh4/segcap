@@ -279,6 +279,32 @@ pub struct RefusedSegment {
     pub reason: String,
 }
 
+/// A segment that was uploaded (or is about to be) without the events
+/// its journal recorded at seal: the events file was certainly not there
+/// for the whole grace period. `sealed_count` and `sealed_size` are what
+/// the file held when the segment was sealed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EventsLostSegment {
+    pub session_id: SessionId,
+    pub index: SegmentIndex,
+    pub sealed_count: u64,
+    pub sealed_size: u64,
+    /// An events file is on disk again. It is kept, together with the
+    /// video: the server holds an empty events file for the segment, so
+    /// pruning does not delete either.
+    #[serde(default)]
+    pub file_returned: bool,
+}
+
+/// A segment given up as lost whose video file is on disk again, too
+/// late: the server had already recorded the segment as lost. The file
+/// is kept and nothing is uploaded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeptLostFile {
+    pub session_id: SessionId,
+    pub index: SegmentIndex,
+}
+
 /// What the uploader knows about a segment's events file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventsDecl {
@@ -309,6 +335,21 @@ pub struct Heartbeat {
     /// Segments the server refuses as they are, with the reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<RefusedSegment>,
+    /// Segments that went up without the events sealed with them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events_lost: Vec<EventsLostSegment>,
+    /// Lost segments whose file came back after the server had recorded
+    /// the loss.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_files_kept: Vec<KeptLostFile>,
+    /// Sealed segments with a file that is certainly not there, waiting
+    /// out the grace period before they are given up.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waiting_for_files: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]

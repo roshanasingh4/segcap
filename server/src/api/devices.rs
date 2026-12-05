@@ -108,6 +108,40 @@ pub struct Heartbeat {
     /// files and carries on with the rest of the session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<RefusedSegment>,
+    /// Segments the uploader sent without the events its journal had
+    /// sealed with them, because the events file was gone for good.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events_lost: Vec<EventsLostSegment>,
+    /// Lost segments whose video file reappeared on the device after
+    /// the loss was recorded here. The device keeps the file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_files_kept: Vec<KeptLostFile>,
+    /// Sealed segments on the device with a file that is not there,
+    /// still within the grace period before they are given up.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waiting_for_files: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct EventsLostSegment {
+    pub session_id: Uuid,
+    pub index: u32,
+    #[serde(default)]
+    pub sealed_count: u64,
+    #[serde(default)]
+    pub sealed_size: u64,
+    #[serde(default)]
+    pub file_returned: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct KeptLostFile {
+    pub session_id: Uuid,
+    pub index: u32,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -123,8 +157,9 @@ pub struct RefusedSegment {
     pub reason: String,
 }
 
-/// Most parked sessions and refused segments kept from one heartbeat,
-/// and the longest reason.
+/// Most parked sessions and refused segments kept from one heartbeat
+/// (the lists of segments without events and of kept files are cut to
+/// the same length), and the longest reason.
 const MAX_PARKED: usize = 16;
 const MAX_REFUSED: usize = 16;
 const MAX_PARKED_REASON: usize = 300;
@@ -136,6 +171,8 @@ pub async fn heartbeat(
 ) -> ApiResult<StatusCode> {
     hb.parked.truncate(MAX_PARKED);
     hb.refused.truncate(MAX_REFUSED);
+    hb.events_lost.truncate(MAX_REFUSED);
+    hb.lost_files_kept.truncate(MAX_REFUSED);
     let reasons = hb
         .parked
         .iter_mut()

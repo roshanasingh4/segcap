@@ -9,37 +9,73 @@
 //!   |  +---reset_upload----+  +-- same upload id: resume          +-- server `failed`:
 //!   |      (upload gone, or      skipping journaled parts             reset and re-upload,
 //!   |       file went missing)                                        then Lost after
-//!   +-- file missing or changed --> Lost (+ `segment_lost` event)     max_retries
+//!   |                                                                 max_retries
+//!   +-- file changed --> Lost (+ `segment_lost` event)
+//!   +-- file gone for the whole grace period --> Lost (+ `segment_lost` event)
+//!          ^                                       |
+//!          +---- the file is back, the server ----+
+//!                has no tombstone for it yet
 //! ```
 //!
 //! Each part's ETag is written to the journal the moment storage accepts
 //! it, so a crash costs at most the parts in flight.
 //!
 //! A segment is only given up (tombstoned) for reasons that no retry can
-//! fix: its file is gone or changed, the server reports it `lost`, or the
-//! server's verifier returned a definite verdict (`failed`) on
-//! `max_retries + 1` uploads in a row. Everything else (network trouble,
-//! conflicts, rejected or expired uploads) is retried with backoff, forever.
+//! fix: its file changed, its file is gone and stayed gone for the grace
+//! period, the server reports it `lost`, or the server's verifier
+//! returned a definite verdict (`failed`) on `max_retries + 1` uploads in
+//! a row. Everything else (network trouble, conflicts, rejected or
+//! expired uploads) is retried with backoff, forever.
 //!
-//! "Gone" is decided in one place, the check before a byte of a segment
-//! leaves, and only when the session directory is there and the file is
-//! not. If the directory itself cannot be seen (an unplugged or not yet
-//! mounted volume, a network share that is down) the files may well come
-//! back, so that is retried like any other transient trouble. The check
-//! runs on every pass over a segment, also when an upload is resumed: a
-//! file that is missing then (or that disappears in the middle of an
-//! upload) sends the segment back to `Sealed`, where the same check
-//! decides. A session directory that is missing while the recordings root
-//! (the journal's directory) is there was deleted, not unplugged: its
-//! segments are gone too.
+//! # Files that are not there
 //!
-//! The events file gets the same care. One that reads as not found is
-//! never quietly replaced by an empty file: the segment waits while the
-//! absence is not certain, and also, for good, when the journal recorded
-//! at seal that the file held events. Only a file that is certainly not
-//! there and that the journal knows no events of goes up as an empty one
-//! declared `missing` (see [`Inner::sealed_events`], which also covers
-//! journal rows older than the seal-time digest).
+//! A sealed segment has two files, the video and the events sidecar.
+//! Before a byte of a segment leaves, on every pass and also when an
+//! upload is resumed, both are looked for. What a file that is not found
+//! means is decided in one place ([`segcap_core::fsutil::classify_absence`]):
+//!
+//! - *Unsure*: its directory cannot be seen either and may only be away
+//!   (an unplugged or not yet mounted volume, a network share that is
+//!   down). The segment is retried with backoff for as long as it takes;
+//!   nothing is ever given up for this.
+//! - *Gone*: the session directory is there without the file, or the
+//!   directory itself is missing from a recordings root (the journal's
+//!   directory) that is there. That is what a deleted file looks like,
+//!   and also a file or folder that is being renamed, moved or restored.
+//!
+//! So *gone* is not acted on at once. The first look that finds a file
+//! gone is written to the journal (the time, per file), and the segment
+//! is looked at again every [`UploaderConfig::absence_relook`]. Only when
+//! every look for [`UploaderConfig::absence_grace`] (an hour by default)
+//! has found it gone is the file given up. A look that finds the file, or
+//! that cannot tell, ends the wait, and a later absence is timed afresh.
+//! The time is in the journal, so a restart neither resets the wait nor
+//! skips it. A segment that waits is looked at, not read: the video is
+//! hashed only once both files say the segment can go up.
+//!
+//! Giving up means, for the two files:
+//!
+//! - The video: the segment is `Lost` and a `segment_lost` event tells
+//!   the server (which then passes its watermark over the index). The
+//!   journal remembers that this tombstone was for a missing file. If
+//!   the file is found again later and is, by its checksum, the file
+//!   that was sealed, the tombstone is taken back and the segment
+//!   uploaded, unless the server has already recorded the loss, which is
+//!   final there: then the file is kept, nothing is deleted, and the
+//!   stats, the heartbeat and a `lost_file_kept` event say so. See
+//!   [`Uploader::look_for_returned_files`].
+//! - The events sidecar, when the journal recorded at seal that it held
+//!   events: the video is uploaded with an empty events file declared
+//!   `missing`, and one `events_lost` event tells the server what was
+//!   sealed. A lost sidecar costs the events of one segment, never the
+//!   video or the rest of the session. The seal-time record stays in the
+//!   journal, so the pruner never deletes this segment's video (the
+//!   server does not hold its events), nor an events file that turns up
+//!   later. See [`Inner::sealed_events`], which also covers sidecars the
+//!   journal knows no events of and rows older than the seal-time record.
+//!
+//! A video file that is there with other bytes than were sealed is not a
+//! case for waiting: the segment is `Lost` at once.
 //!
 //! Verification is followed per session, not per segment: one long poll
 //! of the session's processed watermark tells the uploader that every
@@ -101,15 +137,18 @@
 //! counted in the stats. See [`Uploader::prune`].
 
 use crate::client::{
-    ApiClient, ApiError, ApiResult, EventsDecl, Heartbeat, ParkedSession, PartUrl, RefusedSegment,
-    RemoteSegment, SessionWatermark, StartUpload, MAX_SEGMENTS_PAGE,
+    ApiClient, ApiError, ApiResult, EventsDecl, EventsLostSegment, Heartbeat, KeptLostFile,
+    ParkedSession, PartUrl, RefusedSegment, RemoteSegment, SessionWatermark, StartUpload,
+    MAX_SEGMENTS_PAGE,
 };
 use crate::throttle::{RateMeter, Throttle};
 use bytes::Bytes;
 use futures_util::FutureExt;
 use segcap_core::events::JsonlSummary;
 use segcap_core::fsutil::Absence;
-use segcap_core::journal::{Journal, JournalError, PartRow, SegmentRow, SessionRow};
+use segcap_core::journal::{
+    AbsenceRecord, Journal, JournalError, PartRow, SegmentFile, SegmentRow, ServerCopy, SessionRow,
+};
 use segcap_core::model::{SegmentIndex, SegmentState, SessionId, SessionState};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -117,7 +156,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinSet;
@@ -168,6 +207,14 @@ const RECONCILE_PAGES: usize = 8;
 pub const DEFAULT_LOCAL_RETENTION: Duration = Duration::from_secs(24 * 3600);
 /// Default for [`UploaderConfig::park_retry`].
 pub const DEFAULT_PARK_RETRY: Duration = Duration::from_secs(3600);
+/// How long a sealed file that is certainly not there is waited for.
+pub const DEFAULT_ABSENCE_GRACE: Duration = Duration::from_secs(3600);
+/// How often a segment that waits for a file is looked at again.
+pub const DEFAULT_ABSENCE_RELOOK: Duration = Duration::from_secs(60);
+/// Lost segments whose file is back that are asked about per look.
+const LOST_LOOKUPS: usize = 8;
+/// Segments without events and kept lost files listed in a heartbeat.
+const HEARTBEAT_ABSENT: usize = 16;
 /// Parked sessions listed in a heartbeat, and the length of each reason.
 const HEARTBEAT_PARKED: usize = 16;
 /// Refused segments listed in a heartbeat.
@@ -210,6 +257,21 @@ pub struct UploaderConfig {
     /// tried again, and how long a refused segment waits for its next
     /// try. Default: an hour.
     pub park_retry: Duration,
+    /// How long a sealed segment's video or events file may be certainly
+    /// not there (deleted, renamed, or its whole session directory gone
+    /// from a recordings root that is there) before it is given up: the
+    /// segment marked lost for a missing video, or uploaded without its
+    /// events for a missing events file. The wait is measured from the
+    /// first look that found the file gone, which is kept in the
+    /// journal, so a restart neither resets nor skips it. A file that is
+    /// back within it is uploaded as if nothing had happened. Storage
+    /// that cannot be seen at all (an unplugged volume) is never given
+    /// up, whatever this is. Default: an hour.
+    pub absence_grace: Duration,
+    /// How often a segment that waits for a file is looked at again, and
+    /// how often lost segments are checked for a file that came back.
+    /// Default: a minute.
+    pub absence_relook: Duration,
 }
 
 impl UploaderConfig {
@@ -231,6 +293,8 @@ impl UploaderConfig {
             local_retention: Some(DEFAULT_LOCAL_RETENTION),
             prune_interval: DEFAULT_PRUNE_INTERVAL,
             park_retry: DEFAULT_PARK_RETRY,
+            absence_grace: DEFAULT_ABSENCE_GRACE,
+            absence_relook: DEFAULT_ABSENCE_RELOOK,
         }
     }
 }
@@ -253,6 +317,8 @@ impl std::fmt::Debug for UploaderConfig {
             .field("local_retention", &self.local_retention)
             .field("prune_interval", &self.prune_interval)
             .field("park_retry", &self.park_retry)
+            .field("absence_grace", &self.absence_grace)
+            .field("absence_relook", &self.absence_relook)
             .finish_non_exhaustive()
     }
 }
@@ -292,6 +358,17 @@ pub struct UploaderStats {
     /// Verified segments the server vouches for whose local files could
     /// not be deleted (in use, access denied). Tried again with backoff.
     pub prune_failed_segments: u64,
+    /// Sealed segments with a video or events file that is certainly not
+    /// there, waiting out [`UploaderConfig::absence_grace`].
+    pub waiting_for_files_segments: u64,
+    /// Segments uploaded (or about to be) with an empty events file
+    /// declared `missing`, because the events file sealed with them was
+    /// gone for the whole grace period. Each says whether an events file
+    /// has turned up again since: it is kept then, with the video.
+    pub events_lost_segments: Vec<EventsLostSegment>,
+    /// Lost segments whose video file is on disk again, after the server
+    /// had recorded the loss. The files are kept; nothing is uploaded.
+    pub lost_files_kept: Vec<KeptLostFile>,
 }
 
 /// Host facts reported in heartbeats; set by the app.
@@ -344,6 +421,11 @@ struct Inner {
     pruned_bytes: AtomicU64,
     prune_unconfirmed: AtomicU64,
     prune_failed: AtomicU64,
+    absence_grace: Duration,
+    absence_relook: Duration,
+    waiting_for_files: AtomicU64,
+    events_lost: Mutex<Vec<EventsLostSegment>>,
+    lost_files_kept: Mutex<Vec<KeptLostFile>>,
     /// The configured device id, if any.
     device_id: Option<String>,
     /// Without one: the device the server's first answer named. Every
@@ -357,6 +439,7 @@ pub struct Uploader {
     local_retention: Option<Duration>,
     prune_interval: Duration,
     park_retry: Duration,
+    absence_relook: Duration,
     notify: Arc<Notify>,
     stats_tx: Arc<watch::Sender<UploaderStats>>,
     stats_rx: watch::Receiver<UploaderStats>,
@@ -374,6 +457,9 @@ enum Outcome {
     Rejected,
     /// Something went wrong that a later try may fix; back off.
     Retry(String),
+    /// A file of the segment is certainly not there and its grace period
+    /// is running: look again after this long. Not a failure.
+    Hold(Duration, String),
     /// The server does not know the session: register it again.
     SessionMissing(String),
     /// The server refuses the session: park it.
@@ -651,12 +737,31 @@ enum HoldKind {
 /// candidate that is not held, so candidates that can never be confirmed
 /// do not keep the reads from ever reaching the ones behind them. In
 /// memory: after a restart each is looked at once more.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PruneHold {
     kind: HoldKind,
     until: Instant,
     /// Looks in a row that ended this way.
     looks: u32,
+    /// What the journal's check last refused to prune, if it was that
+    /// check (which reads and hashes both files) that set the segment
+    /// aside. See [`PruneLook`].
+    refused: Option<PruneLook>,
+}
+
+/// Everything a refusal of [`Journal::prune_segment_files`] to prune a
+/// segment was made of, apart from the journal's own record, which does
+/// not change: the two files as they were (size and modification time)
+/// and the copy the server named. While a later look finds all of it
+/// unchanged, the answer would be the same refusal, so the files are
+/// not read and hashed again for it. This only ever keeps files: a
+/// deletion always goes through the full check, with both files hashed
+/// at that moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PruneLook {
+    video: (u64, Option<SystemTime>),
+    events: Option<(u64, Option<SystemTime>)>,
+    server: ServerCopy,
 }
 
 impl PruneHold {
@@ -685,6 +790,7 @@ impl Watermarks {
                 kind,
                 until: now + PruneHold::wait(kind, looks),
                 looks,
+                refused: None,
             },
         );
         looks == 0
@@ -699,6 +805,40 @@ impl Watermarks {
             .prune_failed
             .store(count(HoldKind::Failed), Ordering::Relaxed);
     }
+}
+
+/// Size and modification time of a file that is there. `None`: it is
+/// not, or that cannot be told.
+async fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let m = tokio::fs::metadata(path).await.ok()?;
+    Some((m.len(), m.modified().ok()))
+}
+
+/// What was found in the place of a lost segment's video file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Returned {
+    /// The file that was sealed. The server is still to be asked.
+    Sealed,
+    /// Some other bytes.
+    Other,
+    /// The file that was sealed, and the server holds the segment as
+    /// lost: kept, and not asked about again while the file is the same.
+    Tombstoned,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReturnedFile {
+    /// The file's size and modification time when it was hashed.
+    stamp: (u64, Option<SystemTime>),
+    verdict: Returned,
+}
+
+/// Files found in the place of lost segments' videos, so each is hashed
+/// once and not on every look. In memory: after a restart each is
+/// looked at once more.
+#[derive(Default)]
+struct ReturnedFiles {
+    seen: HashMap<Key, ReturnedFile>,
 }
 
 /// What one session's part of a prune pass came to.
@@ -800,6 +940,11 @@ impl Uploader {
                 pruned_bytes: AtomicU64::new(0),
                 prune_unconfirmed: AtomicU64::new(0),
                 prune_failed: AtomicU64::new(0),
+                absence_grace: cfg.absence_grace,
+                absence_relook: cfg.absence_relook.max(Duration::from_millis(50)),
+                waiting_for_files: AtomicU64::new(0),
+                events_lost: Mutex::new(Vec::new()),
+                lost_files_kept: Mutex::new(Vec::new()),
                 device_id: cfg.device_id.filter(|d| !d.trim().is_empty()),
                 seen_device: Mutex::new(None),
             }),
@@ -807,6 +952,7 @@ impl Uploader {
             local_retention: cfg.local_retention,
             prune_interval: cfg.prune_interval.max(Duration::from_millis(100)),
             park_retry: cfg.park_retry,
+            absence_relook: cfg.absence_relook.max(Duration::from_millis(50)),
             notify: Arc::new(Notify::new()),
             stats_tx: Arc::new(stats_tx),
             stats_rx,
@@ -843,6 +989,11 @@ impl Uploader {
         let mut hb_gate = Gate::default();
         let mut last_heartbeat: Option<Instant> = None;
         let mut last_prune: Option<Instant> = None;
+        let mut last_absence_look: Option<Instant> = None;
+        let mut returned = ReturnedFiles::default();
+        let mut absence_unreported = false;
+        // A tombstone was held back because its file is back: look now.
+        let mut look_now = false;
         let mut backlog = (0u64, 0u64);
 
         let stats_task = tokio::spawn(publish_stats(
@@ -871,8 +1022,14 @@ impl Uploader {
             if api_gate.ready(now) {
                 let sync = async {
                     self.sync_sessions(&mut sessions).await?;
-                    self.sync_events(&mut sessions, &mut marks, &mut event_gates)
-                        .await
+                    self.sync_events(
+                        &mut sessions,
+                        &mut marks,
+                        &mut event_gates,
+                        &returned,
+                        &mut look_now,
+                    )
+                    .await
                 };
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
@@ -892,6 +1049,24 @@ impl Uploader {
             }
             if let Some(t) = api_gate.not_before {
                 next_wake = next_wake.min(t);
+            }
+
+            // Files that were given up: which are back, and which lost
+            // segments can be taken up again.
+            if look_now || last_absence_look.is_none_or(|t| t.elapsed() >= self.absence_relook) {
+                look_now = false;
+                last_absence_look = Some(Instant::now());
+                let server_ok = api_gate.failures == 0;
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    r = self.look_for_returned_files(&sessions, &mut returned, server_ok) => match r {
+                        Ok(news) => absence_unreported |= news,
+                        Err(e) => inner.note_error(format!("returned files: {e:#}")),
+                    },
+                }
+            }
+            if let Some(t) = last_absence_look {
+                next_wake = next_wake.min(t + self.absence_relook);
             }
 
             // Local files the server has long since verified.
@@ -1058,10 +1233,12 @@ impl Uploader {
             // Heartbeat: every HEARTBEAT_EVERY, backing off on failure.
             let now = Instant::now();
             let hb_due = refusals.unreported
+                || absence_unreported
                 || last_heartbeat.is_none_or(|t| t.elapsed() >= HEARTBEAT_EVERY);
             if hb_due && hb_gate.ready(now) {
                 last_heartbeat = Some(now);
                 refusals.unreported = false;
+                absence_unreported = false;
                 let m = metrics_rx.borrow().clone();
                 let head = match live {
                     Some(id) => inner.j(move |j| j.sealed_head(id)).await.ok().flatten(),
@@ -1095,6 +1272,23 @@ impl Uploader {
                             r
                         })
                         .collect(),
+                    events_lost: inner
+                        .events_lost
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .take(HEARTBEAT_ABSENT)
+                        .cloned()
+                        .collect(),
+                    lost_files_kept: inner
+                        .lost_files_kept
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .take(HEARTBEAT_ABSENT)
+                        .cloned()
+                        .collect(),
+                    waiting_for_files: inner.waiting_for_files.load(Ordering::Relaxed),
                 };
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
@@ -1159,6 +1353,179 @@ impl Uploader {
         inner.publish_backlog(&self.stats_tx, backlog);
         tracing::info!("uploader stopped");
         Ok(())
+    }
+
+    /// The regular look at files that were given up
+    /// ([`UploaderConfig::absence_relook`]). Returns whether what the
+    /// stats and the heartbeat say about them changed.
+    ///
+    /// It refreshes the lists of segments that went up without their
+    /// events (and whether an events file is back on disk since) and the
+    /// count of segments waiting out their grace period.
+    ///
+    /// And it takes lost segments up again. A segment that was sealed
+    /// and then given up because its video file was not there
+    /// ([`Journal::mark_lost_absent`]) is looked for on disk. If the
+    /// file is back and is, hashed now, the file that was sealed, the
+    /// server is asked for the segment's status:
+    ///
+    /// - It holds the segment as `lost`: the tombstone was applied and
+    ///   is final there (uploads for the index are refused). The row
+    ///   stays `Lost`, the file stays on disk, nothing is deleted, and
+    ///   the segment is listed in the stats, in the heartbeat, and once
+    ///   in the journal as a `lost_file_kept` event.
+    /// - Anything else (no row, no such session, `pending`, `failed`,
+    ///   or it has the bytes): the tombstone is taken back
+    ///   ([`Journal::recover_lost`], which also withdraws a `segment_lost`
+    ///   event that was not sent yet) and the segment is uploaded like
+    ///   any sealed one.
+    /// - No answer: nothing changes; asked again on the next look.
+    ///
+    /// This runs on the uploader's main task, the one that also sends
+    /// the journal's events, so a tombstone cannot be sent between the
+    /// server's answer and the journal's change.
+    ///
+    /// A file that is back with other bytes is left alone; it is read
+    /// again only when its size or modification time changes.
+    async fn look_for_returned_files(
+        &self,
+        sessions: &Sessions,
+        returned: &mut ReturnedFiles,
+        server_ok: bool,
+    ) -> anyhow::Result<bool> {
+        let inner = &self.inner;
+        let (events_lost, waiting, lost) = inner
+            .j(|j| {
+                Ok((
+                    j.events_lost_segments()?,
+                    j.waiting_for_files()?,
+                    j.lost_for_absence()?,
+                ))
+            })
+            .await?;
+        inner.waiting_for_files.store(waiting, Ordering::Relaxed);
+        let mut list = Vec::with_capacity(events_lost.len());
+        for r in events_lost {
+            let file_returned = matches!(
+                tokio::fs::try_exists(&r.segment.events_path).await,
+                Ok(true)
+            );
+            list.push(EventsLostSegment {
+                session_id: r.segment.session_id,
+                index: r.segment.index,
+                sealed_count: r.sealed.count,
+                sealed_size: r.sealed.size_bytes,
+                file_returned,
+            });
+        }
+        let mut news = {
+            let mut shown = inner.events_lost.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *shown != list;
+            *shown = list;
+            changed
+        };
+
+        let candidates: HashSet<Key> = lost.iter().map(|r| (r.session_id, r.index)).collect();
+        returned.seen.retain(|k, _| candidates.contains(k));
+        let mut asked = 0;
+        for row in lost {
+            let (id, idx) = (row.session_id, row.index);
+            let key = (id, idx);
+            let Some(info) = &row.info else { continue };
+            let Some(stamp) = file_stamp(&row.path).await else {
+                // Not back (or not to be seen).
+                returned.seen.remove(&key);
+                continue;
+            };
+            let verdict = match returned.seen.get(&key) {
+                Some(seen) if seen.stamp == stamp => seen.verdict,
+                _ => {
+                    let path = row.path.clone();
+                    let same = stamp.0 == info.size_bytes
+                        && matches!(
+                            tokio::task::spawn_blocking(move || digest_file(&path)).await?,
+                            Ok((size, sha)) if size == info.size_bytes && sha == info.sha256
+                        );
+                    let verdict = if same {
+                        Returned::Sealed
+                    } else {
+                        tracing::warn!(session = %id, index = idx, "a file is back in the place of a lost segment, but it is not the file that was sealed; left alone");
+                        Returned::Other
+                    };
+                    returned.seen.insert(key, ReturnedFile { stamp, verdict });
+                    verdict
+                }
+            };
+            if verdict != Returned::Sealed {
+                continue; // other bytes, or the server has its tombstone
+            }
+            if !server_ok || !sessions.usable(id) || asked >= LOST_LOOKUPS {
+                continue; // asked on a later look
+            }
+            asked += 1;
+            let server_lost = match inner.api.segment_status(id, idx).await {
+                Ok(status) => status.state == "lost",
+                Err(e) if e.is_session_missing() || e.code() == Some("not_found") => false,
+                Err(e) => {
+                    // No verdict from the server: nothing is changed.
+                    tracing::debug!(session = %id, index = idx, error = %e, "lost segment's file is back; the server could not be asked yet");
+                    if e.is_transient() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if server_lost {
+                tracing::error!(session = %id, index = idx, path = %row.path.display(), "the file of a lost segment is back, but the server has recorded the segment as lost; the file is kept");
+                inner.note_error(format!(
+                    "segment {id}/{idx}: its file is back, but the server has it as lost; file kept"
+                ));
+                if let Some(seen) = returned.seen.get_mut(&key) {
+                    seen.verdict = Returned::Tombstoned;
+                }
+                inner
+                    .j(move |j| {
+                        let known = j
+                            .events(id)?
+                            .iter()
+                            .any(|(_, kind, detail)| kind == "lost_file_kept" && detail["index"] == idx);
+                        if !known {
+                            let detail = serde_json::json!({
+                                "index": idx,
+                                "reason": "the segment's file is back on disk after the server recorded the segment as lost; the file is kept",
+                            });
+                            j.log_event(id, "lost_file_kept", &detail)?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            } else if inner.j(move |j| j.recover_lost(id, idx)).await? {
+                tracing::warn!(session = %id, index = idx, "the file of a lost segment is back and is the one that was sealed; the segment is uploaded after all");
+                returned.seen.remove(&key);
+                self.notify.notify_one();
+            }
+        }
+        let kept: Vec<KeptLostFile> = {
+            let mut kept: Vec<Key> = returned
+                .seen
+                .iter()
+                .filter(|(_, f)| f.verdict == Returned::Tombstoned)
+                .map(|(k, _)| *k)
+                .collect();
+            kept.sort();
+            kept.into_iter()
+                .map(|(session_id, index)| KeptLostFile { session_id, index })
+                .collect()
+        };
+        {
+            let mut shown = inner
+                .lost_files_kept
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            news |= *shown != kept;
+            *shown = kept;
+        }
+        Ok(news)
     }
 
     /// Act on what a task learned about its session.
@@ -1426,7 +1793,9 @@ impl Uploader {
     /// the range reads of the next pass start behind it.
     ///
     /// For a session's journal rows: none of its verified segments has
-    /// local files left (certainly, not merely out of sight), and a
+    /// local files left (certainly, not merely out of sight), no segment
+    /// that was given up for a missing file has that file on disk again
+    /// (the row is all that says what such a file is), and a
     /// watermark fetched now for this session says it is complete with
     /// the same number of segments the journal has.
     ///
@@ -1498,7 +1867,9 @@ impl Uploader {
                 // Nothing is deleted here: the filter only collects.
                 j.prune_verified_where(0, false, |s| {
                     let id = s.meta.session_id;
-                    if files.verified_files_all_gone(id).unwrap_or(false) {
+                    if files.verified_files_all_gone(id).unwrap_or(false)
+                        && files.lost_files_all_gone(id).unwrap_or(false)
+                    {
                         found
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -1548,7 +1919,9 @@ impl Uploader {
                 // the session still has no local files left.
                 j.prune_verified_where(0, false, |s| {
                     let id = s.meta.session_id;
-                    ids.contains(&id) && files.verified_files_all_gone(id).unwrap_or(false)
+                    ids.contains(&id)
+                        && files.verified_files_all_gone(id).unwrap_or(false)
+                        && files.lost_files_all_gone(id).unwrap_or(false)
                 })
             })
             .await?;
@@ -1620,6 +1993,29 @@ impl Uploader {
                 }
                 continue;
             };
+            // A segment set aside because its files are not what the
+            // server holds is not read again while neither file nor the
+            // server's row has changed: the answer would be the same.
+            let look = match file_stamp(&r.path).await {
+                Some(video) => Some(PruneLook {
+                    video,
+                    events: file_stamp(&r.events_path).await,
+                    server: server.clone(),
+                }),
+                None => None,
+            };
+            let same_refusal = look.is_some()
+                && marks
+                    .prune_holds
+                    .get(&key)
+                    .is_some_and(|h| h.kind == HoldKind::Unconfirmed && h.refused == look);
+            if same_refusal {
+                marks.hold(key, HoldKind::Unconfirmed, now);
+                if let Some(h) = marks.prune_holds.get_mut(&key) {
+                    h.refused = look;
+                }
+                continue;
+            }
             match inner
                 .j(move |j| j.prune_segment_files(id, idx, &server))
                 .await
@@ -1645,6 +2041,9 @@ impl Uploader {
                         // what is on disk here: both files stay.
                         if marks.hold(key, HoldKind::Unconfirmed, now) {
                             inner.record_unconfirmed(id, idx, reason).await;
+                        }
+                        if let Some(h) = marks.prune_holds.get_mut(&key) {
+                            h.refused = look;
                         }
                     }
                     _ => {
@@ -1767,17 +2166,47 @@ impl Uploader {
         sessions: &mut Sessions,
         marks: &mut Watermarks,
         gates: &mut HashMap<i64, Gate>,
+        returned: &ReturnedFiles,
+        look_now: &mut bool,
     ) -> anyhow::Result<Option<Instant>> {
         let inner = &self.inner;
         let events = inner.j(|j| j.unsent_events()).await?;
         let unsent: HashSet<i64> = events.iter().map(|e| e.0).collect();
         gates.retain(|id, _| unsent.contains(id));
         let mut wake: Option<Instant> = None;
+        // Tombstones for missing files that have not been sent yet (the
+        // server was out of reach, say) and whose file is on disk again:
+        // held back until the look at returned files has decided whether
+        // the segment is uploaded after all. Once the server has the
+        // tombstone, that is no longer possible.
+        let mut back: HashSet<Key> = HashSet::new();
+        if events.iter().any(|e| e.2 == "segment_lost") {
+            for row in inner.j(|j| j.lost_for_absence()).await? {
+                let key = (row.session_id, row.index);
+                let other = returned
+                    .seen
+                    .get(&key)
+                    .is_some_and(|f| f.verdict != Returned::Sealed);
+                if !other && file_stamp(&row.path).await.is_some() {
+                    back.insert(key);
+                }
+            }
+        }
         for (event_id, session, kind, detail) in events {
             if !sessions.usable(session) {
                 continue;
             }
             let now = Instant::now();
+            if kind == "segment_lost"
+                && back
+                    .iter()
+                    .any(|(id, idx)| *id == session && detail["index"] == *idx)
+            {
+                *look_now = true;
+                let t = now + self.absence_relook.min(Duration::from_secs(5));
+                wake = Some(wake.map_or(t, |w| w.min(t)));
+                continue;
+            }
             if let Some(t) = gates.get(&event_id).and_then(|g| g.not_before) {
                 if t > now {
                     wake = Some(wake.map_or(t, |w| w.min(t)));
@@ -1946,6 +2375,12 @@ fn handle_done(
             s.force_poll = false;
             s.asked_at = None;
         }
+        Outcome::Hold(wait, why) => {
+            tracing::warn!(session = %key.0, index = key.1, wait = ?wait, %why, "segment waits for a file");
+            inner.note_error(why);
+            s.failures = 0;
+            s.not_before = Some(now + wait);
+        }
         Outcome::Retry(err) => {
             tracing::warn!(session = %key.0, index = key.1, attempt = s.failures, %err, "segment upload failed; backing off");
             inner.note_error(err);
@@ -2001,6 +2436,17 @@ async fn publish_stats(
                 pruned_bytes: inner.pruned_bytes.load(Ordering::Relaxed),
                 prune_unconfirmed_segments: inner.prune_unconfirmed.load(Ordering::Relaxed),
                 prune_failed_segments: inner.prune_failed.load(Ordering::Relaxed),
+                waiting_for_files_segments: inner.waiting_for_files.load(Ordering::Relaxed),
+                events_lost_segments: inner
+                    .events_lost
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+                lost_files_kept: inner
+                    .lost_files_kept
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
                 ..s.clone()
             };
             let changed = *s != next;
@@ -2038,6 +2484,39 @@ pub fn completed_parts(layout: &[PartUrl], done: &[PartRow]) -> HashMap<u32, Str
         })
         .map(|d| (d.part_number, d.etag.clone()))
         .collect()
+}
+
+/// What goes up as a segment's events file.
+enum Sidecar {
+    /// The file, as it is on disk.
+    Present(Vec<u8>),
+    /// There certainly is no file and the journal knows of no events in
+    /// it: an empty one, declared `missing` or `paused`.
+    Absent,
+    /// The journal sealed events with the segment and their file has
+    /// been given up after its grace period: an empty one, declared
+    /// `missing`.
+    Lost,
+    /// The file is certainly not there, the journal sealed events with
+    /// the segment, and the grace period has this long to run: nothing
+    /// is uploaded yet.
+    Wait(Duration, String),
+}
+
+impl Sidecar {
+    fn bytes(&self) -> Bytes {
+        match self {
+            Sidecar::Present(d) => Bytes::from(d.clone()),
+            _ => Bytes::new(),
+        }
+    }
+}
+
+/// Now, in Unix milliseconds: the clock the journal times absences by.
+fn unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 enum StepError {
@@ -2318,6 +2797,40 @@ impl Inner {
         Ok(Outcome::Progress)
     }
 
+    /// [`Inner::lose`] for a segment whose video file was certainly not
+    /// there for the whole grace period. This tombstone is taken back if
+    /// the file returns before the server has recorded the loss (see
+    /// [`Uploader::look_for_returned_files`]).
+    async fn lose_absent(&self, row: &SegmentRow, reason: String) -> anyhow::Result<Outcome> {
+        tracing::error!(session = %row.session_id, index = row.index, %reason, "segment lost");
+        let (id, idx) = (row.session_id, row.index);
+        self.j(move |j| j.mark_lost_absent(id, idx, &reason))
+            .await?;
+        Ok(Outcome::Progress)
+    }
+
+    /// How much of the grace period is left for a file first seen gone
+    /// at `since_ms` (Unix milliseconds, as the journal recorded it).
+    /// `None`: it is over.
+    fn grace_left(&self, since_ms: i64) -> Option<Duration> {
+        let waited = u128::try_from(unix_ms().saturating_sub(since_ms)).unwrap_or(0);
+        let grace = self.absence_grace.as_millis();
+        (waited < grace).then(|| Duration::from_millis((grace - waited) as u64))
+    }
+
+    /// The segment waits for a file that is certainly not there: write
+    /// down why and say when to look again (when the grace period ends,
+    /// or sooner, to notice a file that came back).
+    async fn hold(&self, row: &SegmentRow, left: Duration, why: String) -> Outcome {
+        let (id, idx) = (row.session_id, row.index);
+        let msg = format!("segment {id}/{idx}: {why}");
+        let m = msg.clone();
+        let _ = self.j(move |j| j.record_attempt_error(id, idx, &m)).await;
+        // A little past the end, so the next look finds the grace over.
+        let wait = left.min(self.absence_relook) + Duration::from_millis(20);
+        Outcome::Hold(wait, msg)
+    }
+
     /// After a 409: the server's view decides. A segment the server holds
     /// as `lost` is lost here too (the server already knows, so no event);
     /// anything else is retried later.
@@ -2346,8 +2859,12 @@ impl Inner {
         &self,
         id: SessionId,
         idx: SegmentIndex,
-        events: Option<&[u8]>,
+        sidecar: &Sidecar,
     ) -> anyhow::Result<(String, EventsDecl)> {
+        let events = match sidecar {
+            Sidecar::Present(d) => Some(d.as_slice()),
+            _ => None,
+        };
         let (digest, summary) = segcap_core::events::digest_bytes(events.unwrap_or_default());
         let (sealed, session) = self
             .j(move |j| Ok((j.events_digest(id, idx)?, j.session(id)?)))
@@ -2368,51 +2885,85 @@ impl Inner {
             (Some(_), Some(sealed)) => sealed.count,
             _ => digest.count,
         };
+        let status = match sidecar {
+            // The journal knows the file held events: they are missing,
+            // whatever the session's settings say.
+            Sidecar::Lost => "missing".to_owned(),
+            _ => events_status(events.map(|_| &summary), logs_input),
+        };
         let decl = EventsDecl {
             count: Some(count),
-            status: Some(events_status(events.map(|_| &summary), logs_input)),
+            status: Some(status),
         };
         Ok((digest.sha256, decl))
     }
 
-    /// The bytes of the segment's events file to send, or `None` when
-    /// there certainly is none and an empty file declared `missing` (or
-    /// `paused`) is the truth. An error means "not now": nothing is
-    /// uploaded for the segment and it is tried again later.
+    /// What to send as the segment's events file: see [`Sidecar`]. An
+    /// error means "not now": nothing is uploaded for the segment and it
+    /// is tried again later.
     ///
     /// An events file that reads as not found is never quietly replaced
-    /// by an empty one. It is only sent as absent when
+    /// by an empty one:
     ///
-    /// 1. its absence is certain ([`Absence::Gone`]: the session
-    ///    directory is there without it, as opposed to storage that is
-    ///    away), and
-    /// 2. the journal does not know of events in it: either it recorded
-    ///    at seal that the file was empty, or it recorded nothing.
+    /// 1. While its absence is not certain ([`Absence::Unsure`]: storage
+    ///    that is away), the segment is retried, for as long as it
+    ///    takes. Nothing is read or hashed for such a try beyond the
+    ///    looks that find the storage away.
+    /// 2. When the absence is certain ([`Absence::Gone`]: the session
+    ///    directory is there without the file) and the journal does not
+    ///    know of events in it (it recorded an empty file at seal, or
+    ///    nothing), an empty file is sent, declared `missing` or
+    ///    `paused`.
+    /// 3. When the absence is certain and the journal recorded at seal
+    ///    that the file held events, the segment waits for the file, but
+    ///    not for ever: a lost events file must not cost more than a
+    ///    lost video, which costs one segment. The first look that finds
+    ///    it gone is written to the journal. If every look for
+    ///    [`UploaderConfig::absence_grace`] from then finds it gone, the
+    ///    file is given up: the journal flags the segment and logs one
+    ///    `events_lost` event with what was sealed
+    ///    ([`Journal::mark_events_lost`]), and the video goes up with an
+    ///    empty events file declared `missing`. A look that finds the
+    ///    file, or that cannot tell, ends the wait; the next absence is
+    ///    timed afresh.
     ///
-    /// A journal row with a seal-time digest of a non-empty events file
-    /// whose file is gone is therefore never uploaded: sending the video
-    /// with an empty events file would let the server verify, and the
-    /// pruner later confirm, a segment whose input events exist nowhere
-    /// but possibly in a file that comes back. The segment stays in the
-    /// backlog with this error until the file returns.
+    /// The seal-time record stays in the journal either way, so the
+    /// pruner keeps the video of a segment that went up without its
+    /// events, and an events file that turns up later with it: the
+    /// server does not hold those events (see
+    /// [`Journal::prune_segment_files`]).
     ///
-    /// Rows without a digest are rows sealed by a build whose journal
-    /// did not record one (schema v2 and older) and rows sealed while
-    /// the events file could not be read. Nothing says whether such a
-    /// segment had events, so for the upload the certain absence of the
-    /// file (rule 1) has to do. That leaves one case open: a file moved
-    /// away from a directory that stays, and put back after the upload.
-    /// The pruner closes it: it hashes the events file that is on disk
-    /// at prune time and deletes nothing unless the server holds those
-    /// very bytes (see [`Journal::prune_segment_files`]).
-    async fn sealed_events(&self, row: &SegmentRow) -> anyhow::Result<Option<Vec<u8>>> {
+    /// Rows without a seal-time record are rows sealed by a build whose
+    /// journal did not have one (schema v2 and older) and rows sealed
+    /// while the events file could not be read. Nothing says whether
+    /// such a segment had events, so rule 2 applies. A file moved away
+    /// and put back after the upload is covered by the pruner in the
+    /// same way: it hashes what is on disk and deletes nothing the
+    /// server does not hold.
+    async fn sealed_events(
+        &self,
+        row: &SegmentRow,
+        record: &AbsenceRecord,
+    ) -> anyhow::Result<Sidecar> {
+        let (id, idx) = (row.session_id, row.index);
+        // A wait that is running and not yet decided.
+        let timed = record.events_gone_ms.is_some() && !record.events_lost;
         match tokio::fs::read(&row.events_path).await {
-            Ok(d) => return Ok(Some(d)),
+            Ok(d) => {
+                if timed {
+                    self.j(move |j| j.clear_gone(id, idx, SegmentFile::Events))
+                        .await?;
+                }
+                return Ok(Sidecar::Present(d));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        let (id, idx) = (row.session_id, row.index);
         if classify_absence(&row.events_path, &self.journal).await == Absence::Unsure {
+            if timed {
+                self.j(move |j| j.clear_gone(id, idx, SegmentFile::Events))
+                    .await?;
+            }
             anyhow::bail!(
                 "events file and its session directory {} are not reachable",
                 row.events_path
@@ -2421,14 +2972,38 @@ impl Inner {
                     .display()
             );
         }
-        match self.j(move |j| j.events_digest(id, idx)).await? {
-            Some(sealed) if sealed.size_bytes > 0 => anyhow::bail!(
-                "events file is missing: it was sealed with {} events ({} bytes); the segment is not uploaded without it",
-                sealed.count,
-                sealed.size_bytes
-            ),
-            _ => Ok(None),
+        let sealed = match self.j(move |j| j.events_digest(id, idx)).await? {
+            Some(sealed) if sealed.size_bytes > 0 => sealed,
+            _ => return Ok(Sidecar::Absent),
+        };
+        if record.events_lost {
+            return Ok(Sidecar::Lost);
         }
+        let since = self
+            .j(move |j| j.note_gone(id, idx, SegmentFile::Events))
+            .await?;
+        if let Some(left) = self.grace_left(since) {
+            return Ok(Sidecar::Wait(
+                left,
+                format!(
+                    "events file is missing: it was sealed with {} events ({} bytes); the segment is uploaded without them in {} s unless the file returns",
+                    sealed.count,
+                    sealed.size_bytes,
+                    left.as_secs()
+                ),
+            ));
+        }
+        tracing::error!(
+            session = %id, index = idx,
+            sealed_events = sealed.count, sealed_bytes = sealed.size_bytes,
+            "events file gone for the whole grace period; the segment is uploaded without it"
+        );
+        self.note_error(format!(
+            "segment {id}/{idx}: events file lost ({} events, {} bytes); uploaded without it",
+            sealed.count, sealed.size_bytes
+        ));
+        self.j(move |j| j.mark_events_lost(id, idx)).await?;
+        Ok(Sidecar::Lost)
     }
 
     async fn upload(&self, row: &SegmentRow) -> anyhow::Result<Outcome> {
@@ -2436,14 +3011,19 @@ impl Inner {
             anyhow::bail!("sealed segment has no info in the journal");
         };
 
-        // Before a byte leaves, make sure the file is still what was
+        // Before a byte leaves, make sure the files are still what was
         // sealed. This is done on every pass, also when an upload is
         // resumed: the parts already sent prove nothing about what is on
         // disk now, and a resumed upload whose parts are all journaled
         // would otherwise never look at the storage again.
+        //
+        // The cheap looks come first (is the video there, is the events
+        // file there) and the video is only read and hashed once both
+        // say the segment can go up now: a segment that waits for a file
+        // or for its storage is looked at, not read, on every retry.
         let (id, idx) = (row.session_id, row.index);
-        let path = row.path.clone();
-        match tokio::task::spawn_blocking(move || digest_file(&path)).await? {
+        let record = self.j(move |j| j.absence(id, idx)).await?;
+        match tokio::fs::metadata(&row.path).await {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if row.state == SegmentState::Uploading {
                     // Back to `Sealed`, where the very same check
@@ -2454,14 +3034,62 @@ impl Inner {
                     return Ok(Outcome::Progress);
                 }
                 return match classify_absence(&row.path, &self.journal).await {
-                    Absence::Gone => self.lose(row, "segment file is missing".into()).await,
+                    // Certainly not there. Given up only once every look
+                    // for the grace period has found it so: a folder
+                    // that is being renamed or moved looks the same.
+                    Absence::Gone => {
+                        let since = self
+                            .j(move |j| j.note_gone(id, idx, SegmentFile::Video))
+                            .await?;
+                        match self.grace_left(since) {
+                            None => {
+                                self.lose_absent(row, "segment file is missing".into())
+                                    .await
+                            }
+                            Some(left) => Ok(self
+                                .hold(
+                                    row,
+                                    left,
+                                    format!(
+                                        "segment file is missing; the segment is given up as lost in {} s unless the file returns",
+                                        left.as_secs()
+                                    ),
+                                )
+                                .await),
+                        }
+                    }
                     // Transient: retried with backoff until the
-                    // directory is back, then decided again.
-                    Absence::Unsure => Err(anyhow::anyhow!(
-                        "segment file and its session directory {} are not reachable",
-                        row.path.parent().unwrap_or(&row.path).display()
-                    )),
+                    // directory is back, then decided again. The wait
+                    // for a file that is gone starts over then.
+                    Absence::Unsure => {
+                        if record.video_gone_ms.is_some() {
+                            self.j(move |j| j.clear_gone(id, idx, SegmentFile::Video))
+                                .await?;
+                        }
+                        Err(anyhow::anyhow!(
+                            "segment file and its session directory {} are not reachable",
+                            row.path.parent().unwrap_or(&row.path).display()
+                        ))
+                    }
                 };
+            }
+            Err(e) => return Err(e.into()),
+            Ok(_) => {
+                if record.video_gone_ms.is_some() {
+                    self.j(move |j| j.clear_gone(id, idx, SegmentFile::Video))
+                        .await?;
+                }
+            }
+        }
+        let mut sidecar = match self.sealed_events(row, &record).await? {
+            Sidecar::Wait(left, why) => return Ok(self.hold(row, left, why).await),
+            other => other,
+        };
+        let path = row.path.clone();
+        match tokio::task::spawn_blocking(move || digest_file(&path)).await? {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // It was there a moment ago: the next pass decides.
+                anyhow::bail!("segment file went away while it was read");
             }
             Err(e) => return Err(e.into()),
             Ok((size, sha)) if size != info.size_bytes || sha != info.sha256 => {
@@ -2474,9 +3102,13 @@ impl Inner {
             }
             Ok(_) => {}
         }
-        let events = self.sealed_events(row).await?;
-        let (events_sha, decl) = self.describe_events(id, idx, events.as_deref()).await?;
-        let events = Bytes::from(events.unwrap_or_default());
+        // The events file had been given up and is there after all: it
+        // goes up, and the journal takes the verdict back with the
+        // upload. (Unless the server already holds this video with the
+        // empty events file it was sent then: see the conflict below.)
+        let mut found_again = record.events_lost && matches!(sidecar, Sidecar::Present(_));
+        let (mut events_sha, mut decl) = self.describe_events(id, idx, &sidecar).await?;
+        let mut events = sidecar.bytes();
 
         let mut refreshes = 0;
         loop {
@@ -2492,6 +3124,22 @@ impl Inner {
                 .await
             {
                 Ok(s) => s,
+                Err(e) if e.code() == Some("conflict") && found_again => {
+                    // The server may hold this very video with the empty
+                    // events file from when the sidecar was given up (a
+                    // crash between that upload and its journal entry).
+                    // Offer exactly that again; the file that came back
+                    // stays on disk, and the pruner keeps it.
+                    found_again = false;
+                    let status = self.api.segment_status(id, idx).await?;
+                    if !matches!(status.state.as_str(), "uploaded" | "verified") {
+                        return self.after_conflict(row, &e).await;
+                    }
+                    sidecar = Sidecar::Lost;
+                    (events_sha, decl) = self.describe_events(id, idx, &sidecar).await?;
+                    events = sidecar.bytes();
+                    continue;
+                }
                 Err(e) if e.code() == Some("conflict") => {
                     return self.after_conflict(row, &e).await;
                 }
@@ -2499,7 +3147,7 @@ impl Inner {
             };
 
             if start.already_uploaded {
-                self.j(move |j| j.mark_uploaded(id, idx)).await?;
+                self.uploaded(id, idx, found_again).await?;
                 return Ok(Outcome::AwaitVerify);
             }
 
@@ -2558,7 +3206,7 @@ impl Inner {
             list.sort_by_key(|p| p.0);
             return match self.api.complete_upload(id, idx, &upload_id, &list).await {
                 Ok(_) => {
-                    self.j(move |j| j.mark_uploaded(id, idx)).await?;
+                    self.uploaded(id, idx, found_again).await?;
                     tracing::info!(session = %id, index = idx, "segment uploaded");
                     Ok(Outcome::AwaitVerify)
                 }
@@ -2574,6 +3222,25 @@ impl Inner {
                 Err(e) => Err(e.into()),
             };
         }
+    }
+
+    /// The server has the segment: `Uploaded` in the journal. With
+    /// `events_found`, the events file that had been given up went up
+    /// with it after all, and the journal takes that verdict back.
+    async fn uploaded(
+        &self,
+        id: SessionId,
+        idx: SegmentIndex,
+        events_found: bool,
+    ) -> anyhow::Result<()> {
+        self.j(move |j| {
+            if events_found {
+                j.mark_uploaded_events_found(id, idx)
+            } else {
+                j.mark_uploaded(id, idx)
+            }
+        })
+        .await
     }
 
     /// Upload missing parts and the events file.
@@ -3305,6 +3972,117 @@ mod tests {
         up.prune(&sessions, &mut marks).await.unwrap();
         assert_eq!(*reads.lock().unwrap(), vec![5]);
         assert_eq!(marks.prune_holds[&(id, 5)].looks, 1);
+    }
+
+    /// A segment the journal's check refused to prune is not read and
+    /// hashed again on every later look: only when one of its files or
+    /// the server's row has changed. Shown with an events file that is
+    /// swapped for the one the server holds without its size or
+    /// modification time changing: the refusal stands (nothing was
+    /// read), and it is lifted as soon as the file's time moves.
+    #[tokio::test]
+    async fn a_refused_prune_is_not_read_again_until_something_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join("journal.db")).unwrap();
+        let id = SessionId::new();
+        let meta = segcap_core::model::SessionMeta {
+            session_id: id,
+            started_at: "2026-12-05T10:00:00Z".into(),
+            device_name: String::new(),
+            os_version: String::new(),
+            width: 1,
+            height: 1,
+            fps: 1,
+            video_codec: segcap_core::model::VideoCodec::H264,
+            encoder_name: String::new(),
+            hardware_encoder: false,
+            audio: false,
+            input_events: true,
+            segment_target_hns: 1,
+        };
+        let sdir = dir.path().join("s");
+        std::fs::create_dir(&sdir).unwrap();
+        journal.create_session(&meta, &sdir).unwrap();
+        let video = b"video".as_slice();
+        let (here, there) = (b"{\"k\":1}\n".as_slice(), b"{\"k\":2}\n".as_slice());
+        let (v, e) = (sdir.join("0.mp4"), sdir.join("0.jsonl"));
+        journal.begin_segment(id, 0, &v, &e).unwrap();
+        std::fs::write(&v, video).unwrap();
+        // Sealed without an events file, so the journal has no record of
+        // one: what is on disk at prune time is held against the server.
+        journal
+            .seal_segment(&segcap_core::model::SegmentInfo {
+                session_id: id,
+                index: 0,
+                start_hns: 0,
+                duration_hns: 1,
+                size_bytes: video.len() as u64,
+                sha256: hex::encode(Sha256::digest(video)),
+                recovered: false,
+            })
+            .unwrap();
+        journal.mark_uploaded(id, 0).unwrap();
+        journal.mark_verified(id, 0).unwrap();
+        std::fs::write(&e, here).unwrap();
+        let verified = serde_json::json!({
+            "state": "verified",
+            "sha256": hex::encode(Sha256::digest(video)), "size_bytes": video.len(),
+            "events_sha256": hex::encode(Sha256::digest(there)), "events_size": there.len(),
+        });
+        let (url, _reads) = rows_server(id, 1, 0, verified).await;
+        let mut cfg = UploaderConfig::new(url, "sct_test", journal.clone());
+        cfg.local_retention = Some(Duration::ZERO);
+        let up = Uploader::new(cfg).unwrap();
+        let mut sessions = Sessions::default();
+        sessions.registered.insert(id);
+        let mut marks = Watermarks::default();
+        let key = (id, 0);
+        let again = |marks: &mut Watermarks| {
+            marks.prune_holds.get_mut(&key).unwrap().until = Instant::now();
+            if let Some(m) = marks.sessions.get_mut(&id) {
+                m.prune_not_before = None;
+            }
+        };
+
+        // Refused: the events file here is not the one the server holds.
+        up.prune(&sessions, &mut marks).await.unwrap();
+        let hold = marks.prune_holds[&key].clone();
+        assert_eq!((hold.kind, hold.looks), (HoldKind::Unconfirmed, 0));
+        let look = hold.refused.expect("the refusal was not remembered");
+        assert!(v.exists() && e.exists());
+
+        // The server's events file is put in its place, same size, same
+        // modification time. Nothing the refusal was made of has
+        // changed as far as a look can tell, so nothing is read.
+        let stamp = std::fs::metadata(&e).unwrap().modified().unwrap();
+        std::fs::write(&e, there).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&e)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        again(&mut marks);
+        up.prune(&sessions, &mut marks).await.unwrap();
+        let hold = marks.prune_holds[&key].clone();
+        assert_eq!(hold.looks, 1, "not looked at again");
+        assert_eq!(hold.refused.as_ref(), Some(&look));
+        assert!(v.exists() && e.exists(), "pruned on a remembered refusal?");
+        assert_eq!(up.inner.pruned_segments.load(Ordering::Relaxed), 0);
+
+        // The file's time moves: read again, and now the server holds
+        // these very bytes.
+        std::fs::File::options()
+            .write(true)
+            .open(&e)
+            .unwrap()
+            .set_modified(stamp + Duration::from_secs(5))
+            .unwrap();
+        again(&mut marks);
+        up.prune(&sessions, &mut marks).await.unwrap();
+        assert!(!v.exists() && !e.exists());
+        assert!(!marks.prune_holds.contains_key(&key));
+        assert_eq!(up.inner.pruned_segments.load(Ordering::Relaxed), 1);
     }
 
     #[test]
