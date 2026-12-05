@@ -1085,6 +1085,13 @@ struct TrafInfo {
     data: Vec<(u64, u64)>,
     /// Absolute (offset, size) of every sample; filled only on request.
     sample_ranges: Vec<(u64, u32)>,
+    /// (duration in ticks, composition offset) of every sample; filled
+    /// only on request.
+    sample_timing: Vec<(u32, i32)>,
+    /// True if the traf addresses its data relative to its own moof
+    /// (`default-base-is-moof`, no explicit base offset), so the fragment
+    /// can be moved to another file offset unchanged.
+    base_is_moof: bool,
 }
 
 fn add(a: u64, b: u64) -> Result<u64, FormatError> {
@@ -1145,6 +1152,9 @@ fn parse_moof(
             duration_ticks: 0,
             data: Vec::new(),
             sample_ranges: Vec::new(),
+            sample_timing: Vec::new(),
+            base_is_moof: flags & TFHD_BASE_DATA_OFFSET == 0
+                && flags & TFHD_DEFAULT_BASE_IS_MOOF != 0,
         };
         let mut cursor = base;
         // End of the previous trun's data in this traf: runs must be
@@ -1169,6 +1179,9 @@ fn parse_moof(
                     let mut r = Rd::new(body);
                     let (_, tf) = r.full()?;
                     let count = r.u32()?;
+                    // Without an explicit offset a run starts where the
+                    // previous one ended, which this parser tracks in
+                    // absolute terms: still position independent.
                     if tf & TRUN_DATA_OFFSET != 0 {
                         let off = r.u32()? as i32;
                         cursor = base
@@ -1219,11 +1232,17 @@ fn parse_moof(
                             if tf & TRUN_FLAGS != 0 {
                                 r.u32()?;
                             }
-                            if tf & TRUN_CTO != 0 {
-                                r.u32()?; // signed in v1; only skipped here
-                            }
+                            let cto = if tf & TRUN_CTO != 0 {
+                                // Signed in v1. A v0 offset above i32::MAX
+                                // reads as negative here, which is as far
+                                // from "no reordering" as its true value.
+                                r.u32()? as i32
+                            } else {
+                                0
+                            };
                             if collect_samples {
                                 info.sample_ranges.push((add(cursor, size_sum)?, s));
+                                info.sample_timing.push((d, cto));
                             }
                             dur_sum = add(dur_sum, u64::from(d))?;
                             size_sum = add(size_sum, u64::from(s))?;
@@ -1382,6 +1401,15 @@ impl Scanner {
     /// the first incomplete, unexpected or invalid box, or at `limit` bytes.
     /// Only I/O errors are returned; bad bytes simply end the scan.
     fn scan(&mut self, limit: u64) -> anyhow::Result<ProbeReport> {
+        self.scan_with(limit, None)
+    }
+
+    /// [`Scanner::scan`], optionally describing every fragment in `detail`.
+    fn scan_with(
+        &mut self,
+        limit: u64,
+        mut detail: Option<&mut Vec<FragmentDetail>>,
+    ) -> anyhow::Result<ProbeReport> {
         let file_len = self.file_len.min(limit);
         let ts = self.video.timescale;
         let mut rep = ProbeReport {
@@ -1410,7 +1438,8 @@ impl Scanner {
             }
             match &h.typ {
                 b"moof" => {
-                    let Some(frag) = self.fragment_at(&h, file_len, video_end, false)? else {
+                    let Some(frag) = self.fragment_at(&h, file_len, video_end, detail.is_some())?
+                    else {
                         break;
                     };
                     // Video decode time must not go backwards: a fragment
@@ -1424,8 +1453,25 @@ impl Scanner {
                     ) else {
                         break;
                     };
+                    if detail.is_some() && video_samples > MAX_DETAILED_VIDEO_SAMPLES {
+                        // Stop collecting; `probe_detailed` rejects the file.
+                        rep.video_samples = video_samples;
+                        break;
+                    }
                     rep.video_samples = video_samples;
                     rep.audio_samples = audio_samples;
+                    if let Some(detail) = detail.as_deref_mut() {
+                        detail.push(FragmentDetail {
+                            offset: h.start,
+                            len: frag.end - h.start,
+                            sequence_offset: frag.sequence_offset,
+                            relocatable: frag.relocatable,
+                            video_base_ticks: frag.span.0,
+                            video_durations: frag.video_sample_timing.iter().map(|t| t.0).collect(),
+                            video_reordered: frag.video_sample_timing.iter().any(|t| t.1 != 0),
+                            audio_samples: frag.audio_samples,
+                        });
+                    }
                     if frag.has_video {
                         video_start.get_or_insert(frag.span.0);
                         video_end = video_end.max(frag.span.1);
@@ -1504,6 +1550,10 @@ impl Scanner {
             video_samples: 0,
             audio_samples: 0,
             video_sample_ranges: Vec::new(),
+            video_sample_timing: Vec::new(),
+            relocatable: trafs.iter().all(|t| t.base_is_moof),
+            sequence_offset: mfhd_sequence_pos(&payload)
+                .and_then(|p| (h.start + h.header_len).checked_add(p as u64)),
         };
         for t in trafs {
             if t.track_id == self.video.id {
@@ -1518,6 +1568,7 @@ impl Scanner {
                 frag.has_video = true;
                 frag.video_samples = frag.video_samples.saturating_add(t.samples);
                 frag.video_sample_ranges.extend(t.sample_ranges);
+                frag.video_sample_timing.extend(t.sample_timing);
             } else if self.audio.as_ref().is_some_and(|a| a.id == t.track_id) {
                 frag.audio_samples = frag.audio_samples.saturating_add(t.samples);
             }
@@ -1576,6 +1627,95 @@ struct Fragment {
     video_samples: u32,
     audio_samples: u32,
     video_sample_ranges: Vec<(u64, u32)>,
+    /// (duration, composition offset) per video sample; only on request.
+    video_sample_timing: Vec<(u32, i32)>,
+    /// Every traf is `default-base-is-moof`.
+    relocatable: bool,
+    /// Absolute offset of mfhd's sequence_number field.
+    sequence_offset: Option<u64>,
+}
+
+/// Position of the 4-byte sequence_number inside a moof payload.
+fn mfhd_sequence_pos(payload: &[u8]) -> Option<usize> {
+    let mut r = Rd::new(payload);
+    while r.p < payload.len() {
+        let start = r.p;
+        let size32 = r.u32().ok()?;
+        let typ = r.take(4).ok()?;
+        let size = match size32 {
+            0 => (payload.len() - start) as u64,
+            1 => r.u64().ok()?,
+            n => u64::from(n),
+        };
+        let end = (start as u64).checked_add(size)?;
+        if size < (r.p - start) as u64 || end > payload.len() as u64 {
+            return None;
+        }
+        if typ == b"mfhd" {
+            // version + flags, then the sequence number.
+            let pos = r.p.checked_add(4)?;
+            return (pos.checked_add(4)? <= end as usize).then_some(pos);
+        }
+        r.p = end as usize;
+    }
+    None
+}
+
+/// One fragment as [`probe_detailed`] sees it: where it is, and when each
+/// of its video samples is decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FragmentDetail {
+    /// Byte offset of the moof box.
+    pub offset: u64,
+    /// Byte length of moof + mdat.
+    pub len: u64,
+    /// Absolute byte offset of the 32-bit `mfhd` sequence number, if the
+    /// moof has one.
+    pub sequence_offset: Option<u64>,
+    /// True if every track fragment addresses its samples relative to the
+    /// moof (`default-base-is-moof`), so the moof + mdat bytes stay valid
+    /// at any other file offset.
+    pub relocatable: bool,
+    /// Video base decode time in ticks of the video timescale.
+    pub video_base_ticks: u64,
+    /// Duration of every video sample, in ticks, in decode order.
+    pub video_durations: Vec<u32>,
+    /// True if any video sample has a non-zero composition offset
+    /// (presentation order differs from decode order).
+    pub video_reordered: bool,
+    pub audio_samples: u32,
+}
+
+/// [`ProbeReport`] plus per-sample video timing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedProbe {
+    pub report: ProbeReport,
+    pub video_timescale: u32,
+    /// One entry per `report.fragment_ranges` entry, same order.
+    pub fragments: Vec<FragmentDetail>,
+}
+
+/// Upper bound on the video samples [`probe_detailed`] describes, so the
+/// per-sample table of a crafted file stays small (a real 60 s segment at
+/// 240 fps has 14 400).
+pub const MAX_DETAILED_VIDEO_SAMPLES: u32 = 1_000_000;
+
+/// Like [`probe`], and with the same hostile-input guarantees, but also
+/// returns the decode time of every video sample and what is needed to
+/// copy fragments into another file. Unlike `probe`, a file with more than
+/// [`MAX_DETAILED_VIDEO_SAMPLES`] video samples is a [`FormatError`].
+pub fn probe_detailed(path: &Path) -> anyhow::Result<DetailedProbe> {
+    let mut scanner = Scanner::open(path)?;
+    let mut fragments = Vec::new();
+    let report = scanner.scan_with(u64::MAX, Some(&mut fragments))?;
+    if report.video_samples > MAX_DETAILED_VIDEO_SAMPLES {
+        return Err(malformed("too many video samples in one segment").into());
+    }
+    Ok(DetailedProbe {
+        report,
+        video_timescale: scanner.video.timescale,
+        fragments,
+    })
 }
 
 /// Parse a segment (possibly truncated by a crash) and describe what is
@@ -2148,6 +2288,117 @@ mod tests {
         let r = probe(&p).unwrap();
         assert_eq!(r.start_hns, base);
         assert_eq!(r.duration_hns, HNS_PER_SEC);
+        let d = probe_detailed(&p).unwrap();
+        assert!(d.fragments[0].video_reordered);
+        assert_eq!(d.fragments[0].video_base_ticks, t);
+    }
+
+    #[test]
+    fn detailed_probe_describes_every_fragment() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, data, _) = sample_file(dir.path());
+        let d = probe_detailed(&p).unwrap();
+        assert_eq!(d.report, probe(&p).unwrap());
+        assert_eq!(d.video_timescale, VIDEO_TIMESCALE);
+        assert_eq!(d.fragments.len(), d.report.fragment_ranges.len());
+        assert!(d.fragments.len() >= 2);
+        for (g, (f, range)) in d
+            .fragments
+            .iter()
+            .zip(&d.report.fragment_ranges)
+            .enumerate()
+        {
+            assert_eq!((f.offset, f.len), (range.offset, range.len));
+            assert!(f.relocatable && !f.video_reordered);
+            assert_eq!(f.video_base_ticks, g as u64 * 90_000);
+            assert_eq!(f.video_durations, vec![3000u32; 30]);
+            assert!(f.audio_samples > 0);
+            // The writer numbers fragments from 1.
+            let at = f.sequence_offset.unwrap() as usize;
+            assert_eq!(&data[at - 8..at - 4], b"mfhd");
+            assert_eq!(
+                u32::from_be_bytes(data[at..at + 4].try_into().unwrap()),
+                g as u32 + 1
+            );
+        }
+
+        // Fragments mean the same at any offset: push them all back by a
+        // free box and the description only shifts.
+        let init = init_of(&data);
+        let moved = [&init[..], &cbx(b"free", &[0u8; 100]), &data[init.len()..]].concat();
+        let q = dir.path().join("moved.mp4");
+        std::fs::write(&q, &moved).unwrap();
+        let m = probe_detailed(&q).unwrap();
+        assert_eq!(m.fragments.len(), d.fragments.len());
+        for (a, b) in m.fragments.iter().zip(&d.fragments) {
+            assert_eq!(a.offset, b.offset + 108);
+            assert_eq!(a.sequence_offset, b.sequence_offset.map(|o| o + 108));
+            assert_eq!(
+                (a.len, a.video_base_ticks, &a.video_durations),
+                (b.len, b.video_base_ticks, &b.video_durations)
+            );
+        }
+    }
+
+    #[test]
+    fn detailed_probe_flags_what_cannot_be_moved_and_caps_its_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, data, _) = sample_file(dir.path());
+        let init = init_of(&data);
+        let payload = test_avcc(20, 0x11);
+        // No mfhd, default-base-is-moof: movable, nothing to renumber.
+        let plain = cfrag(0, 3000, &payload);
+        // Same fragment without the default-base-is-moof flag.
+        let mut legacy = cfrag(3000, 3000, &payload);
+        let tfhd = find(&legacy, b"tfhd", 0);
+        legacy[tfhd + 4..tfhd + 8].copy_from_slice(&[0; 4]);
+        let p = dir.path().join("crafted.mp4");
+        std::fs::write(&p, [&init[..], &plain, &legacy].concat()).unwrap();
+        let d = probe_detailed(&p).unwrap();
+        assert_eq!(d.fragments.len(), 2);
+        assert_eq!(d.fragments[0].sequence_offset, None);
+        assert!(d.fragments[0].relocatable);
+        assert!(!d.fragments[1].relocatable);
+        assert_eq!(d.fragments[1].video_durations, vec![3000]);
+
+        // mfhd too short to hold a sequence number: reported as absent.
+        let moof = cbx(b"moof", &cbx(b"mfhd", &[0, 0]));
+        assert_eq!(mfhd_sequence_pos(&moof[8..]), None);
+        assert_eq!(
+            mfhd_sequence_pos(&[0, 0, 0, 3, b'm', b'f', b'h', b'd']),
+            None
+        );
+        assert_eq!(mfhd_sequence_pos(&[0xff; 7]), None);
+        assert_eq!(mfhd_sequence_pos(&cbx(b"mfhd", &[0; 8])), Some(12));
+
+        // A sample table with no per-sample fields costs the file nothing
+        // per sample; the detailed probe refuses to expand it forever.
+        let count = 600_000u32;
+        let body = vec![0x55u8; count as usize];
+        let frag = |tfdt: u64| {
+            let trun = cbx(
+                b"trun",
+                &[1u32, count, 0]
+                    .iter()
+                    .flat_map(|v| v.to_be_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            // tfhd: default-base-is-moof + default duration and size.
+            let tfhd = ctfhd(
+                0x02_0018,
+                1,
+                &[1u32.to_be_bytes(), 1u32.to_be_bytes()].concat(),
+            );
+            let mut moof = cbx(b"moof", &cbx(b"traf", &[tfhd, ctfdt(tfdt), trun].concat()));
+            let len = moof.len();
+            let off = find(&moof, b"trun", 0) + 12;
+            moof[off..off + 4].copy_from_slice(&(len as u32 + 8).to_be_bytes());
+            [moof, cbx(b"mdat", &body)].concat()
+        };
+        std::fs::write(&p, [&init[..], &frag(0), &frag(u64::from(count))].concat()).unwrap();
+        assert_eq!(probe(&p).unwrap().video_samples, 2 * count);
+        let err = probe_detailed(&p).unwrap_err();
+        assert!(is_format_error(&err), "{err:#}");
     }
 
     #[test]
