@@ -277,7 +277,7 @@ fn text_report_shows_numbers_only_for_measured_metrics() {
     assert!(text.contains("H264 Encoder MFT (software)"));
     assert!(text.contains("30.00 fps (target 30)"));
     assert!(text.contains("3.5 / 7.5 / 21.0 ms (600 frames)"));
-    assert!(text.contains("2.00 Mbit/s (target 4.00 Mbit/s)"));
+    assert!(text.contains("2.00 Mbit/s (default target 4.00 Mbit/s)"));
     assert!(text.contains("not recorded (no usable audio endpoint)"));
     assert!(text.contains("Not measured:"));
     assert!(text.contains("A note"));

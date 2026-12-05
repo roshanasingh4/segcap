@@ -127,8 +127,10 @@ the recording phase:
   encoder until its compressed frame came out. It covers the whole
   recording, and the percentiles are rounded up to 0.1 ms. It does not
   include capture or colour conversion.
-- Encoded video size, average bitrate against the target, segments sealed
-  and bytes on disk.
+- Encoded video size, average bitrate, segments sealed and bytes on disk.
+  The "default target" next to the bitrate is the recorder's default for the
+  recorded size and frame rate, computed by the benchmark. It is not read
+  back from the encoder.
 
 What good looks like on a machine with a hardware encoder: frame rate at the
 target, zero skipped slots, a process CPU delta of a few percent of one

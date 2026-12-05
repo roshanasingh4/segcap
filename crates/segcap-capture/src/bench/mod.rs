@@ -647,7 +647,9 @@ impl Report {
             (
                 "Average video bitrate",
                 match (r.avg_video_bitrate_bps, r.target_bitrate_bps) {
-                    (Some(a), Some(t)) => format!("{} (target {})", mbps(a), mbps(t as f64)),
+                    (Some(a), Some(t)) => {
+                        format!("{} (default target {})", mbps(a), mbps(t as f64))
+                    }
                     (Some(a), None) => mbps(a),
                     (None, _) => NA.to_string(),
                 },

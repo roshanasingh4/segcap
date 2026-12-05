@@ -19,6 +19,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const REPORT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How often the watchdog looks for a stop request or the time limit.
+const WATCHDOG_POLL: Duration = Duration::from_millis(100);
+/// How long the window loop gets to return after a stop before the process
+/// ends itself.
+const WATCHDOG_GRACE: Duration = Duration::from_secs(2);
 /// Each worker computes for this long, then sleeps for [`CPU_IDLE`].
 pub const CPU_BUSY: Duration = Duration::from_millis(10);
 pub const CPU_IDLE: Duration = Duration::from_millis(10);
@@ -196,6 +202,26 @@ pub fn child_main(load: Load, max_secs: f64) -> Result<()> {
             .spawn(reporter)?;
         Ok(())
     };
+
+    // The window loop paces itself on the compositor and can block there
+    // (a locked or disconnected session). A topmost window must never
+    // outlive the benchmark, so once a stop is requested or the time limit
+    // passes, the process ends itself if the loop has not returned.
+    {
+        let stop = stop.clone();
+        std::thread::Builder::new()
+            .name("bench-load-watchdog".into())
+            .spawn(move || {
+                while !stop.load(Relaxed) && started.elapsed().as_secs_f64() <= max_secs {
+                    std::thread::sleep(WATCHDOG_POLL);
+                }
+                stop.store(true, Relaxed);
+                std::thread::sleep(WATCHDOG_GRACE);
+                // Still here: the main thread is stuck. Exiting destroys
+                // the window with the process.
+                std::process::exit(0);
+            })?;
+    }
 
     let result = match load {
         Load::None => Ok(()),
