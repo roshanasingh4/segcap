@@ -157,16 +157,24 @@ releases, only `attest` can mint attestations, only `sign` sees signing
 keys, and `build`, `smoke` and `verify` can at most read the repository.
 There is no `pull_request_target` trigger, and text that people write (tag
 names, workflow inputs, release notes) reaches scripts only through
-environment variables. Actions are pinned to full commit ids, with the
-version in a comment; checkouts do not leave the workflow token in the
-git configuration.
+environment variables. Every third-party action in every workflow
+(`release.yml`, `rollout.yml`, `ci.yml`, `runner-probe.yml`) is pinned to
+a full commit id, with the version in a comment, and the same action has
+the same commit everywhere; the toolchain action is pinned to the commit
+of its `1.97.0` branch. The only `uses:` without a commit id is
+`release.yml` calling `ci.yml` from the same repository at the same
+commit. Checkouts do not leave the workflow token in the git
+configuration.
 
 ### Checks on main
 
-`release.yml` is the only workflow that runs on a push to `main`. `ci.yml`
+`release.yml` is the workflow that runs on every push to `main`. `ci.yml`
 has no push trigger of its own: it runs for pull requests, by hand, and as
 the `checks` job of every release run. So a commit on `main` is checked
-once, and a canary is built only if the checks pass.
+once, and a canary is built only if the checks pass. The one other
+workflow a push to `main` can start is `runner-probe.yml`, and only when
+that push changes `runner-probe.yml` itself: it reports what a hosted
+Windows runner can capture, checks nothing and gates nothing.
 
 A failing check on `main` shows as a failed run of the **release**
 workflow, with the failing job named `checks / <job>` (for example

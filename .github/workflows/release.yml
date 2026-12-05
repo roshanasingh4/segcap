@@ -12,9 +12,11 @@ name: release
 #
 # The checks are ci.yml itself, called as a reusable workflow, so a build
 # is gated on the checks of exactly the commit it is made from, for pushes
-# and for tags alike, inside one run. This is also the only workflow that
-# runs on a push to main: a failing check there is a failed run of this
-# workflow, in a job named "checks / <job>".
+# and for tags alike, inside one run. This is also the workflow that runs
+# on every push to main: a failing check there is a failed run of this
+# workflow, in a job named "checks / <job>". (runner-probe.yml also runs
+# on a push to main, only when that push changes runner-probe.yml itself;
+# it checks nothing.)
 #
 # Actions are pinned to commits; the comment names the version. Update
 # both together.
