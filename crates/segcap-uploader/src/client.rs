@@ -220,6 +220,17 @@ pub struct RemoteSegment {
     pub sha256: Option<String>,
     #[serde(default)]
     pub size_bytes: Option<u64>,
+    /// SHA-256 and size of the events file the row is about. Absent in
+    /// answers of servers that do not report them: such a row vouches
+    /// for no events file.
+    #[serde(default)]
+    pub events_sha256: Option<String>,
+    #[serde(default)]
+    pub events_size: Option<u64>,
+    #[serde(default)]
+    pub events_status: Option<String>,
+    #[serde(default)]
+    pub events_count: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]

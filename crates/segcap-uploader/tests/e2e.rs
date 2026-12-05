@@ -1763,3 +1763,344 @@ async fn events_integrity_reaches_the_server() {
         ]
     );
 }
+
+/// The server's row for one segment, as the device reads it.
+async fn remote_segment(
+    srv: &TestServer,
+    token: &str,
+    session: SessionId,
+    index: u32,
+) -> segcap_uploader::client::RemoteSegment {
+    ApiClient::new(&srv.base_url, token)
+        .session_segments(session, index, 1)
+        .await
+        .unwrap()
+        .segments
+        .into_iter()
+        .find(|s| s.index == index)
+        .expect("the server has no row for the segment")
+}
+
+fn events_of_kind(fx: &Fixture, kind: &str) -> Vec<serde_json::Value> {
+    fx.journal
+        .events(fx.session)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.1 == kind)
+        .map(|e| e.2)
+        .collect()
+}
+
+/// An events file the journal sealed with events in it is moved away
+/// while the segment is uploaded and put back later. The segment must
+/// not be uploaded with an empty events file in its place: the server
+/// would verify it, and the pruner would then delete the only copy of
+/// the events together with the video.
+#[tokio::test]
+async fn events_moved_away_are_not_replaced_by_an_empty_file() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    fx.seal(0, 1000);
+    let events_path = fx.session_dir.join(events_file_name(0));
+    let events = std::fs::read(&events_path).unwrap();
+    assert!(!events.is_empty());
+    let aside = fx.session_dir.join("moved-away.jsonl");
+    std::fs::rename(&events_path, &aside).unwrap();
+
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.local_retention = Some(Duration::ZERO);
+        cfg.prune_interval = Duration::from_millis(100);
+    });
+    // Tried, several times, and not uploaded: the journal knows the
+    // segment had events.
+    wait_for("retries while the events file is away", || {
+        let row = fx.journal.segment(fx.session, 0).unwrap().unwrap();
+        assert_eq!(
+            row.state,
+            SegmentState::Sealed,
+            "uploaded without its events file"
+        );
+        row.attempts >= 2
+    })
+    .await;
+    let row = fx.journal.segment(fx.session, 0).unwrap().unwrap();
+    assert!(
+        row.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("events file is missing"),
+        "{:?}",
+        row.last_error
+    );
+    assert!(events_of_kind(&fx, "segment_lost").is_empty());
+    assert!(fx.path(0).exists());
+
+    // The file is put back: uploaded as sealed, verified, and only then
+    // pruned, with the server holding the very bytes that were deleted.
+    std::fs::rename(&aside, &events_path).unwrap();
+    handle.notify();
+    wait_for("segment verified", || fx.state(0) == SegmentState::Verified).await;
+    wait_for("files pruned", || {
+        !fx.path(0).exists() && !events_path.exists()
+    })
+    .await;
+    let remote = remote_segment(&srv, &token, fx.session, 0).await;
+    assert_eq!(remote.state, "verified");
+    assert_eq!(remote.events_status.as_deref(), Some("ok"));
+    assert_eq!(remote.events_size, Some(events.len() as u64));
+    assert_eq!(
+        remote.events_sha256.as_deref(),
+        Some(hex::encode(Sha256::digest(&events)).as_str())
+    );
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// Recordings on a detachable volume. A previous run left the segment
+/// `Uploading` with its only part already stored; then the volume went
+/// away and the uploader was started again. The resumed upload has no
+/// part left to read from disk, so nothing but the checks before it
+/// can notice that the files are out of sight: without them an empty
+/// events file is uploaded and verified, and when the volume is back
+/// the pruner deletes the video and the real events file.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_resumed_upload_checks_its_files_before_it_sends_anything() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let (fx, storage_dir) = Fixture::with_recordings_elsewhere();
+    let (info, data) = fx.seal(0, 1000);
+    let events_path = fx.session_dir.join(events_file_name(0));
+    let events = std::fs::read(&events_path).unwrap();
+
+    // The previous run: upload started, the one part stored and journaled.
+    let api = ApiClient::new(&srv.base_url, &token);
+    api.register_session(&meta(fx.session)).await.unwrap();
+    fx.journal.mark_session_registered(fx.session).unwrap();
+    let start = api
+        .start_upload(
+            &info,
+            events.len() as u64,
+            &hex::encode(Sha256::digest(&events)),
+            5 * MIB,
+        )
+        .await
+        .unwrap();
+    assert_eq!(start.video_parts.len(), 1, "the test needs a single part");
+    let part = &start.video_parts[0];
+    let etag = api
+        .put_presigned_bytes(&part.url, data.clone().into())
+        .await
+        .unwrap();
+    fx.journal
+        .start_upload(fx.session, 0, &start.upload_id)
+        .unwrap();
+    fx.journal
+        .record_part(
+            fx.session,
+            0,
+            &PartRow {
+                part_number: part.part_number,
+                etag,
+                size: part.size,
+            },
+        )
+        .unwrap();
+
+    // The volume goes away, the uploader starts.
+    let away = storage_dir.with_extension("away");
+    std::fs::rename(&storage_dir, &away).unwrap();
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.local_retention = Some(Duration::ZERO);
+        cfg.prune_interval = Duration::from_millis(100);
+    });
+    wait_for("retries while the volume is away", || {
+        let row = fx.journal.segment(fx.session, 0).unwrap().unwrap();
+        assert!(
+            matches!(row.state, SegmentState::Sealed | SegmentState::Uploading),
+            "{:?} while its files were out of sight ({:?})",
+            row.state,
+            row.last_error
+        );
+        row.attempts >= 2
+            && row
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("not reachable")
+    })
+    .await;
+    let status = api.segment_status(fx.session, 0).await.unwrap();
+    assert_eq!(status.state, "pending", "something was completed");
+
+    // The volume is back with everything on it.
+    std::fs::rename(&away, &storage_dir).unwrap();
+    handle.notify();
+    wait_for("segment verified", || fx.state(0) == SegmentState::Verified).await;
+    let remote = remote_segment(&srv, &token, fx.session, 0).await;
+    assert_eq!(remote.events_status.as_deref(), Some("ok"));
+    assert_eq!(
+        remote.events_sha256.as_deref(),
+        Some(hex::encode(Sha256::digest(&events)).as_str())
+    );
+    assert_eq!(remote.events_size, Some(events.len() as u64));
+    wait_for("files pruned", || {
+        !fx.path(0).exists() && !events_path.exists()
+    })
+    .await;
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// The video on the server is the one recorded here, but its events
+/// file is not the one on disk: the journal has no seal-time digest for
+/// the segment (as in rows written before the journal recorded one),
+/// the events file was out of its directory when the segment went up,
+/// so it went up as `missing`, and now the file is back. The pruner
+/// hashes what is on disk, finds the server does not hold it, and keeps
+/// both files; it says so once, and the other segments are pruned.
+#[tokio::test]
+async fn files_stay_when_the_server_holds_other_events() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    // Sealed without an events file: no digest in the journal.
+    fx.begin(0);
+    fx.finish_with_events(0, None);
+    fx.seal(1, 1000);
+    assert!(fx.journal.events_digest(fx.session, 0).unwrap().is_none());
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.local_retention = None;
+    });
+    wait_for("both verified", || verified_in(&fx) == 2).await;
+    finish_session(&srv, &fx, &handle).await;
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    let remote = remote_segment(&srv, &token, fx.session, 0).await;
+    assert_eq!(remote.events_status.as_deref(), Some("missing"));
+    assert_eq!(remote.events_size, Some(0));
+
+    // The events file turns up.
+    let events_path = fx.session_dir.join(events_file_name(0));
+    let events = "{\"t_hns\":5,\"type\":\"key\"}\n";
+    std::fs::write(&events_path, events).unwrap();
+
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.local_retention = Some(Duration::ZERO);
+        cfg.prune_interval = Duration::from_millis(100);
+    });
+    wait_for("segment 1 pruned", || !fx.path(1).exists()).await;
+    let mut rx = handle.stats();
+    let stats = tokio::time::timeout(
+        Duration::from_secs(10),
+        rx.wait_for(|s| s.prune_unconfirmed_segments == 1),
+    )
+    .await
+    .expect("stats never showed the segment that is kept")
+    .unwrap()
+    .clone();
+    assert_eq!(stats.pruned_segments, 1);
+    // Many prune passes later: still both files, said exactly once.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(fx.path(0).exists(), "the video was deleted");
+    assert_eq!(std::fs::read_to_string(&events_path).unwrap(), events);
+    assert_eq!(unpruned(&fx), vec![0]);
+    let said = events_of_kind(&fx, "prune_unconfirmed");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0]["index"], 0);
+    assert_eq!(handle.stats().borrow().pruned_segments, 1);
+    assert!(
+        fx.journal.session(fx.session).unwrap().is_some(),
+        "a session with files left stays in the journal"
+    );
+    stop.cancel();
+    task.await.unwrap().unwrap();
+
+    // Said once per segment, not once per run.
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.local_retention = Some(Duration::ZERO);
+        cfg.prune_interval = Duration::from_millis(100);
+    });
+    let mut rx = handle.stats();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        rx.wait_for(|s| s.prune_unconfirmed_segments == 1),
+    )
+    .await
+    .expect("stats never showed the segment that is kept")
+    .unwrap();
+    assert_eq!(events_of_kind(&fx, "prune_unconfirmed").len(), 1);
+    assert!(fx.path(0).exists() && events_path.exists());
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// Files of one segment that cannot be deleted (here: its events path
+/// is a directory, standing in for a file another program holds open)
+/// do not stop the pruner at that segment: the others are pruned, and
+/// the one that failed shows in the stats and is tried again later.
+#[tokio::test]
+async fn one_segment_that_cannot_be_deleted_does_not_stop_the_pruner() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    for i in 0..3 {
+        fx.seal(i, 1000);
+    }
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.local_retention = None;
+    });
+    wait_for("all verified", || verified_in(&fx) == 3).await;
+    finish_session(&srv, &fx, &handle).await;
+    stop.cancel();
+    task.await.unwrap().unwrap();
+
+    let stuck = fx.session_dir.join(events_file_name(0));
+    let kept = std::fs::read(&stuck).unwrap();
+    std::fs::remove_file(&stuck).unwrap();
+    std::fs::create_dir(&stuck).unwrap();
+
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.local_retention = Some(Duration::ZERO);
+        cfg.prune_interval = Duration::from_millis(100);
+    });
+    wait_for("the segments behind it pruned", || {
+        !fx.path(1).exists() && !fx.path(2).exists()
+    })
+    .await;
+    let mut rx = handle.stats();
+    let stats = tokio::time::timeout(
+        Duration::from_secs(10),
+        rx.wait_for(|s| s.prune_failed_segments == 1 && s.pruned_segments == 2),
+    )
+    .await
+    .expect("stats never showed the segment that could not be pruned")
+    .unwrap()
+    .clone();
+    assert!(
+        stats.last_error.as_deref().unwrap_or("").contains("prune"),
+        "{:?}",
+        stats.last_error
+    );
+    assert!(fx.path(0).exists(), "half of a segment was deleted");
+    assert_eq!(unpruned(&fx), vec![0]);
+
+    // Whatever held the file lets go: the segment is pruned on a later try.
+    std::fs::remove_dir(&stuck).unwrap();
+    std::fs::write(&stuck, &kept).unwrap();
+    wait_for("segment 0 pruned", || {
+        !fx.path(0).exists() && !stuck.exists()
+    })
+    .await;
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}

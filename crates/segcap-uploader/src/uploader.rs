@@ -21,15 +21,25 @@
 //! `max_retries + 1` uploads in a row. Everything else (network trouble,
 //! conflicts, rejected or expired uploads) is retried with backoff, forever.
 //!
-//! "Gone" is decided in one place, the check before a `Sealed` segment's
-//! first byte leaves, and only when the session directory is there and the
-//! file is not. If the directory itself cannot be seen (an unplugged or
-//! not yet mounted volume, a network share that is down) the files may
-//! well come back, so that is retried like any other transient trouble. A
-//! file that disappears in the middle of an upload sends the segment back
-//! to `Sealed`, where the same check decides. A session directory that is
-//! missing while the recordings root (the journal's directory) is there
-//! was deleted, not unplugged: its segments are gone too.
+//! "Gone" is decided in one place, the check before a byte of a segment
+//! leaves, and only when the session directory is there and the file is
+//! not. If the directory itself cannot be seen (an unplugged or not yet
+//! mounted volume, a network share that is down) the files may well come
+//! back, so that is retried like any other transient trouble. The check
+//! runs on every pass over a segment, also when an upload is resumed: a
+//! file that is missing then (or that disappears in the middle of an
+//! upload) sends the segment back to `Sealed`, where the same check
+//! decides. A session directory that is missing while the recordings root
+//! (the journal's directory) is there was deleted, not unplugged: its
+//! segments are gone too.
+//!
+//! The events file gets the same care. One that reads as not found is
+//! never quietly replaced by an empty file: the segment waits while the
+//! absence is not certain, and also, for good, when the journal recorded
+//! at seal that the file held events. Only a file that is certainly not
+//! there and that the journal knows no events of goes up as an empty one
+//! declared `missing` (see [`Inner::sealed_events`], which also covers
+//! journal rows older than the seal-time digest).
 //!
 //! Verification is followed per session, not per segment: one long poll
 //! of the session's processed watermark tells the uploader that every
@@ -42,27 +52,53 @@
 //! first) and everything else (oldest session first, by session id, which
 //! is a UUIDv7 and so does not depend on the wall clock).
 //!
-//! A session the server refuses as a whole (401, 403, or a registration
-//! it will not take, such as the per-device session quota) is parked:
-//! nothing is sent for it until the park runs out, and the reason is shown
-//! in the stats and the heartbeat. A session the server does not know
-//! (404) is registered again.
+//! The server can say no in two ways, and they are kept apart.
 //!
-//! A single segment the server will not take as it is (too large, beyond
-//! the session's index limit, invalid) is a different thing: only that
-//! segment is set aside, as `refused`. Its file stays, it is not marked
-//! lost, the rest of the session carries on, and it is tried again once
-//! per park interval in case the server's limits changed. It shows in the
-//! stats, the heartbeat and a `segment_refused` journal event.
+//! It refuses the session as a whole when it refuses this device for it
+//! (401 or 403 on any request about the session) or will not register it
+//! (any answer to the registration that is neither success nor transient,
+//! such as the per-device session quota). The session is then parked:
+//! nothing is sent for it, no segment, event or watermark poll, until the
+//! park runs out after [`UploaderConfig::park_retry`] or the uploader is
+//! restarted (parks are kept in memory). Then it is tried again, and
+//! parked again if the answer is the same. The reason shows in the stats
+//! and in every heartbeat. A session the server does not know (404) is
+//! not parked: it is registered again.
 //!
-//! Local pruning fails closed. A file is deleted only when, in the same
-//! prune pass, the server said (1) in a watermark answer that is about
-//! this session and this device that the index is below `final_through`,
-//! and (2) in a segment range read that it holds that index as `verified`
-//! with the SHA-256 and size the journal recorded. Nothing remembered from
-//! an earlier answer counts, and any doubt (no answer, an answer about
-//! something else, a different checksum, storage that cannot be seen)
-//! means the files stay. See [`Uploader::prune`].
+//! It refuses a single segment when it will never take that segment as
+//! it is: status 400, 413 or 422, or the error code `limit_exceeded`
+//! with any status (the server answers 413 for a size cap and 429
+//! `limit_exceeded` for the session's index limit; a plain 429 is rate
+//! limiting and is retried). Only that segment is set aside, as
+//! `refused`. Its state in the journal does not change, its files stay,
+//! it is not marked lost, and the rest of the session carries on. It is
+//! offered again once per [`UploaderConfig::park_retry`] in case the
+//! server's limits changed, and once after a restart. It shows in the
+//! stats, the heartbeat, the segment's `last_error` and one
+//! `segment_refused` journal event per distinct reason. A refused
+//! segment is still in the backlog, and the server's watermark does not
+//! pass its index while it is.
+//!
+//! Local pruning fails closed. A segment's files (its video and its
+//! events sidecar; there are no others) are deleted only when, in the
+//! same prune pass,
+//!
+//! 1. a watermark answer that is about this session and this device puts
+//!    the index below `final_through`,
+//! 2. a segment range read lists the index as `verified` with the
+//!    SHA-256 and size the journal recorded for the video, and
+//! 3. both files, read and hashed at that moment, are the bytes that row
+//!    names: the video by `sha256` and `size_bytes`, the events file by
+//!    `events_sha256` and `events_size` (and by the journal's seal-time
+//!    digest where there is one).
+//!
+//! Nothing remembered from an earlier answer counts, and any doubt (no
+//! answer, an answer about something else, a different checksum, storage
+//! that cannot be seen) means that both files stay: a video whose events
+//! the server does not hold is kept with them. Segments the pruner could
+//! not prune are set aside for a growing while, so they are neither asked
+//! about in a loop nor in the way of the ones behind them, and they are
+//! counted in the stats. See [`Uploader::prune`].
 
 use crate::client::{
     ApiClient, ApiError, ApiResult, EventsDecl, Heartbeat, ParkedSession, PartUrl, RefusedSegment,
@@ -118,8 +154,13 @@ const PRUNE_RELOOK: Duration = Duration::from_secs(600);
 /// watermark request and a few segment range reads).
 const PRUNE_LOOKUPS: usize = 8;
 /// Segment range reads per session and prune pass. What they do not
-/// cover waits for the next pass.
+/// cover is where the next pass starts: candidates that were looked at
+/// and not pruned are set aside for a while (see [`PruneHold`]), so the
+/// reads always begin at the first candidate not looked at yet.
 const PRUNE_CONFIRM_PAGES: usize = 4;
+/// Longest wait before a segment whose files the server did not vouch
+/// for is asked about again.
+const PRUNE_HOLD_MAX: Duration = Duration::from_secs(6 * 3600);
 /// Segment range reads per watermark answer when lost segments have to
 /// be told apart from verified ones.
 const RECONCILE_PAGES: usize = 8;
@@ -241,6 +282,16 @@ pub struct UploaderStats {
     /// them (see [`UploaderConfig::local_retention`]).
     pub pruned_segments: u64,
     pub pruned_bytes: u64,
+    /// Verified segments past their retention whose local files are kept
+    /// because the server, asked about them, did not vouch for the very
+    /// bytes that are on disk (it has no verified row, another checksum,
+    /// or an events file that is not the local one). Each is asked about
+    /// again after a growing wait, and a mismatch of bytes is also
+    /// written to the journal as a `prune_unconfirmed` event.
+    pub prune_unconfirmed_segments: u64,
+    /// Verified segments the server vouches for whose local files could
+    /// not be deleted (in use, access denied). Tried again with backoff.
+    pub prune_failed_segments: u64,
 }
 
 /// Host facts reported in heartbeats; set by the app.
@@ -291,6 +342,8 @@ struct Inner {
     refused: Mutex<Vec<RefusedSegment>>,
     pruned_segments: AtomicU64,
     pruned_bytes: AtomicU64,
+    prune_unconfirmed: AtomicU64,
+    prune_failed: AtomicU64,
     /// The configured device id, if any.
     device_id: Option<String>,
     /// Without one: the device the server's first answer named. Every
@@ -568,6 +621,8 @@ struct Watermarks {
     /// The last session the pruner asked the server about: the next pass
     /// starts after it, so no session waits behind others forever.
     prune_cursor: Option<SessionId>,
+    /// Verified segments the pruner looked at and could not prune.
+    prune_holds: HashMap<Key, PruneHold>,
 }
 
 impl Default for Watermarks {
@@ -576,8 +631,86 @@ impl Default for Watermarks {
             supported: true,
             sessions: HashMap::new(),
             prune_cursor: None,
+            prune_holds: HashMap::new(),
         }
     }
+}
+
+/// Why the pruner set a segment aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldKind {
+    /// The server did not vouch for the bytes on disk.
+    Unconfirmed,
+    /// The server did, but a file could not be read or deleted.
+    Failed,
+}
+
+/// A verified segment the pruner looked at and did not prune: it is not
+/// a candidate again before `until`. This is what moves the pruner's
+/// window forward: the segment range reads of a pass start at the lowest
+/// candidate that is not held, so candidates that can never be confirmed
+/// do not keep the reads from ever reaching the ones behind them. In
+/// memory: after a restart each is looked at once more.
+#[derive(Debug, Clone, Copy)]
+struct PruneHold {
+    kind: HoldKind,
+    until: Instant,
+    /// Looks in a row that ended this way.
+    looks: u32,
+}
+
+impl PruneHold {
+    fn wait(kind: HoldKind, looks: u32) -> Duration {
+        match kind {
+            // The server's rows do not change by themselves: 10 minutes,
+            // then twice as long each time, up to PRUNE_HOLD_MAX.
+            HoldKind::Unconfirmed => PRUNE_RELOOK
+                .saturating_mul(1 << looks.min(8))
+                .min(PRUNE_HOLD_MAX),
+            // A file in use is usually released soon.
+            HoldKind::Failed => backoff(looks + 2).min(MAX_API_BACKOFF),
+        }
+    }
+}
+
+impl Watermarks {
+    /// Set a segment aside. Returns whether this is news (the segment
+    /// was not held for the same kind of reason before).
+    fn hold(&mut self, key: Key, kind: HoldKind, now: Instant) -> bool {
+        let before = self.prune_holds.get(&key).filter(|h| h.kind == kind);
+        let looks = before.map_or(0, |h| h.looks + 1);
+        self.prune_holds.insert(
+            key,
+            PruneHold {
+                kind,
+                until: now + PruneHold::wait(kind, looks),
+                looks,
+            },
+        );
+        looks == 0
+    }
+
+    fn publish_holds(&self, inner: &Inner) {
+        let count = |kind| self.prune_holds.values().filter(|h| h.kind == kind).count() as u64;
+        inner
+            .prune_unconfirmed
+            .store(count(HoldKind::Unconfirmed), Ordering::Relaxed);
+        inner
+            .prune_failed
+            .store(count(HoldKind::Failed), Ordering::Relaxed);
+    }
+}
+
+/// What one session's part of a prune pass came to.
+#[derive(Debug, Default)]
+struct SessionPrune {
+    pruned: usize,
+    /// Every candidate was pruned or set aside: nothing is left to ask
+    /// the server about for now.
+    settled: bool,
+    /// Candidates below the watermark that this pass's range reads did
+    /// not get to: the next pass goes on with them.
+    more: bool,
 }
 
 impl Watermarks {
@@ -665,6 +798,8 @@ impl Uploader {
                 refused: Mutex::new(Vec::new()),
                 pruned_segments: AtomicU64::new(0),
                 pruned_bytes: AtomicU64::new(0),
+                prune_unconfirmed: AtomicU64::new(0),
+                prune_failed: AtomicU64::new(0),
                 device_id: cfg.device_id.filter(|d| !d.trim().is_empty()),
                 seen_device: Mutex::new(None),
             }),
@@ -1154,7 +1289,7 @@ impl Uploader {
             }
         } else if !uploaded.is_empty() {
             match inner.remote_rows(id, &uploaded, RECONCILE_PAGES).await {
-                Ok(remote) => {
+                Ok((remote, _)) => {
                     for r in &uploaded {
                         let idx = r.index;
                         match remote.get(&idx) {
@@ -1275,8 +1410,20 @@ impl Uploader {
     /// 2. A segment range read made now, which names this session (and
     ///    this device), lists the index as `verified` with the SHA-256
     ///    and size the journal recorded when the segment was sealed.
-    /// 3. The files can be reached (see
-    ///    [`Journal::prune_segment_files`]).
+    /// 3. The files can be reached, and each of them, hashed now, is
+    ///    what that row names: the video by `sha256` and `size_bytes`,
+    ///    the events sidecar by `events_sha256` and `events_size` (see
+    ///    [`Journal::prune_segment_files`]). If the events file is not
+    ///    the one the server holds, the video stays as well.
+    ///
+    /// These two are all the files a segment has. A session directory
+    /// holds nothing else, and it is only removed once it is empty.
+    ///
+    /// A segment that was asked about and not pruned is set aside (see
+    /// [`PruneHold`]): the server not vouching for it for 10 minutes and
+    /// then longer, a file that could not be deleted for seconds to
+    /// minutes. The other segments of the pass are not affected, and
+    /// the range reads of the next pass start behind it.
     ///
     /// For a session's journal rows: none of its verified segments has
     /// local files left (certainly, not merely out of sight), and a
@@ -1298,9 +1445,20 @@ impl Uploader {
         }
         let inner = &self.inner;
         let rows = inner.j(move |j| j.verified_with_files(retention)).await?;
+        // Holds of segments that are no candidates any more are over.
+        let candidates: HashSet<Key> = rows.iter().map(|r| (r.session_id, r.index)).collect();
+        marks.prune_holds.retain(|k, _| candidates.contains(k));
+        marks.publish_holds(inner);
+        let started = Instant::now();
         let mut by_session: BTreeMap<SessionId, Vec<SegmentRow>> = BTreeMap::new();
         for r in rows {
-            by_session.entry(r.session_id).or_default().push(r);
+            let held = marks
+                .prune_holds
+                .get(&(r.session_id, r.index))
+                .is_some_and(|h| h.until > started);
+            if !held {
+                by_session.entry(r.session_id).or_default().push(r);
+            }
         }
         let mut lookups = 0;
         for id in rotated(by_session.keys().copied().collect(), marks.prune_cursor) {
@@ -1319,10 +1477,14 @@ impl Uploader {
             lookups += 1;
             marks.prune_cursor = Some(id);
             let candidates = &by_session[&id];
-            let pruned = self.prune_session_files(id, candidates, marks).await?;
-            if pruned < candidates.len() {
-                // The server did not vouch for all of them (or their
-                // storage is away): no point in asking every pass.
+            let done = self.prune_session_files(id, candidates, marks).await;
+            marks.publish_holds(inner);
+            let done = done?;
+            if !done.settled && !done.more {
+                // Candidates remain that this pass could do nothing
+                // about (above the watermark, no answer from the server,
+                // storage that is away): no point in asking every pass.
+                // A watermark that moves lifts this.
                 marks.sessions.entry(id).or_default().prune_not_before = Some(now + PRUNE_RELOOK);
             }
         }
@@ -1402,69 +1564,104 @@ impl Uploader {
     }
 
     /// One session's part of a prune pass: ask the server now, delete what
-    /// it vouches for. Returns how many of `candidates` were pruned.
+    /// it vouches for, set aside what it does not (see [`PruneHold`]).
+    /// One segment's trouble never ends the pass for the others: only
+    /// storage that is away does, since the whole session is on it.
     async fn prune_session_files(
         &self,
         id: SessionId,
         candidates: &[SegmentRow],
         marks: &mut Watermarks,
-    ) -> anyhow::Result<usize> {
+    ) -> anyhow::Result<SessionPrune> {
         let inner = &self.inner;
+        let mut out = SessionPrune::default();
         let Some(w) = self.fresh_watermark(id, marks).await? else {
-            return Ok(0);
+            return Ok(out);
         };
         let below: Vec<&SegmentRow> = candidates
             .iter()
             .filter(|r| r.index < w.final_through)
             .collect();
         if below.is_empty() {
-            return Ok(0);
+            return Ok(out);
         }
-        let remote = match inner.remote_rows(id, &below, PRUNE_CONFIRM_PAGES).await {
+        let (remote, covered) = match inner.remote_rows(id, &below, PRUNE_CONFIRM_PAGES).await {
             Ok(remote) => remote,
             Err(e) if e.is_transient() => return Err(e.into()),
             Err(e) => {
                 // No range read (an older server), not found, refused:
                 // the copies cannot be confirmed, so the files stay.
                 tracing::debug!(session = %id, error = %e, "segments not confirmed; nothing pruned");
-                return Ok(0);
+                return Ok(out);
             }
         };
-        let mut pruned = 0;
-        for r in below {
+        let mut unreachable = false;
+        for r in &below {
             let idx = r.index;
-            let Some(row) = remote.get(&idx) else {
-                continue; // not covered this pass, or the server has no row
-            };
-            if row.state != "verified" || !holds_same_file(r, row) {
-                tracing::warn!(
-                    session = %id, index = idx, state = %row.state,
-                    "the server does not hold a verified copy of this segment as recorded here; local files kept"
-                );
+            let key = (id, idx);
+            if covered.is_some_and(|end| idx >= end) {
+                out.more = true; // not read this pass
                 continue;
             }
-            match inner.j(move |j| j.prune_segment_files(id, idx)).await {
+            let now = Instant::now();
+            // What the server holds for this index, if it holds the
+            // video the journal recorded as a verified copy.
+            let server = remote
+                .get(&idx)
+                .filter(|row| row.state == "verified" && holds_same_file(r, row))
+                .and_then(server_copy);
+            let Some(server) = server else {
+                if marks.hold(key, HoldKind::Unconfirmed, now) {
+                    tracing::warn!(
+                        session = %id, index = idx,
+                        state = remote.get(&idx).map_or("absent", |row| row.state.as_str()),
+                        "the server does not hold a verified copy of this segment as recorded here; local files kept"
+                    );
+                }
+                continue;
+            };
+            match inner
+                .j(move |j| j.prune_segment_files(id, idx, &server))
+                .await
+            {
                 Ok(freed) => {
-                    pruned += 1;
+                    out.pruned += 1;
+                    marks.prune_holds.remove(&key);
                     inner.pruned_segments.fetch_add(1, Ordering::Relaxed);
                     inner.pruned_bytes.fetch_add(freed, Ordering::Relaxed);
                     tracing::debug!(session = %id, index = idx, freed, "pruned verified segment files");
                 }
-                Err(e)
-                    if matches!(
-                        e.downcast_ref::<JournalError>(),
-                        Some(JournalError::FilesUnreachable { .. })
-                    ) =>
-                {
-                    // The storage is away: nothing was changed. The whole
-                    // session is on it, so stop here until the next look.
-                    tracing::debug!(session = %id, index = idx, "segment files are not reachable; nothing pruned");
-                    break;
-                }
-                Err(e) => return Err(e),
+                Err(e) => match e.downcast_ref::<JournalError>() {
+                    Some(JournalError::FilesUnreachable { .. }) => {
+                        // The storage is away: nothing was changed. The
+                        // whole session is on it, so stop here until
+                        // the next look.
+                        tracing::debug!(session = %id, index = idx, "segment files are not reachable; nothing pruned");
+                        unreachable = true;
+                        break;
+                    }
+                    Some(JournalError::NotConfirmed { reason, .. }) => {
+                        // The video is on the server, yet not all of
+                        // what is on disk here: both files stay.
+                        if marks.hold(key, HoldKind::Unconfirmed, now) {
+                            inner.record_unconfirmed(id, idx, reason).await;
+                        }
+                    }
+                    _ => {
+                        // A file in use, access denied, a read error:
+                        // this segment waits, the others go on.
+                        if marks.hold(key, HoldKind::Failed, now) {
+                            inner.note_error(format!("prune {id}/{idx}: {e:#}"));
+                        } else {
+                            tracing::debug!(session = %id, index = idx, error = %format!("{e:#}"), "segment files still cannot be pruned");
+                        }
+                    }
+                },
             }
         }
-        Ok(pruned)
+        out.settled = !unreachable && !out.more && below.len() == candidates.len();
+        out.more &= !unreachable;
+        Ok(out)
     }
 
     /// Register new sessions and forward state changes, at most
@@ -1684,6 +1881,17 @@ fn holds_same_file(local: &SegmentRow, remote: &RemoteSegment) -> bool {
     local.index == remote.index && sha.eq_ignore_ascii_case(&info.sha256) && size == info.size_bytes
 }
 
+/// The server's row as the journal's pruning check takes it. `None` if
+/// the row does not say which video it is about.
+fn server_copy(remote: &RemoteSegment) -> Option<segcap_core::journal::ServerCopy> {
+    Some(segcap_core::journal::ServerCopy {
+        sha256: remote.sha256.clone()?,
+        size_bytes: remote.size_bytes?,
+        events_sha256: remote.events_sha256.clone(),
+        events_size: remote.events_size,
+    })
+}
+
 fn handle_done(
     res: Result<(Key, Outcome), tokio::task::JoinError>,
     inflight: &mut HashSet<Key>,
@@ -1791,6 +1999,8 @@ async fn publish_stats(
                     .clone(),
                 pruned_segments: inner.pruned_segments.load(Ordering::Relaxed),
                 pruned_bytes: inner.pruned_bytes.load(Ordering::Relaxed),
+                prune_unconfirmed_segments: inner.prune_unconfirmed.load(Ordering::Relaxed),
+                prune_failed_segments: inner.prune_failed.load(Ordering::Relaxed),
                 ..s.clone()
             };
             let changed = *s != next;
@@ -1951,20 +2161,22 @@ impl Inner {
     }
 
     /// The server's rows for the indexes of `rows`, read now in at most
-    /// `max_pages` range requests. Indexes it has no row for, and indexes
-    /// beyond the pages read, are not in the result. Every page has to be
+    /// `max_pages` range requests, and how far those reads got: `None`
+    /// if they covered every index asked about, else the first index
+    /// they did not get to. An index below that without a row in the
+    /// result is one the server has no row for. Every page has to be
     /// about this session and device.
     async fn remote_rows(
         &self,
         id: SessionId,
         rows: &[&SegmentRow],
         max_pages: usize,
-    ) -> ApiResult<HashMap<SegmentIndex, RemoteSegment>> {
+    ) -> ApiResult<(HashMap<SegmentIndex, RemoteSegment>, Option<SegmentIndex>)> {
         let wanted: HashSet<SegmentIndex> = rows.iter().map(|r| r.index).collect();
         let (Some(mut from), Some(last)) =
             (wanted.iter().copied().min(), wanted.iter().copied().max())
         else {
-            return Ok(HashMap::new());
+            return Ok((HashMap::new(), None));
         };
         let mut found = HashMap::new();
         for _ in 0..max_pages {
@@ -1984,10 +2196,46 @@ impl Inner {
             }
             match page.next_from {
                 Some(next) if next > from && next <= last => from = next,
-                _ => break,
+                // The end of the session's rows, or past everything
+                // asked about.
+                None => return Ok((found, None)),
+                Some(next) if next > last => return Ok((found, None)),
+                // A cursor that does not advance: nothing beyond this
+                // page is known.
+                Some(_) => {
+                    return Err(ApiError::Protocol(
+                        "segment range cursor does not advance".into(),
+                    ))
+                }
             }
         }
-        Ok(found)
+        Ok((found, Some(from)))
+    }
+
+    /// Write down, once per segment, that its files are kept because the
+    /// server does not hold the bytes that are on disk: an error for the
+    /// stats and a `prune_unconfirmed` journal event, which also reaches
+    /// the server.
+    async fn record_unconfirmed(&self, id: SessionId, idx: SegmentIndex, reason: &str) {
+        tracing::error!(session = %id, index = idx, %reason, "local files kept: the server does not hold the same bytes");
+        self.note_error(format!("segment {id}/{idx}: local files kept, {reason}"));
+        let reason = reason.to_owned();
+        let logged = self
+            .j(move |j| {
+                let known = j
+                    .events(id)?
+                    .iter()
+                    .any(|(_, kind, detail)| kind == "prune_unconfirmed" && detail["index"] == idx);
+                if !known {
+                    let detail = serde_json::json!({"index": idx, "reason": reason});
+                    j.log_event(id, "prune_unconfirmed", &detail)?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(e) = logged {
+            self.note_error(format!("journal: {e:#}"));
+        }
     }
 
     fn note_error(&self, e: impl Into<String>) {
@@ -2114,8 +2362,8 @@ impl Inner {
             }
         }
         let logs_input = session.is_none_or(|s| s.meta.input_events);
-        // A file that is not there (any more) is sent as an empty one and
-        // declared as such; the sealed count cannot describe it.
+        // No file (see `sealed_events` for when that is accepted): an
+        // empty one is sent and declared as such.
         let count = match (events, sealed) {
             (Some(_), Some(sealed)) => sealed.count,
             _ => digest.count,
@@ -2127,43 +2375,106 @@ impl Inner {
         Ok((digest.sha256, decl))
     }
 
+    /// The bytes of the segment's events file to send, or `None` when
+    /// there certainly is none and an empty file declared `missing` (or
+    /// `paused`) is the truth. An error means "not now": nothing is
+    /// uploaded for the segment and it is tried again later.
+    ///
+    /// An events file that reads as not found is never quietly replaced
+    /// by an empty one. It is only sent as absent when
+    ///
+    /// 1. its absence is certain ([`Absence::Gone`]: the session
+    ///    directory is there without it, as opposed to storage that is
+    ///    away), and
+    /// 2. the journal does not know of events in it: either it recorded
+    ///    at seal that the file was empty, or it recorded nothing.
+    ///
+    /// A journal row with a seal-time digest of a non-empty events file
+    /// whose file is gone is therefore never uploaded: sending the video
+    /// with an empty events file would let the server verify, and the
+    /// pruner later confirm, a segment whose input events exist nowhere
+    /// but possibly in a file that comes back. The segment stays in the
+    /// backlog with this error until the file returns.
+    ///
+    /// Rows without a digest are rows sealed by a build whose journal
+    /// did not record one (schema v2 and older) and rows sealed while
+    /// the events file could not be read. Nothing says whether such a
+    /// segment had events, so for the upload the certain absence of the
+    /// file (rule 1) has to do. That leaves one case open: a file moved
+    /// away from a directory that stays, and put back after the upload.
+    /// The pruner closes it: it hashes the events file that is on disk
+    /// at prune time and deletes nothing unless the server holds those
+    /// very bytes (see [`Journal::prune_segment_files`]).
+    async fn sealed_events(&self, row: &SegmentRow) -> anyhow::Result<Option<Vec<u8>>> {
+        match tokio::fs::read(&row.events_path).await {
+            Ok(d) => return Ok(Some(d)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let (id, idx) = (row.session_id, row.index);
+        if classify_absence(&row.events_path, &self.journal).await == Absence::Unsure {
+            anyhow::bail!(
+                "events file and its session directory {} are not reachable",
+                row.events_path
+                    .parent()
+                    .unwrap_or(&row.events_path)
+                    .display()
+            );
+        }
+        match self.j(move |j| j.events_digest(id, idx)).await? {
+            Some(sealed) if sealed.size_bytes > 0 => anyhow::bail!(
+                "events file is missing: it was sealed with {} events ({} bytes); the segment is not uploaded without it",
+                sealed.count,
+                sealed.size_bytes
+            ),
+            _ => Ok(None),
+        }
+    }
+
     async fn upload(&self, row: &SegmentRow) -> anyhow::Result<Outcome> {
         let Some(info) = row.info.clone() else {
             anyhow::bail!("sealed segment has no info in the journal");
         };
 
-        // Before the first byte leaves, make sure the file is still what we
-        // sealed. (On resume the check already passed earlier.)
-        if row.state == SegmentState::Sealed {
-            let path = row.path.clone();
-            match tokio::task::spawn_blocking(move || digest_file(&path)).await? {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return match classify_absence(&row.path, &self.journal).await {
-                        Absence::Gone => self.lose(row, "segment file is missing".into()).await,
-                        // Transient: retried with backoff until the
-                        // directory is back, then decided again.
-                        Absence::Unsure => Err(anyhow::anyhow!(
-                            "segment file and its session directory {} are not reachable",
-                            row.path.parent().unwrap_or(&row.path).display()
-                        )),
-                    };
-                }
-                Err(e) => return Err(e.into()),
-                Ok((size, sha)) if size != info.size_bytes || sha != info.sha256 => {
-                    return self
-                        .lose(
-                            row,
-                            format!(
-                                "segment file changed after sealing (size {size}, sha256 {sha})"
-                            ),
-                        )
-                        .await;
-                }
-                Ok(_) => {}
-            }
-        }
+        // Before a byte leaves, make sure the file is still what was
+        // sealed. This is done on every pass, also when an upload is
+        // resumed: the parts already sent prove nothing about what is on
+        // disk now, and a resumed upload whose parts are all journaled
+        // would otherwise never look at the storage again.
         let (id, idx) = (row.session_id, row.index);
-        let events = read_events(&row.events_path).await?;
+        let path = row.path.clone();
+        match tokio::task::spawn_blocking(move || digest_file(&path)).await? {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if row.state == SegmentState::Uploading {
+                    // Back to `Sealed`, where the very same check
+                    // decides between lost and "the volume is away".
+                    let m = "segment file went missing during the upload";
+                    tracing::warn!(session = %id, index = idx, "{m}");
+                    self.j(move |j| j.reset_upload(id, idx, m)).await?;
+                    return Ok(Outcome::Progress);
+                }
+                return match classify_absence(&row.path, &self.journal).await {
+                    Absence::Gone => self.lose(row, "segment file is missing".into()).await,
+                    // Transient: retried with backoff until the
+                    // directory is back, then decided again.
+                    Absence::Unsure => Err(anyhow::anyhow!(
+                        "segment file and its session directory {} are not reachable",
+                        row.path.parent().unwrap_or(&row.path).display()
+                    )),
+                };
+            }
+            Err(e) => return Err(e.into()),
+            Ok((size, sha)) if size != info.size_bytes || sha != info.sha256 => {
+                return self
+                    .lose(
+                        row,
+                        format!("segment file changed after sealing (size {size}, sha256 {sha})"),
+                    )
+                    .await;
+            }
+            Ok(_) => {}
+        }
+        let events = self.sealed_events(row).await?;
         let (events_sha, decl) = self.describe_events(id, idx, events.as_deref()).await?;
         let events = Bytes::from(events.unwrap_or_default());
 
@@ -2412,16 +2723,6 @@ impl Inner {
                 Ok(Outcome::Progress)
             }
         }
-    }
-}
-
-/// The events file, or `None` if there is none. An absent file is
-/// uploaded as an empty one, with a status that says so.
-async fn read_events(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match tokio::fs::read(path).await {
-        Ok(d) => Ok(Some(d)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
     }
 }
 
@@ -2753,6 +3054,10 @@ mod tests {
             state: "verified".into(),
             sha256: sha.map(str::to_owned),
             size_bytes: size,
+            events_sha256: None,
+            events_size: None,
+            events_status: None,
+            events_count: None,
             error: None,
             error_code: None,
         };
@@ -2776,6 +3081,249 @@ mod tests {
         let mut other_index = remote(Some("ab"), Some(10));
         other_index.index = 5;
         assert!(!holds_same_file(&local, &other_index));
+    }
+
+    #[test]
+    fn segments_the_pruner_could_not_prune_wait_longer_each_time() {
+        let key = (SessionId::new(), 7);
+        let other = (key.0, 8);
+        let mut marks = Watermarks::default();
+        let t0 = Instant::now();
+        assert!(marks.hold(key, HoldKind::Unconfirmed, t0), "news");
+        let first = marks.prune_holds[&key].until - t0;
+        assert_eq!(first, PRUNE_RELOOK);
+        assert!(!marks.hold(key, HoldKind::Unconfirmed, t0), "said before");
+        assert_eq!(marks.prune_holds[&key].until - t0, PRUNE_RELOOK * 2);
+        for _ in 0..40 {
+            marks.hold(key, HoldKind::Unconfirmed, t0);
+        }
+        assert_eq!(marks.prune_holds[&key].until - t0, PRUNE_HOLD_MAX);
+        // Another kind of trouble is news again, and starts over.
+        assert!(marks.hold(key, HoldKind::Failed, t0));
+        let wait = marks.prune_holds[&key].until - t0;
+        assert!(wait >= Duration::from_secs(1) && wait <= MAX_API_BACKOFF);
+        for _ in 0..40 {
+            assert!(!marks.hold(key, HoldKind::Failed, t0));
+        }
+        assert!(marks.prune_holds[&key].until - t0 <= MAX_API_BACKOFF);
+        // Counted by kind for the stats.
+        marks.hold(other, HoldKind::Unconfirmed, t0);
+        let (_dir, inner) = test_inner(None);
+        marks.publish_holds(&inner);
+        assert_eq!(inner.prune_unconfirmed.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.prune_failed.load(Ordering::Relaxed), 1);
+    }
+
+    /// A server for the two routes the pruner reads: the watermark of
+    /// one session, everything below `final_through` final, and its
+    /// segment rows. Rows below `first_verified` are `uploaded` (never
+    /// confirmable as they are); from there on they are `verified` with
+    /// the given facts. Returns the base URL and the `from` of every
+    /// segment range read it served.
+    async fn rows_server(
+        session: SessionId,
+        final_through: u32,
+        first_verified: u32,
+        verified: serde_json::Value,
+    ) -> (String, Arc<Mutex<Vec<u32>>>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let seen = reads.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (seen, verified) = (seen.clone(), verified.clone());
+                tokio::spawn(async move {
+                    loop {
+                        let mut head = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") {
+                            if sock.read(&mut byte).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            head.push(byte[0]);
+                        }
+                        let head = String::from_utf8_lossy(&head).into_owned();
+                        let target = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+                        let device = "0193a1b2-0000-7000-8000-00000000000a";
+                        let body = if target.ends_with("/watermark") {
+                            serde_json::json!({
+                                "session_id": session, "device_id": device,
+                                "final_through": final_through, "lost_in_prefix": 0,
+                            })
+                        } else {
+                            let arg = |name: &str| -> u32 {
+                                target
+                                    .split(['?', '&'])
+                                    .find_map(|kv| kv.strip_prefix(name))
+                                    .and_then(|v| v.parse().ok())
+                                    .unwrap()
+                            };
+                            let (from, limit) = (arg("from="), arg("limit="));
+                            seen.lock().unwrap().push(from);
+                            let end = (from + limit).min(final_through);
+                            let rows: Vec<serde_json::Value> = (from..end)
+                                .map(|i| {
+                                    if i < first_verified {
+                                        serde_json::json!({"index": i, "state": "uploaded"})
+                                    } else {
+                                        let mut row = verified.clone();
+                                        row["index"] = i.into();
+                                        row
+                                    }
+                                })
+                                .collect();
+                            serde_json::json!({
+                                "session_id": session, "device_id": device, "segments": rows,
+                                "next_from": (end < final_through).then_some(end),
+                            })
+                        };
+                        let body = body.to_string();
+                        let answer = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if sock.write_all(answer.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, reads)
+    }
+
+    /// More candidates than one pass's range reads cover, and the
+    /// leading ones can never be confirmed: the pruner must still get to
+    /// the ones behind them, on a later pass, instead of reading the
+    /// same leading window every time.
+    #[tokio::test]
+    async fn candidates_that_cannot_be_confirmed_do_not_block_the_ones_behind() {
+        let window = PRUNE_CONFIRM_PAGES as u32 * MAX_SEGMENTS_PAGE;
+        let total = window + 3;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join("journal.db")).unwrap();
+        let id = SessionId::new();
+        let meta = segcap_core::model::SessionMeta {
+            session_id: id,
+            started_at: "2026-12-05T10:00:00Z".into(),
+            device_name: String::new(),
+            os_version: String::new(),
+            width: 1,
+            height: 1,
+            fps: 1,
+            video_codec: segcap_core::model::VideoCodec::H264,
+            encoder_name: String::new(),
+            hardware_encoder: false,
+            audio: false,
+            input_events: true,
+            segment_target_hns: 1,
+        };
+        let sdir = dir.path().join("s");
+        std::fs::create_dir(&sdir).unwrap();
+        journal.create_session(&meta, &sdir).unwrap();
+        let (video, events) = (b"video".as_slice(), b"{\"k\":1}\n".as_slice());
+        let info = |index: u32| segcap_core::model::SegmentInfo {
+            session_id: id,
+            index,
+            start_hns: 0,
+            duration_hns: 1,
+            size_bytes: video.len() as u64,
+            sha256: hex::encode(Sha256::digest(video)),
+            recovered: false,
+        };
+        let paths = |i: u32| {
+            (
+                sdir.join(format!("{i}.mp4")),
+                sdir.join(format!("{i}.jsonl")),
+            )
+        };
+        // Only the last three have files: the pruner must never get as
+        // far as touching the files of the others.
+        for i in 0..total {
+            let (v, e) = paths(i);
+            journal.begin_segment(id, i, &v, &e).unwrap();
+            if i >= window {
+                std::fs::write(&v, video).unwrap();
+                std::fs::write(&e, events).unwrap();
+            }
+            journal.seal_segment(&info(i)).unwrap();
+            journal.mark_uploaded(id, i).unwrap();
+            journal.mark_verified(id, i).unwrap();
+        }
+        let verified = serde_json::json!({
+            "state": "verified",
+            "sha256": info(0).sha256, "size_bytes": video.len(),
+            "events_sha256": hex::encode(Sha256::digest(events)), "events_size": events.len(),
+        });
+        let (url, reads) = rows_server(id, total, window + 1, verified).await;
+        let mut cfg = UploaderConfig::new(url, "sct_test", journal.clone());
+        cfg.local_retention = Some(Duration::ZERO);
+        let up = Uploader::new(cfg).unwrap();
+        let mut sessions = Sessions::default();
+        sessions.registered.insert(id);
+        let mut marks = Watermarks::default();
+
+        // First pass: the whole window is looked at, none of it can be
+        // confirmed, and nothing behind it was read.
+        up.prune(&sessions, &mut marks).await.unwrap();
+        assert_eq!(marks.prune_holds.len(), window as usize);
+        assert_eq!(up.inner.pruned_segments.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            up.inner.prune_unconfirmed.load(Ordering::Relaxed),
+            u64::from(window)
+        );
+        assert_eq!(reads.lock().unwrap().first(), Some(&0));
+        assert!(
+            marks
+                .sessions
+                .get(&id)
+                .is_none_or(|m| m.prune_not_before.is_none()),
+            "the session must not be put off while candidates are unread"
+        );
+
+        // Second pass: starts behind what was set aside.
+        reads.lock().unwrap().clear();
+        up.prune(&sessions, &mut marks).await.unwrap();
+        assert_eq!(*reads.lock().unwrap(), vec![window]);
+        assert_eq!(up.inner.pruned_segments.load(Ordering::Relaxed), 2);
+        for i in [window + 1, window + 2] {
+            assert!(!paths(i).0.exists() && !paths(i).1.exists(), "{i}");
+        }
+        // `window` itself is not verified on the server: kept, held.
+        assert!(paths(window).0.exists() && paths(window).1.exists());
+        assert_eq!(marks.prune_holds.len(), window as usize + 1);
+
+        // Third pass: everything left is held, so the server is not asked.
+        reads.lock().unwrap().clear();
+        up.prune(&sessions, &mut marks).await.unwrap();
+        assert!(reads.lock().unwrap().is_empty());
+        // A hold that ran out is looked at again.
+        marks.prune_holds.get_mut(&(id, 5)).unwrap().until = Instant::now();
+        up.prune(&sessions, &mut marks).await.unwrap();
+        assert_eq!(*reads.lock().unwrap(), vec![5]);
+        assert_eq!(marks.prune_holds[&(id, 5)].looks, 1);
+    }
+
+    #[test]
+    fn a_row_without_events_facts_vouches_for_no_events_file() {
+        let remote = |sha: Option<&str>| RemoteSegment {
+            index: 0,
+            state: "verified".into(),
+            sha256: sha.map(str::to_owned),
+            size_bytes: Some(3),
+            events_sha256: None,
+            events_size: None,
+            events_status: None,
+            events_count: None,
+            error: None,
+            error_code: None,
+        };
+        assert!(server_copy(&remote(None)).is_none());
+        let copy = server_copy(&remote(Some("ab"))).unwrap();
+        assert_eq!((copy.events_sha256, copy.events_size), (None, None));
     }
 
     #[test]

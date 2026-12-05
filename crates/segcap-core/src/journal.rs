@@ -56,6 +56,20 @@ pub struct SegmentRow {
     pub last_error: Option<String>,
 }
 
+/// What the server says it holds for a segment: the checksums and sizes
+/// of its verified copies of the video file and of the events file. The
+/// caller got them from the server for the purpose of the call they are
+/// passed to, not from anything remembered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerCopy {
+    /// Lowercase or uppercase hex.
+    pub sha256: String,
+    pub size_bytes: u64,
+    /// `None`: the server did not say (an older server).
+    pub events_sha256: Option<String>,
+    pub events_size: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartRow {
     pub part_number: u32,
@@ -105,6 +119,20 @@ pub enum JournalError {
     FilesUnreachable {
         session: SessionId,
         index: SegmentIndex,
+    },
+    #[error(
+        "the server does not hold the same bytes as the local files of segment {session}/{index} ({reason}); nothing was deleted"
+    )]
+    NotConfirmed {
+        session: SessionId,
+        index: SegmentIndex,
+        reason: String,
+    },
+    #[error("a file of segment {session}/{index} could not be deleted ({reason})")]
+    DeleteFailed {
+        session: SessionId,
+        index: SegmentIndex,
+        reason: String,
     },
     #[error("segment {session}/{index} is {state:?}, a final state")]
     TerminalState {
@@ -1009,12 +1037,40 @@ impl Journal {
     /// still knows the segment was recorded and verified. Any other state
     /// is refused: only the server's verdict makes local bytes disposable.
     ///
+    /// The files are the video and the events sidecar, and nothing else:
+    /// a segment has no other file. Neither is deleted unless `server`
+    /// (what the server answered for this call) covers the very bytes
+    /// that are on disk now. Both files are read and hashed here, at
+    /// prune time, and all of this must hold:
+    ///
+    /// - the video file has the SHA-256 and size the journal recorded at
+    ///   seal, and the server names the same;
+    /// - the events file has the SHA-256 and size the server names, and,
+    ///   where the journal recorded a digest of it at seal, that one too.
+    ///   Rows sealed before the journal recorded events digests (schema
+    ///   v2 and older) have none: for them the hash taken now is what
+    ///   the server's answer is held against;
+    /// - an events file that is certainly not there needs no
+    ///   confirmation of its own, but if the journal knows what it held
+    ///   at seal, the server has to hold exactly that.
+    ///
+    /// If any of it fails, both files stay and the call fails with
+    /// [`JournalError::NotConfirmed`]: a video whose events the server
+    /// does not have is kept together with them.
+    ///
     /// A file that is not there counts as gone only when that is certain
     /// ([`Absence::Gone`]). While the storage it is on cannot be seen (an
     /// unplugged or not yet mounted volume, a share that is down), nothing
     /// is deleted and nothing is recorded: the call fails with
-    /// [`JournalError::FilesUnreachable`] and can be repeated later.
-    pub fn prune_segment_files(&self, id: SessionId, index: SegmentIndex) -> anyhow::Result<u64> {
+    /// [`JournalError::FilesUnreachable`] and can be repeated later. A
+    /// file that is there but cannot be deleted (in use) fails the call
+    /// with [`JournalError::DeleteFailed`]; it can be repeated as well.
+    pub fn prune_segment_files(
+        &self,
+        id: SessionId,
+        index: SegmentIndex,
+        server: &ServerCopy,
+    ) -> anyhow::Result<u64> {
         let row = self
             .segment(id, index)?
             .ok_or(JournalError::SegmentNotFound { session: id, index })?;
@@ -1023,25 +1079,114 @@ impl Journal {
             "segment {id}/{index} is {:?}; only verified segments are pruned",
             row.state
         );
-        // Look at both files before touching either.
-        let mut sizes = [None, None];
-        for (size, p) in sizes.iter_mut().zip([&row.path, &row.events_path]) {
-            match std::fs::metadata(p) {
-                Ok(m) => *size = Some(m.len()),
-                Err(_) if self.classify_absence(p) == Absence::Gone => {}
-                Err(_) => {
-                    return Err(JournalError::FilesUnreachable { session: id, index }.into());
-                }
-            }
+        let unreachable = || JournalError::FilesUnreachable { session: id, index };
+        let not_confirmed = |reason: String| JournalError::NotConfirmed {
+            session: id,
+            index,
+            reason,
+        };
+        let Some(info) = &row.info else {
+            return Err(not_confirmed("the journal has no checksum for the video".into()).into());
+        };
+        if !server.sha256.eq_ignore_ascii_case(&info.sha256) || server.size_bytes != info.size_bytes
+        {
+            return Err(
+                not_confirmed("the server's video is not the one sealed here".to_owned()).into(),
+            );
         }
+        let sealed_events = self.events_digest(id, index)?;
+
+        // Look at both files, and hash both, before touching either.
+        // `Some(size)`: there, and the server holds these bytes. `None`:
+        // certainly gone, nothing to delete.
+        let video = match hash_local(&row.path) {
+            Ok(Some((size, sha))) => {
+                if size != info.size_bytes || !sha.eq_ignore_ascii_case(&info.sha256) {
+                    return Err(not_confirmed(
+                        "the video file changed after it was sealed".to_owned(),
+                    )
+                    .into());
+                }
+                Some(size)
+            }
+            Ok(None) if self.classify_absence(&row.path) == Absence::Gone => None,
+            Ok(None) => return Err(unreachable().into()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("read {}", row.path.display()));
+            }
+        };
+        let server_events = match (&server.events_sha256, server.events_size) {
+            (Some(sha), Some(size)) => Some((size, sha.as_str())),
+            _ => None,
+        };
+        let same = |a: (u64, &str), b: (u64, &str)| a.0 == b.0 && a.1.eq_ignore_ascii_case(b.1);
+        let events = match hash_local(&row.events_path) {
+            Ok(Some((size, sha))) => {
+                let Some(remote) = server_events else {
+                    return Err(not_confirmed(
+                        "the server does not say which events file it holds".to_owned(),
+                    )
+                    .into());
+                };
+                if !same((size, &sha), remote) {
+                    return Err(not_confirmed(format!(
+                        "the events file here ({size} bytes) is not the one the server holds ({} bytes)",
+                        remote.0
+                    ))
+                    .into());
+                }
+                if let Some(sealed) = &sealed_events {
+                    if !same((sealed.size_bytes, &sealed.sha256), remote) {
+                        return Err(not_confirmed(format!(
+                            "the server's events file ({} bytes) is not the one sealed here ({} bytes)",
+                            remote.0, sealed.size_bytes
+                        ))
+                        .into());
+                    }
+                }
+                Some(size)
+            }
+            Ok(None) if self.classify_absence(&row.events_path) == Absence::Gone => {
+                // Nothing here to delete. What was sealed must still be
+                // on the server before the video goes.
+                if let Some(sealed) = &sealed_events {
+                    if !server_events
+                        .is_some_and(|remote| same((sealed.size_bytes, &sealed.sha256), remote))
+                    {
+                        return Err(not_confirmed(format!(
+                            "the events file sealed here ({} bytes) is neither on disk nor on the server",
+                            sealed.size_bytes
+                        ))
+                        .into());
+                    }
+                }
+                None
+            }
+            Ok(None) => return Err(unreachable().into()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("read {}", row.events_path.display()));
+            }
+        };
+
         let mut freed = 0;
-        for (size, p) in sizes.into_iter().zip([&row.path, &row.events_path]) {
+        for (size, p) in [(video, &row.path), (events, &row.events_path)] {
             let Some(size) = size else { continue };
-            if crate::fsutil::remove_file_if_exists(p)? {
-                freed += size;
-            } else if self.classify_absence(p) != Absence::Gone {
-                // It was there a moment ago: the storage went away.
-                return Err(JournalError::FilesUnreachable { session: id, index }.into());
+            match std::fs::remove_file(p) {
+                Ok(()) => freed += size,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if self.classify_absence(p) != Absence::Gone {
+                        // It was there a moment ago: the storage went away.
+                        return Err(unreachable().into());
+                    }
+                }
+                Err(e) => {
+                    return Err(JournalError::DeleteFailed {
+                        session: id,
+                        index,
+                        reason: format!("{}: {e}", p.display()),
+                    }
+                    .into());
+                }
             }
         }
         self.write(|tx| {
@@ -1113,6 +1258,13 @@ impl Journal {
     /// midway leaves rows without files, never files without rows; files of
     /// `lost` rows are never touched. The session dir is removed after its
     /// rows, if it is empty. Returns the pruned session ids.
+    ///
+    /// With `delete_files` this trusts the journal's `verified` state
+    /// alone: it asks no server and compares no bytes, and that state
+    /// speaks for the video only, not for the events sidecar. The
+    /// uploader never passes `delete_files`: it deletes files through
+    /// [`Journal::prune_segment_files`], which holds every file against
+    /// what the server confirms at that moment.
     pub fn prune_verified(
         &self,
         keep_latest: usize,
@@ -1247,6 +1399,20 @@ impl Journal {
     }
 }
 
+/// Size and lowercase hex SHA-256 of the file at `path`, read now.
+/// `Ok(None)`: there is no such file (which may or may not mean it is
+/// gone: see [`Journal::classify_absence`]).
+fn hash_local(path: &Path) -> std::io::Result<Option<(u64, String)>> {
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let size = f.metadata()?.len();
+    let sha = crate::fsutil::sha256_reader(&mut f)?;
+    Ok(Some((size, sha)))
+}
+
 fn parse_detail(s: &str) -> rusqlite::Result<serde_json::Value> {
     serde_json::from_str(s).map_err(|e| conversion_err(format!("bad event detail: {e}")))
 }
@@ -1327,6 +1493,27 @@ mod tests {
             size_bytes: 1234,
             sha256: "ab".repeat(32),
             recovered: false,
+        }
+    }
+
+    /// `info`, with the checksum and size of the bytes really written.
+    fn info_of(id: SessionId, index: SegmentIndex, video: &[u8]) -> SegmentInfo {
+        use sha2::{Digest, Sha256};
+        SegmentInfo {
+            size_bytes: video.len() as u64,
+            sha256: hex::encode(Sha256::digest(video)),
+            ..info(id, index)
+        }
+    }
+
+    /// What a server that verified `info` with this events file answers.
+    fn server_copy(info: &SegmentInfo, events: Option<&[u8]>) -> ServerCopy {
+        use sha2::{Digest, Sha256};
+        ServerCopy {
+            sha256: info.sha256.clone(),
+            size_bytes: info.size_bytes,
+            events_sha256: events.map(|e| hex::encode(Sha256::digest(e))),
+            events_size: events.map(|e| e.len() as u64),
         }
     }
 
@@ -1951,10 +2138,11 @@ mod tests {
             begin(&j, id, i);
             std::fs::write(j.base_dir().join(format!("seg{i}.mp4")), b"video").unwrap();
             std::fs::write(j.base_dir().join(format!("seg{i}.jsonl")), b"{}\n").unwrap();
-            j.seal_segment(&info(id, i)).unwrap();
+            j.seal_segment(&info_of(id, i, b"video")).unwrap();
         }
+        let server = server_copy(&info_of(id, 0, b"video"), Some(b"{}\n"));
         assert!(
-            j.prune_segment_files(id, 0).is_err(),
+            j.prune_segment_files(id, 0, &server).is_err(),
             "sealed, not verified"
         );
         assert!(j.base_dir().join("seg0.mp4").exists());
@@ -1969,7 +2157,7 @@ mod tests {
             .is_empty());
         let due = j.verified_with_files(Duration::ZERO).unwrap();
         assert_eq!(due.iter().map(|r| r.index).collect::<Vec<_>>(), vec![0]);
-        assert_eq!(j.prune_segment_files(id, 0).unwrap(), 8);
+        assert_eq!(j.prune_segment_files(id, 0, &server).unwrap(), 8);
         assert!(!j.base_dir().join("seg0.mp4").exists());
         assert!(!j.base_dir().join("seg0.jsonl").exists());
         assert!(j.base_dir().join("seg1.mp4").exists());
@@ -1980,7 +2168,7 @@ mod tests {
             SegmentState::Verified
         );
         // Pruning again is harmless.
-        assert_eq!(j.prune_segment_files(id, 0).unwrap(), 0);
+        assert_eq!(j.prune_segment_files(id, 0, &server).unwrap(), 0);
     }
 
     /// A verified segment whose storage is away (here: the session
@@ -2000,7 +2188,7 @@ mod tests {
         j.begin_segment(id, 0, &video, &events).unwrap();
         std::fs::write(&video, b"video").unwrap();
         std::fs::write(&events, b"{}\n").unwrap();
-        j.seal_segment(&info(id, 0)).unwrap();
+        j.seal_segment(&info_of(id, 0, b"video")).unwrap();
         j.start_upload(id, 0, "u").unwrap();
         j.mark_uploaded(id, 0).unwrap();
         j.mark_verified(id, 0).unwrap();
@@ -2010,7 +2198,8 @@ mod tests {
         let parked = elsewhere.path().join("detached");
         std::fs::rename(&volume, &parked).unwrap();
         assert!(!video.exists(), "the test needs the file out of sight");
-        let err = j.prune_segment_files(id, 0).unwrap_err();
+        let server = server_copy(&info_of(id, 0, b"video"), Some(b"{}\n"));
+        let err = j.prune_segment_files(id, 0, &server).unwrap_err();
         assert!(
             matches!(
                 err.downcast_ref::<JournalError>(),
@@ -2028,7 +2217,7 @@ mod tests {
         // It comes back with everything on it.
         std::fs::rename(&parked, &volume).unwrap();
         assert!(video.exists() && events.exists());
-        assert_eq!(j.prune_segment_files(id, 0).unwrap(), 8);
+        assert_eq!(j.prune_segment_files(id, 0, &server).unwrap(), 8);
         assert!(!video.exists() && !events.exists());
         assert!(j.verified_with_files(Duration::ZERO).unwrap().is_empty());
         assert!(j.verified_files_all_gone(id).unwrap());
@@ -2041,14 +2230,104 @@ mod tests {
         let (_d, j, id) = setup();
         begin(&j, id, 0);
         std::fs::write(j.base_dir().join("seg0.mp4"), b"video").unwrap();
-        j.seal_segment(&info(id, 0)).unwrap();
+        j.seal_segment(&info_of(id, 0, b"video")).unwrap();
         j.start_upload(id, 0, "u").unwrap();
         j.mark_uploaded(id, 0).unwrap();
         j.mark_verified(id, 0).unwrap();
         assert!(!j.verified_files_all_gone(id).unwrap());
         std::fs::remove_file(j.base_dir().join("seg0.mp4")).unwrap();
         assert!(j.verified_files_all_gone(id).unwrap());
-        assert_eq!(j.prune_segment_files(id, 0).unwrap(), 0);
+        let server = server_copy(&info_of(id, 0, b"video"), None);
+        assert_eq!(j.prune_segment_files(id, 0, &server).unwrap(), 0);
+    }
+
+    /// Nothing is deleted unless the server holds the bytes that are on
+    /// disk: a video whose events file the server does not have stays,
+    /// and so does that events file.
+    #[test]
+    fn files_are_pruned_only_against_the_bytes_the_server_holds() {
+        let (_d, j, id) = setup();
+        let (video, events) = (b"video".as_slice(), b"{\"k\":1}\n".as_slice());
+        let paths = |i: u32| {
+            (
+                j.base_dir().join(format!("seg{i}.mp4")),
+                j.base_dir().join(format!("seg{i}.jsonl")),
+            )
+        };
+        // 0: sealed with events. 1: sealed while its events file was out
+        // of sight (no digest, as in rows of schema v2); it is back now.
+        for (i, at_seal) in [(0, true), (1, false)] {
+            begin(&j, id, i);
+            std::fs::write(paths(i).0, video).unwrap();
+            if at_seal {
+                std::fs::write(paths(i).1, events).unwrap();
+            }
+            j.seal_segment(&info_of(id, i, video)).unwrap();
+            std::fs::write(paths(i).1, events).unwrap();
+            j.start_upload(id, i, "u").unwrap();
+            j.mark_uploaded(id, i).unwrap();
+            j.mark_verified(id, i).unwrap();
+        }
+        assert!(j.events_digest(id, 0).unwrap().is_some());
+        assert!(j.events_digest(id, 1).unwrap().is_none());
+        let info0 = info_of(id, 0, video);
+        let kept = |i: u32, server: &ServerCopy, why: &str| {
+            let err = j.prune_segment_files(id, i, server).unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<JournalError>(),
+                    Some(JournalError::NotConfirmed { .. })
+                ),
+                "{why}: {err:#}"
+            );
+            assert!(paths(i).0.exists() && paths(i).1.exists(), "{why}");
+            let unpruned = j.verified_with_files(Duration::ZERO).unwrap();
+            assert!(unpruned.iter().any(|r| r.index == i), "{why}");
+        };
+        for i in 0..2 {
+            // The server verified an empty events file ("missing").
+            kept(i, &server_copy(&info0, Some(b"")), "empty on the server");
+            kept(i, &server_copy(&info0, None), "the server does not say");
+            let mut other_video = server_copy(&info0, Some(events));
+            other_video.sha256 = "0".repeat(64);
+            kept(i, &other_video, "another video on the server");
+            let mut other_size = server_copy(&info0, Some(events));
+            other_size.events_size = Some(1);
+            kept(i, &other_size, "another events size");
+        }
+
+        // The events file changed after sealing and the server holds the
+        // changed one: it is not what was sealed, so everything stays.
+        std::fs::write(paths(0).1, b"{}\n").unwrap();
+        kept(0, &server_copy(&info0, Some(b"{}\n")), "not as sealed");
+        // Sealed events that are neither here nor there keep the video.
+        std::fs::remove_file(paths(0).1).unwrap();
+        let err = j
+            .prune_segment_files(id, 0, &server_copy(&info0, Some(b"")))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<JournalError>(),
+                Some(JournalError::NotConfirmed { .. })
+            ),
+            "{err:#}"
+        );
+        assert!(paths(0).0.exists());
+        // The server does hold what was sealed: the video may go.
+        let server = server_copy(&info0, Some(events));
+        assert_eq!(j.prune_segment_files(id, 0, &server).unwrap(), 5);
+
+        // A video that changed on disk is not the one the server holds.
+        std::fs::write(paths(1).0, b"other").unwrap();
+        kept(1, &server, "video changed");
+        std::fs::write(paths(1).0, video).unwrap();
+        // Same bytes on both sides, hashed now: both files go.
+        assert_eq!(
+            j.prune_segment_files(id, 1, &server).unwrap(),
+            (video.len() + events.len()) as u64
+        );
+        assert!(!paths(1).0.exists() && !paths(1).1.exists());
+        assert!(j.verified_files_all_gone(id).unwrap());
     }
 
     #[test]
