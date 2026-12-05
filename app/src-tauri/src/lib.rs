@@ -13,7 +13,7 @@ use real::RealEngine;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -133,16 +133,20 @@ fn get_settings(state: State<'_, AppState>) -> Settings {
 /// released only after the new one works and the settings are stored, so a
 /// failure at any step leaves the previous shortcut working.
 #[tauri::command]
-fn save_settings(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    mut settings: Settings,
-) -> CmdResult<Settings> {
+async fn save_settings(app: AppHandle, settings: Settings) -> CmdResult<Settings> {
+    // Registers a shortcut with the OS and writes a file: off the main thread.
+    tauri::async_runtime::spawn_blocking(move || save_settings_blocking(&app, settings))
+        .await
+        .map_err(internal)?
+}
+
+fn save_settings_blocking(app: &AppHandle, mut settings: Settings) -> CmdResult<Settings> {
+    let state = app.state::<AppState>();
     let current = state.engine.settings();
     // Only `enroll` changes the server.
     settings.server_url = current.server_url;
     engine::validate_settings(&settings)?;
-    let swap = match register_hotkey(&app, &settings.pause_hotkey) {
+    let swap = match register_hotkey(app, &settings.pause_hotkey) {
         Ok(swap) => swap,
         // The shortcut was not changed and was already not registered (for
         // example another app held it at launch): the user is saving other
@@ -155,12 +159,12 @@ fn save_settings(
     };
     match state.engine.save_settings(settings) {
         Ok(saved) => {
-            commit_hotkey(&app, swap);
+            commit_hotkey(app, swap);
             let _ = app.emit("status", &state.status());
             Ok(saved)
         }
         Err(e) => {
-            rollback_hotkey(&app, swap);
+            rollback_hotkey(app, swap);
             Err(e.into())
         }
     }
@@ -226,6 +230,44 @@ fn format_elapsed(hns: i64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
+fn tray_tooltip(status: &Status) -> String {
+    let tip = match status.state {
+        RecorderState::Recording if status.input_logging => {
+            format!("segcap: recording {}", format_elapsed(status.elapsed_hns))
+        }
+        RecorderState::Recording => format!(
+            "segcap: recording {}, input logging paused",
+            format_elapsed(status.elapsed_hns)
+        ),
+        RecorderState::Starting => "segcap: starting".into(),
+        RecorderState::Stopping => "segcap: stopping".into(),
+        // Enrolled but not getting through: do not claim progress.
+        RecorderState::Idle
+            if status.backlog_segments > 0 && status.enrolled && status.upload_error.is_some() =>
+        {
+            format!(
+                "segcap: stopped, {} segments waiting, uploads are failing",
+                status.backlog_segments
+            )
+        }
+        RecorderState::Idle if status.backlog_segments > 0 && status.enrolled => format!(
+            "segcap: stopped, uploading {} segments",
+            status.backlog_segments
+        ),
+        // No server: say where the recordings are, never that they upload.
+        RecorderState::Idle if status.backlog_segments > 0 => format!(
+            "segcap: not recording, {} segments on this PC",
+            status.backlog_segments
+        ),
+        RecorderState::Idle => "segcap: not recording".into(),
+    };
+    if status.simulated {
+        format!("{tip} (simulated)")
+    } else {
+        tip
+    }
+}
+
 fn refresh_tray(app: &AppHandle, status: &Status) {
     // Clone the handles and release the lock before touching the tray: tray
     // calls from this thread wait for the main thread, which may itself be
@@ -238,33 +280,7 @@ fn refresh_tray(app: &AppHandle, status: &Status) {
         status.state,
         RecorderState::Starting | RecorderState::Stopping
     );
-    let tip = match status.state {
-        RecorderState::Recording if status.input_logging => {
-            format!("segcap: recording {}", format_elapsed(status.elapsed_hns))
-        }
-        RecorderState::Recording => format!(
-            "segcap: recording {}, input logging paused",
-            format_elapsed(status.elapsed_hns)
-        ),
-        RecorderState::Starting => "segcap: starting".into(),
-        RecorderState::Stopping => "segcap: stopping".into(),
-        RecorderState::Idle if status.backlog_segments > 0 && status.enrolled => format!(
-            "segcap: stopped, uploading {} segments",
-            status.backlog_segments
-        ),
-        // No server: say where the recordings are, never that they upload.
-        RecorderState::Idle if status.backlog_segments > 0 => format!(
-            "segcap: not recording, {} segments on this PC",
-            status.backlog_segments
-        ),
-        RecorderState::Idle => "segcap: not recording".into(),
-    };
-    let tip = if status.simulated {
-        format!("{tip} (simulated)")
-    } else {
-        tip
-    };
-    let _ = t.icon.set_tooltip(Some(tip));
+    let _ = t.icon.set_tooltip(Some(tray_tooltip(status)));
     let _ = t.toggle.set_text(match status.state {
         RecorderState::Recording => "Stop recording",
         RecorderState::Starting => "Starting...",
@@ -343,6 +359,36 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// How long quitting waits for a recording to be sealed.
+const QUIT_SEAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Brings the recorder to idle before the app exits: waits out a start that
+/// is under way and stops what it started, stops a running recording, and
+/// waits for a stop that is under way to finish sealing. Gives up after
+/// `timeout`; crash recovery then repairs the open segment on the next
+/// launch. Returns whether the recorder is idle.
+pub(crate) fn seal_before_quit(engine: &dyn Engine, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match engine.status().state {
+            RecorderState::Idle => return true,
+            RecorderState::Recording => {
+                // Blocks until the last segment is sealed. A refusal means
+                // the state moved under us; the next pass sees where to.
+                if let Err(e @ EngineFailure::Internal(_)) = engine.stop_recording() {
+                    eprintln!("stop on quit failed: {e}");
+                }
+            }
+            RecorderState::Starting | RecorderState::Stopping => {}
+        }
+        if Instant::now() >= deadline {
+            eprintln!("quitting before the recording was sealed; it is repaired on the next start");
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Quits once: seals the open segment off the main thread (a real stop can
 /// take a moment), then exits even if the stop failed, since crash recovery
 /// handles an unsealed segment on the next launch.
@@ -357,14 +403,7 @@ fn quit_app(app: &AppHandle) {
     let engine = state.engine.clone();
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if matches!(
-            engine.status().state,
-            RecorderState::Recording | RecorderState::Starting
-        ) {
-            if let Err(e) = engine.stop_recording() {
-                eprintln!("stop on quit failed: {e}");
-            }
-        }
+        seal_before_quit(engine.as_ref(), QUIT_SEAL_TIMEOUT);
         // Uploads stop here and resume from the journal on the next launch.
         engine.shutdown();
         app.exit(0);
@@ -544,4 +583,26 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running segcap");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_never_claims_to_upload_while_uploads_fail() {
+        let mut st = Status::idle(&Settings::default());
+        assert_eq!(tray_tooltip(&st), "segcap: not recording");
+        st.backlog_segments = 3;
+        assert_eq!(
+            tray_tooltip(&st),
+            "segcap: not recording, 3 segments on this PC"
+        );
+        st.enrolled = true;
+        assert_eq!(tray_tooltip(&st), "segcap: stopped, uploading 3 segments");
+        st.upload_error = Some("the server is unreachable".into());
+        let tip = tray_tooltip(&st);
+        assert!(!tip.contains("uploading"), "{tip}");
+        assert!(tip.contains("3 segments waiting"), "{tip}");
+    }
 }

@@ -169,9 +169,21 @@ Types are defined in `src-tauri/src/engine.rs` and mirrored in
   `settings.json`, `enrollment.json` (device id and name) or a log. On other
   platforms, which are for development and CI only, the token goes to
   `device-token.json` in the config directory with mode 0600.
-- **Settings** are written atomically (temp file, fsync, rename). Input
-  logging applies to a running session at once; capture settings apply to
-  the next session; a new data folder is used from the next start.
+- **Settings** are written atomically (temp file, fsync, rename), one save
+  at a time. Input logging applies to a running session at once, also when
+  it is toggled while a recording is still starting; capture settings apply
+  to the next session. `settings.json` is validated when it is loaded:
+  values that cannot be used are replaced by defaults and
+  `Status.last_error` says which.
+- **Data folder and server changes.** Segments are only uploaded from the
+  open data folder, to the server they were recorded for. A different data
+  folder is refused while a recording runs or segments wait to upload, and
+  recording needs a restart once the folder was changed. Enrolling with a
+  different server is refused while segments recorded for the current one
+  are still waiting.
+- **Quit** waits up to 15 seconds for a recording that is starting, running
+  or stopping to be sealed; after that crash recovery repairs it on the
+  next launch.
 - **Not measured yet:** GPU load (`Status.gpu_percent` is null and the meter
   is hidden) and CPU load while idle.
 

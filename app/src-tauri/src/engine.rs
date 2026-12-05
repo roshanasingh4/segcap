@@ -813,9 +813,88 @@ pub fn validate_settings(s: &Settings) -> EngineResult<()> {
     Ok(())
 }
 
+/// Resets every field [`validate_settings`] would refuse to its default and
+/// returns what was reset, in the words the settings window uses. For
+/// settings read from a file, which anything may have written.
+pub fn repair_settings(s: &mut Settings) -> Vec<&'static str> {
+    let d = Settings::default();
+    let mut reset = Vec::new();
+    if !matches!(s.fps, 15 | 24 | 30 | 60) {
+        s.fps = d.fps;
+        reset.push("frame rate");
+    }
+    if !(1..=60).contains(&s.segment_seconds) {
+        s.segment_seconds = d.segment_seconds;
+        reset.push("segment length");
+    }
+    if s.bitrate_kbps
+        .is_some_and(|b| !(100..=200_000).contains(&b))
+    {
+        s.bitrate_kbps = d.bitrate_kbps;
+        reset.push("video bitrate");
+    }
+    if s.data_dir.trim().is_empty() || !Path::new(s.data_dir.trim()).is_absolute() {
+        s.data_dir = d.data_dir.clone();
+        reset.push("data folder");
+    }
+    if !s.server_url.is_empty() && normalize_server_url(&s.server_url).is_err() {
+        s.server_url = d.server_url.clone();
+        reset.push("server address");
+    }
+    if s.pause_hotkey.trim().is_empty() {
+        s.pause_hotkey = d.pause_hotkey.clone();
+        reset.push("pause shortcut");
+    }
+    // Whatever the checks above do not know about yet.
+    if validate_settings(s).is_err() {
+        *s = d;
+        reset.push("all other settings");
+    }
+    reset
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_resets_only_what_is_invalid() {
+        let mut ok = Settings {
+            fps: 60,
+            ..Settings::default()
+        };
+        assert!(repair_settings(&mut ok).is_empty());
+        assert_eq!(ok.fps, 60);
+
+        let mut bad = Settings {
+            fps: 0,
+            segment_seconds: 4000,
+            bitrate_kbps: Some(1),
+            data_dir: "relative/segcap".into(),
+            server_url: "http://capture.example.com/x".into(),
+            pause_hotkey: " ".into(),
+            audio: false,
+            ..Settings::default()
+        };
+        assert_eq!(
+            repair_settings(&mut bad),
+            [
+                "frame rate",
+                "segment length",
+                "video bitrate",
+                "data folder",
+                "server address",
+                "pause shortcut"
+            ]
+        );
+        assert!(validate_settings(&bad).is_ok());
+        let d = Settings::default();
+        assert_eq!((bad.fps, bad.segment_seconds), (d.fps, d.segment_seconds));
+        assert_eq!(bad.data_dir, d.data_dir);
+        assert_eq!(bad.server_url, "");
+        // Valid fields are left alone.
+        assert!(!bad.audio);
+    }
 
     #[test]
     fn rfc3339_formats_known_dates() {

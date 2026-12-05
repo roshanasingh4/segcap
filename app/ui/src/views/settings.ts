@@ -133,7 +133,7 @@ export function settingsView(app: App): View {
             ? "Works from any app. Focus the field and press the new keys."
             : `${s.pause_hotkey} is not working: another app may already use it. Press different keys and save.`,
         ), titles.row),
-      h("fieldset", null, h("legend", null, "Storage"), field("Data folder", dataDir, "Segments and the journal stay here until the server has verified them. A new folder is used the next time segcap starts.")),
+      h("fieldset", null, h("legend", null, "Storage"), field("Data folder", dataDir, "Segments and the journal stay here until the server has verified them. The folder can be changed only while nothing is recording and no segments are waiting to upload; restart segcap to record into the new folder.")),
       error,
       h("div", { class: "form-actions" }, save, h("button", { class: "key quiet", type: "button", onclick: () => app.go("recorder") }, "Cancel")),
     );

@@ -169,3 +169,29 @@ jobs:
           cargo test --locked
           cargo clippy --locked --all-targets --features mock-engine -- -D warnings
           cargo test --locked --features mock-engine
+
+  # The tray app only ships for Windows: compile and test it there too
+  # (credential store, capture backend and shell plugins are per-platform).
+  app-shell-windows:
+    name: app shell (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      - name: Build UI
+        working-directory: app
+        run: npm ci && npm run build
+      - name: check
+        working-directory: app/src-tauri
+        run: cargo check --locked --all-targets
+      - name: test
+        working-directory: app/src-tauri
+        run: cargo test --locked

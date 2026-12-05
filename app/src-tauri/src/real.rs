@@ -22,9 +22,10 @@
 //! tested on any platform with a fake that seals real journal rows.
 
 use crate::engine::{
-    normalize_server_url, now_rfc3339, validate_settings, CaptureMethod, EncoderPreference, Engine,
-    EngineError, EngineEvent, EngineFailure, EngineResult, Enrollment, EventSink, RecentSession,
-    RecorderState, RecoveryReport, SegmentSealed, SegmentTile, Settings, Status,
+    normalize_server_url, now_rfc3339, repair_settings, validate_settings, CaptureMethod,
+    EncoderPreference, Engine, EngineError, EngineEvent, EngineFailure, EngineResult, Enrollment,
+    EventSink, RecentSession, RecorderState, RecoveryReport, SegmentSealed, SegmentTile, Settings,
+    Status,
 };
 use crate::store::{self, TokenStore};
 use segcap_capture::{Recorder, RecorderConfig, RecorderHandle, RecorderStats};
@@ -36,6 +37,7 @@ use segcap_uploader::{
     ApiError, CancellationToken, HostMetrics, Uploader, UploaderConfig, UploaderHandle,
 };
 use std::collections::BTreeSet;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, Weak};
@@ -176,6 +178,11 @@ struct Inner {
     tokens: Box<dyn TokenStore>,
     backend: Box<dyn RecorderBackend>,
     settings: Mutex<Settings>,
+    /// Serializes every "change the settings in memory, then write the
+    /// file": two saves never interleave and the file always holds the
+    /// latest in-memory settings. Taken before `settings` and `rec`, never
+    /// while holding either.
+    settings_io: Mutex<()>,
     enrollment: Mutex<Option<Enrollment>>,
     core: Option<Core>,
     /// Problems found at startup that the user should see.
@@ -185,6 +192,9 @@ struct Inner {
     /// `None` only if the runtime could not be built, or after drop.
     runtime: Option<tokio::runtime::Runtime>,
     uploader: Mutex<Option<UploaderRun>>,
+    /// Held while one uploader is replaced by another, so two enrollments
+    /// never start two. `uploader` itself is only ever locked briefly.
+    uploader_swap: Mutex<()>,
     /// Segments and bytes waiting on this PC, counted from the journal when
     /// no uploader runs.
     local_backlog: Mutex<(u32, u64)>,
@@ -211,6 +221,68 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn terminal(state: SegmentState) -> bool {
     matches!(state, SegmentState::Verified | SegmentState::Lost)
 }
+
+/// What a caught panic carried, for the error shown to the user.
+fn panic_reason(payload: Box<dyn std::any::Any + Send>) -> String {
+    let detail = payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned());
+    match detail {
+        Some(d) if !d.is_empty() => format!("internal error ({d})"),
+        _ => "internal error".into(),
+    }
+}
+
+/// Keeps the recorder state from sticking at `starting` or `stopping`. Armed
+/// right after the state is set; unless disarmed (the transition finished
+/// and set the next state itself) dropping it returns to idle with
+/// `message` as the last error. It covers every way out, an unwinding panic
+/// included.
+struct TransitionGuard<'a> {
+    inner: &'a Inner,
+    message: &'static str,
+    armed: bool,
+}
+
+impl<'a> TransitionGuard<'a> {
+    fn arm(inner: &'a Inner, message: &'static str) -> Self {
+        Self {
+            inner,
+            message,
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TransitionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let leftover = {
+            let mut rec = lock(&self.inner.rec);
+            rec.state = RecorderState::Idle;
+            rec.last_error = Some(self.message.to_string());
+            if let Some(v) = rec.view.as_mut() {
+                v.live = false;
+                v.stopped_after.get_or_insert_with(|| v.started.elapsed());
+            }
+            rec.active.take()
+        };
+        // Outside the lock: dropping a recorder shuts its pipeline down.
+        drop(leftover);
+        self.inner.emit(EngineEvent::StateChanged);
+    }
+}
+
+const START_INTERNAL_ERROR: &str = "Recording could not start: internal error";
+const STOP_INTERNAL_ERROR: &str =
+    "The recording could not be saved: internal error. Anything left unsealed is repaired the next time segcap starts.";
 
 fn tile(row: &SegmentRow) -> SegmentTile {
     SegmentTile {
@@ -250,13 +322,18 @@ fn hold_instance_guard(data_dir: &Path) -> anyhow::Result<mpsc::Sender<()>> {
     Ok(release_tx)
 }
 
-fn open_core(settings: &Settings) -> Result<Core, String> {
-    let raw = settings.data_dir.trim();
-    let data_dir = if raw.is_empty() {
+/// The folder a `data_dir` setting names.
+fn data_dir_of(raw: &str) -> PathBuf {
+    let raw = raw.trim();
+    if raw.is_empty() {
         crate::engine::default_data_dir()
     } else {
         PathBuf::from(raw)
-    };
+    }
+}
+
+fn open_core(settings: &Settings) -> Result<Core, String> {
+    let data_dir = data_dir_of(&settings.data_dir);
     let shown = data_dir.display().to_string();
     // Exclusive before recovery: two processes must never repair or write
     // the same journal.
@@ -404,10 +481,18 @@ impl RealEngine {
     }
 
     pub fn with_parts(sink: EventSink, parts: EngineParts) -> Self {
-        let (settings, settings_warning) = store::load_settings(&parts.config_dir);
+        let (mut settings, settings_warning) = store::load_settings(&parts.config_dir);
         let mut notices: Vec<String> = settings_warning.into_iter().collect();
+        // The file can be edited by hand: nothing invalid gets past here.
+        let repaired = repair_settings(&mut settings);
+        if !repaired.is_empty() {
+            notices.push(format!(
+                "The settings file had values that cannot be used ({}); defaults are used for them until the settings are saved again.",
+                repaired.join(", ")
+            ));
+        }
 
-        let core = match open_core(&settings) {
+        let mut core = match open_core(&settings) {
             Ok(core) => Some(core),
             Err(e) => {
                 notices.push(e);
@@ -417,15 +502,25 @@ impl RealEngine {
 
         // Before the uploader starts: recovery decides which files exist.
         let mut recovery = None;
-        if let Some(core) = &core {
-            match segcap_core::recovery::recover(&core.journal) {
-                Ok(report) => {
-                    let (banner, notice) = summarize_recovery(&core.reads, &report);
-                    recovery = banner;
-                    notices.extend(notice);
-                }
-                Err(e) => notices.push(format!("Crash recovery could not run: {e:#}.")),
+        let recovered = core
+            .as_ref()
+            .map(|core| segcap_core::recovery::recover(&core.journal));
+        match (recovered, &core) {
+            (Some(Ok(report)), Some(open)) => {
+                let (banner, notice) = summarize_recovery(&open.reads, &report);
+                recovery = banner;
+                notices.extend(notice);
             }
+            (Some(Err(e)), Some(open)) => {
+                // A journal that cannot be recovered is not safe to record
+                // into or upload from: treat the folder as unusable.
+                notices.push(format!(
+                    "The data folder {} cannot be used: crash recovery could not run ({e:#}).",
+                    open.data_dir.display()
+                ));
+                core = None;
+            }
+            _ => {}
         }
 
         let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -470,6 +565,7 @@ impl RealEngine {
             tokens: parts.tokens,
             backend: parts.recorder,
             settings: Mutex::new(settings),
+            settings_io: Mutex::new(()),
             enrollment: Mutex::new(enrollment.clone()),
             core,
             notice: Mutex::new(None),
@@ -482,6 +578,7 @@ impl RealEngine {
             recovery: Mutex::new(recovery.clone()),
             runtime,
             uploader: Mutex::new(None),
+            uploader_swap: Mutex::new(()),
             local_backlog: Mutex::new((0, 0)),
             local_backlog_dirty: AtomicBool::new(true),
             shutdown: AtomicBool::new(false),
@@ -565,10 +662,14 @@ impl Inner {
             .runtime
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("the upload runtime is not available"))?;
-        // One uploader per journal: wind the old one down first.
-        if let Some(old) = lock(&self.uploader).take() {
-            old.cancel.cancel();
-            let _ = old.done.recv_timeout(UPLOADER_STOP_TIMEOUT);
+        // One uploader per journal: wind the old one down first, and never
+        // start a second one next to an old one that is still running.
+        let _swap = lock(&self.uploader_swap);
+        if !self.stop_uploader() {
+            anyhow::bail!(
+                "the previous uploader did not stop within {} s",
+                UPLOADER_STOP_TIMEOUT.as_secs()
+            );
         }
         let uploader = {
             let _in_runtime = rt.enter();
@@ -671,9 +772,14 @@ impl Inner {
     /// segment is on disk. Returns the error that ended the recording, if
     /// one did.
     fn finish_stop(&self, active: Box<dyn ActiveRecorder>) -> Option<String> {
-        let error = match active.stop() {
-            Ok(error) => error,
-            Err(e) => Some(format!("{e:#}")),
+        let guard = TransitionGuard::arm(self, STOP_INTERNAL_ERROR);
+        let error = match catch_unwind(AssertUnwindSafe(|| active.stop())) {
+            Ok(Ok(error)) => error,
+            Ok(Err(e)) => Some(format!("{e:#}")),
+            Err(payload) => Some(format!(
+                "{}; anything left unsealed is repaired the next time segcap starts",
+                panic_reason(payload)
+            )),
         };
         {
             let mut rec = lock(&self.rec);
@@ -684,6 +790,7 @@ impl Inner {
                 v.stopped_after = Some(v.started.elapsed());
             }
         }
+        guard.disarm();
         self.refresh_tiles();
         self.refresh_local_backlog();
         // The session changed state: let the server know soon.
@@ -758,10 +865,109 @@ impl Inner {
         }
     }
 
-    fn stop_uploader(&self) {
-        if let Some(run) = lock(&self.uploader).take() {
-            run.cancel.cancel();
-            let _ = run.done.recv_timeout(UPLOADER_STOP_TIMEOUT);
+    /// Cancels the running uploader and waits for it to end. False if it
+    /// was still running after [`UPLOADER_STOP_TIMEOUT`]. The `uploader`
+    /// lock is not held during the wait, so status reads are never blocked.
+    fn stop_uploader(&self) -> bool {
+        let old = lock(&self.uploader).take();
+        let Some(run) = old else { return true };
+        run.cancel.cancel();
+        // A closed channel also means the task is gone.
+        !matches!(
+            run.done.recv_timeout(UPLOADER_STOP_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        )
+    }
+
+    /// Segments in the open data folder that are not on a server yet, read
+    /// from the journal now.
+    fn pending_segments(&self) -> usize {
+        self.core
+            .as_ref()
+            .and_then(|core| core.reads.pending_uploads().ok())
+            .map_or(0, |rows| rows.len())
+    }
+
+    /// Changes the settings in memory, applies a changed input logging
+    /// choice to the live recorder, then writes the file, all under
+    /// `settings_io`. `change` may refuse; nothing is touched then. With
+    /// `keep_on_write_error` the change stays in effect when the file cannot
+    /// be written; otherwise it is undone.
+    fn update_settings(
+        &self,
+        keep_on_write_error: bool,
+        change: impl FnOnce(&Settings) -> EngineResult<Settings>,
+    ) -> EngineResult<Result<Settings, anyhow::Error>> {
+        let _io = lock(&self.settings_io);
+        let previous = lock(&self.settings).clone();
+        let next = change(&previous)?;
+        *lock(&self.settings) = next.clone();
+        self.apply_input_logging(next.input_logging);
+        match store::save_settings(&self.config_dir, &next) {
+            Ok(()) => Ok(Ok(next)),
+            Err(e) => {
+                if !keep_on_write_error {
+                    self.apply_input_logging(previous.input_logging);
+                    *lock(&self.settings) = previous;
+                }
+                Ok(Err(e))
+            }
+        }
+    }
+
+    /// Segments are only ever uploaded from the open data folder, so a
+    /// change that would leave some behind, or pull the folder from under a
+    /// recording, is refused.
+    fn check_data_dir_change(&self, current: &Settings, wanted: &Settings) -> EngineResult<()> {
+        // With no usable folder there is nothing to strand, and choosing
+        // another one is the way out.
+        let Some(core) = &self.core else {
+            return Ok(());
+        };
+        let target = data_dir_of(&wanted.data_dir);
+        if target == data_dir_of(&current.data_dir) || target == core.data_dir {
+            return Ok(());
+        }
+        let folder = core.data_dir.display();
+        if lock(&self.rec).state != RecorderState::Idle {
+            return Err(EngineFailure::Invalid(format!(
+                "Stop the recording before changing the data folder. It is being written to {folder}."
+            )));
+        }
+        match self.pending_segments() {
+            0 => Ok(()),
+            n => Err(EngineFailure::Invalid(format!(
+                "{n} segment(s) in {folder} have not been uploaded yet, and segcap only uploads from the current data folder. Let them upload (connect a server first if none is connected) before changing the data folder."
+            ))),
+        }
+    }
+
+    /// A device token is for one server, and so is everything recorded while
+    /// enrolled there: a backlog is never sent to a different server.
+    fn check_server_change(&self, url: &str) -> EngineResult<()> {
+        let previous = lock(&self.settings).server_url.clone();
+        if previous.is_empty() || previous == url {
+            return Ok(());
+        }
+        let pending = self.pending_segments();
+        if pending > 0 {
+            return Err(EngineFailure::Invalid(format!(
+                "{pending} segments recorded for {previous} are still waiting. Let them upload, or choose a new data folder, before connecting to a different server."
+            )));
+        }
+        if lock(&self.rec).state != RecorderState::Idle {
+            return Err(EngineFailure::Invalid(format!(
+                "A recording for {previous} is in progress. Stop it and let it upload before connecting to a different server."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Tells the live recorder, if there is one. A recorder that is still
+    /// starting picks the choice up from the settings once it is stored.
+    fn apply_input_logging(&self, enabled: bool) {
+        if let Some(active) = lock(&self.rec).active.as_ref() {
+            active.set_input_logging(enabled);
         }
     }
 }
@@ -824,6 +1030,13 @@ impl Engine for RealEngine {
         let inner = &self.inner;
         let core = inner.core()?;
         let settings = lock(&inner.settings).clone();
+        if data_dir_of(&settings.data_dir) != core.data_dir {
+            // Recording into the old folder now would leave those segments
+            // behind at the next start.
+            return Err(EngineFailure::Busy(
+                "The data folder was changed. Restart segcap to record into the new folder.".into(),
+            ));
+        }
         {
             let mut rec = lock(&inner.rec);
             match rec.state {
@@ -843,7 +1056,10 @@ impl Engine for RealEngine {
             }
             rec.state = RecorderState::Starting;
             rec.last_error = None;
+            // The strip belongs to the session that is about to exist.
+            rec.view = None;
         }
+        let guard = TransitionGuard::arm(inner, START_INTERNAL_ERROR);
         inner.emit(EngineEvent::StateChanged);
 
         let mut cfg = recorder_config(&core.data_dir, core.journal.clone(), &settings);
@@ -854,7 +1070,9 @@ impl Engine for RealEngine {
             }
         }));
 
-        match inner.backend.start(cfg) {
+        let started = catch_unwind(AssertUnwindSafe(|| inner.backend.start(cfg)))
+            .unwrap_or_else(|payload| Err(anyhow::anyhow!(panic_reason(payload))));
+        match started {
             Ok(active) => {
                 let stats = active.stats();
                 let view = SessionView {
@@ -869,10 +1087,19 @@ impl Engine for RealEngine {
                 };
                 {
                     let mut rec = lock(&inner.rec);
+                    // The recorder was configured from a snapshot taken
+                    // before a start that can take seconds. A pause or
+                    // resume made meanwhile only reached the settings: apply
+                    // it here, under the lock a later toggle also takes.
+                    let wanted = lock(&inner.settings).input_logging;
+                    if wanted != settings.input_logging {
+                        active.set_input_logging(wanted);
+                    }
                     rec.view = Some(view);
                     rec.active = Some(active);
                     rec.state = RecorderState::Recording;
                 }
+                guard.disarm();
                 inner.refresh_tiles();
                 // A new session to register with the server.
                 inner.notify_uploader();
@@ -880,9 +1107,12 @@ impl Engine for RealEngine {
             }
             Err(e) => {
                 let message = format!("Recording could not start: {e:#}");
-                let mut rec = lock(&inner.rec);
-                rec.state = RecorderState::Idle;
-                rec.last_error = Some(message.clone());
+                {
+                    let mut rec = lock(&inner.rec);
+                    rec.state = RecorderState::Idle;
+                    rec.last_error = Some(message.clone());
+                }
+                guard.disarm();
                 Err(EngineFailure::Internal(message))
             }
         }
@@ -927,18 +1157,16 @@ impl Engine for RealEngine {
     }
 
     fn set_input_logging(&self, enabled: bool) -> EngineResult<()> {
-        let inner = &self.inner;
-        // The live recorder first: pausing must take effect even if the
-        // settings file cannot be written.
-        if let Some(active) = lock(&inner.rec).active.as_ref() {
-            active.set_input_logging(enabled);
-        }
-        let snapshot = {
-            let mut s = lock(&inner.settings);
-            s.input_logging = enabled;
-            s.clone()
-        };
-        store::save_settings(&inner.config_dir, &snapshot).map_err(|e| {
+        // Memory first, then the live recorder, the file last: a pause takes
+        // effect even if the settings file cannot be written, and a
+        // recording that is still starting reads it from memory.
+        let saved = self.inner.update_settings(true, |current| {
+            Ok(Settings {
+                input_logging: enabled,
+                ..current.clone()
+            })
+        })?;
+        saved.map(|_| ()).map_err(|e| {
             EngineFailure::Internal(format!(
                 "Input logging is now {}, but the choice could not be saved: {e:#}",
                 if enabled { "on" } else { "paused" }
@@ -953,26 +1181,18 @@ impl Engine for RealEngine {
     fn save_settings(&self, mut settings: Settings) -> EngineResult<Settings> {
         let inner = &self.inner;
         settings.data_dir = settings.data_dir.trim().to_string();
-        let previous = {
-            let current = lock(&inner.settings);
-            // Only `enroll` changes the server.
-            settings.server_url = current.server_url.clone();
-            current.clone()
-        };
-        validate_settings(&settings)?;
-        store::save_settings(&inner.config_dir, &settings).map_err(|e| {
-            EngineFailure::Internal(format!("The settings could not be saved: {e:#}"))
-        })?;
-        *lock(&inner.settings) = settings.clone();
         // Input logging applies to a running session now. Frame rate,
         // bitrate, encoder, capture method, audio and window titles apply
         // from the next session; the data folder from the next start.
-        if previous.input_logging != settings.input_logging {
-            if let Some(active) = lock(&inner.rec).active.as_ref() {
-                active.set_input_logging(settings.input_logging);
-            }
-        }
-        Ok(settings)
+        let saved = inner.update_settings(false, |current| {
+            // Only `enroll` changes the server.
+            settings.server_url = current.server_url.clone();
+            validate_settings(&settings)?;
+            inner.check_data_dir_change(current, &settings)?;
+            Ok(settings)
+        })?;
+        saved
+            .map_err(|e| EngineFailure::Internal(format!("The settings could not be saved: {e:#}")))
     }
 
     fn enroll(&self, server_url: &str, enroll_key: &str) -> EngineResult<Enrollment> {
@@ -985,6 +1205,7 @@ impl Engine for RealEngine {
                     .into(),
             ));
         }
+        inner.check_server_change(&url)?;
         let rt = inner.runtime.as_ref().ok_or_else(|| {
             EngineFailure::Internal("Uploads are unavailable in this session.".into())
         })?;
@@ -1016,16 +1237,26 @@ impl Engine for RealEngine {
             device_name: name,
             server_url: url.clone(),
         };
-        let snapshot = {
-            let mut s = lock(&inner.settings);
-            s.server_url = url.clone();
-            s.clone()
-        };
-        store::save_enrollment(&inner.config_dir, &enrollment)
-            .and_then(|()| store::save_settings(&inner.config_dir, &snapshot))
-            .map_err(|e| {
-                EngineFailure::Internal(format!("The enrollment could not be saved: {e:#}"))
-            })?;
+        {
+            let _io = lock(&inner.settings_io);
+            let previous = lock(&inner.settings).clone();
+            let next = Settings {
+                server_url: url.clone(),
+                ..previous.clone()
+            };
+            *lock(&inner.settings) = next.clone();
+            let saved = store::save_settings(&inner.config_dir, &next)
+                .and_then(|()| store::save_enrollment(&inner.config_dir, &enrollment));
+            if let Err(e) = saved {
+                // Not enrolled after all: the app keeps talking to the
+                // server it was on, in memory and (best effort) on disk.
+                *lock(&inner.settings) = previous.clone();
+                let _ = store::save_settings(&inner.config_dir, &previous);
+                return Err(EngineFailure::Internal(format!(
+                    "The enrollment could not be saved: {e:#}"
+                )));
+            }
+        }
         *lock(&inner.enrollment) = Some(enrollment.clone());
         inner.start_uploader(&url, &issued.token).map_err(|e| {
             EngineFailure::Internal(format!(
@@ -1087,6 +1318,7 @@ impl Engine for RealEngine {
 
     fn shutdown(&self) {
         self.inner.shutdown.store(true, Ordering::Release);
+        let _swap = lock(&self.inner.uploader_swap);
         self.inner.stop_uploader();
     }
 }

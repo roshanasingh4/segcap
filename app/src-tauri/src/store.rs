@@ -10,6 +10,7 @@ use crate::engine::{default_data_dir, Enrollment, Settings};
 use anyhow::Context;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const ENROLLMENT_FILE: &str = "enrollment.json";
@@ -42,7 +43,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> anyhow::Result<
         .file_name()
         .context("path has no file name")?
         .to_string_lossy();
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // Unique per call: two saves of the same file never share a temp file.
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -124,8 +131,9 @@ pub trait TokenStore: Send + Sync + 'static {
 }
 
 /// Windows Credential Manager, through the `keyring` crate. The credential
-/// is a generic one named `segcap device token (<server>)`, visible to the
-/// signed-in Windows user only.
+/// is a generic one, visible to the signed-in Windows user only. `keyring`
+/// builds its target name as `<user>.<service>`, so Credential Manager
+/// lists it as `<server origin>.segcap device token`.
 #[cfg(windows)]
 pub struct KeyringTokenStore;
 

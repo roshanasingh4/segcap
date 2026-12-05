@@ -787,3 +787,621 @@ fn a_busy_data_folder_fails_softly() {
     s.fps = 60;
     assert_eq!(e.save_settings(s).unwrap().fps, 60);
 }
+
+/* ------------------------------------------------------------------ */
+/* Transitions under load: blocked and panicking recorders             */
+/* ------------------------------------------------------------------ */
+
+type Hook = Box<dyn Fn() + Send + Sync>;
+
+/// Test hooks around the fake recorder: each runs just before the call it
+/// is named after, and may block or panic.
+struct Hooks {
+    start: Hook,
+    stats: Hook,
+    stop: Hook,
+}
+
+impl Default for Hooks {
+    fn default() -> Self {
+        Self {
+            start: Box::new(|| {}),
+            stats: Box::new(|| {}),
+            stop: Box::new(|| {}),
+        }
+    }
+}
+
+struct HookedBackend {
+    fake: FakeBackend,
+    hooks: Arc<Hooks>,
+}
+
+struct HookedRecorder {
+    inner: Box<dyn ActiveRecorder>,
+    hooks: Arc<Hooks>,
+}
+
+impl RecorderBackend for HookedBackend {
+    fn start(&self, cfg: RecorderConfig) -> anyhow::Result<Box<dyn ActiveRecorder>> {
+        (self.hooks.start)();
+        Ok(Box::new(HookedRecorder {
+            inner: self.fake.start(cfg)?,
+            hooks: self.hooks.clone(),
+        }))
+    }
+}
+
+impl ActiveRecorder for HookedRecorder {
+    fn session_id(&self) -> SessionId {
+        self.inner.session_id()
+    }
+    fn stats(&self) -> RecorderStats {
+        (self.hooks.stats)();
+        self.inner.stats()
+    }
+    fn is_failed(&self) -> bool {
+        self.inner.is_failed()
+    }
+    fn set_input_logging(&self, enabled: bool) {
+        self.inner.set_input_logging(enabled)
+    }
+    fn stop(self: Box<Self>) -> anyhow::Result<Option<String>> {
+        (self.hooks.stop)();
+        self.inner.stop()
+    }
+}
+
+/// A hook that blocks each call until the test lets one through.
+struct Gate {
+    entered: Arc<AtomicU32>,
+    release: mpsc::Sender<()>,
+}
+
+impl Gate {
+    fn new() -> (Self, Hook) {
+        let entered = Arc::new(AtomicU32::new(0));
+        let (release, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let seen = entered.clone();
+        let hook: Hook = Box::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let _ = lock(&wait).recv_timeout(Duration::from_secs(30));
+        });
+        (Self { entered, release }, hook)
+    }
+
+    fn wait_entered(&self) {
+        wait_for("the recorder call to begin", || {
+            self.entered.load(Ordering::SeqCst) > 0
+        });
+    }
+
+    fn open(&self) {
+        self.release.send(()).unwrap();
+    }
+}
+
+/// A hook that panics while `armed` is set.
+fn panics_while(armed: &Arc<AtomicBool>) -> Hook {
+    let armed = armed.clone();
+    Box::new(move || {
+        if armed.load(Ordering::SeqCst) {
+            panic!("boom");
+        }
+    })
+}
+
+impl Harness {
+    fn hooked_engine(&self, hooks: Hooks) -> Arc<RealEngine> {
+        Arc::new(self.engine_with(Box::new(HookedBackend {
+            fake: FakeBackend(self.fake.clone()),
+            hooks: Arc::new(hooks),
+        })))
+    }
+
+    fn state_changes(&self) -> usize {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, EngineEvent::StateChanged))
+            .count()
+    }
+}
+
+#[test]
+fn a_pause_during_start_reaches_the_recorder() {
+    let h = Harness::new();
+    let (gate, start) = Gate::new();
+    let e = h.hooked_engine(Hooks {
+        start,
+        ..Hooks::default()
+    });
+    assert!(e.settings().input_logging);
+
+    let starter = {
+        let e = e.clone();
+        thread::spawn(move || e.start_recording())
+    };
+    gate.wait_entered();
+    let st = e.status();
+    assert_eq!(st.state, RecorderState::Starting);
+    assert!(st.recent_segments.is_empty());
+
+    // The user pauses while the pipeline is still coming up.
+    e.set_input_logging(false).unwrap();
+    assert!(!e.status().input_logging);
+    assert!(h.settings_file().contains(r#""input_logging": false"#));
+
+    gate.open();
+    starter.join().unwrap().unwrap();
+    assert_eq!(e.status().state, RecorderState::Recording);
+    // The recorder was configured before the pause, and told about it once
+    // it existed: what the UI says is what the recorder does.
+    let cfg = h.fake.config.lock().unwrap().clone().unwrap();
+    assert!(!cfg.input_logging_paused);
+    assert_eq!(*h.session().input_logging.lock().unwrap(), [false]);
+    assert!(!e.status().input_logging);
+
+    // Later toggles still arrive, in order.
+    e.set_input_logging(true).unwrap();
+    assert_eq!(*h.session().input_logging.lock().unwrap(), [false, true]);
+    e.stop_recording().unwrap();
+}
+
+#[test]
+fn a_settings_save_during_start_reaches_the_recorder() {
+    let h = Harness::new();
+    let (gate, start) = Gate::new();
+    let e = h.hooked_engine(Hooks {
+        start,
+        ..Hooks::default()
+    });
+    // A finished session first: its strip is not shown for the next one.
+    gate.open();
+    e.start_recording().unwrap();
+    e.stop_recording().unwrap();
+    assert!(!e.status().recent_segments.is_empty());
+
+    let starter = {
+        let e = e.clone();
+        thread::spawn(move || e.start_recording())
+    };
+    wait_for("the second start to begin", || {
+        gate.entered.load(Ordering::SeqCst) == 2
+    });
+    assert!(e.status().recent_segments.is_empty());
+    let mut s = e.settings();
+    s.input_logging = false;
+    e.save_settings(s).unwrap();
+    gate.open();
+    starter.join().unwrap().unwrap();
+    assert_eq!(
+        h.session().input_logging.lock().unwrap().last(),
+        Some(&false)
+    );
+    e.stop_recording().unwrap();
+}
+
+#[test]
+fn a_panicking_start_returns_to_idle() {
+    let h = Harness::new();
+    let armed = Arc::new(AtomicBool::new(true));
+    let e = h.hooked_engine(Hooks {
+        start: panics_while(&armed),
+        ..Hooks::default()
+    });
+    match e.start_recording() {
+        Err(EngineFailure::Internal(m)) => {
+            assert!(
+                m.starts_with("Recording could not start: internal error"),
+                "{m}"
+            )
+        }
+        other => panic!("expected an internal error, got {other:?}"),
+    }
+    let st = e.status();
+    assert_eq!(st.state, RecorderState::Idle);
+    assert!(st
+        .last_error
+        .unwrap()
+        .starts_with("Recording could not start: internal error"));
+
+    // Not stuck: the next start works.
+    armed.store(false, Ordering::SeqCst);
+    e.start_recording().unwrap();
+    assert_eq!(e.status().state, RecorderState::Recording);
+    e.stop_recording().unwrap();
+}
+
+#[test]
+fn a_panic_anywhere_in_start_returns_to_idle() {
+    let h = Harness::new();
+    let armed = Arc::new(AtomicBool::new(true));
+    // Panics after the recorder exists, outside the guarded backend call.
+    let e = h.hooked_engine(Hooks {
+        stats: panics_while(&armed),
+        ..Hooks::default()
+    });
+    let before = h.state_changes();
+    let result = catch_unwind(AssertUnwindSafe(|| e.start_recording()));
+    assert!(result.is_err(), "the panic should reach the caller");
+    let st = e.status();
+    assert_eq!(st.state, RecorderState::Idle);
+    assert_eq!(
+        st.last_error.as_deref(),
+        Some("Recording could not start: internal error")
+    );
+    // Entering `starting` and leaving it were both announced.
+    assert_eq!(h.state_changes(), before + 2);
+
+    armed.store(false, Ordering::SeqCst);
+    e.start_recording().unwrap();
+    e.stop_recording().unwrap();
+}
+
+#[test]
+fn a_panicking_stop_returns_to_idle() {
+    let h = Harness::new();
+    let armed = Arc::new(AtomicBool::new(false));
+    let e = h.hooked_engine(Hooks {
+        stop: panics_while(&armed),
+        ..Hooks::default()
+    });
+    e.start_recording().unwrap();
+    h.session().seal();
+    armed.store(true, Ordering::SeqCst);
+    match e.stop_recording() {
+        Err(EngineFailure::Internal(m)) => assert!(m.contains("internal error"), "{m}"),
+        other => panic!("expected an internal error, got {other:?}"),
+    }
+    let st = e.status();
+    assert_eq!(st.state, RecorderState::Idle);
+    assert!(st.session_id.is_none());
+    assert!(st.last_error.unwrap().contains("internal error"));
+    assert!(matches!(e.stop_recording(), Err(EngineFailure::Busy(_))));
+
+    // The same when the monitor thread does the stopping.
+    armed.store(false, Ordering::SeqCst);
+    e.start_recording().unwrap();
+    armed.store(true, Ordering::SeqCst);
+    h.session().fail("encoder: device removed");
+    wait_for("the engine to go idle", || {
+        e.status().state == RecorderState::Idle
+    });
+    assert!(e.status().last_error.unwrap().contains("internal error"));
+
+    // The monitor survived and a new recording works.
+    armed.store(false, Ordering::SeqCst);
+    e.start_recording().unwrap();
+    h.session().fail("again");
+    wait_for("the monitor to stop the recording", || {
+        e.status().state == RecorderState::Idle
+    });
+}
+
+#[test]
+fn quitting_waits_for_a_start_and_seals_the_recording() {
+    let h = Harness::new();
+    let (gate, start) = Gate::new();
+    let e = h.hooked_engine(Hooks {
+        start,
+        ..Hooks::default()
+    });
+    let starter = {
+        let e = e.clone();
+        thread::spawn(move || e.start_recording())
+    };
+    gate.wait_entered();
+    // Too short a wait gives up and says so.
+    assert!(!crate::seal_before_quit(
+        e.as_ref(),
+        Duration::from_millis(100)
+    ));
+    assert_eq!(e.status().state, RecorderState::Starting);
+
+    let quitter = {
+        let e = e.clone();
+        thread::spawn(move || crate::seal_before_quit(e.as_ref(), Duration::from_secs(20)))
+    };
+    thread::sleep(Duration::from_millis(150));
+    assert!(!quitter.is_finished());
+    gate.open();
+    starter.join().unwrap().unwrap();
+    assert!(quitter.join().unwrap());
+    assert_eq!(e.status().state, RecorderState::Idle);
+    let sessions = e.recent_sessions();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].state, SessionState::Stopped);
+    assert_eq!(sessions[0].segments, 1);
+}
+
+#[test]
+fn quitting_waits_for_a_stop_to_finish() {
+    let h = Harness::new();
+    let (gate, stop) = Gate::new();
+    let e = h.hooked_engine(Hooks {
+        stop,
+        ..Hooks::default()
+    });
+    e.start_recording().unwrap();
+    let stopper = {
+        let e = e.clone();
+        thread::spawn(move || e.stop_recording())
+    };
+    gate.wait_entered();
+    assert_eq!(e.status().state, RecorderState::Stopping);
+    let quitter = {
+        let e = e.clone();
+        thread::spawn(move || crate::seal_before_quit(e.as_ref(), Duration::from_secs(20)))
+    };
+    thread::sleep(Duration::from_millis(150));
+    assert!(!quitter.is_finished());
+    gate.open();
+    stopper.join().unwrap().unwrap();
+    assert!(quitter.join().unwrap());
+    assert_eq!(e.recent_sessions()[0].state, SessionState::Stopped);
+}
+
+/* ------------------------------------------------------------------ */
+/* Settings, data folder and server changes                            */
+/* ------------------------------------------------------------------ */
+
+#[test]
+fn a_backlog_is_never_sent_to_a_different_server() {
+    let h = Harness::new();
+    let first = fake_server("sct_first_server_token_0123456789");
+    let second = fake_server("sct_second_server_token_012345678");
+    let e = h.engine();
+
+    // Recorded before any server was connected.
+    e.start_recording().unwrap();
+    h.session().seal();
+    e.stop_recording().unwrap();
+    assert_eq!(e.status().backlog_segments, 2);
+
+    // The first enrollment takes the local backlog with it.
+    e.enroll(&first, "good-key-123").unwrap();
+    wait_for("the uploader to see the local backlog", || {
+        e.status().enrolled && e.status().backlog_segments == 2
+    });
+
+    // A different server is refused while those segments wait.
+    match e.enroll(&second, "good-key-123") {
+        Err(EngineFailure::Invalid(m)) => {
+            assert!(
+                m.starts_with(&format!(
+                    "2 segments recorded for {first} are still waiting."
+                )),
+                "{m}"
+            );
+            assert!(m.contains("before connecting to a different server"), "{m}");
+        }
+        other => panic!("expected the server change to be refused, got {other:?}"),
+    }
+    assert_eq!(e.settings().server_url, first);
+    assert!(h.settings_file().contains(&first));
+    assert!(!h.settings_file().contains(&second));
+    assert!(e.status().enrolled);
+
+    // Enrolling again with the same server is fine.
+    e.enroll(&first, "good-key-123").unwrap();
+    assert_eq!(e.settings().server_url, first);
+    e.shutdown();
+}
+
+#[test]
+fn a_different_server_is_refused_while_recording_and_allowed_when_clear() {
+    let h = Harness::new();
+    let first = fake_server("sct_first_server_token_0123456789");
+    let second = fake_server("sct_second_server_token_012345678");
+    let e = h.engine();
+    e.enroll(&first, "good-key-123").unwrap();
+
+    // Nothing recorded for the first server: moving is allowed.
+    e.enroll(&second, "good-key-123").unwrap();
+    assert_eq!(e.settings().server_url, second);
+
+    e.start_recording().unwrap();
+    assert!(matches!(
+        e.enroll(&first, "good-key-123"),
+        Err(EngineFailure::Invalid(_))
+    ));
+    assert_eq!(e.settings().server_url, second);
+    e.stop_recording().unwrap();
+    e.shutdown();
+}
+
+#[test]
+fn a_failed_enrollment_save_keeps_the_previous_server() {
+    let h = Harness::new();
+    let server = fake_server("sct_SECRET_TOKEN_VALUE_0123456789");
+    let e = h.engine();
+    // The enrollment record cannot be replaced: a directory is in its place.
+    std::fs::create_dir_all(h.config_dir().join(store::ENROLLMENT_FILE)).unwrap();
+    match e.enroll(&server, "good-key-123") {
+        Err(EngineFailure::Internal(m)) => assert!(m.contains("could not be saved"), "{m}"),
+        other => panic!("expected the save to fail, got {other:?}"),
+    }
+    assert_eq!(e.settings().server_url, "");
+    assert!(!h.settings_file().contains(&server));
+    assert!(!e.status().enrolled);
+}
+
+#[test]
+fn concurrent_saves_keep_the_settings_file_whole() {
+    let h = Harness::new();
+    h.write_settings(|s| s.server_url = "https://capture.example.com".into());
+    let e = Arc::new(h.engine());
+
+    let workers: Vec<_> = (0..4u32)
+        .map(|n| {
+            let e = e.clone();
+            thread::spawn(move || {
+                for i in 0..25u32 {
+                    if (n + i) % 2 == 0 {
+                        let mut s = e.settings();
+                        s.fps = [15, 24, 30, 60][((n + i) % 4) as usize];
+                        // What a stale window would send.
+                        s.server_url = String::new();
+                        e.save_settings(s).unwrap();
+                    } else {
+                        e.set_input_logging(i % 3 == 0).unwrap();
+                    }
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        w.join().unwrap();
+    }
+
+    // The file parses, kept the server and is the latest in-memory state.
+    let on_disk: Settings = serde_json::from_str(&h.settings_file()).unwrap();
+    assert_eq!(on_disk.server_url, "https://capture.example.com");
+    assert_eq!(
+        serde_json::to_value(&on_disk).unwrap(),
+        serde_json::to_value(e.settings()).unwrap()
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(h.config_dir())
+        .unwrap()
+        .map(|f| f.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn saving_settings_during_enrollment_keeps_the_new_server() {
+    let h = Harness::new();
+    let server = fake_server("sct_SECRET_TOKEN_VALUE_0123456789");
+    let e = Arc::new(h.engine());
+    let done = Arc::new(AtomicBool::new(false));
+    let saver = {
+        let (e, done) = (e.clone(), done.clone());
+        thread::spawn(move || {
+            let mut i = 0usize;
+            while !done.load(Ordering::SeqCst) {
+                // Read, then save: the read can predate the enrollment.
+                let mut s = e.settings();
+                s.fps = [15, 24, 30, 60][i % 4];
+                e.save_settings(s).unwrap();
+                i += 1;
+            }
+        })
+    };
+    e.enroll(&server, "good-key-123").unwrap();
+    thread::sleep(Duration::from_millis(50));
+    done.store(true, Ordering::SeqCst);
+    saver.join().unwrap();
+
+    assert_eq!(e.settings().server_url, server);
+    let on_disk: Settings = serde_json::from_str(&h.settings_file()).unwrap();
+    assert_eq!(on_disk.server_url, server);
+    e.shutdown();
+}
+
+#[test]
+fn the_data_folder_cannot_change_under_a_backlog_or_a_recording() {
+    let h = Harness::new();
+    let e = h.engine();
+    let elsewhere = h
+        .dir
+        .path()
+        .join("elsewhere")
+        .to_string_lossy()
+        .into_owned();
+    let moved = |e: &RealEngine| Settings {
+        data_dir: elsewhere.clone(),
+        ..e.settings()
+    };
+
+    e.start_recording().unwrap();
+    match e.save_settings(moved(&e)) {
+        Err(EngineFailure::Invalid(m)) => assert!(m.contains("Stop the recording"), "{m}"),
+        other => panic!("expected the change to be refused, got {other:?}"),
+    }
+    e.stop_recording().unwrap();
+    match e.save_settings(moved(&e)) {
+        Err(EngineFailure::Invalid(m)) => {
+            assert!(m.starts_with("1 segment(s) in "), "{m}");
+            assert!(m.contains("have not been uploaded"), "{m}");
+        }
+        other => panic!("expected the change to be refused, got {other:?}"),
+    }
+    assert_eq!(PathBuf::from(e.settings().data_dir), h.data_dir());
+    assert!(!h.settings_file().contains("elsewhere"));
+    // Other settings still save while the folder stays.
+    let mut s = e.settings();
+    s.fps = 60;
+    assert_eq!(e.save_settings(s).unwrap().fps, 60);
+}
+
+#[test]
+fn a_changed_data_folder_needs_a_restart_before_recording() {
+    let h = Harness::new();
+    let e = h.engine();
+    let elsewhere = h
+        .dir
+        .path()
+        .join("elsewhere")
+        .to_string_lossy()
+        .into_owned();
+    let here = e.settings().data_dir;
+
+    // Nothing recorded, nothing waiting: the folder may change.
+    let mut s = e.settings();
+    s.data_dir = elsewhere.clone();
+    assert_eq!(e.save_settings(s).unwrap().data_dir, elsewhere);
+    // Recording into the old folder now would strand it at the next start.
+    match e.start_recording() {
+        Err(EngineFailure::Busy(m)) => assert!(m.contains("Restart segcap"), "{m}"),
+        other => panic!("expected the start to be refused, got {other:?}"),
+    }
+    assert_eq!(h.fake.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(e.status().state, RecorderState::Idle);
+
+    // Changing back to the open folder needs no restart.
+    let mut s = e.settings();
+    s.data_dir = here;
+    e.save_settings(s).unwrap();
+    e.start_recording().unwrap();
+    e.stop_recording().unwrap();
+}
+
+#[test]
+fn invalid_values_in_the_settings_file_are_reset_with_a_notice() {
+    let h = Harness::new();
+    h.write_settings(|s| {
+        s.fps = 31;
+        s.segment_seconds = 0;
+        s.bitrate_kbps = Some(5);
+        s.pause_hotkey = String::new();
+        s.audio = false;
+    });
+    let e = h.engine();
+    let s = e.settings();
+    let d = Settings::default();
+    assert_eq!(
+        (s.fps, s.segment_seconds, s.bitrate_kbps, s.pause_hotkey),
+        (d.fps, d.segment_seconds, d.bitrate_kbps, d.pause_hotkey)
+    );
+    // Valid values are kept, and the user is told what was reset.
+    assert!(!s.audio);
+    assert_eq!(PathBuf::from(&s.data_dir), h.data_dir());
+    let notice = e.status().last_error.expect("a notice in status");
+    for field in [
+        "frame rate",
+        "segment length",
+        "video bitrate",
+        "pause shortcut",
+    ] {
+        assert!(notice.contains(field), "{notice}");
+    }
+    // The recorder runs with the repaired values.
+    e.start_recording().unwrap();
+    let cfg = h.fake.config.lock().unwrap().clone().unwrap();
+    assert_eq!((cfg.fps, cfg.segment_target), (30, 4 * HNS_PER_SEC));
+    e.stop_recording().unwrap();
+}
