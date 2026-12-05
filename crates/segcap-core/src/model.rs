@@ -103,7 +103,11 @@ impl SegmentState {
         })
     }
 
-    /// The only legal transitions. The journal rejects everything else.
+    /// The only legal transitions. The journal rejects everything else,
+    /// with one exception that has a call of its own and is not listed
+    /// here: `Lost -> Sealed` for a segment that was given up because its
+    /// file was missing and whose file has been found again
+    /// (`Journal::recover_lost`).
     pub fn can_transition_to(self, next: Self) -> bool {
         use SegmentState::*;
         matches!(

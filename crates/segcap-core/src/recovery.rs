@@ -12,7 +12,9 @@
 //!   logged, plus one `segment_lost` event per lost segment with detail
 //!   `{"index": n, "reason": "..."}` (forwarded to the server by the uploader).
 //!
-//! Sealed segments whose file is missing are marked `Lost` the same way.
+//! Sealed segments whose file is missing are not decided here: they are
+//! listed as deferred and left to the uploader, which gives a missing
+//! file a grace period (kept in the journal) before it gives it up.
 //! Files in a session dir that match the segcap naming pattern but are
 //! unknown to the journal are deleted; any other file is left alone.
 //! Segments already sealed or uploading are left for the uploader to resume.
@@ -26,8 +28,10 @@
 //!   unmounted drive, a renamed folder). The session is reported in
 //!   `sessions_skipped`, marked `Interrupted` if it was recording, and its
 //!   segments are left untouched for a later run.
-//! - A segment whose file is missing is tombstoned only if the file's own
-//!   directory exists, so "cannot see it" is never mistaken for "gone".
+//! - A segment that was being recorded and whose file is missing is
+//!   tombstoned only if the file's own directory exists, so "cannot see
+//!   it" is never mistaken for "gone". A segment that was sealed is never
+//!   tombstoned here for a missing file (see above).
 //! - Never delete a file that any journal row refers to, including rows
 //!   tombstoned because their file was missing: if such a file reappears it
 //!   is kept for a human to look at.
@@ -49,9 +53,9 @@
 //! - `crash_recovered` detail: `{"salvaged": [indices], "lost": [indices],
 //!   "deferred": [indices], "bytes_dropped": n}` for what this run did in
 //!   that session; `deferred` lists segments left for a later run.
-//! - Segments in `Uploading` whose file is missing are also marked `Lost`:
-//!   the upload cannot finish without the bytes. `Uploaded` and `Verified`
-//!   segments no longer need their local file.
+//! - Segments in `Uploading` whose file is missing are left to the
+//!   uploader like sealed ones. `Uploaded` and `Verified` segments no
+//!   longer need their local file.
 //! - Only sessions that can need work are loaded
 //!   ([`Journal::sessions_needing_recovery`]), so startup cost does not grow
 //!   with history.
@@ -213,9 +217,14 @@ fn recover_segment(
             }
         }
         _ if !file_present => {
-            // Sealed or uploading, file gone. The sidecar is kept: a row
-            // still refers to it and nothing here proves it is useless.
-            lose_segment(journal, seg, "segment file missing")?;
+            // Sealed or uploading, and the file is not there right now.
+            // Not decided here: a file that is briefly out of its folder
+            // at startup would be tombstoned within the second. The
+            // uploader gives it its grace period, measured from the
+            // first look that found it gone and kept in the journal.
+            tracing::warn!(%id, index = seg.index, "sealed segment file not found; left to the uploader");
+            out.deferred.push(seg.index);
+            return Ok(());
         }
         _ => return Ok(()),
     }
@@ -517,23 +526,29 @@ mod tests {
         std::fs::remove_file(f.sdir.join(segment_file_name(2))).unwrap();
 
         let r = recover(&f.journal).unwrap();
-        assert_eq!(r.segments_lost, vec![(f.id, 0), (f.id, 1), (f.id, 2)]);
-        for i in 0..3 {
+        assert_eq!(r.segments_lost, vec![(f.id, 0), (f.id, 1)]);
+        for i in 0..2 {
             let row = f.journal.segment(f.id, i).unwrap().unwrap();
             assert_eq!(row.state, SegmentState::Lost);
             assert!(row.last_error.is_some());
             assert!(!row.path.exists());
-            // Crash leftovers are deleted; the sidecar of a sealed segment
-            // whose video vanished is kept (never delete what a row names).
-            assert_eq!(row.events_path.exists(), i == 2);
+            // Crash leftovers are deleted.
+            assert!(!row.events_path.exists());
         }
+        // The sealed segment whose video vanished is not decided at
+        // startup: the uploader gives the file its grace period. Its
+        // sidecar is kept (never delete what a row names).
+        let row = f.journal.segment(f.id, 2).unwrap().unwrap();
+        assert_eq!(row.state, SegmentState::Sealed);
+        assert!(row.events_path.exists());
         let events = event_kinds(&f);
         let lost: Vec<_> = events.iter().filter(|(k, _)| k == "segment_lost").collect();
-        assert_eq!(lost.len(), 3);
+        assert_eq!(lost.len(), 2);
         assert_eq!(lost[0].1["index"], 0);
         assert!(lost[0].1["reason"].is_string());
         let crash = events.iter().find(|(k, _)| k == "crash_recovered").unwrap();
-        assert_eq!(crash.1["lost"], serde_json::json!([0, 1, 2]));
+        assert_eq!(crash.1["lost"], serde_json::json!([0, 1]));
+        assert_eq!(crash.1["deferred"], serde_json::json!([2]));
 
         assert!(recover(&f.journal).unwrap().is_empty());
         assert_eq!(event_kinds(&f).len(), events.len());
