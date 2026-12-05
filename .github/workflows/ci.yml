@@ -104,6 +104,15 @@ jobs:
       - name: Capture, kill, recover
         shell: pwsh
         run: scripts/ci-capture.ps1 -Out "$env:RUNNER_TEMP\segcap-ci"
+      # Software-encoder overhead baseline (see docs/benchmark.md). Fails only
+      # when the recorder itself fails; there is no performance threshold,
+      # shared runners are too noisy for one.
+      - name: Overhead benchmark
+        shell: pwsh
+        run: |
+          target\release\segcap-bench.exe --seconds 20 --fps 30 --encoder sw --load ui --out "$env:RUNNER_TEMP\segcap-ci\bench"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content "$env:RUNNER_TEMP\segcap-ci\bench\bench.md" | Add-Content $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         if: always()
         with:

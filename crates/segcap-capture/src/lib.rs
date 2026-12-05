@@ -18,6 +18,7 @@
 //! workspace builds and tests on Linux CI.
 
 pub mod aac;
+pub mod bench;
 pub mod clock;
 pub mod coalesce;
 pub mod config;
