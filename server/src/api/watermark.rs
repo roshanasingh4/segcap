@@ -23,15 +23,21 @@ pub struct WatermarkQuery {
     pub wait: Option<f64>,
 }
 
-/// Whether an `If-None-Match` header names `etag` (or is `*`).
-fn none_match(headers: &HeaderMap, etag: &str) -> bool {
+/// The entity tags an `If-None-Match` header lists, without `W/`.
+fn if_none_match(headers: &HeaderMap) -> Vec<String> {
     headers
         .get_all(header::IF_NONE_MATCH)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
-        .map(|v| v.trim().trim_start_matches("W/"))
-        .any(|v| v == etag || v == "*")
+        .map(|v| v.trim().trim_start_matches("W/").to_owned())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// Whether an `If-None-Match` header names `etag` (or is `*`).
+fn none_match(headers: &HeaderMap, etag: &str) -> bool {
+    if_none_match(headers).iter().any(|v| v == etag || v == "*")
 }
 
 /// `GET /v1/sessions/{id}/watermark`. Viewer, or the device that owns the
@@ -69,9 +75,15 @@ pub async fn session_watermark(
     );
     let not_found = || ApiError::not_found("session not found");
     let view = match q.after {
-        Some(after) if !wait.is_zero() => watermark::wait_for_advance(&state, id, after, wait)
-            .await?
-            .ok_or_else(not_found)?,
+        Some(after) if !wait.is_zero() => {
+            let known: Vec<String> = if_none_match(&headers)
+                .into_iter()
+                .filter(|v| v != "*")
+                .collect();
+            watermark::wait_for_advance(&state, id, after, wait, &known)
+                .await?
+                .ok_or_else(not_found)?
+        }
         _ => watermark::load(&state, id).await?.ok_or_else(not_found)?,
     };
     let etag = view.etag();

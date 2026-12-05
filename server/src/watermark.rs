@@ -200,11 +200,11 @@ pub struct Watermark {
 }
 
 impl Watermark {
-    /// Changes whenever anything in the view other than `since` changes.
+    /// Changes whenever anything in the view changes.
     pub fn etag(&self) -> String {
         let b = self.blocked_on.as_ref();
         let text = format!(
-            "{}|{}|{}|{:?}|{}|{}|{}|{}",
+            "{}|{}|{}|{:?}|{}|{}|{}|{}|{}",
             self.final_through,
             self.lost_in_prefix,
             self.state,
@@ -213,6 +213,7 @@ impl Watermark {
             self.stale,
             b.map_or("", |b| b.state.as_str()),
             b.and_then(|b| b.error_code.as_deref()).unwrap_or(""),
+            b.and_then(|b| b.since).map_or(0, |t| t.timestamp_micros()),
         );
         format!(
             "\"wm-{}\"",
@@ -300,18 +301,30 @@ pub async fn wait_for_advance(
     session: Uuid,
     after: u32,
     wait: Duration,
+    known: &[String],
 ) -> sqlx::Result<Option<Watermark>> {
     // Subscribe before the first look, so nothing is missed in between.
     let mut rx = state.watermark_tx.subscribe();
     let Some(mut view) = load(state, session).await? else {
         return Ok(None);
     };
+    // What "changed" is measured against: the versions the caller says it
+    // has (so a change it missed between two requests answers at once),
+    // or else the view as it is now.
     let first = view.etag();
+    let changed = |v: &Watermark| {
+        let etag = v.etag();
+        if known.is_empty() {
+            etag != first
+        } else {
+            !known.contains(&etag)
+        }
+    };
     let deadline = tokio::time::Instant::now() + wait.min(MAX_WAIT);
     state.metrics.long_poll_started();
     let _guard = LongPollGuard(state);
     loop {
-        if view.final_through > after || view.complete || view.etag() != first {
+        if view.final_through > after || view.complete || changed(&view) {
             return Ok(Some(view));
         }
         let recheck = tokio::time::sleep(RECHECK_EVERY);

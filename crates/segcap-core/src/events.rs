@@ -27,12 +27,16 @@ pub struct JsonlSummary {
     /// The last valid line is an `input_logging` event with
     /// `enabled: false`: logging was paused when the file ended.
     pub ends_paused: bool,
+    /// Sum of `count` over `events_dropped` marker lines: events the
+    /// recorder says it had to discard while this file was written.
+    pub dropped: u64,
 }
 
 /// The fields of an event line the scanner cares about. Accepts any JSON
 /// object and nothing else.
 struct Probe {
     input_logging: Option<bool>,
+    dropped: u64,
 }
 
 impl<'de> Deserialize<'de> for Probe {
@@ -48,21 +52,28 @@ impl<'de> Deserialize<'de> for Probe {
                 #[serde(untagged)]
                 enum Loose {
                     Bool(bool),
+                    Count(u64),
                     Text(String),
                     Other(IgnoredAny),
                 }
-                let mut is_logging = false;
+                let mut kind = String::new();
                 let mut enabled = None;
+                let mut count = 0;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "type" => {
                             if let Loose::Text(t) = map.next_value()? {
-                                is_logging = t == "input_logging";
+                                kind = t;
                             }
                         }
                         "enabled" => {
                             if let Loose::Bool(b) = map.next_value()? {
                                 enabled = Some(b);
+                            }
+                        }
+                        "count" => {
+                            if let Loose::Count(n) = map.next_value()? {
+                                count = n;
                             }
                         }
                         _ => {
@@ -71,7 +82,8 @@ impl<'de> Deserialize<'de> for Probe {
                     }
                 }
                 Ok(Probe {
-                    input_logging: enabled.filter(|_| is_logging),
+                    input_logging: enabled.filter(|_| kind == "input_logging"),
+                    dropped: if kind == "events_dropped" { count } else { 0 },
                 })
             }
         }
@@ -105,6 +117,7 @@ impl JsonlScanner {
                     self.summary.last_input_logging = Some(enabled);
                 }
                 self.summary.ends_paused = p.input_logging == Some(false);
+                self.summary.dropped = self.summary.dropped.saturating_add(p.dropped);
             }
             Err(_) => self.summary.invalid += 1,
         }
@@ -246,6 +259,13 @@ mod tests {
         // `enabled` on another kind of event means nothing.
         let other = b"{\"type\":\"key\",\"enabled\":false}\n";
         assert_eq!(digest_bytes(other).1.last_input_logging, None);
+    }
+
+    #[test]
+    fn sums_drop_markers() {
+        let data = b"{\"type\":\"events_dropped\",\"count\":3}\n{\"type\":\"key\",\"count\":9}\n{\"count\":4,\"type\":\"events_dropped\"}\n{\"type\":\"events_dropped\",\"count\":\"x\"}\n";
+        let s = digest_bytes(data).1;
+        assert_eq!((s.valid, s.invalid, s.dropped), (4, 0, 7));
     }
 
     #[test]

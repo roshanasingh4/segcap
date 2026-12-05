@@ -189,6 +189,19 @@ impl TestServer {
         })
     }
 
+    /// Run one statement against the server's database, binding `id` as
+    /// `$1`: for tests in other crates that need to rearrange server
+    /// state (forget a session, change its owner) without depending on
+    /// the database driver.
+    pub async fn sql(&self, statement: &str, id: Uuid) -> u64 {
+        sqlx::query(statement)
+            .bind(id)
+            .execute(&self.state.db)
+            .await
+            .expect("test statement")
+            .rows_affected()
+    }
+
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url)
     }

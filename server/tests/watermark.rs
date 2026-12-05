@@ -408,6 +408,37 @@ async fn long_poll_wakes_on_advance_and_times_out_cleanly() {
         .unwrap();
     assert_eq!(r.status(), 200);
 
+    // A long poll that names the version the caller has waits while the
+    // view is that version (304 when the wait runs out), and answers at
+    // once when it is not: a change between two requests is never missed.
+    // (The first session is complete and never waits; use a fresh one.)
+    let sid2 = SessionId::new();
+    dev.register(sid2).await;
+    upload_segments(&dev, sid2, &[0]).await;
+    let path2 = format!("/v1/sessions/{sid2}/watermark");
+    let r = viewer.get_raw(&path2).await;
+    let etag2 = r.headers()["etag"].to_str().unwrap().to_owned();
+    let poll2 = |tag: String, wait: u32| {
+        let (viewer, path2) = (viewer.clone(), path2.clone());
+        async move {
+            viewer
+                .http
+                .get(format!("{}{path2}?after=0&wait={wait}", viewer.base))
+                .bearer_auth(&viewer.token)
+                .header("if-none-match", tag)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    let t = Instant::now();
+    assert_eq!(poll2(etag2.clone(), 1).await, 304);
+    assert!(t.elapsed() >= Duration::from_millis(900));
+    let t = Instant::now();
+    assert_eq!(poll2("\"wm-an-older-version\"".into(), 20).await, 200);
+    assert!(t.elapsed() < Duration::from_secs(3));
+
     // Bad parameters.
     for q in ["?wait=26", "?wait=-1", "?wait=x", "?after=-1", "?after=x"] {
         assert_eq!(viewer.get(&format!("{path}{q}")).await.0, 400, "{q}");
@@ -439,7 +470,7 @@ async fn another_server_process_wakes_through_notify() {
 
     let waiter = tokio::spawn({
         let other = other.clone();
-        async move { watermark::wait_for_advance(&other, sid.0, 0, Duration::from_secs(20)).await }
+        async move { watermark::wait_for_advance(&other, sid.0, 0, Duration::from_secs(20), &[]).await }
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!waiter.is_finished());
@@ -451,9 +482,10 @@ async fn another_server_process_wakes_through_notify() {
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
 
     // An unknown session is "not found", not a wait.
-    let none = watermark::wait_for_advance(&other, uuid::Uuid::now_v7(), 0, Duration::from_secs(5))
-        .await
-        .unwrap();
+    let none =
+        watermark::wait_for_advance(&other, uuid::Uuid::now_v7(), 0, Duration::from_secs(5), &[])
+            .await
+            .unwrap();
     assert!(none.is_none());
     stop.cancel();
     listener.await.unwrap();
