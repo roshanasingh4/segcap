@@ -26,6 +26,7 @@ pub const STEPS_SCHEMA: &str = "message steps {
   OPTIONAL INT64 frame_before;
   OPTIONAL INT64 frame_after;
   OPTIONAL BYTE_ARRAY app (UTF8);
+  REQUIRED BYTE_ARRAY injected (UTF8);
 }";
 
 /// Written into the file's footer in place of the library's version, so
@@ -52,6 +53,9 @@ pub struct Step {
     pub frame_before: Option<i64>,
     pub frame_after: Option<i64>,
     pub app: Option<String>,
+    /// `none`, `some` or `all`: how much of the action's input the
+    /// recorder flagged as synthesised by software.
+    pub injected: String,
 }
 
 pub struct StepsWriter<W: Write + Send> {
@@ -76,8 +80,10 @@ impl<W: Write + Send> StepsWriter<W> {
     }
 
     pub fn push(&mut self, step: Step) -> anyhow::Result<()> {
-        self.bytes +=
-            step.kind.len() + step.params.len() + step.app.as_ref().map_or(0, String::len);
+        self.bytes += step.kind.len()
+            + step.params.len()
+            + step.app.as_ref().map_or(0, String::len)
+            + step.injected.len();
         self.rows.push(step);
         if self.rows.len() >= ROW_GROUP_ROWS || self.bytes >= ROW_GROUP_BYTES {
             self.flush()?;
@@ -117,10 +123,16 @@ impl<W: Write + Send> StepsWriter<W> {
                         .typed::<Int64Type>()
                         .write_batch(&values, None, None)?;
                 }
-                2 | 3 => {
+                2 | 3 | 10 => {
                     let values: Vec<ByteArray> = rows
                         .iter()
-                        .map(|r| text(if index == 2 { &r.kind } else { &r.params }))
+                        .map(|r| {
+                            text(match index {
+                                2 => &r.kind,
+                                3 => &r.params,
+                                _ => &r.injected,
+                            })
+                        })
                         .collect();
                     column
                         .typed::<ByteArrayType>()
@@ -156,7 +168,7 @@ impl<W: Write + Send> StepsWriter<W> {
             index += 1;
         }
         anyhow::ensure!(
-            index == 10,
+            index == 11,
             "internal error: the steps schema lost a column"
         );
         group.close()?;
@@ -189,6 +201,7 @@ mod tests {
             frame_before: (n % 5 != 0).then_some(n * 7),
             frame_after: (n % 6 != 0).then_some(n * 7 + 2),
             app: (n % 7 != 0).then(|| format!("app{}.exe", n % 2)),
+            injected: ["none", "some", "all"][(n % 3) as usize].into(),
         }
     }
 
@@ -229,7 +242,8 @@ mod tests {
                 "clip",
                 "frame_before",
                 "frame_after",
-                "app"
+                "app",
+                "injected"
             ]
         );
         for (n, row) in reader.get_row_iter(None).unwrap().enumerate() {
@@ -251,6 +265,7 @@ mod tests {
                     long(want.frame_before),
                     long(want.frame_after),
                     text(want.app),
+                    Field::Str(want.injected),
                 ]
             );
         }

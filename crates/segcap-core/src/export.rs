@@ -28,7 +28,23 @@
 //! renumbered 1..N per clip. Timestamps stay session absolute.
 //!
 //! A new clip starts after a gap, when the next segment does not begin
-//! exactly where the previous one ended, or when the init section changes.
+//! exactly where the previous one ended (the recorder dropped frames, or
+//! was stopped and resumed), or when the init section changes. Inside a
+//! clip, frame times never skip.
+//!
+//! # What the events say beyond input
+//!
+//! The recorder also writes context events (see
+//! [`crate::model::InputEventKind`]). The exporter copies them like any
+//! event and uses them where they change what the derived files mean:
+//! `display_geometry` fills [`Manifest::display`] and maps pointer
+//! positions of actions to video pixels; `pointer_monitor` says whether
+//! an action is on the recorded monitor; `session_locked` and
+//! `input_blind` spans interrupt actions and become episodes of their
+//! own kind; `video_gap` names the clip boundary it explains. The
+//! `injected` flag of input events is carried into actions, steps and
+//! episodes. Event types this build does not know pass through
+//! untouched unless something is redacted.
 //!
 //! # Guarantees
 //!
@@ -56,16 +72,19 @@
 //!   checked or saturating. Nothing here panics on bad bytes.
 
 use crate::actions::{
-    Action, ActionKind, ActionThresholds, RawEvent, Reducer, ReducerOptions, VideoContext,
+    Action, ActionKind, ActionThresholds, Injected, RawEvent, Reducer, ReducerOptions, VideoContext,
 };
 use crate::episodes::{
-    Episode, EpisodeClip, EpisodeThresholds, FocusTotals, Segmenter, DEFAULT_IDLE_GAP_HNS,
-    MIN_IDLE_GAP_HNS,
+    ActionFacts, Episode, EpisodeClip, EpisodeThresholds, FocusTotals, Segmenter,
+    DEFAULT_IDLE_GAP_HNS, MIN_IDLE_GAP_HNS,
 };
 use crate::fmp4::{self, VIDEO_TIMESCALE};
 use crate::fsutil;
 use crate::journal::{Journal, SegmentRow};
-use crate::model::{SegmentIndex, SegmentState, SessionId, SessionMeta, VideoCodec, HNS_PER_SEC};
+use crate::model::{
+    DisplayGeometry, InputEventKind, PixelRect, SegmentIndex, SegmentState, SessionId, SessionMeta,
+    VideoCodec, HNS_PER_SEC,
+};
 use crate::steps::{Step, StepsWriter, STEPS_SCHEMA};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -79,7 +98,7 @@ use std::path::{Path, PathBuf};
 
 /// Version of the export layout and of `manifest.json`. Bumped on any
 /// change a reader could notice.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const EVENTS_FILE: &str = "events.jsonl";
 pub const ACTIONS_FILE: &str = "actions.jsonl";
@@ -280,6 +299,10 @@ pub struct Manifest {
     /// skipped because it was still recording.
     pub complete: bool,
     pub session: ManifestSession,
+    /// What the video shows and how pointer coordinates map onto it, from
+    /// the session's first `display_geometry` event. `null` for a session
+    /// recorded without one (or exported without it).
+    pub display: Option<Display>,
     pub clock: ManifestClock,
     pub redaction: Redaction,
     /// How the derived files were made from the events.
@@ -312,6 +335,88 @@ pub struct ManifestSession {
     pub encoder_name: String,
     pub hardware_encoder: bool,
     pub os_version: String,
+}
+
+/// The recorded monitor and the video made from it, as the first
+/// `display_geometry` event of the export describes them. Later events
+/// of that type (`geometry_events` counts them all) replace it from their
+/// time on; they are in `events.jsonl`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Display {
+    /// `i` of the event in `events.jsonl` this was read from.
+    pub source_event: u64,
+    /// `display_geometry` events in the export. More than one means the
+    /// geometry changed during the session.
+    pub geometry_events: u64,
+    /// Stable id of the recorded monitor; `focus_change` events name the
+    /// monitor of the focused window by the same id.
+    pub monitor_id: String,
+    /// The recorded monitor in virtual-desktop physical pixels, the
+    /// coordinate space of `x` and `y` in events and actions.
+    pub monitor_rect: PixelRect,
+    /// Size of the video frame.
+    pub output_width: u32,
+    pub output_height: u32,
+    /// Where the monitor's image sits inside the video frame; the rest is
+    /// black. `null` if the recorder did not say, in which case
+    /// coordinates cannot be mapped to video pixels.
+    pub content_rect: Option<PixelRect>,
+    /// Size of the captured image before scaling; `null` if not recorded.
+    pub native_width: Option<u32>,
+    pub native_height: Option<u32>,
+    /// Display scaling: effective DPI / 96.
+    pub dpi_scale: Option<f32>,
+    pub rotation_degrees: u32,
+    pub refresh_hz: Option<f32>,
+    pub hdr_active: Option<bool>,
+    /// `wgc` or `dxgi_duplication`; `null` if not recorded.
+    pub capture_method: Option<String>,
+    /// Whether the mouse cursor is drawn into the frames.
+    pub cursor_in_video: bool,
+    /// Input locale at the time of the event, eight hex digits: keyboard
+    /// layout in the high half, language id in the low half. A snapshot.
+    pub keyboard_layout: Option<String>,
+    /// Local time minus UTC at session start, in minutes.
+    pub utc_offset_minutes: Option<i32>,
+    /// How to map `x`, `y` to a video pixel with the fields above.
+    pub mapping: String,
+}
+
+/// Longest monitor id copied into the manifest.
+const MAX_MONITOR_ID_CHARS: usize = 260;
+const DISPLAY_MAPPING_RULE: &str = "a point (x, y) outside monitor_rect is not in the video;      otherwise x_video = content_rect.left + min(floor((x - monitor_rect.left) *      content_rect.width / monitor_rect.width), content_rect.width - 1), and the same for y      with top and height";
+
+impl Display {
+    fn new(source_event: u64, g: &DisplayGeometry) -> Self {
+        let word = |s: &str, max: usize| {
+            (!s.is_empty()).then(|| s.chars().filter(|c| !c.is_control()).take(max).collect())
+        };
+        let layout = g
+            .keyboard_layout
+            .as_deref()
+            .filter(|l| l.len() == 8 && l.bytes().all(|b| b.is_ascii_hexdigit()));
+        Self {
+            source_event,
+            geometry_events: 1,
+            monitor_id: word(&g.monitor_id, MAX_MONITOR_ID_CHARS).unwrap_or_default(),
+            monitor_rect: g.monitor_rect,
+            output_width: g.output_width,
+            output_height: g.output_height,
+            content_rect: (g.content_rect.width > 0 && g.content_rect.height > 0)
+                .then_some(g.content_rect),
+            native_width: (g.native_width > 0).then_some(g.native_width),
+            native_height: (g.native_height > 0).then_some(g.native_height),
+            dpi_scale: g.dpi_scale.filter(|v| v.is_finite()),
+            rotation_degrees: g.rotation_degrees,
+            refresh_hz: g.refresh_hz.filter(|v| v.is_finite()),
+            hdr_active: g.hdr_active,
+            capture_method: word(&g.capture_method, 32),
+            cursor_in_video: g.cursor_in_video,
+            keyboard_layout: layout.map(str::to_ascii_lowercase),
+            utc_offset_minutes: g.utc_offset_minutes,
+            mapping: DISPLAY_MAPPING_RULE.to_string(),
+        }
+    }
 }
 
 /// How to read every time in the export.
@@ -387,7 +492,7 @@ pub struct Clip {
     pub first_segment: SegmentIndex,
     pub last_segment: SegmentIndex,
     /// Why this clip does not continue the previous one: `session_start`,
-    /// `gap`, `time_discontinuity` or `init_change`.
+    /// `gap`, `video_gap`, `time_discontinuity` or `init_change`.
     pub starts_after: String,
     pub width: u32,
     pub height: u32,
@@ -1101,6 +1206,26 @@ struct Event {
     body: String,
 }
 
+impl Event {
+    /// True for a `video_gap` event whose stretch without video overlaps
+    /// `hole` (start and end of a hole between two segments, in HNS): the
+    /// recorder's own statement that frames were dropped there.
+    fn declares_video_gap(&self, hole: (i64, i64)) -> bool {
+        if self.kind != "video_gap" {
+            return false;
+        }
+        let Ok(fields) = serde_json::from_str::<serde_json::Value>(&format!("{{{}}}", self.body))
+        else {
+            return false;
+        };
+        let field = |name: &str| fields.get(name).and_then(serde_json::Value::as_i64);
+        let (Some(start), Some(duration)) = (field("start_hns"), field("duration_hns")) else {
+            return false;
+        };
+        start < hole.1 && start.saturating_add(duration) > hole.0
+    }
+}
+
 /// Canonical JSON: object keys in byte order at every depth, so the output
 /// does not depend on how serde_json happens to be configured.
 fn write_canonical(out: &mut String, v: &serde_json::Value) {
@@ -1160,35 +1285,172 @@ fn blank_titles(v: &mut serde_json::Value) {
 }
 
 const MODIFIER_FIELDS: [&str; 4] = ["alt", "ctrl", "shift", "win"];
+/// Longest identifier (a monitor id, a device name) the allowlist keeps.
+const MAX_IDENTIFIER_BYTES: usize = 260;
+/// Longest short word (a capture method, an endpoint tag) it keeps.
+const MAX_WORD_BYTES: usize = 32;
+
+fn is_integer(v: &serde_json::Value) -> bool {
+    v.is_i64() || v.is_u64()
+}
+
+/// A string the recorder takes from the system to name a device, not
+/// from anything the person wrote: printable ASCII without a space. A
+/// window title or a sentence does not have that shape. (An empty one is
+/// what the recorder writes when the system gave no name.)
+fn is_identifier(v: &serde_json::Value, max: usize) -> bool {
+    v.as_str()
+        .is_some_and(|s| s.len() <= max && s.bytes().all(|b| b.is_ascii_graphic()))
+}
+
+/// An audio mix format as the recorder writes it: `48000 Hz 2 ch F32`.
+fn is_audio_format(v: &serde_json::Value) -> bool {
+    let Some(s) = v.as_str() else {
+        return false;
+    };
+    let parts: Vec<&str> = s.split(' ').collect();
+    let digits = |p: &str, max: usize| {
+        !p.is_empty() && p.len() <= max && p.bytes().all(|b| b.is_ascii_digit())
+    };
+    matches!(parts.as_slice(), [rate, "Hz", channels, "ch", sample]
+        if digits(rate, 7)
+            && digits(channels, 3)
+            && !sample.is_empty()
+            && sample.len() <= 16
+            && sample.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Keep of a `{left, top, width, height}` object what belongs in one.
+/// False if `v` is not an object at all.
+fn keep_rect(v: &mut serde_json::Value, dropped: &mut Dropped) -> bool {
+    let serde_json::Value::Object(rect) = v else {
+        return false;
+    };
+    let before = rect.len();
+    rect.retain(|k, v| match k.as_str() {
+        "left" | "top" => is_integer(v),
+        "width" | "height" => v.is_u64(),
+        _ => false,
+    });
+    dropped.fields += (before - rect.len()) as u64;
+    true
+}
+
+/// Keep of a monitor list what belongs in one: objects with an id, a
+/// name, a rectangle and the primary flag.
+fn keep_topology(v: &mut serde_json::Value, dropped: &mut Dropped) -> bool {
+    let serde_json::Value::Array(monitors) = v else {
+        return false;
+    };
+    let before = monitors.len();
+    monitors.retain(serde_json::Value::is_object);
+    dropped.fields += (before - monitors.len()) as u64;
+    for monitor in monitors.iter_mut().filter_map(|m| m.as_object_mut()) {
+        let before = monitor.len();
+        let mut inner = Dropped::default();
+        monitor.retain(|k, v| match k.as_str() {
+            "id" | "name" => is_identifier(v, MAX_IDENTIFIER_BYTES),
+            "rect" => keep_rect(v, &mut inner),
+            "primary" => v.is_boolean(),
+            _ => false,
+        });
+        dropped.fields += inner.fields + (before - monitor.len()) as u64;
+    }
+    true
+}
 
 /// The allowlist used when anything is redacted: is `field` a field the
 /// recorder writes for events of type `kind`, with a value of the kind
-/// the recorder writes? Numbers, booleans and a closed set of words
-/// cannot smuggle text; `app` and `title` are the only free strings.
-fn field_allowed(kind: &str, field: &str, v: &serde_json::Value) -> bool {
-    let integer = v.is_i64() || v.is_u64();
+/// the recorder writes? Numbers, booleans and closed sets of words cannot
+/// smuggle text; `app` and `title` are the only free strings, and device
+/// identifiers must look like identifiers. Inside a value that is an
+/// object or a list (`modifiers`, a rectangle, `topology`) the same
+/// applies one level down: what does not belong is removed from it and
+/// counted in `dropped`.
+fn field_allowed(
+    kind: &str,
+    field: &str,
+    v: &mut serde_json::Value,
+    dropped: &mut Dropped,
+) -> bool {
     match (kind, field) {
-        ("mouse_move" | "mouse_button" | "mouse_wheel", "x" | "y") => integer,
-        ("mouse_wheel", "delta") | ("key", "vk" | "scan") | ("focus_change", "pid") => integer,
+        ("mouse_move" | "mouse_button" | "mouse_wheel" | "pointer_monitor", "x" | "y") => {
+            is_integer(v)
+        }
+        ("mouse_wheel", "delta") | ("key", "vk" | "scan") | ("focus_change", "pid") => {
+            is_integer(v)
+        }
         ("mouse_button" | "key", "down") => v.is_boolean(),
+        ("mouse_button" | "mouse_wheel" | "key", "injected") => v.is_boolean(),
         ("mouse_wheel", "horizontal") | ("input_logging", "enabled") => v.is_boolean(),
         ("mouse_button", "button") => {
             matches!(v.as_str(), Some("left" | "right" | "middle" | "x1" | "x2"))
         }
-        ("key", "modifiers") => v.is_object(),
+        ("key", "modifiers") => {
+            let serde_json::Value::Object(mods) = v else {
+                return false;
+            };
+            let before = mods.len();
+            mods.retain(|k, v| MODIFIER_FIELDS.contains(&k.as_str()) && v.is_boolean());
+            dropped.fields += (before - mods.len()) as u64;
+            true
+        }
         ("focus_change", "app" | "title") => v.is_string(),
+        ("focus_change", "rect") => keep_rect(v, dropped),
+        ("focus_change" | "display_geometry", "monitor_id") => {
+            is_identifier(v, MAX_IDENTIFIER_BYTES)
+        }
+        ("pointer_monitor", "on_captured") => v.is_boolean(),
+        ("input_blind", "foreground_elevated") => v.is_boolean(),
+        ("audio_endpoint", "state") => {
+            matches!(
+                v.as_str(),
+                Some("opened" | "lost" | "restored" | "unavailable")
+            )
+        }
+        ("audio_endpoint", "device") => is_identifier(v, MAX_WORD_BYTES),
+        ("audio_endpoint", "format") => is_audio_format(v),
+        ("video_gap", "start_hns" | "duration_hns") => is_integer(v),
+        ("video_gap", "dropped_frames") => v.is_u64(),
+        ("video_gap", "cause") => {
+            matches!(v.as_str(), Some("writer_backpressure" | "capture_stalled"))
+        }
+        ("display_geometry", "monitor_rect" | "content_rect") => keep_rect(v, dropped),
+        (
+            "display_geometry",
+            "output_width" | "output_height" | "native_width" | "native_height"
+            | "rotation_degrees",
+        ) => v.is_u64(),
+        ("display_geometry", "monitor_name") => is_identifier(v, MAX_IDENTIFIER_BYTES),
+        ("display_geometry", "dpi_scale" | "refresh_hz") => v.is_number(),
+        ("display_geometry", "hdr_active" | "cursor_in_video") => v.is_boolean(),
+        ("display_geometry", "capture_method") => is_identifier(v, MAX_WORD_BYTES),
+        ("display_geometry", "keyboard_layout") => v
+            .as_str()
+            .is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+        ("display_geometry", "utc_offset_minutes") => is_integer(v),
+        ("display_geometry", "topology") => keep_topology(v, dropped),
         _ => false,
     }
 }
 
-/// Event types the allowlist keeps (the variants of `InputEventKind`).
-const KNOWN_EVENT_TYPES: [&str; 6] = [
+/// Event types the allowlist keeps: the variants of `InputEventKind`
+/// that the recorder writes.
+const KNOWN_EVENT_TYPES: [&str; 14] = [
     "mouse_move",
     "mouse_button",
     "mouse_wheel",
     "key",
     "focus_change",
     "input_logging",
+    "display_geometry",
+    "pointer_monitor",
+    "session_locked",
+    "session_unlocked",
+    "input_blind",
+    "input_restored",
+    "audio_endpoint",
+    "video_gap",
 ];
 
 /// Parse one sidecar line. `Ok(None)` means the event is redacted away.
@@ -1226,13 +1488,8 @@ fn parse_event(
             return Ok(None);
         }
         let before = map.len();
-        map.retain(|k, v| field_allowed(&kind, k, v));
+        map.retain(|k, v| field_allowed(&kind, k, v, dropped));
         dropped.fields += (before - map.len()) as u64;
-        if let Some(serde_json::Value::Object(mods)) = map.get_mut("modifiers") {
-            let before = mods.len();
-            mods.retain(|k, v| MODIFIER_FIELDS.contains(&k.as_str()) && v.is_boolean());
-            dropped.fields += (before - mods.len()) as u64;
-        }
     }
     if opts.no_titles {
         // The allowlist already leaves `title` as the only place a title
@@ -1656,8 +1913,23 @@ impl Builder<'_> {
         let reason = match &self.open {
             _ if self.hole => Some("gap"),
             None => Some("session_start"),
+            // A hole in time between two segments that are both here is
+            // never joined over, whatever else differs: frame indices
+            // and times inside a clip must not skip.
+            Some(c) if c.end != start => {
+                let hole = (ticks_to_hns(c.end), ticks_to_hns(start));
+                let declared = self
+                    .held
+                    .iter()
+                    .chain(&p.events)
+                    .any(|e| e.declares_video_gap(hole));
+                Some(if declared {
+                    "video_gap"
+                } else {
+                    "time_discontinuity"
+                })
+            }
             Some(c) if c.init != p.init => Some("init_change"),
-            Some(c) if c.end != start => Some("time_discontinuity"),
             Some(_) => None,
         };
         if let Some(starts_after) = reason {
@@ -1877,13 +2149,26 @@ impl JsonlReader {
 }
 
 /// Ticks at which the video stops for a while: the end of every clip the
-/// next one does not continue without a hole.
-fn video_breaks(clips: &[Clip]) -> Vec<i64> {
+/// next one does not continue without a hole. With each, whether events
+/// may be missing there as well (segments were left out, or the recorder
+/// was stopped), which is not so for a hole the recorder declared with a
+/// `video_gap` event.
+fn video_breaks(clips: &[Clip]) -> (Vec<i64>, Vec<bool>) {
     clips
         .windows(2)
         .filter(|w| w[1].starts_after == "gap" || w[1].start_ticks != w[0].end_ticks)
-        .map(|w| i64::try_from(w[0].end_ticks).unwrap_or(i64::MAX))
-        .collect()
+        .map(|w| {
+            let at = i64::try_from(w[0].end_ticks).unwrap_or(i64::MAX);
+            (at, w[1].starts_after != "video_gap")
+        })
+        .unzip()
+}
+
+/// What the pass over the events that makes the actions also learns.
+struct Derived {
+    actions: FileEntry,
+    primary_app: Option<String>,
+    display: Option<Display>,
 }
 
 /// Reduce the finished `events.jsonl` to `actions.jsonl`.
@@ -1893,8 +2178,8 @@ fn derive_actions(
     timelines: &[Timeline],
     opts: &ExportOptions,
     totals: &mut Totals,
-) -> anyhow::Result<(FileEntry, Option<String>)> {
-    let breaks = video_breaks(clips);
+) -> anyhow::Result<Derived> {
+    let (breaks, events_lost) = video_breaks(clips);
     let frame_at_or_after = |clip: u32, tick: i64| {
         let t = timelines.get(clip as usize)?;
         let k = t.frame_at_or_after(u64::try_from(tick).unwrap_or(0))?;
@@ -1910,6 +2195,7 @@ fn derive_actions(
         VideoContext {
             frame_at_or_after: &frame_at_or_after,
             breaks: &breaks,
+            events_lost: &events_lost,
             tick_of: &tick_of,
         },
     );
@@ -1929,20 +2215,31 @@ fn derive_actions(
         Ok(())
     };
     let mut focus = FocusTotals::default();
+    let mut display: Option<Display> = None;
     let mut events = JsonlReader::open(root.join(EVENTS_FILE))?;
     while let Some(e) = events.next_event()? {
         focus.event(&e);
+        if let Some(InputEventKind::DisplayGeometry(g)) = &e.kind {
+            match &mut display {
+                Some(d) => d.geometry_events += 1,
+                None => display = Some(Display::new(e.i, g)),
+            }
+        }
         reducer.push(&e, &mut ready);
         write(&mut ready, totals)?;
     }
     reducer.finish(&mut ready);
     write(&mut ready, totals)?;
-    Ok((out.finish()?, focus.primary()))
+    Ok(Derived {
+        actions: out.finish()?,
+        primary_app: focus.primary(),
+        display,
+    })
 }
 
 /// Fields every action has. What an action has beyond these (and its
 /// modifiers and interruption) is its `params` in the steps table.
-const STEP_COLUMNS_OF_ACTION: [&str; 9] = [
+const STEP_COLUMNS_OF_ACTION: [&str; 10] = [
     "a",
     "type",
     "t_hns",
@@ -1952,6 +2249,7 @@ const STEP_COLUMNS_OF_ACTION: [&str; 9] = [
     "frame_before",
     "frame_after",
     "app",
+    "injected",
 ];
 
 /// The steps row of one line of `actions.jsonl`.
@@ -1977,6 +2275,7 @@ fn step_of(action: &serde_json::Value, episode: u64) -> Option<Step> {
         frame_before: long("frame_before"),
         frame_after: long("frame_after"),
         app: map.get("app").and_then(|a| a.as_str()).map(str::to_string),
+        injected: map.get("injected")?.as_str()?.to_string(),
     })
 }
 
@@ -1999,6 +2298,7 @@ fn derive_episodes(
             end_hns: c.start_hns.saturating_add(c.duration_hns),
             after_gap: c.starts_after == "gap",
             after_hole: n > 0 && clips[n - 1].end_ticks != c.start_ticks,
+            after_video_gap: c.starts_after == "video_gap",
         })
         .collect();
     let trailing_gap = match (gaps.last(), clips.last()) {
@@ -2047,13 +2347,18 @@ fn derive_episodes(
         while let Some(a) = &action {
             let first = a["events"][0].as_u64();
             let kind = a["type"].as_str().and_then(ActionKind::parse);
-            let (Some(first), Some(kind)) = (first, kind) else {
+            let injected = a["injected"].as_str().and_then(Injected::parse);
+            let (Some(first), Some(kind), Some(injected)) = (first, kind, injected) else {
                 anyhow::bail!("internal error: bad line in {ACTIONS_FILE}");
             };
             if first >= before {
                 break;
             }
-            let episode = segmenter.action(kind);
+            let episode = segmenter.action(ActionFacts {
+                kind,
+                injected,
+                off_screen: a["on_screen"] == false,
+            });
             let step = step_of(a, episode)
                 .with_context(|| format!("internal error: bad line in {ACTIONS_FILE}"))?;
             steps.push(step)?;
@@ -2155,7 +2460,11 @@ fn build(
     } = b;
     files.push(events_out.finish()?);
     files.push(segments_out.finish()?);
-    let (actions, primary_app) = derive_actions(root, &clips, &timelines, opts, &mut totals)?;
+    let Derived {
+        actions,
+        primary_app,
+        display,
+    } = derive_actions(root, &clips, &timelines, opts, &mut totals)?;
     files.push(actions);
     files.extend(derive_episodes(
         root,
@@ -2189,6 +2498,7 @@ fn build(
             hardware_encoder: meta.hardware_encoder,
             os_version: meta.os_version.clone(),
         },
+        display,
         clock: ManifestClock {
             unit: "hns".into(),
             hns_per_second: HNS_PER_SEC,
@@ -2616,6 +2926,7 @@ fn dataset_card(m: &Manifest) -> String {
             .as_deref()
             .map_or("not known (focus was never reported)".into(), cell),
     );
+    c.push_str(&card_display(m.display.as_ref()));
     let settle = m.derivation.action_thresholds.post_action_settle_hns;
     let _ = write!(
         c,
@@ -2656,7 +2967,7 @@ fn dataset_card(m: &Manifest) -> String {
         r.fields_dropped_unknown,
         yes_no(m.derivation.reconstruct_text),
     );
-    c.push_str(CARD_LIMITATIONS);
+    c.push_str(&card_limitations(m.display.as_ref()));
     let p = &m.provenance;
     let _ = write!(
         c,
@@ -2692,24 +3003,117 @@ fn dataset_card(m: &Manifest) -> String {
     c
 }
 
-const CARD_LIMITATIONS: &str = "## Known limitations
+fn rect(r: &PixelRect) -> String {
+    format!("{} x {} at ({}, {})", r.width, r.height, r.left, r.top)
+}
 
-- **One monitor.** The video is one monitor. Input on other monitors is in the events, with
-  coordinates outside the picture, and has no matching pixels.
-- **The cursor may or may not be in the pixels.** Whether the capture method draws the
-  pointer into the frames depends on how the session was recorded, and the session metadata
-  does not record which. Check a frame before relying on either.
-- **Coordinates are virtual-desktop physical pixels.** Monitor position, size and scaling
-  are not in the session metadata yet. A mouse coordinate maps exactly onto a pixel of the
-  video only for a single monitor at the origin, captured without scaling.
-- **Key codes depend on the keyboard layout, which is not recorded.** `vk` and `scan` are
-  what the system reported. Key names and reconstructed text assume a US layout.
+/// The card's section on the recorded monitor.
+fn card_display(display: Option<&Display>) -> String {
+    use std::fmt::Write as _;
+    let mut c = String::from("## Display\n\n");
+    let Some(d) = display else {
+        c.push_str(
+            "The session has no `display_geometry` event: which monitor was recorded, how it\n\
+             maps onto the video, whether the cursor is in the frames and which keyboard layout\n\
+             was in use are not known (`display` in the manifest is `null`).\n\n",
+        );
+        return c;
+    };
+    let number = |v: Option<f32>| v.map_or("not recorded".to_string(), |v| v.to_string());
+    let text = |v: &Option<String>| v.as_deref().map_or("not recorded".to_string(), cell);
+    let _ = write!(
+        c,
+        "From the first `display_geometry` event (`display` in the manifest).\n\n\
+         | | |\n| --- | --- |\n\
+         | Recorded monitor | {} in virtual-desktop physical pixels, the space of `x` and `y` |\n\
+         | Video frame | {} x {} |\n\
+         | Monitor image inside the frame | {} |\n\
+         | Display scaling | {} |\n\
+         | Rotation, refresh rate | {} degrees, {} Hz |\n\
+         | Capture method | {} |\n\
+         | Cursor drawn into the frames | {} |\n\
+         | Keyboard layout at the start | {} |\n\
+         | `display_geometry` events | {} |\n\n",
+        rect(&d.monitor_rect),
+        d.output_width,
+        d.output_height,
+        d.content_rect.as_ref().map_or(
+            "not recorded: coordinates cannot be mapped".to_string(),
+            rect
+        ),
+        number(d.dpi_scale),
+        d.rotation_degrees,
+        number(d.refresh_hz),
+        text(&d.capture_method),
+        yes_no(d.cursor_in_video),
+        text(&d.keyboard_layout),
+        d.geometry_events,
+    );
+    if d.geometry_events > 1 {
+        c.push_str(
+            "The geometry changed during the session. The table is the first state; each\n\
+             later `display_geometry` event in `events.jsonl` holds from its time on, and the\n\
+             mapped coordinates of actions (`x_video`, `y_video`) follow them.\n\n",
+        );
+    }
+    c
+}
+
+/// The card's limitations. Three of them only hold for a session whose
+/// display geometry was not recorded.
+fn card_limitations(display: Option<&Display>) -> String {
+    let mut c = String::from("## Known limitations\n\n");
+    c.push_str(
+        "- **One monitor.** The video is one monitor. Input on other monitors is in the events,\n  \
+         with coordinates outside the picture, and has no matching pixels. Actions there have\n  \
+         `on_screen: false` where the recording says which monitor the pointer was on.\n",
+    );
+    match display {
+        None => c.push_str(
+            "- **The cursor may or may not be in the pixels.** Whether the capture method draws the\n  \
+             pointer into the frames depends on how the session was recorded, and this session\n  \
+             does not record which. Check a frame before relying on either.\n\
+             - **Coordinates are virtual-desktop physical pixels.** Monitor position, size and\n  \
+             scaling were not recorded for this session. A mouse coordinate maps exactly onto a\n  \
+             pixel of the video only for a single monitor at the origin, captured without scaling.\n\
+             - **Key codes depend on the keyboard layout, which is not recorded.** `vk` and `scan` are\n  \
+             what the system reported. Key names and reconstructed text assume a US layout.\n",
+        ),
+        Some(d) => {
+            if d.content_rect.is_none() {
+                c.push_str(
+                    "- **Coordinates cannot be mapped to video pixels.** The recorded geometry names the\n  \
+                     monitor but not where its image sits in the frame; `x` and `y` are virtual-desktop\n  \
+                     physical pixels and no action has `x_video`, `y_video`.\n",
+                );
+            }
+            c.push_str(
+                "- **Key names assume a US layout.** `vk` and `scan` are what the system reported. The\n  \
+                 layout above is a snapshot from when the geometry was recorded; the person can\n  \
+                 switch layouts at any time, and key names and reconstructed text ignore it.\n",
+            );
+        }
+    }
+    c.push_str(CARD_LIMITATIONS_COMMON);
+    c
+}
+
+const CARD_LIMITATIONS_COMMON: &str = "\
+- **Pixel thresholds are not scaled.** Drag and double-click distances are measured in the
+  pixels of the raw events, whatever the display scaling.
+- **Injected input is flagged, not removed.** Events synthesised by software carry
+  `injected: true`, and every action says whether none, some or all of its input was.
+  Nothing is filtered on it and the quality score ignores it.
+- **Input is not always observable.** While the workstation is locked (`locked` episodes)
+  or an elevated window has the focus (`input_blind` episodes) the recorder receives no
+  input; the video continues.
 - **Idle means no input.** An `idle` episode may be a render or a playback review with the
   screen changing throughout. The export does not look at pixels.
 - **Typing and single keys are told apart by timing only**, and actions by fixed thresholds
   (`derivation` in the manifest). The raw events are kept so this can be redone.
 - **Lost video is lost.** Gaps are listed, never filled; events of a lost segment are not
-  exported either.
+  exported either. Where the recorder dropped frames for up to two seconds, the frame
+  before the hole is held for that long inside the clip; a `video_gap` event says where.
 - **Timestamps are session relative.** The wall-clock start time is for display only.
 
 ";
@@ -2932,6 +3336,236 @@ mod tests {
             v.to_string(),
             r#"{"a":{"Window_Title":"","b":[{"tItLe":""}]},"keep":"y","title":""}"#
         );
+    }
+
+    #[test]
+    fn the_allowlist_knows_the_context_events_and_their_fields() {
+        let redact = ExportOptions {
+            no_titles: true,
+            no_keys: true,
+            ..Default::default()
+        };
+        let parse = |line: &str, opts: &ExportOptions| {
+            let mut dropped = Dropped::default();
+            let e = parse_event(line.as_bytes(), opts, &mut dropped).unwrap();
+            (e.map(|e| e.body), dropped)
+        };
+        // What the recorder writes survives redaction field for field.
+        let geometry = InputEventKind::DisplayGeometry(Box::new(DisplayGeometry {
+            monitor_id:
+                r"\\?\DISPLAY#DELA0EC#5&2d8f2a3&0&UID4357#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+                    .into(),
+            monitor_rect: PixelRect {
+                left: -1280,
+                top: 0,
+                width: 1280,
+                height: 1024,
+            },
+            output_width: 1920,
+            output_height: 1080,
+            content_rect: PixelRect {
+                left: 285,
+                top: 0,
+                width: 1350,
+                height: 1080,
+            },
+            native_width: 1280,
+            native_height: 1024,
+            monitor_name: r"\\.\DISPLAY2".into(),
+            dpi_scale: Some(1.25),
+            rotation_degrees: 0,
+            refresh_hz: Some(59.94),
+            hdr_active: Some(false),
+            capture_method: "wgc".into(),
+            cursor_in_video: true,
+            keyboard_layout: Some("04090409".into()),
+            utc_offset_minutes: Some(-480),
+            topology: vec![crate::model::MonitorDesc {
+                id: "MON-B".into(),
+                name: r"\\.\DISPLAY2".into(),
+                rect: PixelRect::default(),
+                primary: true,
+            }],
+        }));
+        use crate::model::{AudioEndpointState, InputEvent, Modifiers, MouseButton};
+        let honest = [
+            geometry,
+            InputEventKind::PointerMonitor {
+                on_captured: false,
+                x: -5,
+                y: 7,
+            },
+            InputEventKind::SessionLocked,
+            InputEventKind::SessionUnlocked,
+            InputEventKind::InputBlind {
+                foreground_elevated: Some(true),
+            },
+            InputEventKind::InputRestored,
+            InputEventKind::AudioEndpoint {
+                state: AudioEndpointState::Restored,
+                device: Some("ep-0a1b2c3d".into()),
+                format: Some("48000 Hz 2 ch F32".into()),
+            },
+            InputEventKind::VideoGap {
+                start_hns: 10,
+                duration_hns: 20,
+                dropped_frames: 3,
+            },
+            InputEventKind::MouseButton {
+                x: 1,
+                y: 2,
+                button: MouseButton::Left,
+                down: true,
+                injected: true,
+            },
+            InputEventKind::MouseWheel {
+                x: 1,
+                y: 2,
+                delta: -120,
+                horizontal: false,
+                injected: true,
+            },
+            InputEventKind::FocusChange {
+                app: "a.exe".into(),
+                title: String::new(),
+                pid: 4,
+                rect: Some(PixelRect {
+                    left: -8,
+                    top: -8,
+                    width: 1936,
+                    height: 1056,
+                }),
+                monitor_id: Some("MON-A".into()),
+            },
+        ];
+        for kind in honest {
+            let line = serde_json::to_string(&InputEvent { t_hns: 7, kind }).unwrap();
+            let (plain, _) = parse(&line, &ExportOptions::default());
+            let (redacted, dropped) = parse(&line, &redact);
+            assert_eq!(redacted, plain, "{line}");
+            assert_eq!(dropped, Dropped::default(), "{line}");
+        }
+        // `injected` is a signal about the input, not key content: it is
+        // on the key events that --no-titles keeps.
+        let key = InputEventKind::Key {
+            vk: 65,
+            scan: 30,
+            down: true,
+            modifiers: Modifiers::default(),
+            injected: true,
+        };
+        let line = serde_json::to_string(&InputEvent {
+            t_hns: 7,
+            kind: key,
+        })
+        .unwrap();
+        let no_titles = ExportOptions {
+            no_titles: true,
+            ..Default::default()
+        };
+        let (body, dropped) = parse(&line, &no_titles);
+        assert!(body.unwrap().contains("\"injected\":true"));
+        assert_eq!(dropped, Dropped::default());
+
+        // Text does not ride in the new fields: wrong kinds of value,
+        // strings that are not identifiers, and fields nobody writes go.
+        let crafted = r#"{"t_hns":1,"type":"display_geometry","monitor_id":"Secret Project.drp","monitor_rect":{"left":0,"top":0,"width":10,"height":10,"note":"T1"},"output_width":"T2","output_height":10,"content_rect":"T3","monitor_name":"two words","dpi_scale":"T4","capture_method":"a long sentence, with spaces","keyboard_layout":"not hex!","utc_offset_minutes":1.5,"topology":[{"id":"ok","name":"T 5","rect":{"left":1,"width":-1},"primary":"T6","caption":"T7"},"T8",{"id":7}],"comment":"T9","cursor_in_video":true}"#;
+        let (body, dropped) = parse(crafted, &redact);
+        assert_eq!(
+            body.unwrap(),
+            r#""type":"display_geometry","cursor_in_video":true,"monitor_rect":{"height":10,"left":0,"top":0,"width":10},"output_height":10,"topology":[{"id":"ok","rect":{"left":1}},{}]"#
+        );
+        // monitor_id, output_width, content_rect, monitor_name, dpi_scale,
+        // capture_method, keyboard_layout, utc_offset_minutes, comment;
+        // note; "T8"; name, primary, caption and the rect's width; id.
+        assert_eq!(
+            dropped,
+            Dropped {
+                events: 0,
+                fields: 9 + 1 + 1 + 4 + 1
+            }
+        );
+        for (line, kept, fields) in [
+            (
+                r#"{"t_hns":1,"type":"audio_endpoint","state":"T1","device":"Anna's AirPods","format":"48000 Hz 2 ch my secret"}"#,
+                r#""type":"audio_endpoint""#,
+                3,
+            ),
+            (
+                r#"{"t_hns":1,"type":"video_gap","start_hns":"T1","duration_hns":5,"dropped_frames":-1,"cause":"T2"}"#,
+                r#""type":"video_gap","duration_hns":5"#,
+                3,
+            ),
+            (
+                r#"{"t_hns":1,"type":"video_gap","start_hns":1,"duration_hns":5,"dropped_frames":2,"cause":"capture_stalled"}"#,
+                r#""type":"video_gap","cause":"capture_stalled","dropped_frames":2,"duration_hns":5,"start_hns":1"#,
+                0,
+            ),
+            (
+                r#"{"t_hns":1,"type":"session_locked","user":"T1"}"#,
+                r#""type":"session_locked""#,
+                1,
+            ),
+            (
+                r#"{"t_hns":1,"type":"input_blind","foreground_elevated":"T1","window":"T2"}"#,
+                r#""type":"input_blind""#,
+                2,
+            ),
+            (
+                r#"{"t_hns":1,"type":"pointer_monitor","on_captured":"T1","x":1,"y":2.5}"#,
+                r#""type":"pointer_monitor","x":1"#,
+                2,
+            ),
+            (
+                r#"{"t_hns":1,"type":"mouse_button","x":1,"y":2,"button":"left","down":true,"injected":"T1"}"#,
+                r#""type":"mouse_button","button":"left","down":true,"x":1,"y":2"#,
+                1,
+            ),
+            (
+                r#"{"t_hns":1,"type":"focus_change","app":"a.exe","title":"","pid":1,"rect":[1,2],"monitor_id":"has a space"}"#,
+                r#""type":"focus_change","app":"a.exe","pid":1,"title":"""#,
+                2,
+            ),
+        ] {
+            let (body, dropped) = parse(line, &redact);
+            assert_eq!(body.unwrap(), kept, "{line}");
+            assert_eq!(dropped, Dropped { events: 0, fields }, "{line}");
+        }
+        // `unknown` is what a reader calls a kind it does not know; no
+        // recorder writes it, and under redaction it is unknown too.
+        let (body, dropped) = parse(r#"{"t_hns":1,"type":"unknown","x":"T1"}"#, &redact);
+        assert_eq!((body, dropped.events), (None, 1));
+    }
+
+    #[test]
+    fn a_video_gap_event_names_the_hole_it_overlaps() {
+        let gap = |start: i64, duration: i64| {
+            let line = format!(
+                "{{\"t_hns\":{},\"type\":\"video_gap\",\"start_hns\":{start},\"duration_hns\":{duration},\"dropped_frames\":1}}",
+                start.saturating_add(duration).clamp(MIN_EVENT_HNS, MAX_EVENT_HNS)
+            );
+            let mut dropped = Dropped::default();
+            parse_event(line.as_bytes(), &ExportOptions::default(), &mut dropped)
+                .unwrap()
+                .unwrap()
+        };
+        let hole = (100, 200);
+        assert!(gap(100, 100).declares_video_gap(hole));
+        assert!(gap(150, 10).declares_video_gap(hole));
+        assert!(gap(0, 101).declares_video_gap(hole));
+        assert!(!gap(0, 100).declares_video_gap(hole));
+        assert!(!gap(200, 50).declares_video_gap(hole));
+        // Values nobody vouches for do not overflow.
+        assert!(gap(-5, i64::MAX).declares_video_gap(hole));
+        assert!(!gap(i64::MIN, i64::MAX).declares_video_gap(hole));
+        assert!(!gap(i64::MAX, i64::MAX).declares_video_gap(hole));
+        assert!(!gap(i64::MIN, i64::MIN).declares_video_gap(hole));
+        assert!(!event(150, "\"type\":\"video_gap\",\"start_hns\":\"x\"").declares_video_gap(hole));
+        assert!(!event(
+            150,
+            "\"type\":\"mouse_move\",\"start_hns\":100,\"duration_hns\":100"
+        )
+        .declares_video_gap(hole));
     }
 
     #[test]

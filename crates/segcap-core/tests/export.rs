@@ -15,12 +15,13 @@ use segcap_core::fsutil::sha256_file;
 use segcap_core::journal::{Journal, JOURNAL_FILE_NAME};
 use segcap_core::media::TrackKind;
 use segcap_core::model::{
-    events_file_name, segment_file_name, Hns, InputEvent, InputEventKind, Modifiers, MouseButton,
-    SegmentInfo, SessionId, SessionMeta, VideoCodec, HNS_PER_SEC,
+    events_file_name, segment_file_name, AudioEndpointState, DisplayGeometry, Hns, InputEvent,
+    InputEventKind, Modifiers, MonitorDesc, MouseButton, PixelRect, SegmentInfo, SessionId,
+    SessionMeta, VideoCodec, HNS_PER_SEC,
 };
 use segcap_core::segmenter::{Segmenter, SegmenterConfig};
 use segcap_core::sim::SimInput;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -139,6 +140,7 @@ impl Session {
                             shift: true,
                             ..Default::default()
                         },
+                        injected: false,
                     },
                 );
             }
@@ -151,6 +153,7 @@ impl Session {
                         y: 540,
                         button: MouseButton::Left,
                         down: true,
+                        injected: false,
                     },
                 );
             }
@@ -162,6 +165,8 @@ impl Session {
                         app: "Resolve.exe".into(),
                         title: TITLE.into(),
                         pid: 42,
+                        rect: None,
+                        monitor_id: None,
                     },
                 );
             }
@@ -273,6 +278,8 @@ impl Script {
                 app: app.into(),
                 title: TITLE.into(),
                 pid: 7,
+                rect: None,
+                monitor_id: None,
             },
         )
     }
@@ -282,7 +289,16 @@ impl Script {
     }
 
     fn button(&mut self, t: Hns, button: MouseButton, down: bool, x: i32, y: i32) -> &mut Self {
-        self.push(t, InputEventKind::MouseButton { x, y, button, down })
+        self.push(
+            t,
+            InputEventKind::MouseButton {
+                x,
+                y,
+                button,
+                down,
+                injected: false,
+            },
+        )
     }
 
     fn click(&mut self, t: Hns, x: i32, y: i32) -> &mut Self {
@@ -303,6 +319,7 @@ impl Script {
                 y: 360,
                 delta,
                 horizontal: false,
+                injected: false,
             },
         )
     }
@@ -323,6 +340,7 @@ impl Script {
                 scan: 30,
                 down,
                 modifiers,
+                injected: false,
             },
         )
     }
@@ -374,7 +392,7 @@ fn check_export(out: &Path, m: &Manifest) -> Vec<Value> {
     let on_disk: Manifest = serde_json::from_slice(&files[MANIFEST_FILE]).unwrap();
     assert_eq!(&on_disk, m);
     assert_eq!(m.schema_version, SCHEMA_VERSION);
-    assert_eq!(m.schema_version, 3);
+    assert_eq!(m.schema_version, 4);
 
     // `files` lists everything but the manifest and the optional
     // keyframes, with true sizes and hashes.
@@ -847,7 +865,7 @@ fn check_steps(out: &Path, m: &Manifest) {
     assert_eq!(steps.len(), actions.len());
     let mut per_episode = vec![0u64; episodes.len()];
     for (step, a) in steps.iter().zip(&actions) {
-        assert_eq!(step.len(), 10);
+        assert_eq!(step.len(), 11);
         for (column, field) in [
             ("action", "a"),
             ("type", "type"),
@@ -857,6 +875,7 @@ fn check_steps(out: &Path, m: &Manifest) {
             ("frame_before", "frame_before"),
             ("frame_after", "frame_after"),
             ("app", "app"),
+            ("injected", "injected"),
         ] {
             assert_eq!(step[column], a[field], "{column} of {a}");
         }
@@ -2147,8 +2166,12 @@ fn keyframes_and_the_readme_recipe_are_exact_when_audio_leads_video() {
         check_export(&out, &m);
         assert_eq!(m.clips.len(), if lose_middle { 2 } else { 1 });
 
-        // The premise: in every clip the file starts with audio, more
-        // than half a frame before the first video frame.
+        // The premise: a clip's file starts with audio, more than half a
+        // frame before its first video frame. That holds for every clip
+        // but the one that begins the recording: the segmenter drops
+        // audio from before the first keyframe, so a recording starts
+        // with video. A clip after a hole starts in the middle of the
+        // audio and keeps the lead.
         for c in &m.clips {
             assert!(c.has_audio);
             let probe = std::process::Command::new("ffprobe")
@@ -2163,8 +2186,10 @@ fn keyframes_and_the_readme_recipe_are_exact_when_audio_leads_video() {
                 .parse()
                 .unwrap();
             let video_start = c.start_ticks as f64 / 90_000.0;
-            assert!(
-                video_start - file_start > 0.5 / f64::from(FPS),
+            let leads = video_start - file_start > 0.5 / f64::from(FPS);
+            assert_eq!(
+                leads,
+                c.index > 0,
                 "clip {}: video starts at {video_start}, the file at {file_start}",
                 c.index
             );
@@ -2686,4 +2711,657 @@ fn an_event_in_two_sidecars_is_exported_once() {
     check_export(&s.out("once"), &m);
     assert_eq!(m.totals.duplicate_events_dropped, 1);
     assert_eq!(m.totals.events, 7);
+}
+
+fn px(left: i32, top: i32, width: u32, height: u32) -> PixelRect {
+    PixelRect {
+        left,
+        top,
+        width,
+        height,
+    }
+}
+
+/// The recorded monitor of the context tests: 1920 x 1080 at the origin,
+/// scaled down to the fixture's 160 x 90 video, with a second monitor to
+/// its right.
+fn test_geometry(content: PixelRect) -> InputEventKind {
+    InputEventKind::DisplayGeometry(Box::new(DisplayGeometry {
+        monitor_id: "MON-A".into(),
+        monitor_rect: px(0, 0, 1920, 1080),
+        output_width: 160,
+        output_height: 90,
+        content_rect: content,
+        native_width: 1920,
+        native_height: 1080,
+        monitor_name: r"\\.\DISPLAY1".into(),
+        dpi_scale: Some(1.5),
+        rotation_degrees: 0,
+        refresh_hz: Some(60.0),
+        hdr_active: Some(false),
+        capture_method: "wgc".into(),
+        cursor_in_video: true,
+        keyboard_layout: Some("04070407".into()),
+        utc_offset_minutes: Some(60),
+        topology: vec![
+            MonitorDesc {
+                id: "MON-A".into(),
+                name: r"\\.\DISPLAY1".into(),
+                rect: px(0, 0, 1920, 1080),
+                primary: true,
+            },
+            MonitorDesc {
+                id: "MON-B".into(),
+                name: r"\\.\DISPLAY2".into(),
+                rect: px(1920, 0, 1280, 1024),
+                primary: false,
+            },
+        ],
+    }))
+}
+
+const GAZE: &str =
+    r#""type":"gaze_point","nested":{"b":[1,{"z":null}],"a":"smuggled text"},"x":0.5"#;
+
+/// A session that uses everything the recorder can say beyond input:
+/// geometry (which changes once), the pointer leaving the monitor,
+/// injected input, blind hooks, a locked workstation, an audio device, an
+/// event kind from the future, and three seconds of dropped video between
+/// two sealed segments (8 s to 11 s), declared with a `video_gap` event.
+fn context_session() -> Session {
+    let mut s = Session::new(false);
+    s.record(0, 240, nominal);
+    s.record(330, 120, nominal);
+    let sec = HNS_PER_SEC;
+    let mut script = Script::default();
+    script
+        .push(0, test_geometry(px(0, 0, 160, 90)))
+        .push(
+            0,
+            InputEventKind::PointerMonitor {
+                on_captured: true,
+                x: 10,
+                y: 10,
+            },
+        )
+        .push(
+            sec / 2,
+            InputEventKind::FocusChange {
+                app: "editor.exe".into(),
+                title: TITLE.into(),
+                pid: 7,
+                rect: Some(px(-8, -8, 1936, 1056)),
+                monitor_id: Some("MON-A".into()),
+            },
+        )
+        .click(sec, 960, 540)
+        // Software clicks on the other monitor.
+        .push(
+            2 * sec - MS,
+            InputEventKind::PointerMonitor {
+                on_captured: false,
+                x: 2500,
+                y: 100,
+            },
+        )
+        .push(
+            2 * sec,
+            InputEventKind::MouseButton {
+                x: 2500,
+                y: 100,
+                button: MouseButton::Left,
+                down: true,
+                injected: true,
+            },
+        )
+        .push(
+            2 * sec + 50 * MS,
+            InputEventKind::MouseButton {
+                x: 2500,
+                y: 100,
+                button: MouseButton::Left,
+                down: false,
+                injected: true,
+            },
+        )
+        // A press that an elevated window swallows the end of.
+        .button(3 * sec - 100 * MS, MouseButton::Right, true, 10, 10)
+        .push(
+            3 * sec,
+            InputEventKind::InputBlind {
+                foreground_elevated: Some(true),
+            },
+        )
+        .push(3 * sec + 500 * MS, InputEventKind::InputRestored)
+        .click(4 * sec + 500 * MS, 1919, 1079)
+        .push(5 * sec, InputEventKind::SessionLocked)
+        .push(6 * sec, InputEventKind::SessionUnlocked)
+        .push(
+            6 * sec + 600 * MS,
+            InputEventKind::AudioEndpoint {
+                state: AudioEndpointState::Restored,
+                device: Some("ep-0a1b2c3d".into()),
+                format: Some("48000 Hz 2 ch F32".into()),
+            },
+        )
+        // A drag that is still going when the video stops.
+        .button(7 * sec + 800 * MS, MouseButton::Left, true, 100, 100)
+        .mv(7 * sec + 900 * MS, 300, 100)
+        // Input goes on while no frame is captured.
+        .click(9 * sec, 960, 540)
+        .push(
+            11 * sec,
+            InputEventKind::VideoGap {
+                start_hns: 8 * sec,
+                duration_hns: 3 * sec,
+                dropped_frames: 90,
+            },
+        )
+        // On the first tick after the hole, and well after it.
+        .click(11 * sec, 960, 540)
+        .click(12 * sec, 960, 540)
+        // The picture is letterboxed from here on.
+        .push(13 * sec, test_geometry(px(40, 0, 80, 45)))
+        .click(14 * sec, 960, 540);
+    script.install(&s, 3);
+    // A kind this build has never heard of, as a newer recorder writes it.
+    let sidecar = s.cfg.dir.join(events_file_name(1));
+    let mut text = std::fs::read_to_string(&sidecar).unwrap();
+    text.push_str(&format!("{{\"t_hns\":{},{GAZE}}}\n", 6 * sec + 500 * MS));
+    std::fs::write(&sidecar, text).unwrap();
+    s
+}
+
+#[test]
+fn a_hole_between_sealed_segments_is_a_clip_boundary() {
+    let s = context_session();
+    let sec = HNS_PER_SEC;
+    let m = s.export("hole", ExportOptions::default()).unwrap();
+    let out = s.out("hole");
+    // Among much else this checks every event's frame against the
+    // manifest's own rule, clip by clip, and every action's frames.
+    let events = check_export(&out, &m);
+    // Nothing is lost, so nothing is a gap; but the video has a hole, and
+    // a clip never runs across one.
+    assert!(m.complete && m.gaps.is_empty());
+    assert_eq!(m.clips.len(), 2);
+    let (a, b) = (&m.clips[0], &m.clips[1]);
+    assert_eq!((a.first_segment, a.last_segment), (0, 1));
+    assert_eq!((b.first_segment, b.last_segment), (2, 2));
+    assert_eq!(b.starts_after, "video_gap");
+    assert_eq!((a.start_hns, a.duration_hns), (0, 8 * sec));
+    assert_eq!((b.start_hns, b.duration_hns), (11 * sec, 4 * sec));
+    // Frame indices skip nothing: the clip after the hole continues the
+    // count, and its own frames are counted from its own start.
+    assert_eq!((a.first_frame, a.frame_count), (0, 240));
+    assert_eq!((b.first_frame, b.frame_count), (240, 120));
+    assert_eq!(b.start_ticks, 11 * 90_000);
+    assert!(a.cfr && b.cfr);
+    assert_eq!(m.totals.frames, 360);
+    assert_eq!(m.totals.duration_hns, 12 * sec);
+
+    // Events inside the hole have no frame; the first tick after it has
+    // a frame but none before it; later ones count from the new clip.
+    let at = |t: i64, kind: &str| {
+        let hits: Vec<_> = events
+            .iter()
+            .filter(|e| e["t_hns"] == t && e["type"] == kind)
+            .collect();
+        assert_eq!(hits.len(), 1, "{kind} at {t}");
+        hits[0]
+    };
+    let inside = at(9 * sec, "mouse_button");
+    assert!(inside["frame"].is_null() && inside["clip"].is_null());
+    let first = at(11 * sec, "mouse_button");
+    assert_eq!(first["frame"], 240);
+    assert_eq!(first["clip_frame"], 0);
+    assert!(first["frame_before"].is_null());
+    assert_eq!(first["clip"], 1);
+    let later = at(12 * sec, "mouse_button");
+    assert_eq!(
+        (&later["frame"], &later["frame_before"]),
+        (&json!(270), &json!(269))
+    );
+    assert_eq!(later["clip_frame"], 30);
+    let before = at(7 * sec + 900 * MS, "mouse_move");
+    assert_eq!(
+        (&before["frame"], &before["clip"]),
+        (&json!(237), &json!(0))
+    );
+
+    let actions = read_jsonl(&out, ACTIONS_FILE);
+    let action = |t: i64| actions.iter().find(|a| a["t_hns"] == t).unwrap();
+    // The drag is cut where the video stops, and its post-action frame
+    // does not reach across the hole.
+    let drag = action(7 * sec + 800 * MS);
+    assert_eq!(drag["type"], "drag");
+    assert_eq!(drag["interrupted"], "gap");
+    assert_eq!(
+        (&drag["clip"], &drag["frame_after"]),
+        (&json!(0), &Value::Null)
+    );
+    // The click in the hole has no frames at all.
+    let lost = action(9 * sec);
+    assert!(lost["clip"].is_null() && lost["frame_before"].is_null());
+    assert!(lost["frame_after"].is_null());
+    // The click on the first tick of the new clip has no frame before it
+    // (that would be frame 239, three seconds stale), and its frame
+    // after is the first one 500 ms after its release at 11.08 s.
+    let first = action(11 * sec);
+    assert_eq!(first["clip"], 1);
+    assert!(first["frame_before"].is_null());
+    assert_eq!(first["frame_after"], 240 + 18);
+    let later = action(12 * sec);
+    assert_eq!(
+        (&later["frame_before"], &later["frame_after"]),
+        (&json!(269), &json!(288))
+    );
+    // The hole is input the recorder saw: focus and geometry carry over.
+    assert_eq!(later["app"], "editor.exe");
+    assert_eq!(
+        (&later["x_video"], &later["y_video"]),
+        (&json!(80), &json!(45))
+    );
+
+    let episodes = read_jsonl(&out, EPISODES_FILE);
+    let gap: Vec<_> = episodes.iter().filter(|e| e["kind"] == "gap").collect();
+    assert_eq!(gap.len(), 1);
+    assert_eq!(gap[0]["reason"], "video_gap");
+    assert_eq!(
+        (&gap[0]["t_start_hns"], &gap[0]["t_end_hns"]),
+        (&json!(8 * sec), &json!(11 * sec))
+    );
+    assert_eq!(gap[0]["actions"], 1);
+
+    // Without the recorder's statement the same hole is a discontinuity,
+    // and everything else is as before.
+    let sidecar = s.cfg.dir.join(events_file_name(2));
+    let text = std::fs::read_to_string(&sidecar).unwrap();
+    let kept: Vec<&str> = text.lines().filter(|l| !l.contains("video_gap")).collect();
+    assert_eq!(kept.len() + 1, text.lines().count());
+    std::fs::write(&sidecar, kept.join("\n") + "\n").unwrap();
+    let plain = s.export("undeclared", ExportOptions::default()).unwrap();
+    check_export(&s.out("undeclared"), &plain);
+    assert_eq!(plain.clips[1].starts_after, "time_discontinuity");
+    assert_eq!(plain.clips[1].first_frame, 240);
+    // What was known before a hole nobody vouches for is not carried
+    // over it: focus and geometry are unknown until reported again.
+    let other = read_jsonl(&s.out("undeclared"), ACTIONS_FILE);
+    assert_eq!(other.len(), actions.len());
+    for (a, b) in other.iter().zip(&actions) {
+        let after = a["t_hns"].as_i64().unwrap() >= 8 * sec;
+        for (field, value) in b.as_object().unwrap() {
+            let unknown = after
+                && (field == "app" || field == "on_screen" || field.ends_with("_video"))
+                && a["t_hns"].as_i64().unwrap() < 13 * sec;
+            if unknown {
+                assert!(a[field].is_null(), "{field} of {a}");
+            } else if field != "events" && field != "app" {
+                assert_eq!(&a[field], value, "{field} of {a}");
+            }
+        }
+    }
+}
+
+#[test]
+fn context_events_reach_the_manifest_the_actions_and_the_episodes() {
+    let s = context_session();
+    let m = s.export("context", ExportOptions::default()).unwrap();
+    let out = s.out("context");
+    let events = check_export(&out, &m);
+
+    // The manifest describes the display from the first geometry event.
+    let d = m
+        .display
+        .as_ref()
+        .expect("the session has a display_geometry");
+    assert_eq!((d.source_event, d.geometry_events), (0, 2));
+    assert_eq!(d.monitor_id, "MON-A");
+    assert_eq!(d.monitor_rect, px(0, 0, 1920, 1080));
+    assert_eq!((d.output_width, d.output_height), (160, 90));
+    assert_eq!(d.content_rect, Some(px(0, 0, 160, 90)));
+    assert_eq!((d.native_width, d.native_height), (Some(1920), Some(1080)));
+    assert_eq!(d.dpi_scale, Some(1.5));
+    assert_eq!(d.capture_method.as_deref(), Some("wgc"));
+    assert!(d.cursor_in_video);
+    assert_eq!(d.keyboard_layout.as_deref(), Some("04070407"));
+    assert_eq!(d.utc_offset_minutes, Some(60));
+    let card = std::fs::read_to_string(out.join(CARD_FILE)).unwrap();
+    for needle in [
+        "| Recorded monitor | 1920 x 1080 at (0, 0)",
+        "| Video frame | 160 x 90 |",
+        "| Cursor drawn into the frames | yes |",
+        "| Keyboard layout at the start | `04070407` |",
+        "| `display_geometry` events | 2 |",
+        "The geometry changed during the session.",
+        "Injected input is flagged, not removed",
+    ] {
+        assert!(card.contains(needle), "the card lacks {needle:?}");
+    }
+    // What the geometry settles is no longer listed as unknown.
+    for gone in [
+        "cursor may or may not be in the pixels",
+        "which is not recorded",
+        "were not recorded for this session",
+    ] {
+        assert!(!card.contains(gone), "the card still says {gone:?}");
+    }
+
+    // Events: every kind is there, and what the exporter does not know
+    // comes through exactly as it was written.
+    for kind in [
+        "display_geometry",
+        "pointer_monitor",
+        "session_locked",
+        "session_unlocked",
+        "input_blind",
+        "input_restored",
+        "audio_endpoint",
+        "video_gap",
+        "gaze_point",
+    ] {
+        assert!(m.totals.events_by_type.contains_key(kind), "{kind}");
+    }
+    let text = std::fs::read_to_string(out.join(EVENTS_FILE)).unwrap();
+    // Canonical key order, values untouched.
+    assert!(text.contains(
+        r#""type":"gaze_point","nested":{"a":"smuggled text","b":[1,{"z":null}]},"x":0.5}"#
+    ));
+    assert_eq!(
+        (
+            m.redaction.events_dropped_unknown,
+            m.redaction.fields_dropped_unknown
+        ),
+        (0, 0)
+    );
+    let injected: Vec<_> = events.iter().filter(|e| e["injected"] == true).collect();
+    assert_eq!(injected.len(), 2);
+    assert!(events
+        .iter()
+        .all(|e| e.get("injected").is_none() || e["injected"] == true));
+    let focus = events.iter().find(|e| e["type"] == "focus_change").unwrap();
+    assert_eq!(
+        focus["rect"],
+        json!({"left": -8, "top": -8, "width": 1936, "height": 1056})
+    );
+    assert_eq!(focus["monitor_id"], "MON-A");
+
+    // Actions.
+    let actions = read_jsonl(&out, ACTIONS_FILE);
+    let brief: Vec<_> = actions
+        .iter()
+        .map(|a| {
+            (
+                a["t_hns"].as_i64().unwrap() / MS,
+                a["type"].as_str().unwrap(),
+                a["injected"].as_str().unwrap(),
+                a["on_screen"].as_bool(),
+                a["x_video"].as_u64().zip(a["y_video"].as_u64()),
+                a["interrupted"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        brief,
+        [
+            (1000, "click", "none", Some(true), Some((80, 45)), None),
+            (2000, "click", "all", Some(false), None, None),
+            (
+                2900,
+                "right_click",
+                "none",
+                Some(true),
+                Some((0, 0)),
+                Some("input_blind")
+            ),
+            (4500, "click", "none", Some(true), Some((159, 89)), None),
+            (7800, "drag", "none", Some(true), Some((8, 8)), Some("gap")),
+            (9000, "click", "none", Some(true), Some((80, 45)), None),
+            (11000, "click", "none", Some(true), Some((80, 45)), None),
+            (12000, "click", "none", Some(true), Some((80, 45)), None),
+            // Under the second geometry the same point is elsewhere.
+            (14000, "click", "none", Some(true), Some((80, 22)), None),
+        ]
+    );
+    // Raw coordinates stay beside the mapped ones.
+    assert_eq!(
+        (&actions[0]["x"], &actions[0]["y"]),
+        (&json!(960), &json!(540))
+    );
+    assert_eq!(
+        (&actions[4]["x_end_video"], &actions[4]["y_end_video"]),
+        (&json!(25), &json!(8))
+    );
+
+    // Steps: the same, with `injected` as a column of its own and the
+    // position in `params`.
+    let steps = read_steps(&out);
+    let column: Vec<_> = steps
+        .iter()
+        .map(|r| r["injected"].as_str().unwrap())
+        .collect();
+    assert_eq!(column, brief.iter().map(|b| b.2).collect::<Vec<_>>());
+    let params: Value = serde_json::from_str(steps[1]["params"].as_str().unwrap()).unwrap();
+    assert_eq!(params["on_screen"], false);
+    assert!(params.get("injected").is_none());
+    assert!(m
+        .derivation
+        .steps_schema
+        .contains("REQUIRED BYTE_ARRAY injected (UTF8);"));
+
+    // Episodes: blind hooks and the lock are spans of their own, the
+    // dropped video is a gap that says why, and the counts add up.
+    let episodes = read_jsonl(&out, EPISODES_FILE);
+    assert_eq!(
+        spans(&episodes),
+        [
+            ("active", 0, 3000),
+            ("input_blind", 3000, 3500),
+            ("active", 3500, 5000),
+            ("locked", 5000, 6000),
+            ("active", 6000, 8000),
+            ("gap", 8000, 11000),
+            ("active", 11000, 15000),
+        ]
+    );
+    let sum = |field: &str| {
+        episodes
+            .iter()
+            .map(|e| e[field].as_u64().unwrap())
+            .sum::<u64>()
+    };
+    assert_eq!((sum("injected_actions"), sum("off_screen_actions")), (1, 1));
+    assert_eq!(episodes[0]["injected_actions"], 1);
+    assert_eq!(episodes[0]["touches_input_blind"], true);
+    assert_eq!(episodes[1]["touches_input_blind"], false);
+    assert_eq!(episodes[2]["touches_input_blind"], true);
+    assert_eq!(episodes[5]["reason"], "video_gap");
+    assert_eq!(m.totals.episodes_by_kind["locked"], 1);
+    assert_eq!(m.totals.episodes_by_kind["input_blind"], 1);
+    // The score is what it was before these fields existed: the first
+    // span is 3 s of the 10 s that count as full length, all of it in
+    // the primary application or before focus was known, with three
+    // actions (60 a minute), cut off by nothing the score looks at.
+    let focus_share = 2.5 / 3.0 + 0.5 * (0.5 / 3.0);
+    let expected = 0.3 * (0.4 * focus_share + 0.3 + 0.3);
+    assert!((episodes[0]["quality"].as_f64().unwrap() - expected).abs() < 1e-4);
+
+    // The same input twice gives the same bytes.
+    let again = s.export("again", ExportOptions::default()).unwrap();
+    assert_eq!(again, m);
+    assert_eq!(tree(&out), tree(&s.out("again")));
+}
+
+#[test]
+fn redaction_keeps_the_context_events_and_drops_unknown_kinds() {
+    let s = context_session();
+    let plain = s.export("plain", ExportOptions::default()).unwrap();
+    let plain_events = check_export(&s.out("plain"), &plain);
+    for (name, no_keys, no_titles) in [("k", true, false), ("t", false, true), ("kt", true, true)] {
+        let opts = ExportOptions {
+            no_keys,
+            no_titles,
+            ..Default::default()
+        };
+        let m = s.export(name, opts).unwrap();
+        let out = s.out(name);
+        let events = check_export(&out, &m);
+        assert!(m.redaction.allowlist);
+        // The one event of an unknown kind is gone and counted; of the
+        // recorder's own events not a field is.
+        assert_eq!(m.redaction.events_dropped_unknown, 1);
+        assert_eq!(m.redaction.fields_dropped_unknown, 0);
+        assert!(!m.totals.events_by_type.contains_key("gaze_point"));
+        for (path, bytes) in tree(&out) {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                !text.contains("smuggled"),
+                "{path} holds an unknown event's text"
+            );
+            assert!(!no_titles || !text.contains(TITLE), "{path} holds a title");
+        }
+        // Everything else is the plain export's, event for event (the
+        // session has no key events), but for the title and the index.
+        let strip = |e: &Value| {
+            let mut e = e.clone();
+            let map = e.as_object_mut().unwrap();
+            map.remove("i");
+            if no_titles && map.contains_key("title") {
+                map.insert("title".into(), json!(""));
+            }
+            e
+        };
+        let kept: Vec<_> = plain_events
+            .iter()
+            .filter(|e| e["type"] != "gaze_point")
+            .map(strip)
+            .collect();
+        assert_eq!(kept, events.iter().map(strip).collect::<Vec<_>>());
+        assert_eq!(events.iter().filter(|e| e["injected"] == true).count(), 2);
+        // So the derived files say the same, apart from event indices and
+        // the modifiers that --no-keys declares unknown.
+        assert_eq!(m.display, plain.display);
+        assert_eq!(m.clips[1].starts_after, "video_gap");
+        assert_eq!(m.totals.actions_by_type, plain.totals.actions_by_type);
+        assert_eq!(m.totals.episodes_by_kind, plain.totals.episodes_by_kind);
+        let facts = |dir: &Path| -> Vec<Value> {
+            read_jsonl(dir, ACTIONS_FILE)
+                .iter()
+                .map(|a| {
+                    json!([
+                        a["t_hns"],
+                        a["type"],
+                        a["injected"],
+                        a["on_screen"],
+                        a["x_video"],
+                        a["y_video"],
+                        a["frame_before"],
+                        a["frame_after"],
+                        a["interrupted"]
+                    ])
+                })
+                .collect()
+        };
+        assert_eq!(facts(&out), facts(&s.out("plain")));
+    }
+}
+
+/// Context events with values no recorder writes: wrong types, absurd
+/// numbers, enormous lists. With and without redaction the export goes
+/// through, and nothing panics.
+#[test]
+fn crafted_context_events_never_panic() {
+    let big = i64::MAX;
+    let small = i64::MIN;
+    let t = 4 * HNS_PER_SEC + 1000;
+    let topology: Vec<String> = (0..5000)
+        .map(|n| format!("{{\"id\":\"m{n}\",\"name\":\"n\",\"rect\":{{\"left\":{n},\"top\":0,\"width\":4294967295,\"height\":0}},\"primary\":false}}"))
+        .collect();
+    let click = |x: i64, y: i64| {
+        [true, false].map(|down| {
+            format!(
+                "{{\"t_hns\":{t},\"type\":\"mouse_button\",\"x\":{x},\"y\":{y},\
+                 \"button\":\"left\",\"down\":{down},\"injected\":true}}"
+            )
+        })
+    };
+    let mut lines: Vec<String> = vec![
+        // Geometry with nothing in it, with everything at the limits,
+        // with the wrong kinds of value, and with a very long list.
+        format!("{{\"t_hns\":{t},\"type\":\"display_geometry\"}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"display_geometry\",\"monitor_id\":\"\",\"monitor_rect\":{{\"left\":0,\"top\":0,\"width\":0,\"height\":0}},\"output_width\":0,\"output_height\":0}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"display_geometry\",\"monitor_id\":\"m\",\"monitor_rect\":{{\"left\":-2147483648,\"top\":-2147483648,\"width\":4294967295,\"height\":4294967295}},\"output_width\":4294967295,\"output_height\":4294967295,\"content_rect\":{{\"left\":2147483647,\"top\":-2147483648,\"width\":4294967295,\"height\":4294967295}},\"dpi_scale\":1e38,\"refresh_hz\":-1e38,\"rotation_degrees\":4294967295,\"utc_offset_minutes\":-2147483648,\"keyboard_layout\":\"zz\",\"capture_method\":\"{}\"}}", "x".repeat(5000)),
+        format!("{{\"t_hns\":{t},\"type\":\"display_geometry\",\"monitor_id\":7,\"monitor_rect\":[1,2],\"output_width\":-1,\"output_height\":1e300}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"display_geometry\",\"monitor_id\":\"{}\",\"monitor_rect\":{{\"left\":0,\"top\":0,\"width\":1920,\"height\":1080}},\"output_width\":160,\"output_height\":90,\"content_rect\":{{\"left\":-500,\"top\":-500,\"width\":160,\"height\":90}},\"topology\":[{}]}}", "i".repeat(3000), topology.join(",")),
+        format!("{{\"t_hns\":{t},\"type\":\"video_gap\",\"start_hns\":{small},\"duration_hns\":{big},\"dropped_frames\":4294967295}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"video_gap\",\"start_hns\":{big},\"duration_hns\":{big},\"dropped_frames\":0}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"video_gap\",\"start_hns\":0,\"duration_hns\":{small},\"dropped_frames\":-1}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"video_gap\"}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"pointer_monitor\",\"on_captured\":\"yes\",\"x\":{big},\"y\":{small}}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"pointer_monitor\",\"on_captured\":false,\"x\":-2147483648,\"y\":2147483647}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"focus_change\",\"app\":\"a.exe\",\"title\":\"\",\"pid\":1,\"rect\":{{\"left\":{big},\"top\":0,\"width\":-5,\"height\":1.5}},\"monitor_id\":{{\"deep\":[[[[1]]]]}}}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"audio_endpoint\",\"state\":\"exploded\",\"device\":[],\"format\":{{}}}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"input_blind\",\"foreground_elevated\":\"maybe\"}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"input_restored\",\"x\":{big}}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"session_locked\",\"t_s\":\"never\",\"frame\":-1}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"session_unlocked\"}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"unknown\",\"x\":1}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"mouse_button\",\"x\":1,\"y\":1,\"button\":\"left\",\"down\":true,\"injected\":\"yes\"}}"),
+        format!("{{\"t_hns\":{t},\"type\":\"key\",\"vk\":65,\"scan\":30,\"down\":true,\"injected\":1,\"modifiers\":{{\"ctrl\":false,\"shift\":false,\"alt\":false,\"win\":false}}}}"),
+    ];
+    // Clicks at the corners of the coordinate space, after each geometry.
+    for (x, y) in [
+        (-2147483648, -2147483648),
+        (2147483647, 2147483647),
+        (0, 0),
+        (-1, 2147483647),
+    ] {
+        lines.extend(click(x, y));
+    }
+    let mut s = Session::new(false);
+    s.record(0, 360, nominal);
+    // Once in order of appearance and once with the geometry events
+    // spread between the clicks.
+    for (round, rotate) in [0usize, 7].into_iter().enumerate() {
+        let mut crafted = lines.clone();
+        crafted.rotate_left(rotate);
+        s.write_sidecar(1, &crafted);
+        for (name, no_keys, no_titles) in
+            [("p", false, false), ("k", true, false), ("t", false, true)]
+        {
+            let name = format!("{name}{round}");
+            let opts = ExportOptions {
+                no_keys,
+                no_titles,
+                ..Default::default()
+            };
+            let (m, stats) =
+                export_session_with_stats(&s.journal, s.id, &s.out(&name), &opts).unwrap();
+            check_export(&s.out(&name), &m);
+            assert!(m.complete);
+            assert!(stats.peak_held_events < 2000);
+            // The first geometry that reads as one is the absurd one; the
+            // manifest copies numbers and caps the strings.
+            let d = m.display.as_ref().unwrap();
+            assert!(d.monitor_id.len() <= 260);
+            assert!(d.capture_method.as_ref().is_none_or(|c| c.len() <= 32));
+            assert_eq!(d.keyboard_layout, None);
+            let manifest = std::fs::read(s.out(&name).join(MANIFEST_FILE)).unwrap();
+            assert!(manifest.len() < 64 * 1024);
+            if no_keys || no_titles {
+                assert_eq!(m.redaction.events_dropped_unknown, 1);
+                assert!(
+                    m.redaction.fields_dropped_unknown >= 15,
+                    "{:?}",
+                    m.redaction
+                );
+                let text = std::fs::read_to_string(s.out(&name).join(EVENTS_FILE)).unwrap();
+                for smuggled in ["exploded", "maybe", "xxxxxxxx", "iiiiiiii", "\"deep\""] {
+                    assert!(!text.contains(smuggled), "{smuggled} survived redaction");
+                }
+            }
+            let actions = read_jsonl(&s.out(&name), ACTIONS_FILE);
+            assert!(actions.iter().any(|a| a["injected"] == "all"));
+        }
+    }
 }

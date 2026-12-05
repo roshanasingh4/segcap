@@ -12,6 +12,8 @@
 //! | `away` | input is arriving and another application has focus |
 //! | `idle` | no input for at least the idle threshold |
 //! | `input_paused` | the user paused input logging |
+//! | `input_blind` | the recorder's hooks received no input although there was some |
+//! | `locked` | the workstation was locked |
 //! | `gap` | no video between two clips |
 //!
 //! Like the action reducer this is a streaming state machine over the
@@ -20,7 +22,7 @@
 //! a stretch without *input*. Whether the screen was still (the person
 //! left) or busy (a render, a playback review) cannot be told here.
 
-use crate::actions::{ActionKind, RawEvent, MAX_APP_CHARS};
+use crate::actions::{ActionKind, Injected, RawEvent, MAX_APP_CHARS};
 use crate::model::{Hns, InputEventKind, HNS_PER_SEC};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -80,6 +82,8 @@ pub enum SpanKind {
     Away,
     Idle,
     InputPaused,
+    InputBlind,
+    Locked,
     Gap,
 }
 
@@ -90,7 +94,36 @@ impl SpanKind {
             Self::Away => "away",
             Self::Idle => "idle",
             Self::InputPaused => "input_paused",
+            Self::InputBlind => "input_blind",
+            Self::Locked => "locked",
             Self::Gap => "gap",
+        }
+    }
+
+    /// True for the kinds during which input could not be observed, so
+    /// that its absence means nothing.
+    fn unobserved(self) -> bool {
+        matches!(self, Self::InputPaused | Self::InputBlind | Self::Locked)
+    }
+}
+
+/// What the segmenter needs to know about an action to count it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionFacts {
+    pub kind: ActionKind,
+    pub injected: Injected,
+    /// The action's pointer position is known to be off the recorded
+    /// monitor (`on_screen` is false).
+    pub off_screen: bool,
+}
+
+impl ActionFacts {
+    /// An action with nothing remarkable about it.
+    pub fn plain(kind: ActionKind) -> Self {
+        Self {
+            kind,
+            injected: Injected::None,
+            off_screen: false,
         }
     }
 }
@@ -113,6 +146,12 @@ pub struct Episode {
     /// Actions that start in the span.
     pub actions: u64,
     pub actions_by_type: BTreeMap<&'static str, u64>,
+    /// Of `actions`, those made at least in part from input the recorder
+    /// flagged as injected (`injected` is `some` or `all`).
+    pub injected_actions: u64,
+    /// Of `actions`, those whose pointer position is known to be off the
+    /// recorded monitor (`on_screen` is false).
+    pub off_screen_actions: u64,
     pub actions_per_minute: f64,
     /// Share of the span's time by focused application, adding up to 1
     /// (empty for a `gap` and for a span of no duration).
@@ -121,7 +160,11 @@ pub struct Episode {
     pub touches_gap: bool,
     /// The span is cut off by a pause of input logging.
     pub touches_input_paused: bool,
-    /// For a `gap`: why there is no video (`gap` or `time_discontinuity`).
+    /// The span is cut off by a stretch in which the recorder's hooks
+    /// received no input (`input_blind`).
+    pub touches_input_blind: bool,
+    /// For a `gap`: why there is no video (`gap`, `video_gap` or
+    /// `time_discontinuity`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
     /// 0 to 1; 0 for every kind but `active` and `away`.
@@ -137,6 +180,10 @@ pub struct EpisodeClip {
     pub after_gap: bool,
     /// The previous clip does not end on the tick this one starts.
     pub after_hole: bool,
+    /// That hole is one the recorder declared with a `video_gap` event:
+    /// frames were dropped, but the recorder kept running and its events
+    /// from the hole are in the export.
+    pub after_video_gap: bool,
 }
 
 fn round4(x: f64) -> f64 {
@@ -200,6 +247,8 @@ impl FocusTotals {
 #[derive(Debug, Default)]
 struct Acc {
     actions: u64,
+    injected: u64,
+    off_screen: u64,
     by_type: BTreeMap<&'static str, u64>,
     app_time: BTreeMap<String, Hns>,
 }
@@ -207,6 +256,8 @@ struct Acc {
 impl Acc {
     fn absorb(&mut self, other: Acc) {
         self.actions += other.actions;
+        self.injected += other.injected;
+        self.off_screen += other.off_screen;
         for (k, n) in other.by_type {
             *self.by_type.entry(k).or_insert(0) += n;
         }
@@ -226,9 +277,11 @@ impl Acc {
         }
     }
 
-    fn count(&mut self, kind: ActionKind) {
+    fn count(&mut self, a: ActionFacts) {
         self.actions += 1;
-        *self.by_type.entry(kind.as_str()).or_insert(0) += 1;
+        self.injected += u64::from(a.injected != Injected::None);
+        self.off_screen += u64::from(a.off_screen);
+        *self.by_type.entry(a.kind.as_str()).or_insert(0) += 1;
     }
 }
 
@@ -245,17 +298,38 @@ struct Open {
     clock: Hns,
     /// Something happened in the part before the anchor.
     eventful: bool,
-    gap_at_start: bool,
-    paused_at_start: bool,
+    /// What cuts the span off at its start.
+    starting: Cut,
     committed: Acc,
     tail: Acc,
 }
 
-/// How a span ends.
+/// What cuts a span off at one of its ends, if anything: missing video,
+/// a pause of input logging, or input the hooks did not receive.
 #[derive(Debug, Clone, Copy, Default)]
-struct Ending {
+struct Cut {
     gap: bool,
     paused: bool,
+    blind: bool,
+}
+
+impl Cut {
+    fn or(self, other: Cut) -> Cut {
+        Cut {
+            gap: self.gap || other.gap,
+            paused: self.paused || other.paused,
+            blind: self.blind || other.blind,
+        }
+    }
+
+    /// How a span is cut off where it borders one of kind `far`.
+    fn towards(far: SpanKind) -> Cut {
+        Cut {
+            gap: false,
+            paused: far == SpanKind::InputPaused,
+            blind: far == SpanKind::InputBlind,
+        }
+    }
 }
 
 pub struct Segmenter<'a> {
@@ -268,6 +342,10 @@ pub struct Segmenter<'a> {
     frames: &'a dyn Fn(u32, Hns, Hns) -> (u64, u64),
     app: Option<String>,
     paused: bool,
+    /// Between `input_blind` and `input_restored`.
+    blind: bool,
+    /// Between `session_locked` and `session_unlocked`.
+    locked: bool,
     cur: usize,
     /// `None` while in the hole after clip `cur`.
     open: Option<Open>,
@@ -293,6 +371,8 @@ impl<'a> Segmenter<'a> {
             frames,
             app: None,
             paused: false,
+            blind: false,
+            locked: false,
             cur: 0,
             open: None,
             hole: Acc::default(),
@@ -315,20 +395,33 @@ impl<'a> Segmenter<'a> {
         }
     }
 
-    fn start_span(&mut self, t: Hns, gap: bool, paused: bool) {
-        let kind = if self.paused {
+    /// The kind of span the state calls for. A lock hides everything
+    /// else; a pause the person chose outranks hooks that went blind.
+    fn kind_now(&self) -> SpanKind {
+        if self.locked {
+            SpanKind::Locked
+        } else if self.paused {
             SpanKind::InputPaused
+        } else if self.blind {
+            SpanKind::InputBlind
         } else {
             self.class()
-        };
+        }
+    }
+
+    /// True while input cannot be observed.
+    fn unobserved(&self) -> bool {
+        self.locked || self.paused || self.blind
+    }
+
+    fn start_span(&mut self, t: Hns, starting: Cut) {
         self.open = Some(Open {
-            kind,
+            kind: self.kind_now(),
             start: t,
             anchor: t,
             clock: t,
             eventful: false,
-            gap_at_start: gap,
-            paused_at_start: paused,
+            starting,
             committed: Acc::default(),
             tail: Acc::default(),
         });
@@ -338,7 +431,24 @@ impl<'a> Segmenter<'a> {
         let Some(clip) = self.clips.get(self.cur) else {
             return;
         };
-        self.start_span(clip.start_hns, clip.after_gap, false);
+        let starting = Cut {
+            gap: clip.after_gap,
+            ..Cut::default()
+        };
+        self.start_span(clip.start_hns, starting);
+    }
+
+    /// Change the pause, blind or lock state at `t`. If that changes what
+    /// kind of span is running, the open one ends there and the next
+    /// begins.
+    fn set_state(&mut self, t: Hns, change: impl FnOnce(&mut Self), out: &mut Vec<Episode>) {
+        let before = self.kind_now();
+        change(self);
+        let after = self.kind_now();
+        if after != before {
+            self.close(t, Cut::towards(after), out);
+            self.start_span(t, Cut::towards(before));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -349,11 +459,11 @@ impl<'a> Segmenter<'a> {
         start: Hns,
         end: Hns,
         acc: Acc,
-        gap: bool,
-        paused: bool,
+        cut: Cut,
         reason: Option<&'static str>,
         out: &mut Vec<Episode>,
     ) {
+        let Cut { gap, paused, blind } = cut;
         let duration = end.saturating_sub(start).max(0);
         let frames = clip.map(|c| (self.frames)(c, start, end));
         let per = |t: Hns| {
@@ -391,6 +501,8 @@ impl<'a> Segmenter<'a> {
             last_frame: frames.map(|f| f.1),
             actions: acc.actions,
             actions_by_type: acc.by_type,
+            injected_actions: acc.injected,
+            off_screen_actions: acc.off_screen,
             actions_per_minute: round4(actions_per_minute),
             app_share: acc
                 .app_time
@@ -400,6 +512,7 @@ impl<'a> Segmenter<'a> {
                 .collect(),
             touches_gap: gap,
             touches_input_paused: paused,
+            touches_input_blind: blind,
             reason,
             quality: round4(quality),
         });
@@ -421,32 +534,27 @@ impl<'a> Segmenter<'a> {
     /// (by activity, or because the span itself ends). Returns the span
     /// with the tail folded in, or `None` if the tail was idle and both
     /// parts have been written.
-    fn settle(&mut self, t: Hns, ending: Ending, out: &mut Vec<Episode>) -> Option<Open> {
+    fn settle(&mut self, t: Hns, ending: Cut, out: &mut Vec<Episode>) -> Option<Open> {
         self.advance(t);
         let mut o = self.open.take()?;
         let clip = Some(self.cur as u32);
-        if o.kind != SpanKind::InputPaused && t.saturating_sub(o.anchor) >= self.idle {
+        if !o.kind.unobserved() && t.saturating_sub(o.anchor) >= self.idle {
             if o.anchor > o.start || o.eventful {
-                let (g, p) = (o.gap_at_start, o.paused_at_start);
+                let starting = o.starting;
                 self.emit(
                     o.kind,
                     clip,
                     o.start,
                     o.anchor,
                     o.committed,
-                    g,
-                    p,
+                    starting,
                     None,
                     out,
                 );
-                o.gap_at_start = false;
-                o.paused_at_start = false;
+                o.starting = Cut::default();
             }
-            let (g, p) = (
-                o.gap_at_start || ending.gap,
-                o.paused_at_start || ending.paused,
-            );
-            self.emit(SpanKind::Idle, clip, o.anchor, t, o.tail, g, p, None, out);
+            let cut = o.starting.or(ending);
+            self.emit(SpanKind::Idle, clip, o.anchor, t, o.tail, cut, None, out);
             return None;
         }
         let tail = std::mem::take(&mut o.tail);
@@ -458,9 +566,9 @@ impl<'a> Segmenter<'a> {
     /// Something happened at `t`: the open span is not idle there. With
     /// `input`, what happened was the person's input.
     fn activity(&mut self, t: Hns, input: bool, out: &mut Vec<Episode>) {
-        match self.settle(t, Ending::default(), out) {
+        match self.settle(t, Cut::default(), out) {
             Some(o) => self.open = Some(o),
-            None => self.start_span(t, false, false),
+            None => self.start_span(t, Cut::default()),
         }
         if let Some(o) = &mut self.open {
             o.eventful |= input;
@@ -468,17 +576,14 @@ impl<'a> Segmenter<'a> {
     }
 
     /// End the open span at `t`.
-    fn close(&mut self, t: Hns, ending: Ending, out: &mut Vec<Episode>) {
+    fn close(&mut self, t: Hns, ending: Cut, out: &mut Vec<Episode>) {
         let Some(o) = self.settle(t, ending, out) else {
             return;
         };
         if t > o.start || o.eventful || o.committed.actions > 0 {
             let clip = Some(self.cur as u32);
-            let (g, p) = (
-                o.gap_at_start || ending.gap,
-                o.paused_at_start || ending.paused,
-            );
-            self.emit(o.kind, clip, o.start, t, o.committed, g, p, None, out);
+            let cut = o.starting.or(ending);
+            self.emit(o.kind, clip, o.start, t, o.committed, cut, None, out);
         }
     }
 
@@ -492,16 +597,23 @@ impl<'a> Segmenter<'a> {
             Some(next) => next.after_gap,
             None => self.trailing_gap,
         };
-        let ending = Ending { gap, paused: false };
+        let ending = Cut {
+            gap,
+            ..Cut::default()
+        };
         self.close(clip.end_hns, ending, out);
-        if self
-            .clips
-            .get(self.cur + 1)
-            .is_some_and(|next| next.after_gap || next.after_hole)
-        {
+        let next = self.clips.get(self.cur + 1);
+        if next.is_some_and(|n| (n.after_gap || n.after_hole) && !n.after_video_gap) {
             // Focus may move while nothing is recorded. What is known
             // after the hole is only what an event stamped inside it says.
             self.app = None;
+            // The same goes for an unlock or the return of input, which
+            // may be among the events that are missing. Assuming either
+            // state still holds would label the rest of the session with
+            // it. (Across a hole the recorder declared with `video_gap`
+            // it kept running, and its events are all there.)
+            self.locked = false;
+            self.blind = false;
         }
     }
 
@@ -516,21 +628,14 @@ impl<'a> Segmenter<'a> {
             if next.after_gap || next.after_hole || hole.actions > 0 {
                 let reason = if next.after_gap {
                     "gap"
+                } else if next.after_video_gap {
+                    "video_gap"
                 } else {
                     "time_discontinuity"
                 };
                 let (s, e) = (prev.end_hns, next.start_hns.max(prev.end_hns));
-                self.emit(
-                    SpanKind::Gap,
-                    None,
-                    s,
-                    e,
-                    hole,
-                    false,
-                    false,
-                    Some(reason),
-                    out,
-                );
+                let cut = Cut::default();
+                self.emit(SpanKind::Gap, None, s, e, hole, cut, Some(reason), out);
             }
             self.cur += 1;
             self.open_clip();
@@ -561,9 +666,17 @@ impl<'a> Segmenter<'a> {
             return;
         };
         if self.open.is_none() {
-            // In a hole. Only focus is worth remembering.
-            if let Some(InputEventKind::FocusChange { app, .. }) = &e.kind {
-                self.app = Some(app_label(app));
+            // In a hole. Only focus and the state of the session are
+            // worth remembering.
+            match &e.kind {
+                Some(InputEventKind::FocusChange { app, .. }) => {
+                    self.app = Some(app_label(app));
+                }
+                Some(InputEventKind::SessionLocked) => self.locked = true,
+                Some(InputEventKind::SessionUnlocked) => self.locked = false,
+                Some(InputEventKind::InputBlind { .. }) => self.blind = true,
+                Some(InputEventKind::InputRestored) => self.blind = false,
+                _ => {}
             }
             return;
         }
@@ -575,7 +688,9 @@ impl<'a> Segmenter<'a> {
                 | InputEventKind::MouseWheel { .. }
                 | InputEventKind::Key { .. },
             ) => {
-                if !self.paused {
+                // While input cannot be observed, the little that
+                // arrives says nothing about activity.
+                if !self.unobserved() {
                     self.activity(t, true, out);
                 }
             }
@@ -583,38 +698,55 @@ impl<'a> Segmenter<'a> {
                 self.advance(t);
                 let before = self.class();
                 self.app = Some(app_label(app));
-                if !self.paused && self.class() != before {
+                if !self.unobserved() && self.class() != before {
                     // Switching to or from the primary application is
                     // activity, and starts a new span.
                     self.activity(t, false, out);
-                    self.close(t, Ending::default(), out);
-                    self.start_span(t, false, false);
+                    self.close(t, Cut::default(), out);
+                    self.start_span(t, Cut::default());
                 }
             }
             Some(InputEventKind::InputLogging { enabled }) => {
-                if *enabled == self.paused {
-                    let ending = Ending {
-                        gap: false,
-                        paused: !enabled,
-                    };
-                    self.close(t, ending, out);
-                    self.paused = !enabled;
-                    self.start_span(t, false, *enabled);
-                }
+                let paused = !*enabled;
+                self.set_state(t, |s| s.paused = paused, out);
             }
-            None => self.advance(t),
+            Some(InputEventKind::InputBlind { .. }) => {
+                self.set_state(t, |s| s.blind = true, out);
+            }
+            Some(InputEventKind::InputRestored) => {
+                self.set_state(t, |s| s.blind = false, out);
+            }
+            Some(InputEventKind::SessionLocked) => {
+                self.set_state(t, |s| s.locked = true, out);
+            }
+            Some(InputEventKind::SessionUnlocked) => {
+                self.set_state(t, |s| s.locked = false, out);
+            }
+            // Context that does not cut the session and is not the
+            // person's input: geometry, the pointer changing monitors
+            // (its movement is in the events around it), the audio
+            // device, a declared hole in the video (the clips say where
+            // the video stops), and kinds this build does not know.
+            Some(
+                InputEventKind::DisplayGeometry(_)
+                | InputEventKind::PointerMonitor { .. }
+                | InputEventKind::AudioEndpoint { .. }
+                | InputEventKind::VideoGap { .. }
+                | InputEventKind::Unknown,
+            )
+            | None => self.advance(t),
         }
     }
 
     /// Count an action whose first event was the last one fed. Returns
     /// the index of the episode it belongs to.
-    pub fn action(&mut self, kind: ActionKind) -> u64 {
+    pub fn action(&mut self, a: ActionFacts) -> u64 {
         match &mut self.open {
             Some(o) => {
-                o.committed.count(kind);
+                o.committed.count(a);
                 o.eventful = true;
             }
-            None => self.hole.count(kind),
+            None => self.hole.count(a),
         }
         self.emitted
     }
@@ -640,6 +772,7 @@ mod tests {
             end_hns: end * S,
             after_gap,
             after_hole: start > 0,
+            after_video_gap: false,
         }
     }
 
@@ -699,6 +832,7 @@ mod tests {
                     y: 1,
                     button,
                     down: true,
+                    injected: false,
                 },
             );
             self.events.last_mut().unwrap().1.push(kind);
@@ -712,6 +846,8 @@ mod tests {
                     app: app.into(),
                     title: String::new(),
                     pid: 1,
+                    rect: None,
+                    monitor_id: None,
                 },
             )
         }
@@ -742,7 +878,7 @@ mod tests {
             let (mut out, mut given) = (Vec::new(), Vec::new());
             for (e, actions) in &self.events {
                 seg.event(e, &mut out);
-                given.extend(actions.iter().map(|k| seg.action(*k)));
+                given.extend(actions.iter().map(|k| seg.action(ActionFacts::plain(*k))));
             }
             let by_kind = seg.finish(&mut out);
             // What holds for every segmentation: numbered through, a
@@ -1064,5 +1200,203 @@ mod tests {
         f.events.iter().for_each(|e| totals.event(&e.0));
         assert_eq!(totals.primary().as_deref(), Some("c.exe"));
         assert_eq!(FocusTotals::default().primary(), None);
+    }
+
+    fn cuts(e: &Episode) -> (bool, bool, bool) {
+        (e.touches_gap, e.touches_input_paused, e.touches_input_blind)
+    }
+
+    #[test]
+    fn a_locked_session_and_blind_hooks_are_spans_of_their_own() {
+        use InputEventKind::{InputBlind, InputRestored, SessionLocked, SessionUnlocked};
+        let blind = InputBlind {
+            foreground_elevated: Some(true),
+        };
+        let mut f = Feed::new(vec![clip(0, 400, false)]);
+        f.focus(0, "editor.exe");
+        for t in (5..=50).step_by(5) {
+            f.act(t * S, Click);
+        }
+        // An elevated window takes the focus: no input arrives for 100 s,
+        // which is not idleness.
+        f.push(52 * S, blind.clone());
+        f.push(152 * S, InputRestored);
+        f.act(155 * S, Click);
+        // Locked for 100 s. Input that arrives all the same is not
+        // activity, and the pause inside it does not cut the span.
+        f.push(160 * S, SessionLocked);
+        f.mv(170 * S);
+        f.logging(180 * S, false);
+        f.logging(190 * S, true);
+        f.push(260 * S, SessionUnlocked);
+        f.act(262 * S, Click);
+        // Blind while paused: the pause, which the person chose, names
+        // the span; when it ends the hooks are still blind.
+        f.logging(270 * S, false);
+        f.push(280 * S, blind);
+        f.logging(290 * S, true);
+        f.push(300 * S, InputRestored);
+        f.act(305 * S, Click);
+        // Said twice: nothing changes.
+        f.push(306 * S, InputRestored);
+        f.push(307 * S, SessionUnlocked);
+        f.mv(400 * S - 1);
+        let (eps, _) = f.run(false);
+        assert_eq!(
+            shape(&eps),
+            [
+                ("active", 0, 52),
+                ("input_blind", 52, 152),
+                ("active", 152, 160),
+                ("locked", 160, 260),
+                ("active", 260, 270),
+                ("input_paused", 270, 290),
+                ("input_blind", 290, 300),
+                ("active", 300, 305),
+                ("idle", 305, 399),
+                ("active", 399, 400),
+            ]
+        );
+        // Neither kind is work, and neither is scored.
+        for e in &eps {
+            let scored = matches!(e.kind, SpanKind::Active | SpanKind::Away);
+            assert!(scored || e.quality == 0.0, "{e:?}");
+        }
+        // What borders a blind stretch is cut off by it; a lock cuts
+        // nothing off that the flags name.
+        assert_eq!(cuts(&eps[0]), (false, false, true));
+        assert_eq!(cuts(&eps[1]), (false, false, false));
+        assert_eq!(cuts(&eps[2]), (false, false, true));
+        assert_eq!(cuts(&eps[3]), (false, false, false));
+        assert_eq!(cuts(&eps[4]), (false, true, false));
+        assert_eq!(cuts(&eps[6]), (false, true, false));
+        assert_eq!(cuts(&eps[7]), (false, false, true));
+        // The flag is reported beside the score and is not part of it:
+        // ten seconds in the primary application with one action.
+        assert_eq!(eps[4].quality, 0.4 + 0.3 * 1.0 + 0.3 * 0.5);
+        let line = serde_json::to_string(&eps[1]).unwrap();
+        assert!(line.contains("\"kind\":\"input_blind\""), "{line}");
+        assert!(line.contains("\"touches_input_blind\":false"), "{line}");
+    }
+
+    #[test]
+    fn a_lock_survives_a_hole_in_the_video_but_not_lost_events() {
+        use InputEventKind::{SessionLocked, SessionUnlocked};
+        for lost in [false, true] {
+            let mut clips = vec![clip(0, 100, false), clip(110, 300, lost)];
+            clips[1].after_video_gap = !lost;
+            let mut f = Feed::new(clips);
+            f.act(25 * S, Click);
+            f.push(50 * S, SessionLocked);
+            f.push(200 * S, SessionUnlocked);
+            f.act(201 * S, Click);
+            let (eps, _) = f.run(false);
+            if lost {
+                // The unlock may be among the events that are gone.
+                assert_eq!(
+                    shape(&eps),
+                    [
+                        ("active", 0, 50),
+                        ("locked", 50, 100),
+                        ("gap", 100, 110),
+                        ("idle", 110, 201),
+                        ("active", 201, 201),
+                        ("idle", 201, 300),
+                    ]
+                );
+                assert_eq!(eps[2].reason, Some("gap"));
+            } else {
+                assert_eq!(
+                    shape(&eps),
+                    [
+                        ("active", 0, 50),
+                        ("locked", 50, 100),
+                        ("gap", 100, 110),
+                        ("locked", 110, 200),
+                        ("active", 200, 201),
+                        ("idle", 201, 300),
+                    ]
+                );
+                assert_eq!(eps[2].reason, Some("video_gap"));
+            }
+        }
+        // A lock stamped inside a hole holds for the clip after it.
+        let mut f = Feed::new(vec![clip(0, 100, false), clip(110, 300, true)]);
+        f.act(10 * S, Click);
+        f.push(105 * S, SessionLocked);
+        f.push(150 * S, SessionUnlocked);
+        f.act(151 * S, Click);
+        let (eps, _) = f.run(false);
+        assert_eq!(
+            shape(&eps)[2..5],
+            [
+                ("gap", 100, 110),
+                ("locked", 110, 150),
+                ("active", 150, 151)
+            ]
+        );
+    }
+
+    #[test]
+    fn injected_and_off_screen_actions_are_counted_per_episode() {
+        let clips = [clip(0, 100, false), clip(110, 200, true)];
+        let frames = frames_for(&clips);
+        let mut seg = Segmenter::new(30 * S, &clips, false, None, &frames);
+        let event = |i: u64, t: Hns, clip: Option<u32>| RawEvent {
+            i,
+            t_hns: t,
+            clip,
+            frame_before: None,
+            kind: Some(InputEventKind::MouseMove { x: 1, y: 1 }),
+        };
+        let fact = |injected, off_screen| ActionFacts {
+            kind: Click,
+            injected,
+            off_screen,
+        };
+        let mut out = Vec::new();
+        seg.event(&event(0, 10 * S, Some(0)), &mut out);
+        seg.action(fact(Injected::None, false));
+        seg.action(fact(Injected::Some, false));
+        seg.action(fact(Injected::All, true));
+        seg.action(fact(Injected::None, true));
+        // One in the hole, counted with the hole.
+        seg.event(&event(1, 105 * S, None), &mut out);
+        seg.action(fact(Injected::All, false));
+        seg.event(&event(2, 120 * S, Some(1)), &mut out);
+        seg.action(fact(Injected::None, false));
+        seg.finish(&mut out);
+        let got: Vec<_> = out
+            .iter()
+            .map(|e| {
+                (
+                    e.kind.as_str(),
+                    e.actions,
+                    e.injected_actions,
+                    e.off_screen_actions,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("active", 4, 2, 2),
+                ("idle", 0, 0, 0),
+                ("gap", 1, 1, 0),
+                ("active", 1, 0, 0),
+                ("idle", 0, 0, 0),
+            ]
+        );
+        // Injected input does not change the score: the same span with
+        // clean actions scores the same.
+        let mut clean = Segmenter::new(30 * S, &clips, false, None, &frames);
+        let mut other = Vec::new();
+        clean.event(&event(0, 10 * S, Some(0)), &mut other);
+        for _ in 0..4 {
+            clean.action(ActionFacts::plain(Click));
+        }
+        clean.finish(&mut other);
+        assert_eq!(other[0].quality, out[0].quality);
+        assert_eq!(other[0].injected_actions, 0);
     }
 }
