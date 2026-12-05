@@ -2141,37 +2141,56 @@ fn clicks_in_every_segment(video_offset: Hns) -> Script {
 /// Audio that starts well before the first video frame of a clip must not
 /// move the keyframes: both `--keyframes` and the recipe printed in the
 /// export's README give exactly the frame with the index they name.
+///
+/// A clip only starts with audio when it starts after a hole: the
+/// segmenter drops audio from before a recording's first keyframe, so a
+/// recording itself starts with video. The cases that are about the lead
+/// therefore lose a segment. Losing the first one gives an export whose
+/// only clip has the lead; losing the second gives one clip without it
+/// and one with it. The cases that lose nothing are the control: the same
+/// recording with no lead anywhere.
 #[test]
 fn keyframes_and_the_readme_recipe_are_exact_when_audio_leads_video() {
     if !common::have_tool("ffmpeg") || !common::have_tool("ffprobe") {
         eprintln!("note: ffmpeg or ffprobe not on PATH, skipping the keyframe check");
         return;
     }
-    for (lead_ms, lose_middle) in [(70, false), (70, true), (100, false), (100, true)] {
+    for (lead_ms, lost) in [
+        (70, Some(0u32)),
+        (70, Some(1)),
+        (70, None),
+        (100, Some(0)),
+        (100, Some(1)),
+        (100, None),
+    ] {
         let lead = lead_ms * MS;
         let mut s = Session::new(true);
         // The audio keeps its own times; every video frame is `lead` later.
         s.record(0, 480, |n| nominal(n) + lead);
         clicks_in_every_segment(lead).install(&s, 4);
-        let mut opts = ExportOptions {
+        let opts = ExportOptions {
             keyframes: true,
+            include_lost_gaps: lost.is_some(),
             ..Default::default()
         };
-        if lose_middle {
-            s.journal.mark_lost(s.id, 1, "test").unwrap();
-            opts.include_lost_gaps = true;
+        if let Some(index) = lost {
+            s.journal.mark_lost(s.id, index, "test").unwrap();
         }
         let m = s.export("lead", opts).unwrap();
         let out = s.out("lead");
         check_export(&out, &m);
-        assert_eq!(m.clips.len(), if lose_middle { 2 } else { 1 });
+        // The clip that begins the recording, if its segment is there,
+        // and the clip after the hole, if there is one.
+        let begins_recording = lost != Some(0);
+        assert_eq!(m.clips.len(), if lost == Some(1) { 2 } else { 1 });
 
         // The premise: a clip's file starts with audio, more than half a
-        // frame before its first video frame. That holds for every clip
-        // but the one that begins the recording: the segmenter drops
-        // audio from before the first keyframe, so a recording starts
-        // with video. A clip after a hole starts in the middle of the
-        // audio and keeps the lead.
+        // frame before its first video frame. A clip after a hole starts
+        // in the middle of the audio and has that lead; the clip that
+        // begins the recording starts with video. Every export that lost
+        // a segment has one clip with the lead, and its keyframes are
+        // checked below.
+        let mut with_lead = 0;
         for c in &m.clips {
             assert!(c.has_audio);
             let probe = std::process::Command::new("ffprobe")
@@ -2187,13 +2206,15 @@ fn keyframes_and_the_readme_recipe_are_exact_when_audio_leads_video() {
                 .unwrap();
             let video_start = c.start_ticks as f64 / 90_000.0;
             let leads = video_start - file_start > 0.5 / f64::from(FPS);
+            let after_hole = !(begins_recording && c.index == 0);
             assert_eq!(
-                leads,
-                c.index > 0,
+                leads, after_hole,
                 "clip {}: video starts at {video_start}, the file at {file_start}",
                 c.index
             );
+            with_lead += usize::from(leads);
         }
+        assert_eq!(with_lead, usize::from(lost.is_some()));
 
         let reference: Vec<Vec<String>> = m
             .clips
@@ -2210,9 +2231,16 @@ fn keyframes_and_the_readme_recipe_are_exact_when_audio_leads_video() {
             .collect();
         assert_eq!(recipe.len(), 1, "{recipe:?}");
         let index = read_jsonl(&out, FRAMES_INDEX_FILE);
-        let wanted = if lose_middle { 8 } else { 10 };
+        // Ten clicks: four in the first segment, two in each of the others.
+        let wanted = match lost {
+            Some(0) => 6,
+            Some(_) => 8,
+            None => 10,
+        };
         assert_eq!(index.len(), wanted);
-        assert_eq!(index.iter().any(|line| line["clip"] == 1), lose_middle);
+        // The clip whose audio leads is the last one, and it has
+        // keyframes to check.
+        assert!(index.iter().any(|line| line["clip"] == m.clips.len() - 1));
         for line in &index {
             let clip = line["clip"].as_u64().unwrap() as usize;
             let k = line["clip_frame"].as_u64().unwrap() as usize;
@@ -2224,7 +2252,7 @@ fn keyframes_and_the_readme_recipe_are_exact_when_audio_leads_video() {
             assert_eq!(
                 frame_md5s(&png),
                 [frames[k].clone()],
-                "{line} (audio {lead_ms} ms early, lost segment: {lose_middle})"
+                "{line} (audio {lead_ms} ms early, lost segment: {lost:?})"
             );
 
             // The README's command, as printed, with its three blanks
