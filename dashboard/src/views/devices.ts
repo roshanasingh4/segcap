@@ -1,0 +1,93 @@
+import type { Device } from "../api/types";
+import { h, replace } from "../dom";
+import { formatAgo, formatBytes, formatPercent } from "../lib/format";
+import type { Cleanup, Ctx } from "../main";
+import { failure, lamp, loading, notice, poll } from "./common";
+
+/** A device is offline when its last heartbeat is older than this. */
+export const OFFLINE_AFTER_MS = 45_000;
+
+export function isOnline(d: Device, now = Date.now()): boolean {
+  return !!d.last_heartbeat && now - new Date(d.last_heartbeat.at).getTime() <= OFFLINE_AFTER_MS;
+}
+
+/** Step meter: 20 cells, 1 cell per 2.5 %, so 50 % fills it. Overhead above that is clipped and marked. */
+export function meter(label: string, pct: number): HTMLElement {
+  const cells = 20;
+  const lit = Math.min(cells, Math.round(pct / 2.5));
+  const m = h("span", { class: `meter${pct > 50 ? " meter-clip" : ""}`, role: "img", "aria-label": `${label} ${formatPercent(pct)}` });
+  for (let i = 0; i < cells; i++) m.append(h("span", { class: i < lit ? "on" : "" }));
+  return h("span", { class: "meter-row" }, h("span", { class: "lbl" }, label), m, h("span", { class: "num" }, formatPercent(pct)));
+}
+
+export function mountDevices(root: HTMLElement, ctx: Ctx): Cleanup {
+  const sub = h("p", { class: "page-sub" });
+  const body = h("div", { class: "page-body" }, loading("devices"));
+  root.append(h("div", { class: "page-head" }, h("h1", { class: "title" }, "Devices"), sub), body);
+  let loaded = false;
+
+  const render = (devices: Device[]) => {
+    const now = Date.now();
+    const online = devices.filter((d) => isOnline(d, now)).length;
+    sub.textContent = devices.length ? `${online} of ${devices.length} online. Offline means no heartbeat for 45 seconds.` : "";
+    if (!devices.length) {
+      replace(
+        body,
+        notice(
+          "No devices enrolled",
+          "Open the segcap recorder on a Windows machine, go to Settings, and enroll it with this server's address and the enrollment key (SEGCAP_ENROLL_KEY). It shows up here after its first heartbeat.",
+        ),
+      );
+      return;
+    }
+    const rows = devices.map((d) => {
+      const hb = d.last_heartbeat;
+      const on = isOnline(d, now);
+      return h(
+        "tr",
+        { class: on ? "row" : "row row-offline" },
+        h("td", { class: "c-device" }, h("span", { class: "device-name" }, d.name), h("span", { class: "muted small" }, d.os_version)),
+        h("td", { class: "c-status" }, h("span", { class: "state" }, lamp(on ? (hb?.session_id ? "rec" : "online") : "offline"), on ? (hb?.session_id ? "Recording" : "Online") : "Offline")),
+        h("td", { class: "c-hb num" }, hb ? formatAgo(hb.at, now) : "Never"),
+        h("td", { class: "c-backlog num" }, hb ? (hb.backlog_segments ? `${hb.backlog_segments} segments, ${formatBytes(hb.backlog_bytes)}` : "Empty") : "Unknown"),
+        h("td", { class: "c-overhead" }, hb ? [meter("CPU", hb.cpu_percent), meter("GPU", hb.gpu_percent), on ? null : h("span", { class: "muted small" }, "Last reported")] : "Unknown"),
+        h("td", { class: "c-encoder" }, hb?.encoder ?? "Unknown"),
+        h("td", { class: "c-version num" }, hb?.app_version ?? "Unknown"),
+      );
+    });
+    replace(
+      body,
+      h(
+        "table",
+        { class: "table devices" },
+        h("caption", { class: "visually-hidden" }, "Enrolled devices"),
+        h(
+          "thead",
+          null,
+          h(
+            "tr",
+            null,
+            ...["Device", "Status", "Last heartbeat", "Upload backlog", "Overhead", "Encoder", "App version"].map((t, i) =>
+              h("th", { scope: "col", class: ["c-device", "c-status", "c-hb", "c-backlog", "c-overhead", "c-encoder", "c-version"][i] }, t),
+            ),
+          ),
+        ),
+        h("tbody", null, rows),
+      ),
+    );
+  };
+
+  return poll(
+    async () => {
+      try {
+        const devices = await ctx.api.listDevices();
+        loaded = true;
+        render(devices);
+      } catch (err) {
+        const el = failure(ctx, err, "devices");
+        if (el && !loaded) replace(body, el);
+      }
+    },
+    () => 5000,
+  );
+}
