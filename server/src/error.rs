@@ -16,6 +16,10 @@ pub enum ErrorCode {
     ChecksumMismatch,
     /// Not in the original contract list; only `POST /v1/devices` returns it (429).
     RateLimited,
+    /// A size cap or per-device quota was hit (413 for sizes, 429 for quotas).
+    LimitExceeded,
+    /// Overloaded or too slow: the concurrency cap or request deadline (503).
+    Unavailable,
     Internal,
 }
 
@@ -30,6 +34,8 @@ impl ErrorCode {
             Self::UploadExpired => "upload_expired",
             Self::ChecksumMismatch => "checksum_mismatch",
             Self::RateLimited => "rate_limited",
+            Self::LimitExceeded => "limit_exceeded",
+            Self::Unavailable => "unavailable",
             Self::Internal => "internal",
         }
     }
@@ -42,6 +48,8 @@ impl ErrorCode {
             Self::Conflict | Self::ChecksumMismatch => StatusCode::CONFLICT,
             Self::Invalid => StatusCode::BAD_REQUEST,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::LimitExceeded => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -88,6 +96,20 @@ impl ApiError {
     pub fn upload_expired(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::UploadExpired, msg)
     }
+    /// A size cap (413).
+    pub fn too_large(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::LimitExceeded, msg)
+    }
+    /// A count quota (429).
+    pub fn quota(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            ..Self::new(ErrorCode::LimitExceeded, msg)
+        }
+    }
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unavailable, msg)
+    }
     pub fn internal(err: impl std::fmt::Display) -> Self {
         // Details go to the log, never to the client.
         tracing::error!(error = %err, "internal error");
@@ -125,7 +147,11 @@ impl From<anyhow::Error> for ApiError {
 
 impl From<axum::extract::rejection::JsonRejection> for ApiError {
     fn from(e: axum::extract::rejection::JsonRejection) -> Self {
-        Self::invalid(e.body_text())
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Self::too_large("request body is too large")
+        } else {
+            Self::invalid(e.body_text())
+        }
     }
 }
 

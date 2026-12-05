@@ -1,25 +1,32 @@
 //! Segment verification: the step that turns `uploaded` into `verified`
 //! or `failed`.
 //!
-//! 1. `HeadObject`: stored size must equal `info.size_bytes`.
-//! 2. Stream the object to a temp file, hashing as it goes: SHA-256 must
-//!    equal `info.sha256`.
-//! 3. Same size and SHA-256 checks for the events file.
+//! 1. `HeadObject` both uploaded objects: sizes must be within the caps
+//!    and equal the registered sizes. Nothing is downloaded before that.
+//! 2. Copy both objects to their `verified/` keys (see [`crate::storage`]).
+//!    Everything below reads the copies, so the bytes that pass are exactly
+//!    the bytes that are served, whatever a client does with an old
+//!    presigned URL afterwards.
+//! 3. Stream the segment to a temp file, hashing as it goes (never more
+//!    than its registered size), and stream-hash the events file.
 //! 4. Probe the fMP4 (pluggable [`SegmentProber`]): every byte must belong
 //!    to the init section or a complete fragment, fragment ranges must tile
-//!    the file, and probed start/duration must match `info` within one
-//!    90 kHz tick.
-//! 5. Record init length, fragment ranges and probe facts for the playlist.
+//!    the file, at most [`MAX_FRAGMENTS`] fragments of at most
+//!    [`MAX_FRAGMENT_HNS`] each, and probed start/duration must match
+//!    `info` within one 90 kHz tick.
+//! 5. Record init length, fragment ranges and probe facts for the playlist,
+//!    then delete the uploaded originals.
 //!
-//! A definite verdict (mismatch, malformed file) is final. Infrastructure
-//! errors (storage or database unavailable) are returned as `Err` so the job
-//! queue retries with backoff.
+//! Only a definite verdict about the bytes ([`FailCode`]) marks a segment
+//! `failed`. Anything else (storage or database unavailable, a truncated
+//! read) is returned as `Err`; the segment stays `uploaded` and the job
+//! queue retries with capped backoff for as long as it takes.
 
-use crate::storage::{events_key, segment_key};
+use crate::storage::{events_key, segment_key, verified_events_key, verified_segment_key};
 use crate::AppState;
 use anyhow::Context;
 use segcap_core::fmp4::ProbeReport;
-use segcap_core::model::{SegmentIndex, SegmentInfo, SessionId};
+use segcap_core::model::{Hns, SegmentIndex, SegmentInfo, SessionId, HNS_PER_SEC};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use tokio::io::AsyncWriteExt;
@@ -28,6 +35,16 @@ use uuid::Uuid;
 /// One 90 kHz tick in HNS, rounded up. Probe times are converted from
 /// ticks, so they are compared with the client's values using this slack.
 pub const TIME_TOLERANCE_HNS: i64 = 112;
+
+/// Most fragments one segment may hold.
+pub const MAX_FRAGMENTS: usize = 10_000;
+
+/// Longest fragment accepted. The playlist's constant
+/// `#EXT-X-TARGETDURATION` is derived from it, so a longer fragment could
+/// never be listed. The recorder cuts fragments after
+/// [`segcap_core::segmenter::MAX_FRAGMENT_SPAN`] (10 s) of samples, plus at
+/// most one frame; 12 s leaves room for frame rates down to 0.5 fps.
+pub const MAX_FRAGMENT_HNS: Hns = crate::playlist::TARGET_DURATION_SECS * HNS_PER_SEC;
 
 /// Inspects a segment file on local disk. Synchronous: called on a blocking
 /// thread.
@@ -55,12 +72,50 @@ impl SegmentProber for ScanProber {
     }
 }
 
+/// Machine-readable reason for a `failed` segment (`error_code`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailCode {
+    /// The bytes do not hash to the registered SHA-256.
+    ChecksumMismatch,
+    /// The stored object is missing or has a different size.
+    SizeMismatch,
+    /// Not a well-formed segment, or it disagrees with its `SegmentInfo`.
+    Malformed,
+    /// Over a server cap (size, fragment count or fragment duration).
+    LimitExceeded,
+}
+
+impl FailCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ChecksumMismatch => "checksum_mismatch",
+            Self::SizeMismatch => "size_mismatch",
+            Self::Malformed => "malformed",
+            Self::LimitExceeded => "limit_exceeded",
+        }
+    }
+}
+
+/// A definite verdict against the uploaded bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub code: FailCode,
+    pub reason: String,
+}
+
+fn fail(code: FailCode, reason: impl Into<String>) -> Failure {
+    Failure {
+        code,
+        reason: reason.into(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Verified,
-    Failed(String),
+    Failed(Failure),
     /// Nothing to do: the segment is not in `uploaded` (already verified,
-    /// re-uploaded, reported lost, ...).
+    /// reported lost, ...), or the row changed while it was being checked.
     Skipped,
 }
 
@@ -68,6 +123,7 @@ pub enum Verdict {
 struct Row {
     state: String,
     info: Option<sqlx::types::Json<SegmentInfo>>,
+    upload_id: Option<String>,
     events_size: Option<i64>,
     events_sha256: Option<String>,
 }
@@ -79,7 +135,7 @@ pub async fn verify_segment(
     index: SegmentIndex,
 ) -> anyhow::Result<Verdict> {
     let row: Option<Row> = sqlx::query_as(
-        "SELECT state, info, events_size, events_sha256
+        "SELECT state, info, upload_id, events_size, events_sha256
            FROM segments WHERE session_id = $1 AND idx = $2",
     )
     .bind(session)
@@ -97,8 +153,9 @@ pub async fn verify_segment(
         size: row.events_size.unwrap_or(0).max(0) as u64,
         sha256: row.events_sha256.unwrap_or_default(),
     };
+    let sid = SessionId(session);
 
-    let checked = check(state, SessionId(session), index, &info, &events).await?;
+    let checked = check(state, sid, index, &info, &events).await?;
     let verdict = match checked {
         Ok(report) => {
             let probe_json = serde_json::json!({
@@ -110,49 +167,71 @@ pub async fn verify_segment(
                 "fragments": report.fragments,
                 "start_hns": report.start_hns,
             });
-            sqlx::query(
+            // The upload_id guard ties the verdict to the upload examined.
+            let done = sqlx::query(
                 "UPDATE segments
                     SET state = 'verified', init_len = $3, fragments = $4,
-                        duration_hns = $5, probe = $6, error = NULL,
+                        start_hns = $5, duration_hns = $6, probe = $7,
+                        error = NULL, error_code = NULL,
                         verified_at = now(), updated_at = now()
-                  WHERE session_id = $1 AND idx = $2 AND state = 'uploaded'",
+                  WHERE session_id = $1 AND idx = $2 AND state = 'uploaded'
+                    AND upload_id IS NOT DISTINCT FROM $8",
             )
             .bind(session)
             .bind(index as i32)
             .bind(report.init_len as i64)
             .bind(sqlx::types::Json(&report.fragment_ranges))
+            .bind(report.start_hns)
             .bind(report.duration_hns)
             .bind(probe_json)
+            .bind(&row.upload_id)
             .execute(&state.db)
             .await?;
+            if done.rows_affected() != 1 {
+                tracing::info!(%session, index, "segment changed during verification; verdict dropped");
+                return Ok(Verdict::Skipped);
+            }
+            // The originals are no longer needed; the copies are served.
+            state.storage.delete(&segment_key(sid, index)).await;
+            state.storage.delete(&events_key(sid, index)).await;
             tracing::info!(%session, index, "segment verified");
             Verdict::Verified
         }
-        Err(reason) => {
-            mark_failed(state, session, index, &reason).await?;
-            tracing::warn!(%session, index, %reason, "segment failed verification");
-            Verdict::Failed(reason)
+        Err(failure) => {
+            if mark_failed(state, session, index, failure.code, &failure.reason).await? {
+                state
+                    .storage
+                    .delete(&verified_segment_key(sid, index))
+                    .await;
+                state.storage.delete(&verified_events_key(sid, index)).await;
+            }
+            tracing::warn!(%session, index, code = failure.code.as_str(), reason = %failure.reason, "segment failed verification");
+            Verdict::Failed(failure)
         }
     };
     Ok(verdict)
 }
 
+/// Record a definite verdict. Returns whether the row changed (it must
+/// still be `uploaded`).
 pub async fn mark_failed(
     state: &AppState,
     session: Uuid,
     index: SegmentIndex,
+    code: FailCode,
     reason: &str,
-) -> anyhow::Result<()> {
-    sqlx::query(
-        "UPDATE segments SET state = 'failed', error = $3, updated_at = now()
+) -> anyhow::Result<bool> {
+    let r = sqlx::query(
+        "UPDATE segments SET state = 'failed', error = $3, error_code = $4, updated_at = now()
           WHERE session_id = $1 AND idx = $2 AND state = 'uploaded'",
     )
     .bind(session)
     .bind(index as i32)
     .bind(reason)
+    .bind(code.as_str())
     .execute(&state.db)
     .await?;
-    Ok(())
+    Ok(r.rows_affected() == 1)
 }
 
 struct EventsExpect {
@@ -160,70 +239,125 @@ struct EventsExpect {
     sha256: String,
 }
 
-/// Outer `Err`: transient. Inner `Err`: definite failure with reason.
+/// Compare a stored size with the cap and the registered size.
+fn check_size(what: &str, stored: Option<u64>, cap: u64, expected: u64) -> Result<(), Failure> {
+    match stored {
+        None => Err(fail(
+            FailCode::SizeMismatch,
+            format!("{what} object is missing from storage"),
+        )),
+        Some(n) if n > cap => Err(fail(
+            FailCode::LimitExceeded,
+            format!("{what} object is {n} bytes, over the {cap} byte limit"),
+        )),
+        Some(n) if n != expected => Err(fail(
+            FailCode::SizeMismatch,
+            format!("{what} size mismatch: expected {expected} bytes, stored {n}"),
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Stream an object, hashing it and optionally writing it to `out`. Reads
+/// at most `expected` bytes: more is a definite size mismatch (the object
+/// is a verified copy nobody else can write). Fewer is a truncated read,
+/// which is transient.
+async fn stream_sha256(
+    state: &AppState,
+    key: &str,
+    what: &str,
+    expected: u64,
+    mut out: Option<&mut tokio::fs::File>,
+) -> anyhow::Result<Result<String, Failure>> {
+    let mut body = state
+        .storage
+        .get_stream(key)
+        .await?
+        .with_context(|| format!("{key} vanished right after it was copied"))?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    while let Some(chunk) = body
+        .try_next()
+        .await
+        .with_context(|| format!("read {key}"))?
+    {
+        total += chunk.len() as u64;
+        if total > expected {
+            return Ok(Err(fail(
+                FailCode::SizeMismatch,
+                format!("{what} is longer than its registered {expected} bytes"),
+            )));
+        }
+        hasher.update(&chunk);
+        if let Some(out) = out.as_deref_mut() {
+            out.write_all(&chunk).await.context("write temp file")?;
+        }
+    }
+    if total != expected {
+        anyhow::bail!("read {total} bytes of {key}, expected {expected}");
+    }
+    Ok(Ok(hex::encode(hasher.finalize())))
+}
+
+/// Outer `Err`: transient. Inner `Err`: definite failure.
 async fn check(
     state: &AppState,
     session: SessionId,
     index: SegmentIndex,
     info: &SegmentInfo,
     events: &EventsExpect,
-) -> anyhow::Result<Result<ProbeReport, String>> {
-    let key = segment_key(session, index);
-    match state.storage.head_size(&key).await? {
-        None => return Ok(Err("segment object is missing from storage".into())),
-        Some(n) if n != info.size_bytes => {
-            return Ok(Err(format!(
-                "size mismatch: expected {} bytes, stored {n}",
-                info.size_bytes
-            )))
-        }
-        Some(_) => {}
+) -> anyhow::Result<Result<ProbeReport, Failure>> {
+    let limits = &state.config.limits;
+    let (key, ekey) = (segment_key(session, index), events_key(session, index));
+    let (vkey, vekey) = (
+        verified_segment_key(session, index),
+        verified_events_key(session, index),
+    );
+
+    // Sizes first: nothing is copied or read unless both are acceptable.
+    let stored = state.storage.head_size(&key).await?;
+    if let Err(f) = check_size("segment", stored, limits.max_segment_bytes, info.size_bytes) {
+        return Ok(Err(f));
+    }
+    let stored = state.storage.head_size(&ekey).await?;
+    if let Err(f) = check_size("events", stored, limits.max_events_bytes, events.size) {
+        return Ok(Err(f));
     }
 
-    // Stream to a temp file, hashing on the way.
-    let tmp = tempfile::NamedTempFile::new().context("create temp file")?;
-    let mut out = tokio::fs::File::from_std(tmp.reopen().context("reopen temp file")?);
-    let mut body = state.storage.get_stream(&key).await?;
-    let mut hasher = Sha256::new();
-    let mut total = 0u64;
-    while let Some(chunk) = body.try_next().await.context("read segment object")? {
-        hasher.update(&chunk);
-        total += chunk.len() as u64;
-        out.write_all(&chunk).await.context("write temp file")?;
+    state.storage.copy(&key, &vkey).await?;
+    state.storage.copy(&ekey, &vekey).await?;
+
+    // Stream the copy to a temp file, hashing on the way.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("segcap-verify-");
+    let tmp = match &state.config.tmp_dir {
+        Some(dir) => builder.tempfile_in(dir),
+        None => builder.tempfile(),
     }
+    .context("create temp file")?;
+    let mut out = tokio::fs::File::from_std(tmp.reopen().context("reopen temp file")?);
+    let got = match stream_sha256(state, &vkey, "segment", info.size_bytes, Some(&mut out)).await? {
+        Ok(sha) => sha,
+        Err(f) => return Ok(Err(f)),
+    };
     out.flush().await?;
     drop(out);
-    if total != info.size_bytes {
-        // HeadObject agreed a moment ago, so treat a short read as transient.
-        anyhow::bail!("read {total} bytes, expected {}", info.size_bytes);
-    }
-    let got = hex::encode(hasher.finalize());
     if !got.eq_ignore_ascii_case(&info.sha256) {
-        return Ok(Err(format!(
-            "checksum_mismatch: video sha256 is {got}, expected {}",
-            info.sha256
+        return Ok(Err(fail(
+            FailCode::ChecksumMismatch,
+            format!("video sha256 is {got}, expected {}", info.sha256),
         )));
     }
 
-    let ekey = events_key(session, index);
-    match state.storage.get_bytes(&ekey).await? {
-        None => return Ok(Err("events object is missing from storage".into())),
-        Some(data) => {
-            if data.len() as u64 != events.size {
-                return Ok(Err(format!(
-                    "events size mismatch: expected {} bytes, stored {}",
-                    events.size,
-                    data.len()
-                )));
-            }
-            let got = hex::encode(Sha256::digest(&data));
-            if !got.eq_ignore_ascii_case(&events.sha256) {
-                return Ok(Err(format!(
-                    "checksum_mismatch: events sha256 is {got}, expected {}",
-                    events.sha256
-                )));
-            }
-        }
+    let got = match stream_sha256(state, &vekey, "events", events.size, None).await? {
+        Ok(sha) => sha,
+        Err(f) => return Ok(Err(f)),
+    };
+    if !got.eq_ignore_ascii_case(&events.sha256) {
+        return Ok(Err(fail(
+            FailCode::ChecksumMismatch,
+            format!("events sha256 is {got}, expected {}", events.sha256),
+        )));
     }
 
     let prober = state.prober.clone();
@@ -233,17 +367,54 @@ async fn check(
         drop(tmp); // delete only after probing
         r
     })
-    .await
-    .context("prober panicked")?;
+    .await;
     let report = match probed {
-        Ok(r) => r,
-        Err(e) => return Ok(Err(format!("probe failed: {e:#}"))),
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            return Ok(Err(fail(
+                FailCode::Malformed,
+                format!("probe failed: {e:#}"),
+            )))
+        }
+        // The file made the parser panic: that is a verdict on the file.
+        Err(e) if e.is_panic() => {
+            return Ok(Err(fail(FailCode::Malformed, "the file crashed the probe")))
+        }
+        Err(e) => return Err(anyhow::Error::new(e).context("probe task")),
     };
     Ok(check_report(&report, info))
 }
 
 /// Structural and timing checks on a probe report. Pure, so unit-testable.
-pub fn check_report(r: &ProbeReport, info: &SegmentInfo) -> Result<ProbeReport, String> {
+pub fn check_report(r: &ProbeReport, info: &SegmentInfo) -> Result<ProbeReport, Failure> {
+    check_layout(r, info).map_err(|reason| fail(FailCode::Malformed, reason))?;
+    if r.fragment_ranges.len() > MAX_FRAGMENTS {
+        return Err(fail(
+            FailCode::LimitExceeded,
+            format!(
+                "{} fragments, more than the {MAX_FRAGMENTS} allowed",
+                r.fragment_ranges.len()
+            ),
+        ));
+    }
+    if let Some((i, f)) = r
+        .fragment_ranges
+        .iter()
+        .enumerate()
+        .find(|(_, f)| f.duration_hns > MAX_FRAGMENT_HNS)
+    {
+        return Err(fail(
+            FailCode::LimitExceeded,
+            format!(
+                "fragment {i} lasts {} HNS, longer than the {MAX_FRAGMENT_HNS} HNS limit",
+                f.duration_hns
+            ),
+        ));
+    }
+    Ok(r.clone())
+}
+
+fn check_layout(r: &ProbeReport, info: &SegmentInfo) -> Result<(), String> {
     if r.fragments == 0 || r.fragment_ranges.is_empty() {
         return Err("no complete fragments".into());
     }
@@ -291,7 +462,7 @@ pub fn check_report(r: &ProbeReport, info: &SegmentInfo) -> Result<ProbeReport, 
             r.duration_hns, info.duration_hns
         ));
     }
-    Ok(r.clone())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -322,7 +493,9 @@ mod tests {
         info.duration_hns -= TIME_TOLERANCE_HNS;
         assert!(check_report(&r, &info).is_ok());
         info.start_hns += 1;
-        assert!(check_report(&r, &info).unwrap_err().contains("start time"));
+        let e = check_report(&r, &info).unwrap_err();
+        assert_eq!(e.code, FailCode::Malformed);
+        assert!(e.reason.contains("start time"));
     }
 
     #[test]
@@ -345,6 +518,65 @@ mod tests {
 
         let mut r = good;
         r.duration_hns += 10_000;
-        assert!(check_report(&r, &info).unwrap_err().contains("duration"));
+        assert!(check_report(&r, &info)
+            .unwrap_err()
+            .reason
+            .contains("duration"));
+    }
+
+    #[test]
+    fn enforces_fragment_limits() {
+        let data = synth::simple_segment(2, 30, 400, 0);
+        let good = scan(&mut Cursor::new(&data)).unwrap().into_probe_report();
+
+        // A fragment longer than the playlist target duration.
+        let mut r = good.clone();
+        let extra = MAX_FRAGMENT_HNS + 1 - r.fragment_ranges[0].duration_hns;
+        r.fragment_ranges[0].duration_hns += extra;
+        r.fragment_ranges[1].start_hns += extra;
+        r.duration_hns += extra;
+        let info = info_for(&data, &r);
+        let e = check_report(&r, &info).unwrap_err();
+        assert_eq!(e.code, FailCode::LimitExceeded, "{e:?}");
+
+        // Too many fragments: tile the file with one-byte ones.
+        let mut r = good;
+        let mut ranges = Vec::new();
+        let mut off = r.init_len;
+        let mut t = r.start_hns;
+        while off < r.complete_len {
+            ranges.push(segcap_core::fmp4::FragmentInfo {
+                offset: off,
+                len: 1,
+                start_hns: t,
+                duration_hns: 1,
+            });
+            off += 1;
+            t += 1;
+        }
+        assert!(ranges.len() > MAX_FRAGMENTS, "{}", ranges.len());
+        r.fragments = ranges.len() as _;
+        r.fragment_ranges = ranges;
+        r.duration_hns = t - r.start_hns;
+        let info = info_for(&data, &r);
+        let e = check_report(&r, &info).unwrap_err();
+        assert_eq!(e.code, FailCode::LimitExceeded, "{e:?}");
+    }
+
+    #[test]
+    fn size_checks() {
+        assert_eq!(
+            check_size("x", None, 10, 5).unwrap_err().code,
+            FailCode::SizeMismatch
+        );
+        assert_eq!(
+            check_size("x", Some(11), 10, 11).unwrap_err().code,
+            FailCode::LimitExceeded
+        );
+        assert_eq!(
+            check_size("x", Some(4), 10, 5).unwrap_err().code,
+            FailCode::SizeMismatch
+        );
+        assert!(check_size("x", Some(5), 10, 5).is_ok());
     }
 }

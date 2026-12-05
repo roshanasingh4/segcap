@@ -2,12 +2,18 @@
 //!
 //! Start: the server creates (or reuses) a multipart upload for the segment
 //! and presigns one `UploadPart` URL per part plus a single `PutObject` URL
-//! for the events file. The client uploads directly to storage and reports
-//! the part ETags to `complete`, which finishes the multipart upload and
-//! queues verification.
+//! for the events file, each with its exact `Content-Length` signed in. The
+//! client uploads directly to storage and reports the part ETags to
+//! `complete`, which finishes the multipart upload and queues verification.
+//!
+//! No transaction or row lock is held across a storage call: both handlers
+//! read, talk to storage, then write with a guarded statement that only
+//! succeeds if the row is still as it was read.
 
-use super::{check_owner, parse_session_id, Json, Path};
+use super::sessions::check_index_quota;
+use super::{check_owner, parse_index, parse_session_id, Json, Path};
 use crate::auth::DeviceAuth;
+use crate::config::Limits;
 use crate::error::{ApiError, ApiResult};
 use crate::jobs::{enqueue_verify, VerifyPayload};
 use crate::storage::{events_key, segment_key, CompleteError};
@@ -22,8 +28,9 @@ use uuid::Uuid;
 pub const MIN_PART_SIZE: u64 = 5 * 1024 * 1024;
 /// S3 maximum part size.
 pub const MAX_PART_SIZE: u64 = 5 * 1024 * 1024 * 1024;
-/// S3 maximum number of parts.
-pub const MAX_PARTS: u64 = 10_000;
+/// Most parts per segment. S3 allows 10 000; at the 2 GiB default size cap
+/// and the 5 MiB minimum part size a segment needs at most 410.
+pub const MAX_PARTS: u64 = 1_000;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StartRequest {
@@ -92,7 +99,12 @@ struct SegRow {
     events_sha256: Option<String>,
 }
 
-fn validate_start(session: Uuid, index: SegmentIndex, req: &StartRequest) -> ApiResult<()> {
+fn validate_start(
+    session: Uuid,
+    index: SegmentIndex,
+    req: &StartRequest,
+    limits: &Limits,
+) -> ApiResult<()> {
     let info = &req.info;
     if info.session_id.0 != session || info.index != index {
         return Err(ApiError::invalid(
@@ -110,137 +122,230 @@ fn validate_start(session: Uuid, index: SegmentIndex, req: &StartRequest) -> Api
     if info.duration_hns < 0 || info.start_hns < 0 {
         return Err(ApiError::invalid("start_hns and duration_hns must be >= 0"));
     }
+    if info.size_bytes > limits.max_segment_bytes {
+        return Err(ApiError::too_large(format!(
+            "size_bytes {} is over the {} byte segment limit",
+            info.size_bytes, limits.max_segment_bytes
+        )));
+    }
+    if req.events_size_bytes > limits.max_events_bytes {
+        return Err(ApiError::too_large(format!(
+            "events_size_bytes {} is over the {} byte events limit",
+            req.events_size_bytes, limits.max_events_bytes
+        )));
+    }
     if !(MIN_PART_SIZE..=MAX_PART_SIZE).contains(&req.part_size) {
         return Err(ApiError::invalid(format!(
             "part_size must be between {MIN_PART_SIZE} and {MAX_PART_SIZE} bytes"
         )));
     }
     if info.size_bytes.div_ceil(req.part_size) > MAX_PARTS {
-        return Err(ApiError::invalid(format!(
+        return Err(ApiError::too_large(format!(
             "segment needs more than {MAX_PARTS} parts; use a larger part_size"
         )));
     }
-    if i64::try_from(info.size_bytes).is_err() || i64::try_from(req.events_size_bytes).is_err() {
-        return Err(ApiError::invalid("size out of range"));
-    }
     Ok(())
+}
+
+/// What `start` will do, decided from the row as read without locks and
+/// re-checked under a row lock before anything is written.
+enum Plan {
+    /// The bytes are already in; nothing to upload.
+    Already { upload_id: String },
+    /// Keep the live multipart upload (the client's journaled parts stay
+    /// valid); only the events registration may change.
+    Resume {
+        upload_id: String,
+        part_size: u64,
+        size: u64,
+    },
+    /// Create a new multipart upload, replacing `old_upload` if any.
+    Fresh { old_upload: Option<String> },
 }
 
 pub async fn start(
     auth: DeviceAuth,
     State(state): State<AppState>,
-    Path((raw_id, index)): Path<(String, u32)>,
+    Path((raw_id, raw_index)): Path<(String, u64)>,
     Json(mut req): Json<StartRequest>,
 ) -> ApiResult<Json<StartResponse>> {
     let session = parse_session_id(&raw_id)?;
-    validate_start(session, index, &req)?;
+    let index = parse_index(raw_index)?;
+    validate_start(session, index, &req, &state.config.limits)?;
     req.info.sha256.make_ascii_lowercase();
     req.events_sha256.make_ascii_lowercase();
+    check_owner(&state.db, session, auth.device_id).await?;
+    check_index_quota(&state.db, &state, session, index).await?;
+
+    // Optimistic: a concurrent start for the same segment makes one of the
+    // two re-read and decide again.
+    for _ in 0..3 {
+        if let Some(resp) = try_start(&state, session, index, &req).await? {
+            return Ok(Json(resp));
+        }
+    }
+    Err(ApiError::conflict(
+        "concurrent upload starts for this segment; retry",
+    ))
+}
+
+const SEG_COLUMNS: &str =
+    "state, sha256, size_bytes, upload_id, part_size, events_size, events_sha256";
+
+async fn try_start(
+    state: &AppState,
+    session: Uuid,
+    index: SegmentIndex,
+    req: &StartRequest,
+) -> ApiResult<Option<StartResponse>> {
     let sid = SessionId(session);
     let key = segment_key(sid, index);
-    let ekey = events_key(sid, index);
+    let existing: Option<SegRow> = sqlx::query_as(&format!(
+        "SELECT {SEG_COLUMNS} FROM segments WHERE session_id = $1 AND idx = $2"
+    ))
+    .bind(session)
+    .bind(index as i32)
+    .fetch_optional(&state.db)
+    .await?;
 
-    let mut tx = state.db.begin().await?;
-    // Lock the session row: serializes concurrent starts for its segments,
-    // so two retries cannot both create a multipart upload.
-    let owner: Option<Uuid> =
-        sqlx::query_scalar("SELECT device_id FROM sessions WHERE id = $1 FOR UPDATE")
-            .bind(session)
-            .fetch_optional(&mut *tx)
-            .await?;
-    match owner {
-        None => return Err(ApiError::not_found("session not found")),
-        Some(o) if o != auth.device_id => {
-            return Err(ApiError::forbidden("session belongs to another device"))
-        }
-        Some(_) => {}
+    let same_video = |r: &SegRow| {
+        r.sha256.as_deref() == Some(req.info.sha256.as_str())
+            && r.size_bytes == Some(req.info.size_bytes as i64)
+    };
+    let same_events = |r: &SegRow| {
+        r.events_sha256.as_deref() == Some(req.events_sha256.as_str())
+            && r.events_size == Some(req.events_size_bytes as i64)
+    };
+    let plan = match &existing {
+        None => Plan::Fresh { old_upload: None },
+        Some(r) => match r.state.as_str() {
+            "lost" => return Err(ApiError::conflict("segment was reported lost")),
+            "uploaded" | "verified" if same_video(r) && same_events(r) => Plan::Already {
+                upload_id: r.upload_id.clone().unwrap_or_default(),
+            },
+            "uploaded" | "verified" => {
+                return Err(ApiError::conflict(
+                    "a different file is already uploaded for this index",
+                ))
+            }
+            // Nothing accepted yet: the request replaces the registration.
+            // Resume only if the video is the same and storage still has it.
+            "pending" if same_video(r) => match (&r.upload_id, r.part_size) {
+                (Some(id), Some(ps)) if state.storage.upload_alive(&key, id).await? => {
+                    Plan::Resume {
+                        upload_id: id.clone(),
+                        part_size: ps as u64,
+                        size: req.info.size_bytes,
+                    }
+                }
+                _ => Plan::Fresh {
+                    old_upload: r.upload_id.clone(),
+                },
+            },
+            _ => Plan::Fresh {
+                old_upload: r.upload_id.clone(),
+            },
+        },
+    };
+    if let Plan::Already { upload_id } = plan {
+        return Ok(Some(StartResponse {
+            upload_id,
+            video_parts: vec![],
+            events_url: String::new(),
+            already_uploaded: true,
+        }));
     }
 
-    let existing: Option<SegRow> = sqlx::query_as(
-        "SELECT state, sha256, size_bytes, upload_id, part_size, events_size, events_sha256
-           FROM segments WHERE session_id = $1 AND idx = $2",
+    // Storage calls happen outside any transaction.
+    let new_upload = match &plan {
+        Plan::Fresh { .. } => Some(
+            state
+                .storage
+                .create_multipart(&key, "video/mp4")
+                .await
+                .map_err(ApiError::from)?,
+        ),
+        _ => None,
+    };
+    let abandon = |upload: Option<String>| {
+        let key = key.clone();
+        async move {
+            if let Some(u) = upload {
+                state.storage.abort_multipart(&key, &u).await;
+            }
+        }
+    };
+
+    let info_json = serde_json::to_value(&req.info).map_err(ApiError::internal)?;
+    let mut tx = state.db.begin().await?;
+    let locked: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT state, upload_id FROM segments WHERE session_id = $1 AND idx = $2 FOR UPDATE",
     )
     .bind(session)
     .bind(index as i32)
     .fetch_optional(&mut *tx)
     .await?;
-
-    let info_json = serde_json::to_value(&req.info).map_err(ApiError::internal)?;
-
-    if let Some(row) = &existing {
-        if row.state == "lost" {
-            return Err(ApiError::conflict("segment was reported lost"));
-        }
-        if row.sha256.as_deref().is_some_and(|s| s != req.info.sha256) {
-            return Err(ApiError::conflict(
-                "a different file (sha256) is already registered for this index",
-            ));
-        }
-        if row
-            .events_sha256
-            .as_deref()
-            .is_some_and(|s| s != req.events_sha256)
-        {
-            return Err(ApiError::conflict(
-                "a different events file (events_sha256) is already registered for this index",
-            ));
-        }
-        if row.state == "uploaded" || row.state == "verified" {
-            tx.commit().await?;
-            return Ok(Json(StartResponse {
-                upload_id: row.upload_id.clone().unwrap_or_default(),
-                video_parts: vec![],
-                events_url: String::new(),
-                already_uploaded: true,
-            }));
-        }
+    let observed = existing
+        .as_ref()
+        .map(|r| (r.state.clone(), r.upload_id.clone()));
+    if locked != observed {
+        drop(tx);
+        abandon(new_upload).await;
+        return Ok(None);
     }
 
-    // Resume a pending upload if storage still has it. The stored layout
-    // wins over the request's part_size, so the client's recorded parts
-    // stay valid.
-    let reusable = match &existing {
-        Some(SegRow {
-            state,
-            upload_id: Some(upload_id),
-            part_size: Some(part_size),
-            size_bytes: Some(size),
-            ..
-        }) if state == "pending" => Some((upload_id.clone(), *part_size as u64, *size as u64)),
-        _ => None,
-    };
-    let reusable = match reusable {
-        Some((id, ps, sz)) if state.storage.upload_alive(&key, &id).await? => Some((id, ps, sz)),
-        Some((id, _, _)) => {
-            tracing::info!(%session, index, upload_id = %id, "stored multipart upload is gone; starting a new one");
-            None
-        }
-        None => None,
-    };
-
-    let (upload_id, part_size, size) = match reusable {
-        Some(found) => found,
-        None => {
-            // New segment, failed verification, or a dead multipart upload.
-            let upload_id = state
-                .storage
-                .create_multipart(&key, "video/mp4")
-                .await
-                .map_err(ApiError::from)?;
+    let (upload_id, part_size, size, replaced) = match plan {
+        Plan::Already { .. } => unreachable!("handled above"),
+        Plan::Resume {
+            upload_id,
+            part_size,
+            size,
+        } => {
             sqlx::query(
-                "INSERT INTO segments (session_id, idx, state, info, sha256, size_bytes,
-                                       start_hns, duration_hns, recovered, upload_id,
-                                       part_size, events_size, events_sha256)
-                 VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-                 ON CONFLICT (session_id, idx) DO UPDATE SET
+                "UPDATE segments
+                    SET info = $3, start_hns = $4, duration_hns = $5, recovered = $6,
+                        events_size = $7, events_sha256 = $8, updated_at = now()
+                  WHERE session_id = $1 AND idx = $2 AND state = 'pending'",
+            )
+            .bind(session)
+            .bind(index as i32)
+            .bind(&info_json)
+            .bind(req.info.start_hns)
+            .bind(req.info.duration_hns)
+            .bind(req.info.recovered)
+            .bind(req.events_size_bytes as i64)
+            .bind(&req.events_sha256)
+            .execute(&mut *tx)
+            .await?;
+            (upload_id, part_size, size, None)
+        }
+        Plan::Fresh { old_upload } => {
+            let upload_id = new_upload.clone().expect("created above");
+            // With no row seen, only an insert may succeed (a concurrent
+            // start that inserted first wins). Otherwise the row is locked
+            // and as observed; the guard still refuses to overwrite a
+            // segment whose bytes are in.
+            let on_conflict = if existing.is_none() {
+                "ON CONFLICT (session_id, idx) DO NOTHING"
+            } else {
+                "ON CONFLICT (session_id, idx) DO UPDATE SET
                     state = 'pending', info = EXCLUDED.info, sha256 = EXCLUDED.sha256,
                     size_bytes = EXCLUDED.size_bytes, start_hns = EXCLUDED.start_hns,
                     duration_hns = EXCLUDED.duration_hns, recovered = EXCLUDED.recovered,
                     upload_id = EXCLUDED.upload_id, part_size = EXCLUDED.part_size,
                     events_size = EXCLUDED.events_size, events_sha256 = EXCLUDED.events_sha256,
                     init_len = NULL, fragments = NULL, probe = NULL, error = NULL,
-                    uploaded_at = NULL, verified_at = NULL, updated_at = now()",
-            )
+                    error_code = NULL, uploaded_at = NULL, verified_at = NULL,
+                    updated_at = now()
+                  WHERE segments.state IN ('pending', 'failed')"
+            };
+            let written = sqlx::query(&format!(
+                "INSERT INTO segments (session_id, idx, state, info, sha256, size_bytes,
+                                       start_hns, duration_hns, recovered, upload_id,
+                                       part_size, events_size, events_sha256)
+                 VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                 {on_conflict}"
+            ))
             .bind(session)
             .bind(index as i32)
             .bind(&info_json)
@@ -254,18 +359,25 @@ pub async fn start(
             .bind(req.events_size_bytes as i64)
             .bind(&req.events_sha256)
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .rows_affected();
+            if written != 1 {
+                drop(tx);
+                abandon(new_upload).await;
+                return Ok(None);
+            }
             tracing::info!(%session, index, %upload_id, "multipart upload created");
-            (upload_id, req.part_size, req.info.size_bytes)
+            (upload_id, req.part_size, req.info.size_bytes, old_upload)
         }
     };
     tx.commit().await?;
+    abandon(replaced).await;
 
     let mut video_parts = Vec::new();
     for (part_number, offset, size) in part_layout(size, part_size) {
         let url = state
             .storage
-            .presign_upload_part(&key, &upload_id, part_number as i32)
+            .presign_upload_part(&key, &upload_id, part_number as i32, size)
             .await?;
         video_parts.push(PartUrl {
             part_number,
@@ -274,8 +386,11 @@ pub async fn start(
             size,
         });
     }
-    let events_url = state.storage.presign_put(&ekey).await?;
-    Ok(Json(StartResponse {
+    let events_url = state
+        .storage
+        .presign_put(&events_key(sid, index), req.events_size_bytes)
+        .await?;
+    Ok(Some(StartResponse {
         upload_id,
         video_parts,
         events_url,
@@ -286,22 +401,21 @@ pub async fn start(
 pub async fn complete(
     auth: DeviceAuth,
     State(state): State<AppState>,
-    Path((raw_id, index)): Path<(String, u32)>,
+    Path((raw_id, raw_index)): Path<(String, u64)>,
     Json(req): Json<CompleteRequest>,
 ) -> ApiResult<(StatusCode, Json<CompleteResponse>)> {
     let session = parse_session_id(&raw_id)?;
+    let index = parse_index(raw_index)?;
     let sid = SessionId(session);
     let key = segment_key(sid, index);
 
-    let mut tx = state.db.begin().await?;
-    check_owner(&mut *tx, session, auth.device_id).await?;
-    let row: Option<SegRow> = sqlx::query_as(
-        "SELECT state, sha256, size_bytes, upload_id, part_size, events_size, events_sha256
-           FROM segments WHERE session_id = $1 AND idx = $2 FOR UPDATE",
-    )
+    check_owner(&state.db, session, auth.device_id).await?;
+    let row: Option<SegRow> = sqlx::query_as(&format!(
+        "SELECT {SEG_COLUMNS} FROM segments WHERE session_id = $1 AND idx = $2"
+    ))
     .bind(session)
     .bind(index as i32)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&state.db)
     .await?;
     let Some(row) = row else {
         return Err(ApiError::not_found(
@@ -325,7 +439,7 @@ pub async fn complete(
         _ => {}
     }
     let (Some(stored_id), Some(size), Some(part_size)) =
-        (row.upload_id.as_deref(), row.size_bytes, row.part_size)
+        (row.upload_id.clone(), row.size_bytes, row.part_size)
     else {
         return Err(ApiError::upload_expired("no active upload; start over"));
     };
@@ -347,7 +461,7 @@ pub async fn complete(
         && parts
             .iter()
             .enumerate()
-            .all(|(i, (n, etag))| *n == i as i32 + 1 && !etag.is_empty());
+            .all(|(i, (n, etag))| *n == i as i32 + 1 && !etag.is_empty() && etag.len() <= 256);
     if !numbers_ok {
         return Err(ApiError::invalid(format!(
             "expected parts 1..={expected}, each exactly once with an etag"
@@ -371,7 +485,7 @@ pub async fn complete(
 
     match state
         .storage
-        .complete_multipart(&key, stored_id, &parts)
+        .complete_multipart(&key, &stored_id, &parts)
         .await
     {
         Ok(()) => {}
@@ -383,13 +497,14 @@ pub async fn complete(
             if stored != Some(size as u64) {
                 sqlx::query(
                     "UPDATE segments SET upload_id = NULL, updated_at = now()
-                      WHERE session_id = $1 AND idx = $2",
+                      WHERE session_id = $1 AND idx = $2 AND state = 'pending'
+                        AND upload_id = $3",
                 )
                 .bind(session)
                 .bind(index as i32)
-                .execute(&mut *tx)
+                .bind(&stored_id)
+                .execute(&state.db)
                 .await?;
-                tx.commit().await?;
                 return Err(ApiError::upload_expired(
                     "multipart upload expired; start over",
                 ));
@@ -399,14 +514,36 @@ pub async fn complete(
         Err(CompleteError::Other(e)) => return Err(ApiError::from(e)),
     }
 
-    sqlx::query(
+    let mut tx = state.db.begin().await?;
+    let marked = sqlx::query(
         "UPDATE segments SET state = 'uploaded', uploaded_at = now(), updated_at = now()
-          WHERE session_id = $1 AND idx = $2",
+          WHERE session_id = $1 AND idx = $2 AND state = 'pending' AND upload_id = $3",
     )
     .bind(session)
     .bind(index as i32)
+    .bind(&stored_id)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if marked != 1 {
+        // Raced with another complete, a tombstone or a restart.
+        drop(tx);
+        let now: Option<String> =
+            sqlx::query_scalar("SELECT state FROM segments WHERE session_id = $1 AND idx = $2")
+                .bind(session)
+                .bind(index as i32)
+                .fetch_optional(&state.db)
+                .await?;
+        return match now.as_deref() {
+            Some(s @ ("uploaded" | "verified")) => Ok((
+                StatusCode::ACCEPTED,
+                Json(CompleteResponse { state: s.into() }),
+            )),
+            _ => Err(ApiError::conflict(
+                "the segment changed while completing; check its state",
+            )),
+        };
+    }
     enqueue_verify(
         &mut tx,
         &VerifyPayload {

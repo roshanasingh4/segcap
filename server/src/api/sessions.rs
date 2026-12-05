@@ -1,12 +1,16 @@
-use super::{check_owner, parse_session_id, Json, Path};
+use super::{check_owner, parse_index, parse_session_id, Json, Path};
 use crate::auth::DeviceAuth;
 use crate::error::{ApiError, ApiResult};
+use crate::storage::segment_key;
 use crate::AppState;
 use axum::extract::State;
 use axum::http::StatusCode;
-use segcap_core::model::{SessionMeta, SessionState};
+use segcap_core::model::{SessionId, SessionMeta, SessionState};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+/// Largest accepted `detail` of a client event, serialized.
+pub const MAX_EVENT_DETAIL_BYTES: usize = 16 * 1024;
 
 #[derive(Serialize, Deserialize)]
 pub struct RegisterResponse {
@@ -43,6 +47,32 @@ pub async fn register(
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default();
 
+    // A retry of an earlier registration succeeds whatever the quota says.
+    let existing: Option<Uuid> = sqlx::query_scalar("SELECT device_id FROM sessions WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?;
+    if existing.is_some() {
+        check_owner(&state.db, id, auth.device_id).await?;
+        return Ok(Json(RegisterResponse {
+            session_id: id,
+            created: false,
+        }));
+    }
+    let recent: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sessions
+          WHERE device_id = $1 AND created_at > now() - interval '24 hours'",
+    )
+    .bind(auth.device_id)
+    .fetch_one(&state.db)
+    .await?;
+    let max = state.config.limits.max_sessions_per_day;
+    if recent >= i64::from(max) {
+        return Err(ApiError::quota(format!(
+            "this device registered {max} sessions in the last 24 hours, the limit"
+        )));
+    }
+
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO sessions (id, device_id, meta, started_at, width, height, fps,
                                video_codec, encoder_name, hardware_encoder, segment_target_hns)
@@ -66,7 +96,7 @@ pub async fn register(
 
     let created = inserted.is_some();
     if !created {
-        // Already registered: fine if by this device (client retry).
+        // Lost a race with a concurrent registration of the same id.
         check_owner(&state.db, id, auth.device_id).await?;
     } else {
         tracing::info!(session = %id, device = %auth.device_id, "session registered");
@@ -80,6 +110,15 @@ pub async fn register(
 #[derive(Deserialize)]
 pub struct StateRequest {
     pub state: SessionState,
+    /// With a final state: how many segments the session produced. Lets the
+    /// playlist end exactly when the last one is in.
+    pub segment_count: Option<u32>,
+}
+
+/// `recording` may become `stopped` or `interrupted`; a final state is
+/// final. Repeating the current state is a no-op.
+fn transition_allowed(from: SessionState, to: SessionState) -> bool {
+    from == to || from == SessionState::Recording
 }
 
 pub async fn set_state(
@@ -89,13 +128,103 @@ pub async fn set_state(
     Json(req): Json<StateRequest>,
 ) -> ApiResult<StatusCode> {
     let id = parse_session_id(&raw_id)?;
-    check_owner(&state.db, id, auth.device_id).await?;
-    sqlx::query("UPDATE sessions SET state = $2, updated_at = now() WHERE id = $1")
-        .bind(id)
-        .bind(req.state.as_str())
-        .execute(&state.db)
-        .await?;
+    if let Some(n) = req.segment_count {
+        if req.state == SessionState::Recording {
+            return Err(ApiError::invalid(
+                "segment_count is only accepted with a final state",
+            ));
+        }
+        if n > state.config.limits.max_segments_per_session {
+            return Err(ApiError::invalid(
+                "segment_count is above the per-session segment limit",
+            ));
+        }
+    }
+    let mut tx = state.db.begin().await?;
+    let row: Option<(Uuid, String, Option<i32>)> = sqlx::query_as(
+        "SELECT device_id, state, segment_count FROM sessions WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (owner, current, count) = row.ok_or_else(|| ApiError::not_found("session not found"))?;
+    if owner != auth.device_id {
+        return Err(ApiError::forbidden("session belongs to another device"));
+    }
+    let current = SessionState::parse(&current).unwrap_or(SessionState::Recording);
+    if !transition_allowed(current, req.state) {
+        return Err(ApiError::conflict(format!(
+            "session is {}; it cannot become {}",
+            current.as_str(),
+            req.state.as_str()
+        )));
+    }
+    let new_count = match (count, req.segment_count) {
+        (Some(have), Some(want)) if have as u32 != want => {
+            return Err(ApiError::conflict(format!(
+                "segment_count is already {have}"
+            )))
+        }
+        (Some(have), _) => Some(have),
+        (None, Some(want)) => {
+            let beyond: Option<i32> = sqlx::query_scalar(
+                "SELECT idx FROM segments WHERE session_id = $1 AND idx >= $2 LIMIT 1",
+            )
+            .bind(id)
+            .bind(want as i32)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(idx) = beyond {
+                return Err(ApiError::invalid(format!(
+                    "segment {idx} exists, so segment_count cannot be {want}"
+                )));
+            }
+            Some(want as i32)
+        }
+        (None, None) => None,
+    };
+    sqlx::query(
+        "UPDATE sessions SET state = $2, segment_count = $3, updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(req.state.as_str())
+    .bind(new_count)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Reject indexes outside the session's allowed range: the per-session
+/// quota and, once known, the session's segment count.
+pub(super) async fn check_index_quota<'e, E>(
+    db: E,
+    state: &AppState,
+    session: Uuid,
+    index: u32,
+) -> ApiResult<()>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let max = state.config.limits.max_segments_per_session;
+    if index >= max {
+        return Err(ApiError::quota(format!(
+            "a session may have at most {max} segments"
+        )));
+    }
+    let count: Option<i32> = sqlx::query_scalar("SELECT segment_count FROM sessions WHERE id = $1")
+        .bind(session)
+        .fetch_optional(db)
+        .await?
+        .flatten();
+    if let Some(n) = count {
+        if index as i64 >= i64::from(n) {
+            return Err(ApiError::invalid(format!(
+                "the session ended with {n} segments"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -123,28 +252,42 @@ pub async fn post_event(
     if kind.is_empty() || kind.len() > 64 {
         return Err(ApiError::invalid("kind must be 1 to 64 characters"));
     }
+    let detail_len = serde_json::to_vec(&req.detail)
+        .map_err(ApiError::internal)?
+        .len();
+    if detail_len > MAX_EVENT_DETAIL_BYTES {
+        return Err(ApiError::too_large(format!(
+            "detail is {detail_len} bytes; the limit is {MAX_EVENT_DETAIL_BYTES}"
+        )));
+    }
     // A segment_lost tombstone must name the segment.
     let lost = if kind == KIND_SEGMENT_LOST {
-        let index = req
+        let raw = req
             .detail
             .get("index")
             .and_then(serde_json::Value::as_u64)
-            .and_then(|i| i32::try_from(i).ok())
             .ok_or_else(|| ApiError::invalid("segment_lost needs detail.index"))?;
+        let index = parse_index(raw)?;
         let reason = req
             .detail
             .get("reason")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("reported lost by client")
-            .to_owned();
+            .chars()
+            .take(1000)
+            .collect::<String>();
         Some((index, reason))
     } else {
         None
     };
 
+    check_owner(&state.db, id, auth.device_id).await?;
+    if let Some((index, _)) = &lost {
+        check_index_quota(&state.db, &state, id, *index).await?;
+    }
+
     let mut tx = state.db.begin().await?;
-    check_owner(&mut *tx, id, auth.device_id).await?;
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO session_events (session_id, client_event_id, kind, detail)
          VALUES ($1, $2, $3, $4)
          ON CONFLICT (session_id, client_event_id) DO NOTHING",
@@ -154,30 +297,82 @@ pub async fn post_event(
     .bind(kind)
     .bind(&req.detail)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        // A retry of an event we already have: nothing to do.
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let counted = sqlx::query(
+        "UPDATE sessions SET event_count = event_count + 1, updated_at = now()
+          WHERE id = $1 AND event_count < $2",
+    )
+    .bind(id)
+    .bind(i64::from(state.config.limits.max_events_per_session))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if counted == 0 {
+        return Err(ApiError::quota(format!(
+            "a session may have at most {} events",
+            state.config.limits.max_events_per_session
+        )));
+    }
+
+    let mut abort_upload = None;
     if let Some((index, reason)) = lost {
-        // Upsert the tombstone. If the server already holds the bytes
-        // (`uploaded` or `verified`), its own verification decides and the
-        // tombstone is ignored.
-        sqlx::query(
-            "INSERT INTO segments (session_id, idx, state, error)
-             VALUES ($1, $2, 'lost', $3)
-             ON CONFLICT (session_id, idx) DO UPDATE
-                SET state = 'lost', error = EXCLUDED.error, upload_id = NULL,
-                    updated_at = now()
-              WHERE segments.state NOT IN ('uploaded', 'verified')",
+        let prev: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT state, upload_id FROM segments
+              WHERE session_id = $1 AND idx = $2 FOR UPDATE",
         )
         .bind(id)
-        .bind(index)
-        .bind(&reason)
-        .execute(&mut *tx)
+        .bind(index as i32)
+        .fetch_optional(&mut *tx)
         .await?;
-        tracing::warn!(session = %id, index, %reason, "segment reported lost");
+        // If the server already holds the bytes (`uploaded` or `verified`),
+        // its own verification decides and the tombstone is ignored.
+        let applies = !matches!(
+            prev.as_ref().map(|p| p.0.as_str()),
+            Some("uploaded" | "verified")
+        );
+        if applies {
+            sqlx::query(
+                "INSERT INTO segments (session_id, idx, state, error)
+                 VALUES ($1, $2, 'lost', $3)
+                 ON CONFLICT (session_id, idx) DO UPDATE
+                    SET state = 'lost', error = EXCLUDED.error, error_code = NULL,
+                        upload_id = NULL, updated_at = now()",
+            )
+            .bind(id)
+            .bind(index as i32)
+            .bind(&reason)
+            .execute(&mut *tx)
+            .await?;
+            abort_upload = prev.and_then(|p| p.1).map(|u| (index, u));
+            tracing::warn!(session = %id, index, %reason, "segment reported lost");
+        }
     }
-    sqlx::query("UPDATE sessions SET updated_at = now() WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
     tx.commit().await?;
+    if let Some((index, upload_id)) = abort_upload {
+        // Free the storage held by the abandoned multipart upload.
+        let key = segment_key(SessionId(id), index);
+        state.storage.abort_multipart(&key, &upload_id).await;
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transitions() {
+        use SessionState::*;
+        assert!(transition_allowed(Recording, Stopped));
+        assert!(transition_allowed(Recording, Interrupted));
+        assert!(transition_allowed(Stopped, Stopped));
+        assert!(!transition_allowed(Stopped, Recording));
+        assert!(!transition_allowed(Interrupted, Stopped));
+        assert!(!transition_allowed(Stopped, Interrupted));
+    }
 }

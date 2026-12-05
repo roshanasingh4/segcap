@@ -2,7 +2,15 @@
 //!
 //! The server never proxies segment bytes from clients: it hands out
 //! presigned URLs and only reads objects back for verification and for the
-//! (small) events files.
+//! events route.
+//!
+//! Two key spaces:
+//! - `uploads/{session}/...`: where clients write, through presigned URLs
+//!   with the exact `Content-Length` signed in. A client holding an old URL
+//!   can still overwrite these, so nothing is ever served from here.
+//! - `verified/{session}/...`: server-side copies made by the verifier
+//!   before it checks the bytes. Nobody else can write there, so what was
+//!   verified is what is served.
 
 use crate::config::S3Config;
 use anyhow::Context;
@@ -16,12 +24,24 @@ use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use segcap_core::model::{events_file_name, segment_file_name, SegmentIndex, SessionId};
 use std::time::Duration;
 
+/// Upload target of a segment file.
 pub fn segment_key(session: SessionId, index: SegmentIndex) -> String {
-    format!("sessions/{session}/{}", segment_file_name(index))
+    format!("uploads/{session}/{}", segment_file_name(index))
 }
 
+/// Upload target of a segment's events file.
 pub fn events_key(session: SessionId, index: SegmentIndex) -> String {
-    format!("sessions/{session}/{}", events_file_name(index))
+    format!("uploads/{session}/{}", events_file_name(index))
+}
+
+/// Immutable, verified copy of a segment file.
+pub fn verified_segment_key(session: SessionId, index: SegmentIndex) -> String {
+    format!("verified/{session}/{}", segment_file_name(index))
+}
+
+/// Immutable, verified copy of a segment's events file.
+pub fn verified_events_key(session: SessionId, index: SegmentIndex) -> String {
+    format!("verified/{session}/{}", events_file_name(index))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -136,7 +156,9 @@ impl Storage {
         key: &str,
         upload_id: &str,
         part_number: i32,
+        content_length: u64,
     ) -> anyhow::Result<String> {
+        // Content-Length is signed: storage refuses any other body size.
         let req = self
             .client
             .upload_part()
@@ -144,18 +166,20 @@ impl Storage {
             .key(key)
             .upload_id(upload_id)
             .part_number(part_number)
+            .content_length(content_length as i64)
             .presigned(self.presigning()?)
             .await
             .context("presign UploadPart")?;
         Ok(req.uri().to_owned())
     }
 
-    pub async fn presign_put(&self, key: &str) -> anyhow::Result<String> {
+    pub async fn presign_put(&self, key: &str, content_length: u64) -> anyhow::Result<String> {
         let req = self
             .client
             .put_object()
             .bucket(&self.bucket)
             .key(key)
+            .content_length(content_length as i64)
             .presigned(self.presigning()?)
             .await
             .context("presign PutObject")?;
@@ -238,20 +262,35 @@ impl Storage {
         }
     }
 
-    pub async fn get_stream(&self, key: &str) -> anyhow::Result<ByteStream> {
-        let out = self
+    /// Server-side copy within the bucket (single call: up to 5 GiB).
+    pub async fn copy(&self, src: &str, dst: &str) -> anyhow::Result<()> {
+        self.client
+            .copy_object()
+            .bucket(&self.bucket)
+            .key(dst)
+            // Keys are built from UUIDs and digits only: no escaping needed.
+            .copy_source(format!("{}/{src}", self.bucket))
+            .send()
+            .await
+            .with_context(|| format!("CopyObject {src} -> {dst}"))?;
+        Ok(())
+    }
+
+    pub async fn delete(&self, key: &str) {
+        if let Err(e) = self
             .client
-            .get_object()
+            .delete_object()
             .bucket(&self.bucket)
             .key(key)
             .send()
             .await
-            .with_context(|| format!("GetObject {key}"))?;
-        Ok(out.body)
+        {
+            tracing::warn!(key, error = %e, "DeleteObject failed (ignored)");
+        }
     }
 
-    /// Whole object in memory, or `None` if it does not exist.
-    pub async fn get_bytes(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    /// Object body as a stream, or `None` if it does not exist.
+    pub async fn get_stream(&self, key: &str) -> anyhow::Result<Option<ByteStream>> {
         match self
             .client
             .get_object()
@@ -260,10 +299,7 @@ impl Storage {
             .send()
             .await
         {
-            Ok(out) => {
-                let data = out.body.collect().await.context("read object body")?;
-                Ok(Some(data.into_bytes().to_vec()))
-            }
+            Ok(out) => Ok(Some(out.body)),
             Err(e) if e.code() == Some("NoSuchKey") => Ok(None),
             Err(e) => Err(anyhow::Error::new(e).context(format!("GetObject {key}"))),
         }

@@ -2951,6 +2951,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "futures-util",
  "hex",
  "hyper-util",
  "rand 0.9.5",

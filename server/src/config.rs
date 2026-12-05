@@ -18,6 +18,51 @@ pub struct Config {
     pub verify_workers: usize,
     pub presign_ttl: Duration,
     pub dashboard_dir: Option<PathBuf>,
+    /// Behind a reverse proxy: take the client address for rate limiting
+    /// from the last `X-Forwarded-For` entry (the one the proxy appended).
+    pub trusted_proxy: bool,
+    /// Where the verifier downloads segments. `None`: the system temp dir.
+    pub tmp_dir: Option<PathBuf>,
+    pub limits: Limits,
+}
+
+/// Resource caps. Every one is enforced before any work proportional to
+/// the value is done.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// Largest accepted segment file (`SEGCAP_MAX_SEGMENT_BYTES`).
+    pub max_segment_bytes: u64,
+    /// Largest accepted events file (`SEGCAP_MAX_EVENTS_BYTES`).
+    pub max_events_bytes: u64,
+    /// Sessions a device may register per rolling 24 hours.
+    pub max_sessions_per_day: u32,
+    /// Segment indexes a session may use: `0..max_segments_per_session`.
+    pub max_segments_per_session: u32,
+    /// Client events (`POST .../events`) stored per session.
+    pub max_events_per_session: u32,
+    /// Requests running at once; more are refused with 503.
+    pub max_concurrent_requests: usize,
+    /// Per-request deadline; slower requests are cut off with 503.
+    pub request_timeout: Duration,
+}
+
+/// Segment indexes are formatted with six digits in object keys.
+pub const MAX_SEGMENT_INDEX: u32 = 999_999;
+/// Hard ceiling for `SEGCAP_MAX_SEGMENT_BYTES`: one `CopyObject` call.
+pub const SEGMENT_BYTES_CEILING: u64 = 5 * 1024 * 1024 * 1024;
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_segment_bytes: 2 * 1024 * 1024 * 1024,
+            max_events_bytes: 64 * 1024 * 1024,
+            max_sessions_per_day: 500,
+            max_segments_per_session: 100_000,
+            max_events_per_session: 100_000,
+            max_concurrent_requests: 512,
+            request_timeout: Duration::from_secs(30),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -43,6 +88,9 @@ impl std::fmt::Debug for Config {
             .field("verify_workers", &self.verify_workers)
             .field("presign_ttl", &self.presign_ttl)
             .field("dashboard_dir", &self.dashboard_dir)
+            .field("trusted_proxy", &self.trusted_proxy)
+            .field("tmp_dir", &self.tmp_dir)
+            .field("limits", &self.limits)
             .finish_non_exhaustive()
     }
 }
@@ -114,11 +162,65 @@ impl Config {
         if !(1..=604_800).contains(&presign_secs) {
             bail!("SEGCAP_PRESIGN_SECS must be between 1 and 604800");
         }
-        let force_path_style = match opt("S3_FORCE_PATH_STYLE").as_deref() {
-            None => false,
-            Some("1" | "true" | "TRUE" | "yes") => true,
-            Some("0" | "false" | "FALSE" | "no") => false,
-            Some(other) => bail!("S3_FORCE_PATH_STYLE must be true or false, got {other:?}"),
+        let flag = |k: &str| -> anyhow::Result<bool> {
+            match opt(k).as_deref() {
+                None => Ok(false),
+                Some("1" | "true" | "TRUE" | "yes") => Ok(true),
+                Some("0" | "false" | "FALSE" | "no") => Ok(false),
+                Some(other) => bail!("{k} must be true or false, got {other:?}"),
+            }
+        };
+        let force_path_style = flag("S3_FORCE_PATH_STYLE")?;
+        let trusted_proxy = flag("SEGCAP_TRUSTED_PROXY")?;
+        let num = |k: &str, default: u64, range: std::ops::RangeInclusive<u64>| {
+            let v = match opt(k) {
+                Some(v) => v
+                    .parse::<u64>()
+                    .with_context(|| format!("{k} must be a non-negative integer"))?,
+                None => default,
+            };
+            if !range.contains(&v) {
+                bail!("{k} must be between {} and {}", range.start(), range.end());
+            }
+            Ok(v)
+        };
+        let d = Limits::default();
+        let limits = Limits {
+            max_segment_bytes: num(
+                "SEGCAP_MAX_SEGMENT_BYTES",
+                d.max_segment_bytes,
+                1..=SEGMENT_BYTES_CEILING,
+            )?,
+            max_events_bytes: num(
+                "SEGCAP_MAX_EVENTS_BYTES",
+                d.max_events_bytes,
+                1..=SEGMENT_BYTES_CEILING,
+            )?,
+            max_sessions_per_day: num(
+                "SEGCAP_MAX_SESSIONS_PER_DAY",
+                d.max_sessions_per_day.into(),
+                1..=1_000_000,
+            )? as u32,
+            max_segments_per_session: num(
+                "SEGCAP_MAX_SEGMENTS_PER_SESSION",
+                d.max_segments_per_session.into(),
+                1..=u64::from(MAX_SEGMENT_INDEX) + 1,
+            )? as u32,
+            max_events_per_session: num(
+                "SEGCAP_MAX_EVENTS_PER_SESSION",
+                d.max_events_per_session.into(),
+                1..=100_000_000,
+            )? as u32,
+            max_concurrent_requests: num(
+                "SEGCAP_MAX_CONCURRENT_REQUESTS",
+                d.max_concurrent_requests as u64,
+                1..=1_000_000,
+            )? as usize,
+            request_timeout: Duration::from_secs(num(
+                "SEGCAP_REQUEST_TIMEOUT_SECS",
+                d.request_timeout.as_secs(),
+                1..=3600,
+            )?),
         };
 
         Ok(Self {
@@ -138,6 +240,9 @@ impl Config {
             verify_workers,
             presign_ttl: Duration::from_secs(presign_secs),
             dashboard_dir: opt("SEGCAP_DASHBOARD_DIR").map(PathBuf::from),
+            trusted_proxy,
+            tmp_dir: opt("SEGCAP_TMP_DIR").map(PathBuf::from),
+            limits,
         })
     }
 }
@@ -171,6 +276,31 @@ mod tests {
         assert_eq!(c.verify_workers, 2);
         assert_eq!(c.presign_ttl, Duration::from_secs(900));
         assert!(c.s3.endpoint.is_none());
+        assert!(!c.trusted_proxy);
+        assert_eq!(c.limits.max_segment_bytes, 2 << 30);
+        assert_eq!(c.limits.max_events_bytes, 64 << 20);
+    }
+
+    #[test]
+    fn limits_parse_and_validate() {
+        let mut m = base();
+        m.insert("SEGCAP_MAX_SEGMENT_BYTES", "1048576");
+        m.insert("SEGCAP_TRUSTED_PROXY", "true");
+        let c = load(&m).unwrap();
+        assert_eq!(c.limits.max_segment_bytes, 1 << 20);
+        assert!(c.trusted_proxy);
+
+        for (k, v) in [
+            ("SEGCAP_MAX_SEGMENT_BYTES", "0"),
+            ("SEGCAP_MAX_SEGMENT_BYTES", "6000000000"),
+            ("SEGCAP_MAX_SEGMENTS_PER_SESSION", "1000001"),
+            ("SEGCAP_REQUEST_TIMEOUT_SECS", "-1"),
+            ("SEGCAP_TRUSTED_PROXY", "sometimes"),
+        ] {
+            let mut m = base();
+            m.insert(k, v);
+            assert!(load(&m).is_err(), "{k}={v} should be rejected");
+        }
     }
 
     #[test]

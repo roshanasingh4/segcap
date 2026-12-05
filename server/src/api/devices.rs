@@ -1,6 +1,7 @@
 use super::Json;
 use crate::auth::{generate_token, hash_token, DeviceAuth, EnrollAuth};
 use crate::error::{ApiError, ApiResult};
+use crate::ratelimit::client_ip;
 use crate::AppState;
 use axum::extract::{ConnectInfo, FromRequestParts, State};
 use axum::http::request::Parts;
@@ -29,11 +30,15 @@ impl FromRequestParts<AppState> for EnrollRateLimit {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let ip = parts
+        let peer = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| c.0.ip())
-            .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
+            .map(|c| c.0.ip());
+        let forwarded = parts
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok());
+        let ip = client_ip(peer, forwarded, state.config.trusted_proxy);
         if state.enroll_limiter.check(ip) {
             Ok(Self)
         } else {

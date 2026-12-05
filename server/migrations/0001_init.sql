@@ -29,6 +29,11 @@ CREATE TABLE sessions (
     encoder_name       TEXT NOT NULL,
     hardware_encoder   BOOLEAN NOT NULL,
     segment_target_hns BIGINT NOT NULL,
+    -- Number of segments the session produced, sent with the final state.
+    -- NULL while recording (or from clients that do not send it).
+    segment_count      INTEGER CHECK (segment_count >= 0),
+    -- Rows in session_events, for the per-session quota.
+    event_count        INTEGER NOT NULL DEFAULT 0,
     last_heartbeat     JSONB,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -36,6 +41,8 @@ CREATE TABLE sessions (
 
 CREATE INDEX sessions_device_started ON sessions (device_id, started_at DESC);
 CREATE INDEX sessions_started ON sessions (started_at DESC);
+-- Per-device quota: sessions created in the last 24 hours.
+CREATE INDEX sessions_device_created ON sessions (device_id, created_at);
 
 CREATE TABLE segments (
     session_id    UUID NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
@@ -60,7 +67,14 @@ CREATE TABLE segments (
     fragments     JSONB,
     -- Probe facts: width, height, has_audio, sample counts.
     probe         JSONB,
+    -- Human-readable reason for `failed` or `lost`.
     error         TEXT,
+    -- Machine-readable verdict for `failed`: checksum_mismatch,
+    -- size_mismatch, malformed or limit_exceeded.
+    error_code    TEXT,
+    -- `lost` only: duration of the playlist gap, fixed the first time the
+    -- gap is published so the playlist never changes once served.
+    gap_hns       BIGINT CHECK (gap_hns >= 0),
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     uploaded_at   TIMESTAMPTZ,
@@ -78,20 +92,29 @@ CREATE TABLE session_events (
     UNIQUE (session_id, client_event_id)
 );
 
+CREATE INDEX session_events_session ON session_events (session_id, created_at);
+
 -- Background work, claimed with FOR UPDATE SKIP LOCKED so any number of
 -- workers (in any number of server processes) can share the queue.
 CREATE TABLE jobs (
-    id          BIGSERIAL PRIMARY KEY,
-    kind        TEXT NOT NULL,
-    payload     JSONB NOT NULL,
-    run_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    attempts    INTEGER NOT NULL DEFAULT 0,
-    max_attempts INTEGER NOT NULL DEFAULT 8,
-    locked_at   TIMESTAMPTZ,
-    last_error  TEXT,
-    -- Set when the job gave up after max_attempts; kept for inspection.
-    dead_at     TIMESTAMPTZ,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    id           BIGSERIAL PRIMARY KEY,
+    kind         TEXT NOT NULL,
+    payload      JSONB NOT NULL,
+    run_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- Claims that ended without an outcome (the worker crashed or lost its
+    -- lease). Incremented at claim, reset when the job returns. A job is
+    -- buried once it reaches max_attempts.
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5,
+    -- Transient failures so far; drives the retry backoff. Unbounded.
+    retries      INTEGER NOT NULL DEFAULT 0,
+    -- Lease: the claiming worker's token, renewed while the job runs.
+    lock_token   UUID,
+    locked_until TIMESTAMPTZ,
+    last_error   TEXT,
+    -- Set when the job was buried; kept for inspection.
+    dead_at      TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE INDEX jobs_runnable ON jobs (run_at) WHERE dead_at IS NULL;

@@ -29,7 +29,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -44,11 +44,14 @@ pub struct AppState {
     /// Poked whenever a job is enqueued so idle workers wake immediately.
     pub jobs_notify: Arc<Notify>,
     pub enroll_limiter: Arc<RateLimiter>,
+    /// Admission control: one permit per running API request.
+    pub request_slots: Arc<Semaphore>,
 }
 
 impl AppState {
     pub fn new(config: Config, db: PgPool, prober: Arc<dyn SegmentProber>) -> Self {
         let storage = Storage::new(&config.s3, config.presign_ttl);
+        let request_slots = Arc::new(Semaphore::new(config.limits.max_concurrent_requests));
         Self {
             db,
             storage,
@@ -57,6 +60,7 @@ impl AppState {
             jobs_notify: Arc::new(Notify::new()),
             // 10 attempts at once, then one every 6 s, per client address.
             enroll_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(6))),
+            request_slots,
         }
     }
 }

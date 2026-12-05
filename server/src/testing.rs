@@ -8,9 +8,11 @@
 //! - the real segcap server on a random localhost port.
 //!
 //! Returns `None` (and prints why) when `TEST_DATABASE_URL` is unset, so
-//! `cargo test` stays green on machines without Postgres.
+//! `cargo test` stays green on machines without Postgres. When the `CI`
+//! environment variable is set, a missing `TEST_DATABASE_URL` panics
+//! instead: CI must never skip the database tests silently.
 
-use crate::config::{Config, S3Config};
+use crate::config::{Config, Limits, S3Config};
 use crate::verify::SegmentProber;
 use crate::AppState;
 use anyhow::Context;
@@ -35,6 +37,7 @@ pub struct TestOptions {
     /// 0 disables background workers; drive jobs with [`crate::jobs::run_one`].
     pub verify_workers: usize,
     pub presign_ttl: Duration,
+    pub limits: Limits,
 }
 
 impl Default for TestOptions {
@@ -43,6 +46,7 @@ impl Default for TestOptions {
             prober: Arc::new(crate::verify::ScanProber),
             verify_workers: 1,
             presign_ttl: Duration::from_secs(900),
+            limits: Limits::default(),
         }
     }
 }
@@ -58,10 +62,14 @@ pub struct TestServer {
     db_name: String,
 }
 
-/// Prints a skip notice and returns `None` when Postgres is not configured.
+/// Prints a skip notice and returns `None` when Postgres is not configured
+/// (panics instead under `CI`).
 pub fn database_url() -> Option<String> {
     match std::env::var("TEST_DATABASE_URL") {
         Ok(u) if !u.is_empty() => Some(u),
+        _ if std::env::var_os("CI").is_some() => {
+            panic!("CI is set but TEST_DATABASE_URL is not: database tests must run in CI")
+        }
         _ => {
             eprintln!(
                 "skipping: TEST_DATABASE_URL is not set \
@@ -147,6 +155,9 @@ impl TestServer {
             verify_workers: opts.verify_workers,
             presign_ttl: opts.presign_ttl,
             dashboard_dir: None,
+            trusted_proxy: false,
+            tmp_dir: None,
+            limits: opts.limits,
         };
         let state = AppState::new(config, db, opts.prober);
         state

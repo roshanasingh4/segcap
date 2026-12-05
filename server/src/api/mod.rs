@@ -5,11 +5,13 @@ mod read;
 mod sessions;
 mod uploads;
 
+use crate::config::MAX_SEGMENT_INDEX;
 use crate::error::{ApiError, ApiResult};
 use crate::AppState;
-use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State};
 use axum::http::{header, HeaderValue, Method};
-use axum::response::IntoResponse;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::Router;
 use std::time::Duration;
@@ -46,6 +48,19 @@ pub fn parse_session_id(raw: &str) -> ApiResult<Uuid> {
     Uuid::parse_str(raw).map_err(|_| ApiError::invalid(format!("invalid session id {raw:?}")))
 }
 
+/// Validate a segment index from a path or body before it is used for
+/// anything (it becomes an `INTEGER` and part of an object key).
+pub fn parse_index(raw: u64) -> ApiResult<u32> {
+    u32::try_from(raw)
+        .ok()
+        .filter(|&i| i <= MAX_SEGMENT_INDEX)
+        .ok_or_else(|| {
+            ApiError::invalid(format!(
+                "segment index must be between 0 and {MAX_SEGMENT_INDEX}"
+            ))
+        })
+}
+
 /// Ensure `device` owns `session`: 404 if it does not exist, 403 if another
 /// device created it.
 pub async fn check_owner<'e, E>(db: E, session: Uuid, device: Uuid) -> ApiResult<()>
@@ -60,6 +75,19 @@ where
         None => Err(ApiError::not_found("session not found")),
         Some(o) if o != device => Err(ApiError::forbidden("session belongs to another device")),
         Some(_) => Ok(()),
+    }
+}
+
+/// Global concurrency cap and per-request deadline for the API. Excess
+/// load is refused at once with 503 rather than queued.
+async fn admission(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let Ok(_permit) = state.request_slots.clone().try_acquire_owned() else {
+        tracing::warn!("request refused: concurrency limit reached");
+        return ApiError::unavailable("server is busy; retry later").into_response();
+    };
+    match tokio::time::timeout(state.config.limits.request_timeout, next.run(req)).await {
+        Ok(res) => res,
+        Err(_) => ApiError::unavailable("request timed out").into_response(),
     }
 }
 
@@ -99,9 +127,17 @@ pub fn router(state: AppState) -> Router {
             "/sessions/{session_id}/segments/{index}/events",
             get(read::segment_events),
         )
+        .route(
+            "/sessions/{session_id}/segments/{index}/media",
+            get(read::segment_media),
+        )
         .fallback(api_not_found)
         // Upload-start bodies are the largest: a SegmentInfo and a few numbers.
-        .layer(DefaultBodyLimit::max(256 * 1024));
+        .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            admission,
+        ));
 
     // The dashboard may be hosted elsewhere; it authenticates with a bearer
     // token (no cookies), so a permissive origin policy is safe.

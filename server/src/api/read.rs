@@ -2,15 +2,16 @@
 //! owning device may poll. Response shapes are documented in `docs/api.md`
 //! ("Response shapes").
 
-use super::{parse_session_id, Json, Path, Query};
+use super::{parse_index, parse_session_id, Json, Path, Query};
 use crate::auth::{ViewerAuth, ViewerOrDevice};
 use crate::error::{ApiError, ApiResult};
 use crate::playlist::{self, PlaylistInput, PlaylistSegment, SegState};
-use crate::storage::{events_key, segment_key};
+use crate::storage::{verified_events_key, verified_segment_key};
 use crate::AppState;
+use axum::body::Body;
 use axum::extract::State;
-use axum::http::header;
-use axum::response::IntoResponse;
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use segcap_core::fmp4::FragmentInfo;
 use segcap_core::model::{SessionId, SessionMeta};
@@ -71,6 +72,8 @@ pub struct SessionSummary {
     pub video_codec: String,
     pub encoder_name: String,
     pub hardware_encoder: bool,
+    /// Segments the session produced, once it ended and the client said.
+    pub segment_count: Option<i32>,
     pub segment_counts: SegmentCounts,
     /// Sum of verified segment durations, HNS.
     pub verified_duration_hns: i64,
@@ -93,6 +96,7 @@ struct SummaryRow {
     video_codec: String,
     encoder_name: String,
     hardware_encoder: bool,
+    segment_count: Option<i32>,
     total: i64,
     pending: i64,
     uploaded: i64,
@@ -119,6 +123,7 @@ impl From<SummaryRow> for SessionSummary {
             video_codec: r.video_codec,
             encoder_name: r.encoder_name,
             hardware_encoder: r.hardware_encoder,
+            segment_count: r.segment_count,
             segment_counts: SegmentCounts {
                 total: r.total,
                 pending: r.pending,
@@ -136,7 +141,7 @@ impl From<SummaryRow> for SessionSummary {
 const SUMMARY_SQL: &str = "
 SELECT s.id, s.device_id, d.name AS device_name, s.state, s.started_at, s.created_at,
        s.updated_at, s.width, s.height, s.fps, s.video_codec, s.encoder_name,
-       s.hardware_encoder,
+       s.hardware_encoder, s.segment_count,
        COALESCE(c.total, 0) AS total, COALESCE(c.pending, 0) AS pending,
        COALESCE(c.uploaded, 0) AS uploaded, COALESCE(c.verified, 0) AS verified,
        COALESCE(c.failed, 0) AS failed, COALESCE(c.lost, 0) AS lost,
@@ -202,6 +207,7 @@ pub struct SegmentView {
     pub sha256: Option<String>,
     pub recovered: bool,
     pub error: Option<String>,
+    pub error_code: Option<String>,
     pub fragment_count: Option<usize>,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -220,6 +226,8 @@ struct SegmentDbRow {
     sha256: Option<String>,
     recovered: bool,
     error: Option<String>,
+    error_code: Option<String>,
+    gap_hns: Option<i64>,
     init_len: Option<i64>,
     fragments: Option<SqlJson<Vec<FragmentInfo>>>,
     probe: Option<serde_json::Value>,
@@ -228,7 +236,7 @@ struct SegmentDbRow {
 }
 
 const SEGMENTS_SQL: &str = "SELECT idx, state, start_hns, duration_hns, size_bytes, sha256,
-        recovered, error, init_len, fragments, probe, uploaded_at, verified_at
+        recovered, error, error_code, gap_hns, init_len, fragments, probe, uploaded_at, verified_at
    FROM segments WHERE session_id = $1 ORDER BY idx";
 
 impl From<&SegmentDbRow> for SegmentView {
@@ -243,6 +251,7 @@ impl From<&SegmentDbRow> for SegmentView {
             sha256: r.sha256.clone(),
             recovered: r.recovered,
             error: r.error.clone(),
+            error_code: r.error_code.clone(),
             fragment_count: r.fragments.as_ref().map(|f| f.0.len()),
             width: p("width").and_then(|v| v.as_u64()).map(|v| v as u32),
             height: p("height").and_then(|v| v.as_u64()).map(|v| v as u32),
@@ -321,12 +330,14 @@ pub async fn playlist(
     Path(raw_id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     let id = parse_session_id(&raw_id)?;
-    let sess: Option<(String, i64)> =
-        sqlx::query_as("SELECT state, segment_target_hns FROM sessions WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await?;
-    let (sess_state, target) = sess.ok_or_else(|| ApiError::not_found("session not found"))?;
+    let sess: Option<(String, i64, Option<i32>)> = sqlx::query_as(
+        "SELECT state, segment_target_hns, segment_count FROM sessions WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?;
+    let (sess_state, target, segment_count) =
+        sess.ok_or_else(|| ApiError::not_found("session not found"))?;
     let rows: Vec<SegmentDbRow> = sqlx::query_as(SEGMENTS_SQL)
         .bind(id)
         .fetch_all(&state.db)
@@ -336,40 +347,76 @@ pub async fn playlist(
         .map(|r| PlaylistSegment {
             index: r.idx as u32,
             state: SegState::parse(&r.state).unwrap_or(SegState::Pending),
-            start_hns: r.start_hns,
-            duration_hns: r.duration_hns,
             init_len: r.init_len.map(|v| v as u64),
             fragments: r.fragments.map(|f| f.0).unwrap_or_default(),
+            gap_hns: r.gap_hns,
+            client_duration_hns: r.duration_hns,
         })
         .collect();
-
-    // Presign up front (async), then render synchronously.
-    let sid = SessionId(id);
-    let mut urls = std::collections::HashMap::new();
-    for s in segments.iter().filter(|s| s.state == SegState::Verified) {
-        urls.insert(
-            s.index,
-            state
-                .storage
-                .presign_get(&segment_key(sid, s.index))
-                .await?,
-        );
-    }
-    let body = playlist::render(
+    let rendered = playlist::render(
         &PlaylistInput {
             segments: &segments,
-            session_ended: sess_state != "recording",
+            ended: sess_state != "recording",
+            segment_count: segment_count.map(|n| n as u32),
             segment_target_hns: target,
         },
-        |i| urls.get(&i).cloned().unwrap_or_default(),
+        |i| format!("segments/{i}/media"),
     );
+    // Fix newly published gaps so every later rendering repeats them.
+    // Concurrent renderings compute the same values from the same final
+    // rows, and the guard keeps the first one stored.
+    for (index, gap) in &rendered.new_gaps {
+        sqlx::query(
+            "UPDATE segments SET gap_hns = $3
+              WHERE session_id = $1 AND idx = $2 AND state = 'lost' AND gap_hns IS NULL",
+        )
+        .bind(id)
+        .bind(*index as i32)
+        .bind(*gap)
+        .execute(&state.db)
+        .await?;
+    }
     Ok((
         [
             (header::CONTENT_TYPE, "application/vnd.apple.mpegurl"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        body,
+        rendered.text,
     ))
+}
+
+/// `GET .../segments/{index}/media`: the stable URI the playlist lists.
+/// Redirects to a fresh presigned URL of the verified copy, so the playlist
+/// itself never changes and links never expire.
+pub async fn segment_media(
+    _auth: ViewerAuth,
+    State(state): State<AppState>,
+    Path((raw_id, raw_index)): Path<(String, u64)>,
+) -> ApiResult<Response> {
+    let id = parse_session_id(&raw_id)?;
+    let index = parse_index(raw_index)?;
+    let seg_state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM segments WHERE session_id = $1 AND idx = $2")
+            .bind(id)
+            .bind(index as i32)
+            .fetch_optional(&state.db)
+            .await?;
+    if seg_state.as_deref() != Some("verified") {
+        return Err(ApiError::not_found("no verified segment with this index"));
+    }
+    let url = state
+        .storage
+        .presign_get(&verified_segment_key(SessionId(id), index))
+        .await?;
+    let location = HeaderValue::try_from(url).map_err(ApiError::internal)?;
+    Ok((
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, location),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+    )
+        .into_response())
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -377,66 +424,175 @@ pub struct SegmentStatus {
     pub index: u32,
     pub state: String,
     pub error: Option<String>,
+    /// Set for `failed`: checksum_mismatch, size_mismatch, malformed or
+    /// limit_exceeded.
+    pub error_code: Option<String>,
 }
 
 pub async fn segment_status(
     auth: ViewerOrDevice,
     State(state): State<AppState>,
-    Path((raw_id, index)): Path<(String, u32)>,
+    Path((raw_id, raw_index)): Path<(String, u64)>,
 ) -> ApiResult<Json<SegmentStatus>> {
     let id = parse_session_id(&raw_id)?;
+    let index = parse_index(raw_index)?;
     if let ViewerOrDevice::Device(device) = auth {
         super::check_owner(&state.db, id, device).await?;
     }
-    let row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT state, error FROM segments WHERE session_id = $1 AND idx = $2")
-            .bind(id)
-            .bind(index as i32)
-            .fetch_optional(&state.db)
-            .await?;
-    let (seg_state, error) = row.ok_or_else(|| ApiError::not_found("segment not found"))?;
+    let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT state, error, error_code FROM segments WHERE session_id = $1 AND idx = $2",
+    )
+    .bind(id)
+    .bind(index as i32)
+    .fetch_optional(&state.db)
+    .await?;
+    let (seg_state, error, error_code) =
+        row.ok_or_else(|| ApiError::not_found("segment not found"))?;
     Ok(Json(SegmentStatus {
         index,
         state: seg_state,
         error,
+        error_code,
     }))
 }
 
+/// Longest events line passed through; longer lines are skipped.
+const MAX_EVENT_LINE: usize = 1024 * 1024;
+
+/// `GET .../segments/{index}/events`: the verified events file (JSON Lines)
+/// as a JSON array, streamed. Lines that are not valid JSON (a recovered
+/// segment's torn last line) are skipped.
 pub async fn segment_events(
     _auth: ViewerAuth,
     State(state): State<AppState>,
-    Path((raw_id, index)): Path<(String, u32)>,
-) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    Path((raw_id, raw_index)): Path<(String, u64)>,
+) -> ApiResult<Response> {
     let id = parse_session_id(&raw_id)?;
-    let seg_state: Option<String> =
-        sqlx::query_scalar("SELECT state FROM segments WHERE session_id = $1 AND idx = $2")
-            .bind(id)
-            .bind(index as i32)
-            .fetch_optional(&state.db)
-            .await?;
-    match seg_state.as_deref() {
-        Some("uploaded" | "verified") => {}
-        Some(_) | None => return Err(ApiError::not_found("no stored events for this segment")),
-    }
-    let data = state
+    let index = parse_index(raw_index)?;
+    let row: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT state, events_size FROM segments WHERE session_id = $1 AND idx = $2",
+    )
+    .bind(id)
+    .bind(index as i32)
+    .fetch_optional(&state.db)
+    .await?;
+    let size = match row {
+        Some((s, size)) if s == "verified" => size.unwrap_or(0).max(0) as u64,
+        _ => return Err(ApiError::not_found("no verified events for this segment")),
+    };
+    let body = state
         .storage
-        .get_bytes(&events_key(SessionId(id), index))
+        .get_stream(&verified_events_key(SessionId(id), index))
         .await?
-        .ok_or_else(|| ApiError::not_found("events object missing"))?;
-    // JSON Lines. A line torn by a crash (only possible on a recovered
-    // segment's last line) is skipped rather than failing the whole file.
-    let mut events = Vec::new();
-    for (n, line) in String::from_utf8_lossy(&data).lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+        .ok_or_else(|| ApiError::internal("verified events object is missing"))?;
+    let stream = JsonLinesToArray::new(body, size, id, index).into_stream();
+    Ok((
+        [(header::CONTENT_TYPE, "application/json")],
+        Body::from_stream(stream),
+    )
+        .into_response())
+}
+
+/// Turns a JSON Lines byte stream into a JSON array, one line at a time.
+/// Never reads past `cap` bytes, and holds at most one line in memory.
+struct JsonLinesToArray {
+    body: aws_sdk_s3::primitives::ByteStream,
+    buf: Vec<u8>,
+    read: u64,
+    cap: u64,
+    first: bool,
+    started: bool,
+    done: bool,
+    skipping: bool,
+    session: Uuid,
+    index: u32,
+}
+
+impl JsonLinesToArray {
+    fn new(body: aws_sdk_s3::primitives::ByteStream, cap: u64, session: Uuid, index: u32) -> Self {
+        Self {
+            body,
+            buf: Vec::new(),
+            read: 0,
+            cap,
+            first: true,
+            started: false,
+            done: false,
+            skipping: false,
+            session,
+            index,
         }
-        match serde_json::from_str::<serde_json::Value>(line) {
-            Ok(v) => events.push(v),
-            Err(e) => {
-                tracing::warn!(session = %id, index, line = n + 1, error = %e, "skipping bad event line")
+    }
+
+    /// Append `line` to `out` if it is valid JSON.
+    fn push_line(&mut self, line: &[u8], out: &mut Vec<u8>) {
+        let line = line.trim_ascii();
+        if line.is_empty() {
+            return;
+        }
+        if serde_json::from_slice::<serde::de::IgnoredAny>(line).is_err() {
+            tracing::warn!(session = %self.session, index = self.index, "skipping bad event line");
+            return;
+        }
+        out.push(if self.first { b'\n' } else { b',' });
+        self.first = false;
+        out.extend_from_slice(line);
+    }
+
+    /// Next piece of output, or `None` at the end.
+    async fn next_piece(&mut self) -> Option<Result<Vec<u8>, std::io::Error>> {
+        if !self.started {
+            self.started = true;
+            return Some(Ok(b"[".to_vec()));
+        }
+        if self.done {
+            return None;
+        }
+        loop {
+            let chunk = match self.body.try_next().await {
+                Ok(c) => c,
+                Err(e) => return Some(Err(std::io::Error::other(e))),
+            };
+            let mut out = Vec::new();
+            let Some(chunk) = chunk else {
+                let rest = std::mem::take(&mut self.buf);
+                if !self.skipping {
+                    self.push_line(&rest, &mut out);
+                }
+                out.extend_from_slice(b"\n]\n");
+                self.done = true;
+                return Some(Ok(out));
+            };
+            self.read += chunk.len() as u64;
+            if self.read > self.cap {
+                return Some(Err(std::io::Error::other("events object over its size")));
+            }
+            for piece in chunk.split_inclusive(|&b| b == b'\n') {
+                let complete = piece.ends_with(b"\n");
+                if !self.skipping {
+                    self.buf.extend_from_slice(piece);
+                }
+                if complete {
+                    let line = std::mem::take(&mut self.buf);
+                    if !self.skipping {
+                        self.push_line(&line, &mut out);
+                    }
+                    self.skipping = false;
+                } else if self.buf.len() > MAX_EVENT_LINE {
+                    tracing::warn!(session = %self.session, index = self.index, "skipping overlong event line");
+                    self.buf.clear();
+                    self.skipping = true;
+                }
+            }
+            if !out.is_empty() {
+                return Some(Ok(out));
             }
         }
     }
-    Ok(Json(events))
+
+    fn into_stream(self) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> {
+        futures_util::stream::unfold(self, |mut s| async move {
+            s.next_piece().await.map(|item| (item, s))
+        })
+    }
 }
