@@ -302,6 +302,8 @@ The types the exporter knows fall in two groups:
 | `session_locked`, `session_unlocked` | The workstation was locked. Interrupts open actions; the stretch between them is a `locked` episode. |
 | `input_blind`, `input_restored` | The recorder's hooks received no input although the system reported some (typically an elevated window had the focus). Interrupts open actions; the stretch between them is an `input_blind` episode. |
 | `video_gap` | Frames were dropped. Labels the clip boundary it explains (see Clips); otherwise only copied. |
+| `redaction_started`, `redaction_ended` | The recorder left something out on purpose between the two (a password field, a blocked application, the secure desktop). Interrupts open actions; the stretch between them is a `redacted` episode and is listed in `capture_redaction` in the manifest. See "Redacted while recording". |
+| `input_redacted` | A count of the key presses (`keys`) and of the mouse button presses and wheel steps (`pointer`) that were not recorded between `start_hns` and `start_hns + duration_hns`. Summed in `capture_redaction`; never reduced to an action. |
 | `audio_endpoint` | The audio device behind the audio track changed state. Only copied. |
 
 **Event times are bounded.** `t_hns` must lie within 2^53 HNS of the
@@ -453,6 +455,7 @@ seen of it, and marked:
 | `input_paused` | Input logging was paused or resumed while it was down. |
 | `input_blind` | The recorder's hooks stopped receiving input, or started again, while it was down (`input_blind`, `input_restored`). |
 | `session_locked` | The workstation was locked or unlocked while it was down. Win+L itself ends this way: the lock screen takes the releases. |
+| `redacted` | The recorder began or ended a redaction while it was down (`redaction_started`, `redaction_ended`): the release was typed into a password field, or went to a blocked application. |
 | `missing_release` | The same button went down again without a release in between, or the same key did more than 2 s after its last down (too late to be an auto-repeat). |
 | `timeout` | Cut by a limit of the reducer: still down after 10 minutes (`max_action_hold_hns`); a 17th non-modifier key went down while 16 were held (`max_keys_down`), which cuts the one held longest; or more finished actions were waiting behind this one than are kept (`max_held_actions`, `max_held_path_points`, see below). |
 | `end` | Still down at the end of the session. |
@@ -626,7 +629,8 @@ to keep.
 | `idle` | No input for at least the idle threshold (`--idle-gap-secs`, default 30 s). |
 | `input_paused` | The user had paused input logging. What they did is not recorded. |
 | `input_blind` | The recorder's hooks received no input although the system reported some, between `input_blind` and `input_restored`: typically a window of an elevated process had the focus. What the person did is not recorded. |
-| `locked` | The workstation was locked, between `session_locked` and `session_unlocked`. The video shows the lock screen. |
+| `locked` | The workstation was locked, between `session_locked` and `session_unlocked`. The video shows the lock screen, or black frames when the recorder redacts the secure desktop (it then also has `redaction_started` events with the reason `secure_desktop`). |
+| `redacted` | The recorder left something out on purpose, between `redaction_started` and `redaction_ended`. `reason` says why. See "Redacted while recording". |
 | `gap` | No video: between two clips, because segments were lost (`reason: "gap"`), frames were dropped (`reason: "video_gap"`) or the recording was stopped and resumed (`reason: "time_discontinuity"`). |
 
 **What `idle` cannot tell you.** An idle span is a stretch without
@@ -652,11 +656,13 @@ A new span starts at:
   and title changes, do not split.
 - **A pause of input logging**, at `input_logging` with
   `"enabled": false`, and its end.
-- **Blind hooks and a locked workstation**, at the events named above,
-  and their ends. When several of these states hold at once, the span
-  is named after one of them and is not cut where another begins or
-  ends inside it: `locked` before `input_paused` before `input_blind`.
-  In all three kinds, input that arrives anyway is not activity and
+- **Blind hooks, a locked workstation and a redaction**, at the events
+  named above, and their ends. When several of these states hold at
+  once, the span is named after one of them and is not cut where
+  another begins or ends inside it: `locked` before `redacted` before
+  `input_paused` before `input_blind`. A redaction whose reason changes
+  starts a new `redacted` span.
+  In all four kinds, input that arrives anyway is not activity and
   there is no idle time: nothing can be said about either. A state that
   was on when segments went missing or the recording was stopped is not
   assumed to hold afterwards (the event that ended it may be among what
@@ -673,6 +679,7 @@ A new span starts at:
 | `episode` | Position in the file, from 0. |
 | `t_start_hns`, `t_end_hns`, `duration_hns` | The span. Each span starts where the previous one ends. |
 | `clip` | The clip it lies in; `null` for a `gap`. |
+| `reason` | Only on a `gap` (why there is no video, see the table above) and on a `redacted` span (the reason of the redaction: `password_field`, `blocked_app`, `not_allowed_app`, `secure_desktop`, `unknown_app`, `unknown_focus` or `other`). |
 | `first_frame`, `last_frame` | Session-wide frame indices: the frame on screen when the span starts, and the last frame that starts before it ends. Subtract the clip's `first_frame` for indices in the clip file. Two neighbouring spans share a frame when the cut falls inside it. `null` for a `gap`. |
 | `actions`, `actions_by_type` | Actions of `actions.jsonl` whose first event lies in the span. |
 | `injected_actions` | Of those, the ones whose `injected` is `"some"` or `"all"`. |
@@ -697,8 +704,8 @@ span, and a `focus_change` there is what the next clip starts with.
 `quality` is a number from 0 to 1 that puts the episodes most likely to
 be useful first. It is deliberately simple, it is built only from the
 fields above, and it is not a judgement of the work. It is 0 for `idle`,
-`input_paused`, `input_blind`, `locked` and `gap`. For `active` and
-`away`:
+`input_paused`, `input_blind`, `locked`, `redacted` and `gap`. For
+`active` and `away`:
 
 ```
 length       = min(1, duration / 10 s)
@@ -803,6 +810,69 @@ in a segment, are not listed under `gaps`, and leave `complete` true.
 They show as clips with `starts_after: "video_gap"`, as `gap` episodes
 with that reason, and in `totals.events_by_type.video_gap`.
 
+## Redacted while recording
+
+The recorder itself leaves things out while it records. The export does
+not undo or extend that; it reports it. What is redacted and when is
+described in [privacy.md](privacy.md). In an export it looks like this:
+
+- `events.jsonl` has a `redaction_started` event where a redaction
+  begins and a `redaction_ended` event where it ends, each with a
+  `reason` and a `scope`. At most one redaction is open at a time. A
+  session that ends inside one has no `redaction_ended`. Neither event
+  names an application or a window.
+- With `scope` `keys` (a password field has the keyboard focus, or the
+  recorder could not tell whether one has), key events are missing.
+  Video, audio, mouse events and window titles are as usual.
+- With `scope` `all` (a blocked application, an application that is not
+  on the allow list, the secure desktop, or a foreground window the
+  recorder could not identify), the frames are black, the audio is
+  silent, there are no key or mouse events, and the one `focus_change`
+  event of the span has `[redacted]` as `app` and `title`. The video
+  timeline is not cut: a clip runs through the span, and frame indices
+  count the black frames like any others.
+- `input_redacted` events count what was left out: `keys` key presses
+  and `pointer` mouse button presses and wheel steps between
+  `start_hns` and `start_hns + duration_hns`, at most about a second
+  per event. They give no key codes, no positions and no order.
+
+| `reason` | `scope` | Meaning |
+| --- | --- | --- |
+| `password_field` | `keys` | The keyboard focus was in a password field. |
+| `unknown_focus` | `keys` | A key was pressed while the recorder could not tell whether the focus was in a password field. |
+| `blocked_app` | `all` | An application on the blocklist was in the foreground. |
+| `not_allowed_app` | `all` | Allow-list mode was on and the foreground application was not on the list. |
+| `secure_desktop` | `all` | The workstation was locked, or a secure desktop (a UAC prompt, Ctrl+Alt+Del) had the input. |
+| `unknown_app` | `all` | The foreground application could not be determined. |
+| `other` | any | A reason from a newer recorder. |
+
+The derived files follow:
+
+- **Manifest.** `capture_redaction` counts the spans (`spans`,
+  `spans_by_reason`), adds up their time by scope (`all_hns`,
+  `keys_hns`; spans without an end in the export are not in these
+  sums), sums the `input_redacted` counts (`keys_redacted`,
+  `pointer_redacted`) and lists the spans in `listed`: `reason`,
+  `scope`, `t_start_hns`, `t_end_hns` (`null` without an end),
+  `start_event` and `end_event` (the `i` of the two events). At most
+  10000 spans are listed; `truncated` says if there were more. They are
+  all in the events and the episodes.
+- **Episodes.** Every redaction is a `redacted` episode with the
+  redaction's `reason`. Its `quality` is 0, and input that arrives
+  inside it is neither activity nor idle time. `app_share` of a span
+  of scope `all` is `{"[redacted]": 1.0}`.
+- **Actions.** No action is reduced from what was not recorded: a
+  press that is open when a redaction begins or ends is written with
+  `"interrupted": "redacted"`, modifiers are unknown (`null`) after a
+  redaction until a key event reports them, and `input_redacted`
+  counts are not actions. With scope `keys` the mouse is still
+  recorded, so clicks and drags inside a `password_field` episode are
+  ordinary actions counted in that episode.
+
+To train on such a session, drop the frames of `redacted` episodes
+with a `scope` `all` reason (they are black) or keep them as what they
+are: a stretch the person did not share.
+
 ## Redaction
 
 Two flags remove sensitive content at export time. Both are recorded in
@@ -822,7 +892,8 @@ content through and keeps only what it knows to be harmless:
   (`mouse_move`, `mouse_button`, `mouse_wheel`, `key`, `focus_change`,
   `input_logging`, `display_geometry`, `pointer_monitor`,
   `session_locked`, `session_unlocked`, `input_blind`, `input_restored`,
-  `audio_endpoint`, `video_gap`) are dropped and counted in
+  `audio_endpoint`, `video_gap`, `redaction_started`,
+  `redaction_ended`, `input_redacted`) are dropped and counted in
   `redaction.events_dropped_unknown`.
 - Within a kept event, only the fields the recorder writes for that type
   survive, and only with a value of the right kind: integers for `x`,
@@ -965,6 +1036,11 @@ every export repeats those that apply to it.
 - **One monitor.** The video is one monitor. Input on other monitors is
   in the events, with coordinates outside the picture; actions there
   have `on_screen: false` (see "Display geometry and coordinates").
+- **A blocked application is hidden only while it is in the
+  foreground.** The recorder blacks out the whole frame while a blocked
+  application has the focus. A window of one that is visible beside or
+  behind the focused window is in the pixels, and no event says so.
+  See [privacy.md](privacy.md).
 - **Sessions recorded without `display_geometry`.** Recordings made
   before the recorder wrote that event have `display: null` in the
   manifest. For those, nothing says whether the cursor is drawn into
@@ -1041,6 +1117,17 @@ every export repeats those that apply to it.
   "redaction": {
     "keys_removed": false, "titles_removed": false, "allowlist": false,
     "events_dropped_unknown": 0, "fields_dropped_unknown": 0
+  },
+  "capture_redaction": {
+    "spans": 1, "spans_by_reason": { "password_field": 1 },
+    "all_hns": 0, "keys_hns": 42000000,
+    "keys_redacted": 11, "pointer_redacted": 0,
+    "listed": [
+      { "reason": "password_field", "scope": "keys",
+        "t_start_hns": 61000000, "t_end_hns": 103000000,
+        "start_event": 412, "end_event": 431 }
+    ],
+    "truncated": false
   },
   "derivation": {
     "reconstruct_text": false,
@@ -1123,6 +1210,16 @@ every export repeats those that apply to it.
 
 `schema_version` increases on any change a reader could notice. Readers
 should refuse versions they do not know.
+
+Version 5 differs from version 4 in this: the manifest has
+`capture_redaction`; the events `redaction_started`, `redaction_ended`
+and `input_redacted` are known types (kept by the allowlist, used by
+the derived files); episodes have the kind `redacted`, which carries a
+`reason`, and it ranks between `locked` and `input_paused` when several
+states hold; actions can be interrupted by `redacted`. Nothing else
+changed: an export of a session without redaction events differs from
+its version 4 export only in `schema_version`, the empty
+`capture_redaction` object, and the dataset card.
 
 Version 4 differs from version 3 in this: the manifest has `display`;
 actions have `injected` and, where known, `on_screen`, `x_video`,

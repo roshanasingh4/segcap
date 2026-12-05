@@ -112,7 +112,7 @@ Each line of `events.jsonl` has:
 | `frame` | Session-wide index of the frame on screen at that moment. |
 | `frame_before` | Session-wide index of the last frame that started strictly before the event, in the same clip; `null` if there is none. |
 | `clip`, `clip_frame` | Which clip file `frame` is in, and its index inside the file. |
-| `type` | Input: `mouse_move`, `mouse_button`, `mouse_wheel`, `key`, `focus_change`, `input_logging`. Context: `display_geometry`, `pointer_monitor`, `session_locked`, `session_unlocked`, `input_blind`, `input_restored`, `audio_endpoint`, `video_gap`. An export made without any redaction can hold other types too (see below). |
+| `type` | Input: `mouse_move`, `mouse_button`, `mouse_wheel`, `key`, `focus_change`, `input_logging`. Context: `display_geometry`, `pointer_monitor`, `session_locked`, `session_unlocked`, `input_blind`, `input_restored`, `audio_endpoint`, `video_gap`, `redaction_started`, `redaction_ended`, `input_redacted`. An export made without any redaction can hold other types too (see below). |
 | other fields | Exactly as recorded. For input: `x`, `y` (physical pixels on the virtual desktop), `button`, `down`, `delta`, `horizontal`, `vk`, `scan`, `modifiers`, `injected`, `app`, `title`, `pid`, `rect`, `monitor_id`, `enabled`. |
 
 `injected` is present, and true, on a button, wheel or key event that
@@ -131,6 +131,12 @@ The context events say what the recorder knew about the circumstances:
   with administrator rights had the focus.
 - `video_gap`: frames were dropped from `start_hns` for `duration_hns`.
 - `audio_endpoint`: the sound device behind the audio track changed.
+- `redaction_started`, `redaction_ended`: between the two the recorder
+  left something out on purpose; `reason` says why and `scope` what
+  (see "Redacted while recording").
+- `input_redacted`: how many key presses (`keys`) and mouse button
+  presses and wheel steps (`pointer`) were not recorded between
+  `start_hns` and `start_hns + duration_hns`.
 
 If nothing was redacted (`redaction.allowlist` in the manifest is
 false), event types and fields that this list does not name are passed
@@ -148,7 +154,8 @@ copies that were left out.
 An `input_logging` event with `"enabled": false` means the person paused
 input logging: until the next one with `true`, the absence of events says
 nothing about what they did. The same holds between `input_blind` and
-`input_restored`, and while the workstation is locked.
+`input_restored`, while the workstation is locked, and between
+`redaction_started` and `redaction_ended`.
 
 ## Coordinates
 
@@ -203,7 +210,7 @@ Every action also has:
 | `injected` | `"none"`, `"some"` or `"all"`: how many of the button, wheel and key events the action was made from were produced by software (`injected` in the events). Pointer movement is not counted, nor are the modifier keys held during a hotkey. Nothing is removed on these grounds; filter on it if you want only what a person did by hand. |
 | `on_screen` | Only on clicks, drags and scrolls, and only when known: whether the position `x`, `y` is on the recorded monitor. If false, the action happened on another monitor and the video does not show it. |
 | `x_video`, `y_video` | The same position as a pixel of the video frame, when `on_screen` is true and the geometry says how to map it. A drag also has `x_end_video`, `y_end_video` for its release, if that is in the video. `x`, `y` and `path` are always the recorded desktop coordinates. |
-| `interrupted` | Present only if the end of the action was not seen. `gap`: the video stopped. `input_paused`: input logging was paused. `input_blind`: the recorder stopped receiving input. `session_locked`: the workstation was locked. `missing_release`: the same button or key went down again although it had not come up (for a key: more than 2 seconds after its last auto-repeat). `timeout`: cut by a limit, namely held for more than 10 minutes, more than 16 keys held at once, or too many later actions waiting behind this one. `end`: still held when the session ended. |
+| `interrupted` | Present only if the end of the action was not seen. `gap`: the video stopped. `input_paused`: input logging was paused. `input_blind`: the recorder stopped receiving input. `session_locked`: the workstation was locked. `redacted`: the recorder began or ended a redaction. `missing_release`: the same button or key went down again although it had not come up (for a key: more than 2 seconds after its last auto-repeat). `timeout`: cut by a limit, namely held for more than 10 minutes, more than 16 keys held at once, or too many later actions waiting behind this one. `end`: still held when the session ended. |
 
 `frame_before` and `frame_after` are session-wide frame numbers like
 `frame`. Subtract the clip's `first_frame` to get the index inside the
@@ -230,7 +237,10 @@ line has a `kind`:
 - `input_paused`: they had switched input logging off.
 - `input_blind`: the recorder received no input although there was
   some (between `input_blind` and `input_restored`).
-- `locked`: the workstation was locked; the video shows the lock screen.
+- `locked`: the workstation was locked; the video shows the lock screen
+  (or black frames, see below).
+- `redacted`: the recorder left something out on purpose; `reason`
+  says why (see "Redacted while recording").
 - `gap`: no video (see Clips and gaps); `reason` says whether segments
   were lost (`gap`), frames were dropped (`video_gap`) or the recording
   was stopped (`time_discontinuity`).
@@ -282,6 +292,34 @@ frames from the start of the clip file, exactly as the command under
 The pictures are a convenience. They are decoded from the clips, hold
 nothing the clips do not, and are not listed in `manifest.json`: the
 rest of the export is byte for byte the same with or without them.
+
+## Redacted while recording
+
+The recorder leaves some things out while it records, and marks where:
+
+- While the keyboard focus is in a password field (`reason`
+  `password_field`), or the recorder cannot tell whether it is
+  (`unknown_focus`), key events are missing. Everything else is
+  recorded. `scope` is `keys`.
+- While a blocked application is in the foreground (`blocked_app`), or
+  one that is not on the person's allow list (`not_allowed_app`), or
+  the lock screen or a Windows security prompt (`secure_desktop`), or
+  a window the recorder could not identify (`unknown_app`), the frames
+  are black, the audio is silent, there are no key or mouse events,
+  and the focused program and window title read `[redacted]`. `scope`
+  is `all`. The clip is not cut: the black frames are counted like any
+  others.
+
+Each such stretch is a `redacted` line in `episodes.jsonl` and an entry
+of `capture_redaction.listed` in the manifest, which also adds up the
+time and the counts. `input_redacted` events say how many key presses
+and mouse presses were left out, never which. No action is made from
+what was left out; an action that was open when a redaction began is
+marked `"interrupted": "redacted"`.
+
+A blocked program is only hidden while it is the focused one. A window
+of it that is visible beside or behind the focused window is in the
+video.
 
 ## Redaction
 

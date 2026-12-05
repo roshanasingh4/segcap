@@ -41,7 +41,10 @@
 //! positions of actions to video pixels; `pointer_monitor` says whether
 //! an action is on the recorded monitor; `session_locked` and
 //! `input_blind` spans interrupt actions and become episodes of their
-//! own kind; `video_gap` names the clip boundary it explains. The
+//! own kind; `redaction_started` and `redaction_ended` (the recorder left
+//! something out on purpose, see `docs/privacy.md`) do the same and are
+//! listed in [`Manifest::capture_redaction`]; `video_gap` names the clip
+//! boundary it explains. The
 //! `injected` flag of input events is carried into actions, steps and
 //! episodes. Event types this build does not know pass through
 //! untouched unless something is redacted.
@@ -85,6 +88,7 @@ use crate::model::{
     DisplayGeometry, InputEventKind, PixelRect, SegmentIndex, SegmentState, SessionId, SessionMeta,
     VideoCodec, HNS_PER_SEC,
 };
+use crate::redaction::RedactionScope;
 use crate::steps::{Step, StepsWriter, STEPS_SCHEMA};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -98,7 +102,7 @@ use std::path::{Path, PathBuf};
 
 /// Version of the export layout and of `manifest.json`. Bumped on any
 /// change a reader could notice.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const EVENTS_FILE: &str = "events.jsonl";
 pub const ACTIONS_FILE: &str = "actions.jsonl";
@@ -305,6 +309,9 @@ pub struct Manifest {
     pub display: Option<Display>,
     pub clock: ManifestClock,
     pub redaction: Redaction,
+    /// What the recorder itself left out while it recorded: password
+    /// fields, blocked applications, the secure desktop.
+    pub capture_redaction: CaptureRedaction,
     /// How the derived files were made from the events.
     pub derivation: Derivation,
     pub provenance: Provenance,
@@ -441,7 +448,9 @@ pub struct ManifestClock {
     pub frame_before: String,
 }
 
-/// What was removed from the events. Video and audio are never redacted.
+/// What the export removed from the events. The export never changes
+/// video or audio; what the recorder blacked out while recording is in
+/// [`CaptureRedaction`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Redaction {
     /// Keyboard events were removed.
@@ -456,6 +465,120 @@ pub struct Redaction {
     /// Fields the allowlist does not know (or with a value of the wrong
     /// kind), dropped from events that were kept.
     pub fields_dropped_unknown: u64,
+}
+
+/// Most redacted spans listed in the manifest. All of them are counted,
+/// and all of them are in `events.jsonl` and `episodes.jsonl`.
+pub const MAX_LISTED_REDACTIONS: usize = 10_000;
+
+/// What the recorder left out on purpose while it recorded, from the
+/// `redaction_started`, `redaction_ended` and `input_redacted` events of
+/// the export. With scope `all` the frames of a span are black and its
+/// audio is silent; with scope `keys` only key events are missing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureRedaction {
+    /// `redaction_started` events in the export.
+    pub spans: u64,
+    pub spans_by_reason: BTreeMap<String, u64>,
+    /// Session time inside spans of scope `all` and of scope `keys`
+    /// whose end is known.
+    pub all_hns: i64,
+    pub keys_hns: i64,
+    /// Key presses, and mouse button presses and wheel steps, that were
+    /// counted instead of recorded (sums over `input_redacted` events).
+    pub keys_redacted: u64,
+    pub pointer_redacted: u64,
+    /// The spans, in time order; the first [`MAX_LISTED_REDACTIONS`].
+    pub listed: Vec<RedactedSpan>,
+    /// True if there are more spans than are listed.
+    pub truncated: bool,
+}
+
+/// One stretch the recorder redacted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactedSpan {
+    /// `password_field`, `blocked_app`, `not_allowed_app`,
+    /// `secure_desktop`, `unknown_app`, `unknown_focus` or `other`.
+    pub reason: String,
+    /// `keys` or `all`.
+    pub scope: String,
+    pub t_start_hns: i64,
+    /// `null` if no `redaction_ended` follows: the session ended inside
+    /// the span, or the event that ended it is in a gap.
+    pub t_end_hns: Option<i64>,
+    /// `i` of the `redaction_started` event in `events.jsonl`, and of the
+    /// `redaction_ended` event.
+    pub start_event: u64,
+    pub end_event: Option<u64>,
+}
+
+impl CaptureRedaction {
+    fn close(&mut self, open: Option<usize>, end: Option<(i64, u64)>) {
+        let Some((t_end, i)) = end else {
+            return;
+        };
+        // Counted even when the span is past the listing limit.
+        if let Some(span) = open.and_then(|n| self.listed.get_mut(n)) {
+            span.t_end_hns = Some(t_end);
+            span.end_event = Some(i);
+        }
+    }
+}
+
+/// Follows the redaction events of `events.jsonl`.
+#[derive(Default)]
+struct RedactionScan {
+    out: CaptureRedaction,
+    /// The span that is open: its place in `listed` (if it is listed),
+    /// its start and whether its scope is `keys`.
+    open: Option<(Option<usize>, i64, bool)>,
+}
+
+impl RedactionScan {
+    fn event(&mut self, e: &RawEvent) {
+        match &e.kind {
+            Some(InputEventKind::RedactionStarted { reason, scope }) => {
+                // A start while a span is open: its end was lost. The
+                // open one keeps `t_end_hns: null`.
+                self.out.spans += 1;
+                *self
+                    .out
+                    .spans_by_reason
+                    .entry(reason.as_str().to_string())
+                    .or_insert(0) += 1;
+                let listed = (self.out.listed.len() < MAX_LISTED_REDACTIONS).then(|| {
+                    self.out.listed.push(RedactedSpan {
+                        reason: reason.as_str().to_string(),
+                        scope: scope.as_str().to_string(),
+                        t_start_hns: e.t_hns,
+                        t_end_hns: None,
+                        start_event: e.i,
+                        end_event: None,
+                    });
+                    self.out.listed.len() - 1
+                });
+                self.out.truncated |= listed.is_none();
+                self.open = Some((listed, e.t_hns, *scope == RedactionScope::Keys));
+            }
+            Some(InputEventKind::RedactionEnded { .. }) => {
+                if let Some((listed, start, keys)) = self.open.take() {
+                    let length = e.t_hns.saturating_sub(start).max(0);
+                    let total = if keys {
+                        &mut self.out.keys_hns
+                    } else {
+                        &mut self.out.all_hns
+                    };
+                    *total = total.saturating_add(length);
+                    self.out.close(listed, Some((e.t_hns, e.i)));
+                }
+            }
+            Some(InputEventKind::InputRedacted { keys, pointer, .. }) => {
+                self.out.keys_redacted += u64::from(*keys);
+                self.out.pointer_redacted += u64::from(*pointer);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The settings of the action reduction, so that a consumer knows what a
@@ -1413,7 +1536,23 @@ fn field_allowed(
         }
         ("audio_endpoint", "device") => is_identifier(v, MAX_WORD_BYTES),
         ("audio_endpoint", "format") => is_audio_format(v),
-        ("video_gap", "start_hns" | "duration_hns") => is_integer(v),
+        ("video_gap" | "input_redacted", "start_hns" | "duration_hns") => is_integer(v),
+        ("input_redacted", "keys" | "pointer") => v.is_u64(),
+        ("redaction_started" | "redaction_ended", "reason") => matches!(
+            v.as_str(),
+            Some(
+                "password_field"
+                    | "blocked_app"
+                    | "not_allowed_app"
+                    | "secure_desktop"
+                    | "unknown_app"
+                    | "unknown_focus"
+                    | "other"
+            )
+        ),
+        ("redaction_started" | "redaction_ended", "scope") => {
+            matches!(v.as_str(), Some("keys" | "all" | "other"))
+        }
         ("video_gap", "dropped_frames") => v.is_u64(),
         ("video_gap", "cause") => {
             matches!(v.as_str(), Some("writer_backpressure" | "capture_stalled"))
@@ -1439,7 +1578,7 @@ fn field_allowed(
 
 /// Event types the allowlist keeps: the variants of `InputEventKind`
 /// that the recorder writes.
-const KNOWN_EVENT_TYPES: [&str; 14] = [
+const KNOWN_EVENT_TYPES: [&str; 17] = [
     "mouse_move",
     "mouse_button",
     "mouse_wheel",
@@ -1454,6 +1593,9 @@ const KNOWN_EVENT_TYPES: [&str; 14] = [
     "input_restored",
     "audio_endpoint",
     "video_gap",
+    "redaction_started",
+    "redaction_ended",
+    "input_redacted",
 ];
 
 /// Parse one sidecar line. `Ok(None)` means the event is redacted away.
@@ -2172,6 +2314,7 @@ struct Derived {
     actions: FileEntry,
     primary_app: Option<String>,
     display: Option<Display>,
+    capture_redaction: CaptureRedaction,
 }
 
 /// Reduce the finished `events.jsonl` to `actions.jsonl`.
@@ -2219,9 +2362,11 @@ fn derive_actions(
     };
     let mut focus = FocusTotals::default();
     let mut display: Option<Display> = None;
+    let mut redactions = RedactionScan::default();
     let mut events = JsonlReader::open(root.join(EVENTS_FILE))?;
     while let Some(e) = events.next_event()? {
         focus.event(&e);
+        redactions.event(&e);
         if let Some(InputEventKind::DisplayGeometry(g)) = &e.kind {
             match &mut display {
                 Some(d) => d.geometry_events += 1,
@@ -2237,6 +2382,7 @@ fn derive_actions(
         actions: out.finish()?,
         primary_app: focus.primary(),
         display,
+        capture_redaction: redactions.out,
     })
 }
 
@@ -2467,6 +2613,7 @@ fn build(
         actions,
         primary_app,
         display,
+        capture_redaction,
     } = derive_actions(root, &clips, &timelines, opts, &mut totals)?;
     files.push(actions);
     files.extend(derive_episodes(
@@ -2532,6 +2679,7 @@ fn build(
             events_dropped_unknown: dropped.events,
             fields_dropped_unknown: dropped.fields,
         },
+        capture_redaction,
         derivation: Derivation {
             reconstruct_text: opts.reconstruct_text,
             action_thresholds: ActionThresholds::current(opts.drag_path_tolerance_px),
@@ -2960,15 +3108,40 @@ fn dataset_card(m: &Manifest) -> String {
          | Unknown events dropped | {} |\n\
          | Unknown fields dropped | {} |\n\
          | Typed text reconstructed (`--reconstruct-text`) | {} |\n\n\
-         Redaction applies to the event-derived files only. The video and audio are copied\n\
-         unchanged and still show window titles, typed text and anything else that was on\n\
-         screen. Application names, process ids and the session start time are kept.\n\n",
+         Redaction by the export applies to the event-derived files only. The video and audio\n\
+         are copied unchanged and still show window titles, typed text and anything else that\n\
+         was on screen. Application names, process ids and the session start time are kept.\n\n",
         yes_no(r.keys_removed),
         yes_no(r.titles_removed),
         yes_no(r.allowlist),
         r.events_dropped_unknown,
         r.fields_dropped_unknown,
         yes_no(m.derivation.reconstruct_text),
+    );
+    let cr = &m.capture_redaction;
+    let _ = write!(
+        c,
+        "### Redacted while recording\n\n\
+         | | |\n| --- | --- |\n\
+         | Redacted spans | {}{} |\n\
+         | Time with video black and audio silent (scope `all`) | {} s |\n\
+         | Time with only key identities left out (scope `keys`) | {} s |\n\
+         | Key presses counted, not recorded | {} |\n\
+         | Mouse presses and wheel steps counted, not recorded | {} |\n\n\
+         The recorder itself leaves out password fields, blocked applications and the secure\n\
+         desktop. These spans are `redacted` episodes, are listed in `capture_redaction` in the\n\
+         manifest, and no action is reduced from them. The times count spans whose end is in\n\
+         the export.\n\n",
+        cr.spans,
+        if cr.spans == 0 {
+            String::new()
+        } else {
+            format!(" ({})", counts(&cr.spans_by_reason))
+        },
+        seconds(cr.all_hns),
+        seconds(cr.keys_hns),
+        cr.keys_redacted,
+        cr.pointer_redacted,
     );
     c.push_str(&card_limitations(m.display.as_ref()));
     let p = &m.provenance;
@@ -3110,6 +3283,11 @@ const CARD_LIMITATIONS_COMMON: &str = "\
 - **Input is not always observable.** While the workstation is locked (`locked` episodes)
   or an elevated window has the focus (`input_blind` episodes) the recorder receives no
   input; the video continues.
+- **A blocked application is only hidden while it is in the foreground.** The recorder
+  blacks out the whole frame while a blocked application (or, in allow-list mode, any
+  unlisted one) has the focus. A window of such an application that is visible beside or
+  behind the focused window, or on the recorded monitor while the focus is on another, is
+  in the pixels.
 - **Idle means no input.** An `idle` episode may be a render or a playback review with the
   screen changing throughout. The export does not look at pixels.
 - **Typing and single keys are told apart by timing only**, and actions by fixed thresholds

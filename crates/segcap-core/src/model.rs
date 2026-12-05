@@ -2,6 +2,7 @@
 //! the journal, the uploader and the server. Changing a serialized field is
 //! a wire-format change: update `docs/api.md` in the same commit.
 
+use crate::redaction::{RedactionReason, RedactionScope};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
@@ -322,6 +323,36 @@ pub enum InputEventKind {
         duration_hns: Hns,
         dropped_frames: u32,
     },
+    /// The recorder began to leave something out on purpose (see
+    /// `docs/privacy.md`). With `scope` `keys`, key events are replaced by
+    /// `input_redacted` counts until `redaction_ended`. With `scope` `all`,
+    /// the video frames are black and the audio is silent as well, mouse
+    /// events are counted instead of recorded, and `focus_change` events
+    /// carry `[redacted]` for the application and the title. At most one
+    /// redaction is open at a time. Neither event ever names the window
+    /// or the application that caused it.
+    RedactionStarted {
+        reason: RedactionReason,
+        scope: RedactionScope,
+    },
+    /// The redaction opened by the last `redaction_started` is over. A
+    /// session that ends inside a redaction has no such event.
+    RedactionEnded {
+        reason: RedactionReason,
+        scope: RedactionScope,
+    },
+    /// Input that was not recorded during a redaction: how many key
+    /// presses and how many mouse button presses and wheel steps there
+    /// were between `start_hns` and `start_hns + duration_hns`. Counts and
+    /// times only; which keys, where the pointer was and the order of
+    /// presses inside the stretch are not kept. A stretch is at most about
+    /// a second long. Stamped at the time it was written, like `video_gap`.
+    InputRedacted {
+        start_hns: Hns,
+        duration_hns: Hns,
+        keys: u32,
+        pointer: u32,
+    },
     /// A kind this build does not know (written by a newer recorder). Only
     /// ever produced by reading: readers skip such events, as the API
     /// contract asks, instead of failing on the whole file. The recorder
@@ -616,6 +647,20 @@ mod tests {
                 down: true,
                 injected: true,
             },
+            InputEventKind::RedactionStarted {
+                reason: RedactionReason::BlockedApp,
+                scope: RedactionScope::All,
+            },
+            InputEventKind::RedactionEnded {
+                reason: RedactionReason::PasswordField,
+                scope: RedactionScope::Keys,
+            },
+            InputEventKind::InputRedacted {
+                start_hns: 5,
+                duration_hns: 2,
+                keys: 9,
+                pointer: 1,
+            },
         ];
         for kind in kinds {
             let e = InputEvent { t_hns: 7, kind };
@@ -637,6 +682,38 @@ mod tests {
         })
         .unwrap();
         assert_eq!(j, serde_json::json!({"t_hns": 0, "type": "session_locked"}));
+        let j = serde_json::to_value(InputEvent {
+            t_hns: 3,
+            kind: InputEventKind::RedactionStarted {
+                reason: RedactionReason::NotAllowedApp,
+                scope: RedactionScope::All,
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            j,
+            serde_json::json!({
+                "t_hns": 3, "type": "redaction_started",
+                "reason": "not_allowed_app", "scope": "all"
+            })
+        );
+        let j = serde_json::to_value(InputEvent {
+            t_hns: 9,
+            kind: InputEventKind::InputRedacted {
+                start_hns: 4,
+                duration_hns: 5,
+                keys: 7,
+                pointer: 0,
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            j,
+            serde_json::json!({
+                "t_hns": 9, "type": "input_redacted",
+                "start_hns": 4, "duration_hns": 5, "keys": 7, "pointer": 0
+            })
+        );
     }
 
     #[test]

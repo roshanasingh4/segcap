@@ -33,6 +33,7 @@
 use crate::model::{
     DisplayGeometry, Hns, InputEventKind, MouseButton, PixelRect, HNS_PER_MS, HNS_PER_SEC,
 };
+use crate::redaction::RedactionScope;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -1224,16 +1225,31 @@ impl<'a> Reducer<'a> {
                 self.interrupt("session_locked");
                 self.pointer_on_captured = None;
             }
+            Some(
+                InputEventKind::RedactionStarted { scope, .. }
+                | InputEventKind::RedactionEnded { scope, .. },
+            ) => {
+                // The recorder leaves input out between the two: keys
+                // (and with scope `all` the mouse as well) go down and up
+                // unrecorded. Nothing that is open can be completed, and
+                // nothing is reduced from what is not there.
+                self.interrupt("redacted");
+                if *scope != RedactionScope::Keys {
+                    self.pointer_on_captured = None;
+                }
+            }
             Some(InputEventKind::DisplayGeometry(g)) => self.mapping = Some(Mapping::of(g)),
             Some(InputEventKind::PointerMonitor { on_captured, .. }) => {
                 self.pointer_on_captured = Some(*on_captured);
             }
             // Context that changes nothing about an action: the audio
             // device, a hole in the video (the clips already say where the
-            // video stops), and kinds this build does not know.
+            // video stops), a count of input that was redacted (it is not
+            // input a reader can see), and kinds this build does not know.
             Some(
                 InputEventKind::AudioEndpoint { .. }
                 | InputEventKind::VideoGap { .. }
+                | InputEventKind::InputRedacted { .. }
                 | InputEventKind::Unknown,
             )
             | None => {}

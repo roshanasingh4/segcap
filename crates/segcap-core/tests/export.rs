@@ -392,7 +392,7 @@ fn check_export(out: &Path, m: &Manifest) -> Vec<Value> {
     let on_disk: Manifest = serde_json::from_slice(&files[MANIFEST_FILE]).unwrap();
     assert_eq!(&on_disk, m);
     assert_eq!(m.schema_version, SCHEMA_VERSION);
-    assert_eq!(m.schema_version, 4);
+    assert_eq!(m.schema_version, 5);
 
     // `files` lists everything but the manifest and the optional
     // keyframes, with true sizes and hashes.
@@ -3430,4 +3430,243 @@ fn crafted_context_events_never_panic() {
             assert!(actions.iter().any(|a| a["injected"] == "all"));
         }
     }
+}
+
+/// A session in which the recorder redacted: a password typed between
+/// two clicks (scope `keys`), then a blocked application in front for two
+/// seconds (scope `all`), with a press that was open when it began.
+fn redacted_session() -> Session {
+    use segcap_core::redaction::{RedactionReason, RedactionScope};
+    let mut s = Session::new(false);
+    s.record(0, 360, nominal);
+    let sec = HNS_PER_SEC;
+    let started = |reason, scope| InputEventKind::RedactionStarted { reason, scope };
+    let ended = |reason, scope| InputEventKind::RedactionEnded { reason, scope };
+    let mut script = Script::default();
+    script
+        .focus(0, "editor.exe")
+        .click(sec, 100, 100)
+        // The password field: a held key loses its release.
+        .key(2 * sec - 50 * MS, 0x74, true)
+        .push(
+            2 * sec,
+            started(RedactionReason::PasswordField, RedactionScope::Keys),
+        )
+        .click(2 * sec + 200 * MS, 300, 300)
+        .push(
+            3 * sec,
+            InputEventKind::InputRedacted {
+                start_hns: 2 * sec + 300 * MS,
+                duration_hns: 600 * MS,
+                keys: 9,
+                pointer: 0,
+            },
+        )
+        .push(
+            3 * sec + 100 * MS,
+            ended(RedactionReason::PasswordField, RedactionScope::Keys),
+        )
+        .key(4 * sec, 0x43, true)
+        .key(4 * sec + 80 * MS, 0x43, false)
+        // A drag that is open when the blocked application comes up.
+        .button(5 * sec - 100 * MS, MouseButton::Left, true, 10, 10)
+        .mv(5 * sec - 50 * MS, 200, 10)
+        .push(
+            5 * sec,
+            started(RedactionReason::BlockedApp, RedactionScope::All),
+        )
+        .push(
+            5 * sec,
+            InputEventKind::FocusChange {
+                app: "[redacted]".into(),
+                title: "[redacted]".into(),
+                pid: 0,
+                rect: None,
+                monitor_id: None,
+            },
+        )
+        .push(
+            6 * sec,
+            InputEventKind::InputRedacted {
+                start_hns: 5 * sec + 100 * MS,
+                duration_hns: 800 * MS,
+                keys: 4,
+                pointer: 3,
+            },
+        )
+        .push(
+            7 * sec,
+            ended(RedactionReason::BlockedApp, RedactionScope::All),
+        )
+        .focus(7 * sec, "editor.exe")
+        .click(8 * sec, 100, 100)
+        // Open when the session ends.
+        .push(
+            11 * sec,
+            started(RedactionReason::SecureDesktop, RedactionScope::All),
+        );
+    script.install(&s, 3);
+    s
+}
+
+#[test]
+fn spans_the_recorder_redacted_reach_the_manifest_the_episodes_and_no_action() {
+    let s = redacted_session();
+    let sec = HNS_PER_SEC;
+    let m = s.export("redacted", ExportOptions::default()).unwrap();
+    let out = s.out("redacted");
+    let events = check_export(&out, &m);
+    assert!(m.complete);
+
+    // The manifest lists the three spans and adds up what was left out.
+    let r = &m.capture_redaction;
+    assert_eq!(r.spans, 3);
+    assert_eq!(
+        r.spans_by_reason,
+        BTreeMap::from([
+            ("blocked_app".to_string(), 1),
+            ("password_field".to_string(), 1),
+            ("secure_desktop".to_string(), 1),
+        ])
+    );
+    assert_eq!((r.keys_hns, r.all_hns), (sec + 100 * MS, 2 * sec));
+    assert_eq!((r.keys_redacted, r.pointer_redacted), (13, 3));
+    assert!(!r.truncated);
+    let listed: Vec<_> = r
+        .listed
+        .iter()
+        .map(|x| {
+            (
+                x.reason.as_str(),
+                x.scope.as_str(),
+                x.t_start_hns,
+                x.t_end_hns,
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            ("password_field", "keys", 2 * sec, Some(3 * sec + 100 * MS)),
+            ("blocked_app", "all", 5 * sec, Some(7 * sec)),
+            ("secure_desktop", "all", 11 * sec, None),
+        ]
+    );
+    for span in &r.listed {
+        let start = &events[span.start_event as usize];
+        assert_eq!(start["type"], "redaction_started");
+        assert_eq!(start["t_hns"], span.t_start_hns);
+        assert_eq!(start["reason"], span.reason.as_str());
+        match span.end_event {
+            Some(i) => {
+                assert_eq!(events[i as usize]["type"], "redaction_ended");
+                assert_eq!(events[i as usize]["t_hns"], span.t_end_hns.unwrap());
+            }
+            None => assert_eq!(span.t_end_hns, None),
+        }
+    }
+    assert_eq!(m.totals.events_by_type["redaction_started"], 3);
+    assert_eq!(m.totals.events_by_type["redaction_ended"], 2);
+    assert_eq!(m.totals.events_by_type["input_redacted"], 2);
+
+    // Episodes: each span is a `redacted` episode with its reason, and
+    // the work around them is not merged across it.
+    let episodes = read_jsonl(&out, EPISODES_FILE);
+    let redacted: Vec<_> = episodes
+        .iter()
+        .filter(|e| e["kind"] == "redacted")
+        .map(|e| {
+            (
+                e["reason"].as_str().unwrap().to_string(),
+                e["t_start_hns"].as_i64().unwrap(),
+                e["t_end_hns"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        redacted,
+        vec![
+            ("password_field".to_string(), 2 * sec, 3 * sec + 100 * MS),
+            ("blocked_app".to_string(), 5 * sec, 7 * sec),
+            ("secure_desktop".to_string(), 11 * sec, 12 * sec),
+        ]
+    );
+    assert_eq!(m.totals.episodes_by_kind["redacted"], 3);
+    for e in episodes.iter().filter(|e| e["kind"] == "redacted") {
+        assert_eq!(e["quality"], 0.0);
+    }
+    // No other kind of episode overlaps a redacted span, and none of
+    // them carries a reason.
+    for e in episodes.iter().filter(|e| e["kind"] != "redacted") {
+        assert!(e.get("reason").is_none(), "{e}");
+        let (a, b) = (
+            e["t_start_hns"].as_i64().unwrap(),
+            e["t_end_hns"].as_i64().unwrap(),
+        );
+        for (_, start, end) in &redacted {
+            assert!(b <= *start || a >= *end, "{e}");
+        }
+    }
+    // While the blocked application is in front its name is not known.
+    let blocked = episodes
+        .iter()
+        .find(|e| e["reason"] == "blocked_app")
+        .unwrap();
+    assert_eq!(blocked["app_share"], json!({"[redacted]": 1.0}));
+    assert_eq!(blocked["actions"], 0);
+
+    // Actions: what was open when a redaction began ends there, marked;
+    // the counts of redacted input are no actions; nothing starts inside
+    // the span in which everything was redacted.
+    let actions = read_jsonl(&out, ACTIONS_FILE);
+    let at = |t: i64| actions.iter().find(|a| a["t_hns"] == t).unwrap();
+    let held = at(2 * sec - 50 * MS);
+    assert_eq!(held["type"], "key_press");
+    assert_eq!(held["interrupted"], "redacted");
+    let drag = at(5 * sec - 100 * MS);
+    assert_eq!(drag["type"], "drag");
+    assert_eq!(drag["interrupted"], "redacted");
+    assert_eq!(drag["t_end_hns"], 5 * sec - 50 * MS);
+    for a in &actions {
+        let t = a["t_hns"].as_i64().unwrap();
+        assert!(!(5 * sec..7 * sec).contains(&t), "{a}");
+        assert!(t < 11 * sec, "{a}");
+    }
+    // The mouse is still recorded while only keys are redacted.
+    let click = at(2 * sec + 200 * MS);
+    assert_eq!(click["type"], "click");
+    assert!(click.get("interrupted").is_none());
+    // After a redaction the modifiers are unknown until a key says so.
+    assert!(at(8 * sec)["modifiers"].is_null());
+    assert_eq!(at(4 * sec)["type"], "key_press");
+
+    // The card says it, and the event allowlist keeps the three types.
+    let card = std::fs::read_to_string(out.join(CARD_FILE)).unwrap();
+    assert!(card.contains("### Redacted while recording"));
+    assert!(card.contains(
+        "| Redacted spans | 3 (`blocked_app` 1, `password_field` 1, `secure_desktop` 1) |"
+    ));
+    let strict = s
+        .export(
+            "redacted-strict",
+            ExportOptions {
+                no_titles: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(strict.capture_redaction, m.capture_redaction);
+    assert_eq!(strict.redaction.events_dropped_unknown, 0);
+    assert_eq!(strict.redaction.fields_dropped_unknown, 0);
+    assert_eq!(strict.totals.events_by_type, m.totals.events_by_type);
+}
+
+#[test]
+fn a_session_without_redaction_says_so() {
+    let s = context_session();
+    let m = s.export("clear", ExportOptions::default()).unwrap();
+    assert_eq!(m.capture_redaction, Default::default());
+    assert!(!m.totals.episodes_by_kind.contains_key("redacted"));
+    let card = std::fs::read_to_string(s.out("clear").join(CARD_FILE)).unwrap();
+    assert!(card.contains("| Redacted spans | 0 |"));
 }

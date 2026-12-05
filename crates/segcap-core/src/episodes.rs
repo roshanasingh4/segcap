@@ -14,6 +14,7 @@
 //! | `input_paused` | the user paused input logging |
 //! | `input_blind` | the recorder's hooks received no input although there was some |
 //! | `locked` | the workstation was locked |
+//! | `redacted` | the recorder left something out on purpose (`reason` says why) |
 //! | `gap` | no video between two clips |
 //!
 //! Like the action reducer this is a streaming state machine over the
@@ -84,6 +85,8 @@ pub enum SpanKind {
     InputPaused,
     InputBlind,
     Locked,
+    /// Between `redaction_started` and `redaction_ended`.
+    Redacted,
     Gap,
 }
 
@@ -96,6 +99,7 @@ impl SpanKind {
             Self::InputPaused => "input_paused",
             Self::InputBlind => "input_blind",
             Self::Locked => "locked",
+            Self::Redacted => "redacted",
             Self::Gap => "gap",
         }
     }
@@ -103,7 +107,10 @@ impl SpanKind {
     /// True for the kinds during which input could not be observed, so
     /// that its absence means nothing.
     fn unobserved(self) -> bool {
-        matches!(self, Self::InputPaused | Self::InputBlind | Self::Locked)
+        matches!(
+            self,
+            Self::InputPaused | Self::InputBlind | Self::Locked | Self::Redacted
+        )
     }
 }
 
@@ -164,7 +171,8 @@ pub struct Episode {
     /// received no input (`input_blind`).
     pub touches_input_blind: bool,
     /// For a `gap`: why there is no video (`gap`, `video_gap` or
-    /// `time_discontinuity`).
+    /// `time_discontinuity`). For a `redacted` span: the reason of the
+    /// redaction (`password_field`, `blocked_app`, ...).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
     /// 0 to 1; 0 for every kind but `active` and `away`.
@@ -289,6 +297,8 @@ impl Acc {
 #[derive(Debug)]
 struct Open {
     kind: SpanKind,
+    /// For a `redacted` span: why.
+    reason: Option<&'static str>,
     start: Hns,
     /// Time of the last activity (or `start`). What lies after it is the
     /// tail: it becomes an `idle` span if it grows long enough, and part
@@ -346,6 +356,8 @@ pub struct Segmenter<'a> {
     blind: bool,
     /// Between `session_locked` and `session_unlocked`.
     locked: bool,
+    /// Between `redaction_started` and `redaction_ended`: the reason.
+    redacted: Option<&'static str>,
     cur: usize,
     /// `None` while in the hole after clip `cur`.
     open: Option<Open>,
@@ -373,6 +385,7 @@ impl<'a> Segmenter<'a> {
             paused: false,
             blind: false,
             locked: false,
+            redacted: None,
             cur: 0,
             open: None,
             hole: Acc::default(),
@@ -396,10 +409,14 @@ impl<'a> Segmenter<'a> {
     }
 
     /// The kind of span the state calls for. A lock hides everything
-    /// else; a pause the person chose outranks hooks that went blind.
+    /// else; a redaction (the recorder left something out on purpose)
+    /// outranks a pause the person chose, which outranks hooks that went
+    /// blind.
     fn kind_now(&self) -> SpanKind {
         if self.locked {
             SpanKind::Locked
+        } else if self.redacted.is_some() {
+            SpanKind::Redacted
         } else if self.paused {
             SpanKind::InputPaused
         } else if self.blind {
@@ -411,12 +428,14 @@ impl<'a> Segmenter<'a> {
 
     /// True while input cannot be observed.
     fn unobserved(&self) -> bool {
-        self.locked || self.paused || self.blind
+        self.locked || self.paused || self.blind || self.redacted.is_some()
     }
 
     fn start_span(&mut self, t: Hns, starting: Cut) {
+        let kind = self.kind_now();
         self.open = Some(Open {
-            kind: self.kind_now(),
+            kind,
+            reason: self.redacted.filter(|_| kind == SpanKind::Redacted),
             start: t,
             anchor: t,
             clock: t,
@@ -438,14 +457,15 @@ impl<'a> Segmenter<'a> {
         self.start_span(clip.start_hns, starting);
     }
 
-    /// Change the pause, blind or lock state at `t`. If that changes what
-    /// kind of span is running, the open one ends there and the next
-    /// begins.
+    /// Change the pause, blind, lock or redaction state at `t`. If that
+    /// changes what kind of span is running (or why a redacted one is),
+    /// the open one ends there and the next begins.
     fn set_state(&mut self, t: Hns, change: impl FnOnce(&mut Self), out: &mut Vec<Episode>) {
         let before = self.kind_now();
+        let why = self.redacted;
         change(self);
         let after = self.kind_now();
-        if after != before {
+        if after != before || (after == SpanKind::Redacted && self.redacted != why) {
             self.close(t, Cut::towards(after), out);
             self.start_span(t, Cut::towards(before));
         }
@@ -583,7 +603,7 @@ impl<'a> Segmenter<'a> {
         if t > o.start || o.eventful || o.committed.actions > 0 {
             let clip = Some(self.cur as u32);
             let cut = o.starting.or(ending);
-            self.emit(o.kind, clip, o.start, t, o.committed, cut, None, out);
+            self.emit(o.kind, clip, o.start, t, o.committed, cut, o.reason, out);
         }
     }
 
@@ -614,6 +634,7 @@ impl<'a> Segmenter<'a> {
             // it kept running, and its events are all there.)
             self.locked = false;
             self.blind = false;
+            self.redacted = None;
         }
     }
 
@@ -676,6 +697,10 @@ impl<'a> Segmenter<'a> {
                 Some(InputEventKind::SessionUnlocked) => self.locked = false,
                 Some(InputEventKind::InputBlind { .. }) => self.blind = true,
                 Some(InputEventKind::InputRestored) => self.blind = false,
+                Some(InputEventKind::RedactionStarted { reason, .. }) => {
+                    self.redacted = Some(reason.as_str());
+                }
+                Some(InputEventKind::RedactionEnded { .. }) => self.redacted = None,
                 _ => {}
             }
             return;
@@ -722,16 +747,25 @@ impl<'a> Segmenter<'a> {
             Some(InputEventKind::SessionUnlocked) => {
                 self.set_state(t, |s| s.locked = false, out);
             }
+            Some(InputEventKind::RedactionStarted { reason, .. }) => {
+                let why = reason.as_str();
+                self.set_state(t, |s| s.redacted = Some(why), out);
+            }
+            Some(InputEventKind::RedactionEnded { .. }) => {
+                self.set_state(t, |s| s.redacted = None, out);
+            }
             // Context that does not cut the session and is not the
             // person's input: geometry, the pointer changing monitors
             // (its movement is in the events around it), the audio
             // device, a declared hole in the video (the clips say where
-            // the video stops), and kinds this build does not know.
+            // the video stops), a count of redacted input (the redaction
+            // events say when), and kinds this build does not know.
             Some(
                 InputEventKind::DisplayGeometry(_)
                 | InputEventKind::PointerMonitor { .. }
                 | InputEventKind::AudioEndpoint { .. }
                 | InputEventKind::VideoGap { .. }
+                | InputEventKind::InputRedacted { .. }
                 | InputEventKind::Unknown,
             )
             | None => self.advance(t),
