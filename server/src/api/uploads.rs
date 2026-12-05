@@ -89,6 +89,7 @@ struct SegRow {
     upload_id: Option<String>,
     part_size: Option<i64>,
     events_size: Option<i64>,
+    events_sha256: Option<String>,
 }
 
 fn validate_start(session: Uuid, index: SegmentIndex, req: &StartRequest) -> ApiResult<()> {
@@ -156,7 +157,7 @@ pub async fn start(
     }
 
     let existing: Option<SegRow> = sqlx::query_as(
-        "SELECT state, sha256, size_bytes, upload_id, part_size, events_size
+        "SELECT state, sha256, size_bytes, upload_id, part_size, events_size, events_sha256
            FROM segments WHERE session_id = $1 AND idx = $2",
     )
     .bind(session)
@@ -173,6 +174,15 @@ pub async fn start(
         if row.sha256.as_deref().is_some_and(|s| s != req.info.sha256) {
             return Err(ApiError::conflict(
                 "a different file (sha256) is already registered for this index",
+            ));
+        }
+        if row
+            .events_sha256
+            .as_deref()
+            .is_some_and(|s| s != req.events_sha256)
+        {
+            return Err(ApiError::conflict(
+                "a different events file (events_sha256) is already registered for this index",
             ));
         }
         if row.state == "uploaded" || row.state == "verified" {
@@ -209,19 +219,7 @@ pub async fn start(
     };
 
     let (upload_id, part_size, size) = match reusable {
-        Some(found) => {
-            sqlx::query(
-                "UPDATE segments SET events_size = $3, events_sha256 = $4, updated_at = now()
-                  WHERE session_id = $1 AND idx = $2",
-            )
-            .bind(session)
-            .bind(index as i32)
-            .bind(req.events_size_bytes as i64)
-            .bind(&req.events_sha256)
-            .execute(&mut *tx)
-            .await?;
-            found
-        }
+        Some(found) => found,
         None => {
             // New segment, failed verification, or a dead multipart upload.
             let upload_id = state
@@ -298,7 +296,7 @@ pub async fn complete(
     let mut tx = state.db.begin().await?;
     check_owner(&mut *tx, session, auth.device_id).await?;
     let row: Option<SegRow> = sqlx::query_as(
-        "SELECT state, sha256, size_bytes, upload_id, part_size, events_size
+        "SELECT state, sha256, size_bytes, upload_id, part_size, events_size, events_sha256
            FROM segments WHERE session_id = $1 AND idx = $2 FOR UPDATE",
     )
     .bind(session)

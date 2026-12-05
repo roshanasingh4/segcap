@@ -174,8 +174,7 @@ contract above. Fields may be added; clients must ignore unknown fields.
   `1..=n` for the stored layout (`400 invalid`). A `complete` for an upload
   id that is not the active one is `404 upload_expired`. A `complete` after
   verification `failed` is `409 conflict` (start a new upload instead).
-- `POST .../uploads` for a `lost` segment is `409 conflict`. A
-  `segment_lost` event never overrides a `verified` segment.
+- `POST .../uploads` for a `lost` segment is `409 conflict`.
 - Device tokens get `403 forbidden` for another device's session and `401`
   on viewer-only routes.
 
@@ -268,8 +267,9 @@ gap-000001-0.mp4
 ...
 #EXT-X-ENDLIST
 ```
-Gap durations come from the neighbours (previous segment's end to the next
-segment's start); while recording, a trailing gap whose end is unknown is
+Gap durations come from the nearest non-lost neighbours (previous segment's
+end, or 0, to the next segment's start), split evenly across consecutive
+tombstones; while recording, a trailing gap whose end is unknown is
 held back so it never changes length once published. Long gaps are split
 into pieces no longer than the longest fragment, which keeps
 `#EXT-X-TARGETDURATION` (the ceiling of the longest `#EXTINF`) stable. Gap

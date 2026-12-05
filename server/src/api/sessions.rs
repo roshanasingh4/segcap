@@ -156,15 +156,16 @@ pub async fn post_event(
     .execute(&mut *tx)
     .await?;
     if let Some((index, reason)) = lost {
-        // Upsert the tombstone. A segment the server already verified keeps
-        // its good copy: the client's local loss does not destroy it.
+        // Upsert the tombstone. If the server already holds the bytes
+        // (`uploaded` or `verified`), its own verification decides and the
+        // tombstone is ignored.
         sqlx::query(
             "INSERT INTO segments (session_id, idx, state, error)
              VALUES ($1, $2, 'lost', $3)
              ON CONFLICT (session_id, idx) DO UPDATE
                 SET state = 'lost', error = EXCLUDED.error, upload_id = NULL,
                     updated_at = now()
-              WHERE segments.state <> 'verified'",
+              WHERE segments.state NOT IN ('uploaded', 'verified')",
         )
         .bind(id)
         .bind(index)

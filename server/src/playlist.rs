@@ -12,11 +12,12 @@
 //!   and ExoPlayer handle without a visible glitch.
 //! - An EVENT playlist is append-only, so only the contiguous prefix of
 //!   final segments (`verified` or `lost`) is listed.
-//! - A lost segment becomes `#EXT-X-GAP` entries. Its duration is the hole
-//!   between its neighbours (previous end to next start). If the next
-//!   segment's start is not known yet, the listing stops before the gap
-//!   while recording, so a gap never changes length once published; after
-//!   the session ends the session's segment target length is used instead.
+//! - A lost segment becomes `#EXT-X-GAP` entries. A run of consecutive
+//!   lost segments shares the hole between its nearest non-lost neighbours
+//!   (previous end, or 0, to next start), split evenly. If no later
+//!   neighbour's start is known yet, the listing stops before the gap while
+//!   recording, so a gap never changes length once published; after the
+//!   session ends, the session's segment target length is used instead.
 //!   Long gaps are split into pieces no longer than the longest fragment so
 //!   they do not inflate `#EXT-X-TARGETDURATION`.
 //! - `#EXT-X-TARGETDURATION` is the ceiling of the longest `#EXTINF`.
@@ -92,46 +93,60 @@ pub fn render(
     let mut entries = Vec::new();
     let mut prev_end: Hns = 0;
     let mut complete = true;
-    for (pos, seg) in segs.iter().enumerate() {
-        if seg.index as usize != pos {
+    let contiguous = |pos: usize| segs.get(pos).copied().filter(|s| s.index as usize == pos);
+    let start_of = |s: &PlaylistSegment| s.fragments.first().map(|f| f.start_hns).or(s.start_hns);
+    let mut pos = 0;
+    'walk: while pos < segs.len() {
+        let Some(seg) = contiguous(pos) else {
             complete = false; // a missing index is not final
             break;
-        }
+        };
         match seg.state {
             SegState::Verified => {
                 let (Some(init_len), false) = (seg.init_len, seg.fragments.is_empty()) else {
                     complete = false;
                     break;
                 };
-                let start = seg
-                    .fragments
-                    .first()
-                    .map(|f| f.start_hns)
-                    .or(seg.start_hns)
-                    .unwrap_or(prev_end);
+                let start = start_of(seg).unwrap_or(prev_end);
                 let dur: Hns = seg.fragments.iter().map(|f| f.duration_hns).sum();
                 prev_end = start + dur;
                 entries.push(Entry::Media { seg, init_len });
+                pos += 1;
             }
             SegState::Lost => {
-                let next_start = segs
-                    .get(pos + 1)
-                    .filter(|n| n.index == seg.index + 1)
-                    .and_then(|n| n.fragments.first().map(|f| f.start_hns).or(n.start_hns));
-                let duration = match (next_start, seg.duration_hns) {
-                    (Some(next), _) if next > prev_end => next - prev_end,
-                    (_, Some(d)) if d > 0 => d,
-                    _ if input.session_ended => input.segment_target_hns.max(1),
+                // A run of consecutive tombstones shares the hole between
+                // its nearest non-lost neighbours, split evenly.
+                let mut run_end = pos;
+                while contiguous(run_end + 1).is_some_and(|s| s.state == SegState::Lost) {
+                    run_end += 1;
+                }
+                let run = (run_end - pos + 1) as Hns;
+                let next_start = contiguous(run_end + 1).and_then(start_of);
+                let durations: Vec<Hns> = match next_start {
+                    Some(next) if next > prev_end => {
+                        let total = next - prev_end;
+                        (0..run)
+                            .map(|i| total / run + Hns::from(i < total % run))
+                            .collect()
+                    }
+                    _ if input.session_ended => {
+                        vec![input.segment_target_hns.max(1); run as usize]
+                    }
+                    // While recording, wait for the later neighbour so a
+                    // published gap never changes length.
                     _ => {
                         complete = false;
-                        break;
+                        break 'walk;
                     }
                 };
-                prev_end += duration;
-                entries.push(Entry::Gap {
-                    index: seg.index,
-                    duration,
-                });
+                for (i, d) in durations.into_iter().enumerate() {
+                    prev_end += d;
+                    entries.push(Entry::Gap {
+                        index: segs[pos + i].index,
+                        duration: d,
+                    });
+                }
+                pos = run_end + 1;
             }
             SegState::Pending | SegState::Uploaded | SegState::Failed => {
                 complete = false;
@@ -296,6 +311,41 @@ https://s3.test/seg_000002.mp4?sig=x&exp=1
 #EXT-X-ENDLIST
 ";
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn consecutive_gaps_split_the_hole() {
+        let lost = |i| PlaylistSegment {
+            duration_hns: None,
+            ..other(i, SegState::Lost, None)
+        };
+        // Segment 0 ends at 4 s, segment 3 starts at 10 s: 6 s for two gaps.
+        let segs = vec![verified(0, 0), lost(1), lost(2), verified(3, 100_000_000)];
+        let out = render(
+            &PlaylistInput {
+                segments: &segs,
+                session_ended: false,
+                segment_target_hns: 40_000_000,
+            },
+            url,
+        );
+        // 3 s each, split into 1.5 s pieces (longest fragment is 2 s).
+        assert_eq!(out.matches("#EXTINF:1.500000,").count(), 4, "{out}");
+        assert!(out.contains("gap-000002-1.mp4"));
+        assert!(out.contains("seg_000003"));
+        assert_eq!(out.matches("#EXT-X-DISCONTINUITY").count(), 3);
+
+        // A leading gap starts at 0.
+        let segs = vec![lost(0), verified(1, 30_000_000)];
+        let out = render(
+            &PlaylistInput {
+                segments: &segs,
+                session_ended: false,
+                segment_target_hns: 40_000_000,
+            },
+            url,
+        );
+        assert_eq!(out.matches("#EXTINF:1.500000,").count(), 2, "{out}");
     }
 
     #[test]

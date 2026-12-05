@@ -463,6 +463,21 @@ async fn multipart_upload_verify_and_playlist() {
         (st, v["error"].as_str()),
         (StatusCode::CONFLICT, Some("conflict"))
     );
+    // So does a different events file.
+    let (st, _) = dev
+        .post(&up, start_body(&info, b"other events\n", 5 * MIB))
+        .await;
+    assert_eq!(st, 409);
+    // A tombstone for a segment the server holds is ignored.
+    let (st, _) = dev
+        .post(
+            &format!("/v1/sessions/{sid}/events"),
+            json!({"kind": "segment_lost", "detail": {"index": 0, "reason": "x"}, "client_event_id": 9}),
+        )
+        .await;
+    assert_eq!(st, 204);
+    let (_, v) = dev.get(&format!("/v1/sessions/{sid}/segments/0")).await;
+    assert_eq!(v["state"], "verified");
 
     // Events route parses the JSONL.
     let (st, v) = viewer
