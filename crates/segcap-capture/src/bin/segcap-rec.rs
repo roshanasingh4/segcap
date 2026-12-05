@@ -7,19 +7,14 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use segcap_capture::instance::InstanceGuard;
 use segcap_capture::{CaptureMethod, EncoderPreference, MonitorSelector, Recorder, RecorderConfig};
-use segcap_core::journal::Journal;
+use segcap_core::instance::InstanceLock;
+use segcap_core::journal::{Journal, JOURNAL_FILE_NAME};
 use segcap_core::model::HNS_PER_SEC;
 use serde_json::json;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-/// File name of the journal inside the data directory. Must stay identical
-/// to the name the other segcap tools use for the same data directory; it is
-/// meant to be replaced by the shared constant from `segcap_core::journal`
-/// once that exists.
-const JOURNAL_FILE: &str = "journal.sqlite3";
 
 #[derive(Parser)]
 #[command(
@@ -35,6 +30,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Record the screen (plus system audio and input events) into segments.
+    ///
+    /// Privacy: by default the recording includes an input event log with
+    /// key codes (every key pressed, so typed text can be reconstructed),
+    /// mouse activity, and the title of the focused window. Pass --no-input
+    /// to disable the input event log entirely, or --no-titles to keep it
+    /// but leave window titles out.
     Record(RecordArgs),
     /// Print a JSON description of capture and encoding capabilities.
     Probe,
@@ -65,11 +66,15 @@ struct RecordArgs {
     /// Target segment length in seconds.
     #[arg(long, default_value_t = 4)]
     segment_secs: u32,
+    /// Do not record system audio (on by default).
     #[arg(long)]
     no_audio: bool,
+    /// Do not log input events. Key code logging (keyboard and mouse) is ON
+    /// by default; this turns it off, along with focus tracking.
     #[arg(long)]
     no_input: bool,
-    /// Record focus changes without window titles.
+    /// Do not capture window titles. Title capture is ON by default; with
+    /// this flag focus changes are still recorded, without the titles.
     #[arg(long)]
     no_titles: bool,
 }
@@ -109,7 +114,12 @@ fn record(args: RecordArgs) -> Result<bool> {
     // Exclusive before recovery: two recorders must never repair or write
     // the same journal concurrently.
     let _guard = InstanceGuard::acquire(&args.data_dir)?;
-    let journal_path = args.data_dir.join(JOURNAL_FILE);
+    // The lock file is what the other segcap tools honour (`segcap-sim
+    // recover` takes it too), so hold it for the life of the process as
+    // well: recovery must never run against a live recorder.
+    let _lock = InstanceLock::acquire(&args.data_dir)
+        .with_context(|| format!("locking data directory {}", args.data_dir.display()))?;
+    let journal_path = args.data_dir.join(JOURNAL_FILE_NAME);
     let journal = Journal::open(&journal_path)
         .with_context(|| format!("opening journal {}", journal_path.display()))?;
 
@@ -120,6 +130,8 @@ fn record(args: RecordArgs) -> Result<bool> {
         "segments_salvaged": report.segments_salvaged.iter().map(|(s, i, dropped)| json!({"session": s.to_string(), "index": i, "bytes_dropped": dropped})).collect::<Vec<_>>(),
         "segments_lost": report.segments_lost.iter().map(|(s, i)| json!({"session": s.to_string(), "index": i})).collect::<Vec<_>>(),
         "orphan_files_removed": report.orphan_files_removed,
+        "sessions_skipped": report.sessions_skipped.iter().map(|(s, why)| json!({"session": s.to_string(), "reason": why})).collect::<Vec<_>>(),
+        "errors": report.errors,
     }));
 
     let mut cfg = RecorderConfig::new(&args.data_dir, journal);

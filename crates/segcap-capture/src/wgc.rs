@@ -38,7 +38,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
 const SESSION_TYPE: &str = "Windows.Graphics.Capture.GraphicsCaptureSession";
-const POOL_BUFFERS: i32 = 3;
+const POOL_BUFFERS: i32 = 4;
 
 /// Newest frame delivered by the `FrameArrived` handler, not yet taken.
 type FrameSlot = Arc<Mutex<Option<Direct3D11CaptureFrame>>>;

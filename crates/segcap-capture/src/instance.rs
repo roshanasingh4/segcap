@@ -43,17 +43,23 @@ impl InstanceGuard {
             use windows::core::HSTRING;
             use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
             use windows::Win32::System::Threading::CreateMutexW;
-            // SAFETY: plain Win32 call; the handle is closed in Drop.
-            let handle = unsafe { CreateMutexW(None, true, &HSTRING::from(name.as_str())) }
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "CreateMutexW({name}) failed: HRESULT {:#010X} ({})",
-                        e.code().0 as u32,
-                        e.message()
-                    )
-                })?;
-            // SAFETY: no preconditions; must be read right after CreateMutexW.
-            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // A named local so the wide string outlives the call.
+            let wide_name = HSTRING::from(name.as_str());
+            // SAFETY: plain Win32 call with a valid, NUL-terminated name; the
+            // handle is closed in Drop.
+            let created = unsafe { CreateMutexW(None, true, &wide_name) };
+            // SAFETY: no preconditions. Read before anything else can run and
+            // overwrite the thread's last-error value (error formatting
+            // below, for one).
+            let last_error = unsafe { GetLastError() };
+            let handle = created.map_err(|e| {
+                anyhow::anyhow!(
+                    "CreateMutexW({name}) failed: HRESULT {:#010X} ({})",
+                    e.code().0 as u32,
+                    e.message()
+                )
+            })?;
+            if last_error == ERROR_ALREADY_EXISTS {
                 // SAFETY: we own this handle.
                 let _ = unsafe { CloseHandle(handle) };
                 anyhow::bail!(

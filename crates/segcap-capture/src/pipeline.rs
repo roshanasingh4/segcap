@@ -497,6 +497,10 @@ mod win {
                     fail(source, error);
                     break;
                 }
+                // Shutdown asked for the last segment to be sealed. Producers
+                // that matter are joined by now; an abandoned one may still
+                // hold a sender, so waiting for a disconnect could hang.
+                SinkMsg::Stop => break,
                 SinkMsg::Notice { kind, detail } => {
                     if let Err(e) = journal.log_event(session_id, kind, &detail) {
                         tracing::warn!(error = %format!("{e:#}"), kind, "could not log a session event to the journal");
@@ -520,10 +524,14 @@ mod win {
         }
         let started = gate.started();
         let counters_gate = gate.counters();
-        if counters_gate.out_of_order > 0 || counters_gate.overflow > 0 {
+        if counters_gate.out_of_order > 0
+            || counters_gate.overflow > 0
+            || counters_gate.audio_ahead > 0
+        {
             tracing::warn!(
                 out_of_order = counters_gate.out_of_order,
                 overflow = counters_gate.overflow,
+                audio_ahead = counters_gate.audio_ahead,
                 "samples dropped at the segmenter gate"
             );
         }
@@ -591,7 +599,21 @@ mod win {
                     tracing::error!("audio thread panicked");
                 }
             }
-            self.tx = None;
+            // Everything the video and audio threads sent is queued ahead of
+            // this, so the segmenter writes it all and then seals. Dropping
+            // our sender is not enough: an abandoned input thread still
+            // holds one and the channel would never disconnect.
+            if let Some(tx) = self.tx.take() {
+                match tx.send_timeout(SinkMsg::Stop, crate::gate::SEND_TIMEOUT) {
+                    Ok(()) => {}
+                    // The segmenter already finished (for example after a
+                    // fatal error); nothing to stop.
+                    Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {}
+                    Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
+                        tracing::warn!("segmenter did not accept the stop request in time");
+                    }
+                }
+            }
             let segments = match self.segmenter.take() {
                 Some(h) => match join_within(h, SEGMENTER_JOIN_TIMEOUT) {
                     Some(r) => r.map_err(|_| anyhow!("segmenter thread panicked"))??,

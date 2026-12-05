@@ -6,13 +6,16 @@
 //! AAC encoder is set up (or never, if there is no audio device). Until then
 //! samples and events are buffered here, bounded. The gate also enforces the
 //! segmenter's strict per-track dts ordering, dropping (and counting) any
-//! sample that would violate it instead of failing the whole session.
+//! sample that would violate it instead of failing the whole session. The
+//! same goes for audio that runs too far ahead of video (the segmenter's
+//! stall rule): the segmenter documents such rejections as non-fatal, so
+//! the gate filters those samples out before they reach it.
 
 use anyhow::{bail, Result};
 use crossbeam_channel::{SendTimeoutError, Sender};
 use segcap_core::media::{AudioTrackConfig, EncodedSample, TrackKind, VideoTrackConfig};
 use segcap_core::model::{Hns, InputEvent};
-use segcap_core::segmenter::{SealedSegment, Segmenter};
+use segcap_core::segmenter::{SealedSegment, Segmenter, MAX_AUDIO_BEFORE_VIDEO, MAX_AUDIO_LEAD};
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -35,6 +38,10 @@ pub enum SinkMsg {
         kind: &'static str,
         detail: serde_json::Value,
     },
+    /// Sent by shutdown once the video and audio threads are joined: seal
+    /// the last segment now. Needed because an abandoned producer thread may
+    /// still hold a sender, so the channel would never disconnect.
+    Stop,
 }
 
 /// How long a producer waits for the segmenter to accept a message before
@@ -95,6 +102,37 @@ pub struct GateCounters {
     pub out_of_order: u64,
     /// Samples or events dropped because the pre-start buffer was full.
     pub overflow: u64,
+    /// Audio samples dropped because they ran too far ahead of video (video
+    /// stalled, or has not started yet).
+    pub audio_ahead: u64,
+}
+
+/// Tracks how far audio may run ahead of video, mirroring the segmenter's
+/// stall rule so that the gate drops exactly what the segmenter would
+/// reject.
+#[derive(Debug, Default, Clone, Copy)]
+struct AudioLead {
+    /// dts of the last video sample seen.
+    last_video: Option<Hns>,
+    /// dts of the first audio sample accepted before any video.
+    first_audio: Option<Hns>,
+}
+
+impl AudioLead {
+    fn video(&mut self, dts: Hns) {
+        self.last_video = Some(dts);
+    }
+
+    /// Whether an audio sample at `dts` is acceptable; records it if so.
+    fn accept_audio(&mut self, dts: Hns) -> bool {
+        match self.last_video {
+            Some(video) => dts.saturating_sub(video) <= MAX_AUDIO_LEAD,
+            None => {
+                let first = *self.first_audio.get_or_insert(dts);
+                dts.saturating_sub(first) <= MAX_AUDIO_BEFORE_VIDEO
+            }
+        }
+    }
 }
 
 enum AudioState {
@@ -114,6 +152,7 @@ where
     pending_samples: VecDeque<EncodedSample>,
     pending_events: VecDeque<InputEvent>,
     last_dts: [Option<Hns>; 2],
+    lead: AudioLead,
     counters: GateCounters,
 }
 
@@ -141,6 +180,7 @@ where
             pending_samples: VecDeque::new(),
             pending_events: VecDeque::new(),
             last_dts: [None, None],
+            lead: AudioLead::default(),
             counters: GateCounters::default(),
         }
     }
@@ -162,7 +202,8 @@ where
         }
     }
 
-    /// Handle one message. `Fatal` and `Notice` must be handled by the caller.
+    /// Handle one message. `Fatal`, `Notice` and `Stop` must be handled by
+    /// the caller.
     pub fn handle(&mut self, msg: SinkMsg) -> Result<Vec<SealedSegment>> {
         let mut sealed = Vec::new();
         match msg {
@@ -194,6 +235,15 @@ where
                     );
                     return Ok(sealed);
                 }
+                match s.track {
+                    TrackKind::Video => self.lead.video(s.dts),
+                    TrackKind::Audio => {
+                        if !self.lead.accept_audio(s.dts) {
+                            self.note_audio_ahead(s.dts);
+                            return Ok(sealed);
+                        }
+                    }
+                }
                 self.last_dts[slot] = Some(s.dts);
                 match self.sink.as_mut() {
                     Some(sink) => sealed.extend(sink.push(s)?),
@@ -202,7 +252,8 @@ where
                             if s.track == TrackKind::Video {
                                 bail!(
                                     "{MAX_PENDING_SAMPLES} samples buffered but the segmenter could \
-                                     not start: audio configuration never arrived"
+                                     not start: {}",
+                                    self.not_started_reason()
                                 );
                             }
                             self.counters.overflow += 1;
@@ -222,11 +273,38 @@ where
                     self.pending_events.push_back(e);
                 }
             },
-            SinkMsg::Fatal { .. } | SinkMsg::Notice { .. } => {
-                bail!("Gate::handle does not handle Fatal or Notice messages")
+            SinkMsg::Fatal { .. } | SinkMsg::Notice { .. } | SinkMsg::Stop => {
+                bail!("Gate::handle does not handle Fatal, Notice or Stop messages")
             }
         }
         Ok(sealed)
+    }
+
+    /// Count (and occasionally log) an audio sample dropped for running
+    /// ahead of video.
+    fn note_audio_ahead(&mut self, dts: Hns) {
+        self.counters.audio_ahead += 1;
+        // A stall drops every audio frame; do not log each one.
+        if self.counters.audio_ahead.is_power_of_two() {
+            tracing::warn!(
+                dts,
+                last_video = self.lead.last_video,
+                dropped = self.counters.audio_ahead,
+                "dropping audio that is too far ahead of video (video stalled or not started)"
+            );
+        }
+    }
+
+    /// Why the segmenter has not been created yet, for error messages.
+    fn not_started_reason(&self) -> &'static str {
+        match (self.video.is_some(), &self.audio) {
+            (false, AudioState::Pending) => {
+                "neither the video nor the audio configuration ever arrived"
+            }
+            (false, _) => "video configuration (SPS/PPS) never arrived",
+            (true, AudioState::Pending) => "audio configuration never arrived",
+            (true, _) => "the segmenter was not created although both configurations are known",
+        }
     }
 
     fn try_start(&mut self, sealed: &mut Vec<SealedSegment>) -> Result<()> {
@@ -246,9 +324,21 @@ where
         // Flush in dts order so the segmenter sees a natural interleave.
         let mut samples: Vec<EncodedSample> = self.pending_samples.drain(..).collect();
         samples.sort_by_key(|s| s.dts);
+        // Sorting changes the order relative to arrival, so apply the audio
+        // lead rule again in the order the segmenter will see.
+        let mut lead = AudioLead::default();
         for s in samples {
-            if s.track == TrackKind::Audio && !has_audio {
-                continue;
+            match s.track {
+                TrackKind::Video => lead.video(s.dts),
+                TrackKind::Audio => {
+                    if !has_audio {
+                        continue;
+                    }
+                    if !lead.accept_audio(s.dts) {
+                        self.note_audio_ahead(s.dts);
+                        continue;
+                    }
+                }
             }
             sealed.extend(sink.push(s)?);
         }
@@ -456,6 +546,185 @@ mod tests {
         g.handle(event(1)).unwrap();
         assert!(g.finish().unwrap().is_empty());
         assert!(!log.borrow().finished);
+    }
+
+    const SEC: Hns = segcap_core::model::HNS_PER_SEC;
+
+    #[test]
+    fn audio_too_far_ahead_of_video_is_dropped_not_fatal() {
+        let log = Rc::new(RefCell::new(Log::default()));
+        let mut g = gate(true, &log);
+        g.handle(SinkMsg::AudioConfig(Some(acfg()))).unwrap();
+        g.handle(SinkMsg::VideoConfig(vcfg())).unwrap();
+        g.handle(sample(TrackKind::Video, SEC)).unwrap();
+        // Exactly at the limit is accepted, one tick past it is dropped.
+        g.handle(sample(TrackKind::Audio, SEC + MAX_AUDIO_LEAD))
+            .unwrap();
+        g.handle(sample(TrackKind::Audio, SEC + MAX_AUDIO_LEAD + 1))
+            .unwrap();
+        g.handle(sample(TrackKind::Audio, SEC + MAX_AUDIO_LEAD + 2))
+            .unwrap();
+        assert_eq!(g.counters().audio_ahead, 2);
+        assert_eq!(g.counters().out_of_order, 0);
+        // Video catches up: the next audio sample is accepted again, and a
+        // dropped sample did not advance the audio dts.
+        g.handle(sample(TrackKind::Video, 2 * SEC)).unwrap();
+        g.handle(sample(TrackKind::Audio, SEC + MAX_AUDIO_LEAD + 1))
+            .unwrap();
+        assert_eq!(g.counters().audio_ahead, 2);
+        assert_eq!(
+            log.borrow().pushed,
+            vec![
+                (TrackKind::Video, SEC),
+                (TrackKind::Audio, SEC + MAX_AUDIO_LEAD),
+                (TrackKind::Video, 2 * SEC),
+                (TrackKind::Audio, SEC + MAX_AUDIO_LEAD + 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn audio_long_before_first_video_is_dropped_not_fatal() {
+        let log = Rc::new(RefCell::new(Log::default()));
+        let mut g = gate(true, &log);
+        g.handle(SinkMsg::AudioConfig(Some(acfg()))).unwrap();
+        g.handle(SinkMsg::VideoConfig(vcfg())).unwrap();
+        assert!(g.started());
+        // The window is measured from the first audio sample, not from zero.
+        g.handle(sample(TrackKind::Audio, 5 * SEC)).unwrap();
+        g.handle(sample(TrackKind::Audio, 5 * SEC + MAX_AUDIO_BEFORE_VIDEO))
+            .unwrap();
+        g.handle(sample(
+            TrackKind::Audio,
+            5 * SEC + MAX_AUDIO_BEFORE_VIDEO + 1,
+        ))
+        .unwrap();
+        assert_eq!(g.counters().audio_ahead, 1);
+        // Once video starts the lead rule applies instead.
+        g.handle(sample(TrackKind::Video, 15 * SEC)).unwrap();
+        g.handle(sample(TrackKind::Audio, 15 * SEC + 1)).unwrap();
+        assert_eq!(g.counters().audio_ahead, 1);
+        assert_eq!(
+            log.borrow().pushed,
+            vec![
+                (TrackKind::Audio, 5 * SEC),
+                (TrackKind::Audio, 5 * SEC + MAX_AUDIO_BEFORE_VIDEO),
+                (TrackKind::Video, 15 * SEC),
+                (TrackKind::Audio, 15 * SEC + 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn pre_start_flush_drops_audio_ahead_of_video() {
+        let log = Rc::new(RefCell::new(Log::default()));
+        let mut g = gate(true, &log);
+        // Buffered before the segmenter exists: audio arrives first and is
+        // within the before-video window, then a video sample with an early
+        // dts. After sorting, the late audio is past the lead limit.
+        g.handle(sample(TrackKind::Audio, 0)).unwrap();
+        g.handle(sample(TrackKind::Audio, 4 * SEC)).unwrap();
+        g.handle(sample(TrackKind::Video, SEC)).unwrap();
+        g.handle(SinkMsg::VideoConfig(vcfg())).unwrap();
+        assert_eq!(g.counters().audio_ahead, 0);
+        g.handle(SinkMsg::AudioConfig(Some(acfg()))).unwrap();
+        assert!(g.started());
+        assert_eq!(g.counters().audio_ahead, 1);
+        assert_eq!(
+            log.borrow().pushed,
+            vec![(TrackKind::Audio, 0), (TrackKind::Video, SEC)]
+        );
+    }
+
+    /// The gate must drop everything the real segmenter would reject for
+    /// running ahead, so a stall never becomes a fatal push error.
+    #[test]
+    fn real_segmenter_never_sees_audio_it_would_reject() {
+        struct Strict {
+            last_video: Option<Hns>,
+            first_audio: Option<Hns>,
+        }
+        impl SegmentSink for Strict {
+            fn push(&mut self, s: EncodedSample) -> Result<Option<SealedSegment>> {
+                match s.track {
+                    TrackKind::Video => self.last_video = Some(s.dts),
+                    TrackKind::Audio => match self.last_video {
+                        Some(v) => anyhow::ensure!(s.dts - v <= MAX_AUDIO_LEAD, "video stalled"),
+                        None => {
+                            let first = *self.first_audio.get_or_insert(s.dts);
+                            anyhow::ensure!(
+                                s.dts - first <= MAX_AUDIO_BEFORE_VIDEO,
+                                "no video yet"
+                            );
+                        }
+                    },
+                }
+                Ok(None)
+            }
+            fn push_event(&mut self, _e: InputEvent) -> Result<()> {
+                Ok(())
+            }
+            fn finish(self) -> Result<Option<SealedSegment>> {
+                Ok(None)
+            }
+        }
+        let mut g = Gate::new(true, |_v, _a| {
+            Ok(Strict {
+                last_video: None,
+                first_audio: None,
+            })
+        });
+        g.handle(SinkMsg::AudioConfig(Some(acfg()))).unwrap();
+        g.handle(SinkMsg::VideoConfig(vcfg())).unwrap();
+        // 20 s of audio with no video, then video that stalls after 1 s.
+        let step = SEC / 50;
+        for k in 0..1000 {
+            g.handle(sample(TrackKind::Audio, k * step)).unwrap();
+        }
+        g.handle(sample(TrackKind::Video, 20 * SEC)).unwrap();
+        g.handle(sample(TrackKind::Video, 21 * SEC)).unwrap();
+        for k in 1000..1500 {
+            g.handle(sample(TrackKind::Audio, k * step)).unwrap();
+        }
+        assert!(g.counters().audio_ahead > 0);
+        g.finish().unwrap();
+    }
+
+    #[test]
+    fn overflow_error_names_the_missing_configuration() {
+        // Audio is not expected, so only the video configuration is missing.
+        let log = Rc::new(RefCell::new(Log::default()));
+        let mut g = gate(false, &log);
+        let mut err = None;
+        for k in 0..=(MAX_PENDING_SAMPLES as i64) {
+            if let Err(e) = g.handle(sample(TrackKind::Video, k)) {
+                err = Some(e.to_string());
+                break;
+            }
+        }
+        let err = err.expect("overflow with video must fail");
+        assert!(err.contains("video configuration"), "{err}");
+        assert!(!err.contains("audio"), "{err}");
+
+        // Video configuration known, audio decision still pending.
+        let mut g = gate(true, &log);
+        g.handle(SinkMsg::VideoConfig(vcfg())).unwrap();
+        let mut err = None;
+        for k in 0..=(MAX_PENDING_SAMPLES as i64) {
+            if let Err(e) = g.handle(sample(TrackKind::Video, k)) {
+                err = Some(e.to_string());
+                break;
+            }
+        }
+        let err = err.expect("overflow with video must fail");
+        assert!(err.contains("audio configuration never arrived"), "{err}");
+    }
+
+    #[test]
+    fn stop_is_not_a_gate_message() {
+        let log = Rc::new(RefCell::new(Log::default()));
+        let mut g = gate(false, &log);
+        assert!(g.handle(SinkMsg::Stop).is_err());
     }
 
     #[test]

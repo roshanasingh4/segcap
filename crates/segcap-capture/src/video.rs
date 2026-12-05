@@ -443,6 +443,16 @@ impl VideoThread {
                 }
             }
         }
+        if au.data.is_empty() {
+            // Only parameter sets (SPS/PPS), no picture: there is nothing to
+            // write, and the segmenter rejects empty samples.
+            tracing::warn!(
+                pts = out.pts,
+                keyframe = out.keyframe,
+                "encoder output holds only parameter sets; skipping it"
+            );
+            return Ok(());
+        }
         session.last_pts = Some(out.pts);
         self.counters.frames_encoded.fetch_add(1, Relaxed);
         self.counters
