@@ -1,6 +1,10 @@
 /** Mirrors app/src-tauri/src/engine.rs (serde snake_case). */
 
-export type RecorderState = "idle" | "starting" | "recording" | "stopping";
+/**
+ * "resuming": the recording was interrupted (sleep, a lost display) and a new
+ * session starts on its own; Status.resuming says what is awaited.
+ */
+export type RecorderState = "idle" | "starting" | "recording" | "stopping" | "resuming";
 /** Client-side segment lifecycle, segcap_core::model::SegmentState. */
 export type SegmentState = "recording" | "sealed" | "uploading" | "uploaded" | "verified" | "lost";
 
@@ -24,6 +28,7 @@ export interface Status {
   state: RecorderState;
   session_id: string | null;
   elapsed_hns: number;
+  /** What the session records at; a limit can make it lower than the setting. */
   fps: number;
   current_segment: number | null;
   recent_segments: SegmentTile[];
@@ -44,6 +49,10 @@ export interface Status {
   upload_error: string | null;
   /** Why the last recording stopped on its own, or why the recorder cannot run. */
   last_error: string | null;
+  /** While state is "resuming": what the recorder waits for, e.g. "Resuming after sleep". */
+  resuming: string | null;
+  /** About the running session, not errors: an encoder fallback, an applied limit, a continued recording. */
+  notices: string[];
   /** False when no server is connected: nothing uploads, backlog_* counts segments kept on this PC. */
   enrolled: boolean;
   device_name: string;

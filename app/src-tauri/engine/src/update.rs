@@ -457,6 +457,11 @@ pub fn install_blocker(state: RecorderState) -> Option<&'static str> {
         RecorderState::Recording => {
             Some("Stop recording to install the update. It is also installed when you quit segcap.")
         }
+        // A recording that was interrupted is about to start again on its
+        // own, or is starting right now: that is a recording too.
+        RecorderState::Resuming => Some(
+            "The recording is about to restart on its own. Stop recording to install the update. It is also installed when you quit segcap.",
+        ),
         RecorderState::Starting | RecorderState::Stopping => {
             Some("The recorder is busy. Try again in a moment.")
         }
@@ -1333,6 +1338,11 @@ mod tests {
             .contains("Stop recording"));
         assert!(install_blocker(RecorderState::Starting).is_some());
         assert!(install_blocker(RecorderState::Stopping).is_some());
+        // A restart that is pending or under way is a recording: the
+        // install waits for it like for any other.
+        assert!(install_blocker(RecorderState::Resuming)
+            .unwrap()
+            .contains("Stop recording"));
     }
 
     #[test]

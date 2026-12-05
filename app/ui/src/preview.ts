@@ -204,6 +204,8 @@ export class PreviewBackend implements Backend {
       verified_segments: 0,
       upload_error: null,
       last_error: null,
+      resuming: null,
+      notices: [],
       enrolled: this.enrolled,
       device_name: this.enrolled ? "EDIT-BAY-04" : "",
       restart_required: null,

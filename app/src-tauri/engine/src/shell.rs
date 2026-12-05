@@ -129,6 +129,14 @@ fn format_elapsed(hns: i64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
+fn lower_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// The tray icon's tooltip for a status.
 pub fn tray_tooltip(status: &Status) -> String {
     let tip = match status.state {
@@ -141,6 +149,10 @@ pub fn tray_tooltip(status: &Status) -> String {
         ),
         RecorderState::Starting => "segcap: starting".into(),
         RecorderState::Stopping => "segcap: stopping".into(),
+        RecorderState::Resuming => match &status.resuming {
+            Some(what) => format!("segcap: {}", lower_first(what)),
+            None => "segcap: restarting the recording".into(),
+        },
         // A change of folder or server waits for a restart: nothing records
         // or uploads until then.
         RecorderState::Idle if status.restart_required.is_some() => {
@@ -191,7 +203,10 @@ pub fn seal_before_quit<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duration) 
     loop {
         match engine.status().state {
             RecorderState::Idle => return true,
-            RecorderState::Recording if stopping.is_none() => {
+            // A pending restart is cancelled the same way a recording is
+            // stopped; an attempt that is under way is stopped as soon as
+            // it has started.
+            RecorderState::Recording | RecorderState::Resuming if stopping.is_none() => {
                 let (done_tx, done) = mpsc::channel();
                 let engine = engine.clone();
                 let spawned = std::thread::Builder::new()
@@ -209,7 +224,10 @@ pub fn seal_before_quit<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duration) 
                     Err(e) => eprintln!("stop on quit could not start: {e}"),
                 }
             }
-            RecorderState::Recording | RecorderState::Starting | RecorderState::Stopping => {}
+            RecorderState::Recording
+            | RecorderState::Resuming
+            | RecorderState::Starting
+            | RecorderState::Stopping => {}
         }
         if left().is_zero() {
             eprintln!("quitting before the recording was sealed; it is repaired on the next start");
@@ -295,6 +313,16 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         drop(permit);
         assert!(waiter.join().unwrap());
+    }
+
+    #[test]
+    fn tray_says_what_a_pending_restart_waits_for() {
+        let mut st = Status::idle(&Settings::default());
+        st.state = RecorderState::Resuming;
+        st.resuming = Some("Resuming after sleep".into());
+        assert_eq!(tray_tooltip(&st), "segcap: resuming after sleep");
+        st.resuming = None;
+        assert_eq!(tray_tooltip(&st), "segcap: restarting the recording");
     }
 
     #[test]

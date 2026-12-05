@@ -30,6 +30,11 @@ pub enum RecorderState {
     Starting,
     Recording,
     Stopping,
+    /// The recording was interrupted by something a new session recovers
+    /// from (sleep, a lost display); one starts on its own when the moment
+    /// is right. `Status::resuming` says what is awaited. Stopping in this
+    /// state cancels the restart.
+    Resuming,
 }
 
 /// One cell in the recent-segments strip.
@@ -48,6 +53,9 @@ pub struct Status {
     pub session_id: Option<String>,
     /// Session clock at the time of the call.
     pub elapsed_hns: Hns,
+    /// Frames per second of the session shown (what the recorder really
+    /// runs at, which a limit can make lower than the setting); the
+    /// setting when there is no session.
     pub fps: u32,
     /// Segment being written now.
     pub current_segment: Option<SegmentIndex>,
@@ -72,6 +80,13 @@ pub struct Status {
     /// Why the last recording stopped on its own, or why the recorder
     /// cannot run at all. Cleared when a recording starts.
     pub last_error: Option<String>,
+    /// While `state` is `resuming`: what the recorder waits for, as a short
+    /// label ("Resuming after sleep").
+    pub resuming: Option<String>,
+    /// Things about the running session the user should know that are not
+    /// errors: an encoder fallback, a size or rate limit that was applied,
+    /// a recording that continued in a new session.
+    pub notices: Vec<String>,
     /// False when no server is connected: nothing is uploaded and
     /// `backlog_*` counts segments kept on this PC.
     pub enrolled: bool,
@@ -112,6 +127,8 @@ impl Status {
             verified_segments: 0,
             upload_error: None,
             last_error: None,
+            resuming: None,
+            notices: Vec::new(),
             enrolled: false,
             device_name: String::new(),
             restart_required: None,
@@ -364,6 +381,7 @@ pub trait Engine: Send + Sync + 'static {
     /// Start a new session with the current settings.
     fn start_recording(&self) -> EngineResult<()>;
     /// Seal the current segment, mark the session stopped. Uploads continue.
+    /// While the state is `resuming` this cancels the pending restart.
     fn stop_recording(&self) -> EngineResult<()>;
     /// Pause or resume input logging; video keeps recording. Writes an
     /// `InputLogging` event into the stream and persists the choice.
@@ -719,6 +737,8 @@ impl Engine for MockEngine {
             verified_segments: 0,
             upload_error: None,
             last_error: None,
+            resuming: None,
+            notices: Vec::new(),
             enrolled: s.enrollment.is_some(),
             device_name: s
                 .enrollment

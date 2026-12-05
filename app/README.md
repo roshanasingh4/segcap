@@ -244,6 +244,22 @@ The plugin's own webview commands are not granted in
   recorder twice a second: if the pipeline failed it seals what was
   recorded, returns to `idle`, sets `Status.last_error` and emits `error`
   with code `recorder_failed`.
+- **Interruptions.** A recording that ended because the computer went to
+  sleep, the recorded display or the graphics device went away, the
+  encoder changed or the process was frozen is not an error: the session
+  is sealed, `Status.state` becomes `resuming` (`Status.resuming` says
+  what is awaited, for example "Resuming after sleep") and the monitor
+  thread starts a new session when the moment is right, with the same
+  checks as a start by the user. Failed attempts are repeated with a
+  growing pause. At most 5 automatic restarts happen in 10 minutes; after
+  that the recording stops with `Status.last_error` and an `error` event
+  (`restart_budget_exhausted`, or `restart_failed` when attempts kept
+  failing for 10 minutes). Stop cancels a pending restart. The new session
+  carries a `session_continues` event naming the one it continues, and
+  says so in `Status.notices`, next to the recorder's own notices (an
+  encoder fallback, an applied size or rate limit). `Status.fps` is the
+  rate the session really records at. Timing rules are in
+  [docs/capture.md](../docs/capture.md).
 - **Uploads.** When enrolled, one `segcap-uploader` runs on a tokio runtime
   owned by the engine for the whole life of the app: uploads continue after
   a recording stops and resume from the journal after a restart. Every

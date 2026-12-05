@@ -14,9 +14,13 @@
 //!    from the main thread) while `Status::state` reads `starting` or
 //!    `stopping`.
 //! 3. A background thread ticks twice a second: it notices a recorder that
-//!    failed on its own, seals what was recorded and returns to idle; it
-//!    refreshes the segment strip from the journal and passes host metrics
-//!    to the uploader.
+//!    ended on its own and seals what was recorded. What ended it decides
+//!    what comes next: an interruption that a new session recovers from
+//!    (the machine slept, the display went away; see [`crate::restart`])
+//!    leaves the state at `resuming` and the same thread starts a new
+//!    session when the moment is right; anything else returns to idle with
+//!    the error. It also refreshes the segment strip from the journal and
+//!    passes host metrics to the uploader.
 //! 4. Every data folder belongs to one server (see [`crate::binding`]). An
 //!    uploader only ever runs on a folder bound to its server, a recording
 //!    is only ever made into a folder that is unbound or bound to the
@@ -34,8 +38,9 @@ use crate::engine::{
     EngineResult, Enrollment, EventSink, RecentSession, RecorderState, RecoveryReport,
     SegmentSealed, SegmentTile, Settings, Status,
 };
+use crate::restart::{self, Clocks, PendingRestart, RestartBudget, RestartPolicy};
 use crate::store::{self, TokenStore};
-use segcap_capture::{Recorder, RecorderConfig, RecorderHandle, RecorderStats};
+use segcap_capture::{Recorder, RecorderConfig, RecorderHandle, RecorderStats, StopReason};
 use segcap_core::instance::{InstanceLock, InstanceLockError};
 use segcap_core::journal::{Journal, SegmentRow, JOURNAL_FILE_NAME};
 use segcap_core::model::{SegmentIndex, SegmentState, SessionId, HNS_PER_SEC};
@@ -72,14 +77,29 @@ pub trait ActiveRecorder: Send {
     /// True once the pipeline hit an unrecoverable error.
     fn is_failed(&self) -> bool;
     fn set_input_logging(&self, enabled: bool);
-    /// Seal the last segment and mark the session stopped. `Ok(Some(..))`
-    /// carries the pipeline error that ended the recording early.
-    fn stop(self: Box<Self>) -> anyhow::Result<Option<String>>;
+    /// Seal the last segment and mark the session stopped.
+    fn stop(self: Box<Self>) -> anyhow::Result<StopOutcome>;
+}
+
+/// How a recording ended.
+#[derive(Debug, Clone)]
+pub struct StopOutcome {
+    /// `Requested` for a stop of a healthy pipeline, otherwise what ended
+    /// it. [`StopReason::restartable`] says whether a new session is the
+    /// answer.
+    pub reason: StopReason,
+    /// The pipeline's own words for what ended the recording early.
+    pub error: Option<String>,
 }
 
 /// Starts recordings. The production one is [`CaptureBackend`].
 pub trait RecorderBackend: Send + Sync + 'static {
     fn start(&self, cfg: RecorderConfig) -> anyhow::Result<Box<dyn ActiveRecorder>>;
+
+    /// The two clocks automatic restarts go by. Tests move them by hand.
+    fn clocks(&self) -> Clocks {
+        restart::system_clocks()
+    }
 }
 
 /// `segcap-capture`. On platforms other than Windows `start` fails with the
@@ -105,8 +125,12 @@ impl ActiveRecorder for RecorderHandle {
     fn set_input_logging(&self, enabled: bool) {
         RecorderHandle::set_input_logging(self, enabled)
     }
-    fn stop(self: Box<Self>) -> anyhow::Result<Option<String>> {
-        Ok(RecorderHandle::stop(*self)?.error)
+    fn stop(self: Box<Self>) -> anyhow::Result<StopOutcome> {
+        let summary = RecorderHandle::stop(*self)?;
+        Ok(StopOutcome {
+            reason: summary.stop_reason,
+            error: summary.error,
+        })
     }
 }
 
@@ -116,6 +140,8 @@ pub struct EngineParts {
     pub config_dir: PathBuf,
     pub tokens: Box<dyn TokenStore>,
     pub recorder: Box<dyn RecorderBackend>,
+    /// When an interrupted recording starts again, and how often.
+    pub restart: RestartPolicy,
 }
 
 impl EngineParts {
@@ -127,6 +153,7 @@ impl EngineParts {
             tokens: store::default_token_store(&config_dir),
             config_dir,
             recorder: Box::new(CaptureBackend),
+            restart: RestartPolicy::default(),
         }
     }
 }
@@ -153,7 +180,11 @@ struct Core {
 struct SessionView {
     id: SessionId,
     started: Instant,
+    /// What the recorder runs at: the session's own figure, which a limit
+    /// can make lower than the setting.
     fps: u32,
+    /// Said while this session is live: that it continues an earlier one.
+    continued: Option<String>,
     /// Highest segment index known to exist.
     current: SegmentIndex,
     tiles: Vec<SegmentTile>,
@@ -169,6 +200,11 @@ struct Rec {
     active: Option<Box<dyn ActiveRecorder>>,
     view: Option<SessionView>,
     last_error: Option<String>,
+    /// Set exactly while `state` is `Resuming`: the restart that waits for
+    /// its moment or is being attempted. A user stop takes it away, which
+    /// is how an attempt under way learns it was cancelled.
+    pending: Option<PendingRestart>,
+    budget: RestartBudget,
 }
 
 struct UploaderRun {
@@ -187,6 +223,7 @@ struct Inner {
     config_dir: PathBuf,
     tokens: Box<dyn TokenStore>,
     backend: Box<dyn RecorderBackend>,
+    restart_policy: RestartPolicy,
     settings: Mutex<Settings>,
     /// Serializes every "change the settings in memory, then write the
     /// file": two saves never interleave and the file always holds the
@@ -264,7 +301,8 @@ fn panic_reason(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-/// Keeps the recorder state from sticking at `starting` or `stopping`. Armed
+/// Keeps the recorder state from sticking at `starting`, `stopping` or (for
+/// a restart attempt) `resuming`. Armed
 /// right after the state is set; unless disarmed (the transition finished
 /// and set the next state itself) dropping it returns to idle with
 /// `message` as the last error. It covers every way out, an unwinding panic
@@ -297,6 +335,7 @@ impl Drop for TransitionGuard<'_> {
         let leftover = {
             let mut rec = lock(&self.inner.rec);
             rec.state = RecorderState::Idle;
+            rec.pending = None;
             rec.last_error = Some(self.message.to_string());
             if let Some(v) = rec.view.as_mut() {
                 v.live = false;
@@ -308,6 +347,14 @@ impl Drop for TransitionGuard<'_> {
         drop(leftover);
         self.inner.emit(EngineEvent::StateChanged);
     }
+}
+
+/// What [`Inner::finish_stop`] found.
+struct Finished {
+    /// The sentence that became `last_error`, if there is one.
+    message: Option<String>,
+    /// The code of the error event that goes with it.
+    code: &'static str,
 }
 
 /// Who ended a recording.
@@ -452,6 +499,10 @@ struct ServerPlan {
     leaves: Option<Abandoned>,
     /// The open folder may be bound to the new server and uploaded from.
     upload_here: bool,
+    /// A move to another folder was waiting for the restart, and the open
+    /// folder already belongs to the server being enrolled with: the data
+    /// folder setting returns to it and nothing is left behind after all.
+    back_to_open: Option<PathBuf>,
 }
 
 /// Whether [`Inner::settle_uploader`] may start an uploader.
@@ -771,6 +822,7 @@ impl RealEngine {
             config_dir: parts.config_dir,
             tokens: parts.tokens,
             backend: parts.recorder,
+            restart_policy: parts.restart,
             input_paused: Arc::new(AtomicBool::new(!settings.input_logging)),
             settings: Mutex::new(settings),
             settings_io: Mutex::new(()),
@@ -786,6 +838,8 @@ impl RealEngine {
                 active: None,
                 view: None,
                 last_error: None,
+                pending: None,
+                budget: RestartBudget::default(),
             }),
             recovery: Mutex::new(recovery.clone()),
             runtime,
@@ -1068,38 +1122,74 @@ impl Inner {
     }
 
     /// Seals and closes a recorder that is already out of `rec.active`
-    /// (state `Stopping`), then returns to idle. `guard` was armed when the
-    /// state was set. Blocks until the last segment is on disk. Returns
-    /// the sentence about the error that ended the recording, if one did;
-    /// it becomes `last_error` in the same step that sets idle, so it can
-    /// never replace what a start made right afterwards has cleared.
+    /// (state `Stopping`), then sets the state that follows. `guard` was
+    /// armed when the state was set. Blocks until the last segment is on
+    /// disk.
+    ///
+    /// What follows is idle, with one exception: the monitor found the
+    /// recorder ended by an interruption a new session recovers from, and
+    /// the restart budget allows another one. Then the state is `Resuming`
+    /// with the restart pending, and there is no error to show.
+    ///
+    /// Returns the sentence about what ended the recording, if there is
+    /// one; it becomes `last_error` in the same step that sets the next
+    /// state, so it can never replace what a start made right afterwards
+    /// has cleared.
     fn finish_stop(
         &self,
         active: Box<dyn ActiveRecorder>,
         guard: TransitionGuard<'_>,
         by: StoppedBy,
-    ) -> Option<String> {
-        let error = match catch_unwind(AssertUnwindSafe(|| active.stop())) {
-            Ok(Ok(error)) => error,
-            Ok(Err(e)) => Some(format!("{e:#}")),
-            Err(payload) => Some(format!(
-                "{}; anything left unsealed is repaired the next time segcap starts",
-                panic_reason(payload)
-            )),
+    ) -> Finished {
+        let previous = active.session_id();
+        let outcome = match catch_unwind(AssertUnwindSafe(|| active.stop())) {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(e)) => StopOutcome {
+                reason: StopReason::Error,
+                error: Some(format!("{e:#}")),
+            },
+            Err(payload) => StopOutcome {
+                reason: StopReason::Error,
+                error: Some(format!(
+                    "{}; anything left unsealed is repaired the next time segcap starts",
+                    panic_reason(payload)
+                )),
+            },
         };
-        let message = match (by, error) {
-            (StoppedBy::User, None) => None,
-            (StoppedBy::User, Some(reason)) => Some(format!(
-                "The recording ended with an error: {reason}. Everything recorded before it was kept."
-            )),
-            (StoppedBy::Monitor, error) => Some(format!(
-                "Recording stopped because of an error: {}. Everything recorded before it was kept.",
-                error.unwrap_or_else(|| "the capture pipeline stopped unexpectedly".into())
-            )),
-        };
+        let reason = outcome.reason;
+        let interrupted = reason.restartable();
+        let now = self.backend.clocks();
+        let policy = &self.restart_policy;
+        let mut code = "recorder_failed";
+        let message;
         {
             let mut rec = lock(&self.rec);
-            rec.state = RecorderState::Idle;
+            let mut next = RecorderState::Idle;
+            message = match (by, outcome.error) {
+                // The user stopped it. That the machine was about to sleep
+                // (or the display had just gone) is nothing to report, and
+                // nothing restarts against the user's stop.
+                (StoppedBy::User, _) if interrupted => None,
+                (StoppedBy::User, None) => None,
+                (StoppedBy::User, Some(error)) => Some(format!(
+                    "The recording ended with an error: {error}. Everything recorded before it was kept."
+                )),
+                (StoppedBy::Monitor, _) if interrupted => {
+                    if rec.budget.try_take(now.wall, policy) {
+                        rec.pending = Some(PendingRestart::new(reason, previous, now, policy));
+                        next = RecorderState::Resuming;
+                        None
+                    } else {
+                        code = "restart_budget_exhausted";
+                        Some(restart::budget_message(reason, policy))
+                    }
+                }
+                (StoppedBy::Monitor, error) => Some(format!(
+                    "Recording stopped because of an error: {}. Everything recorded before it was kept.",
+                    error.unwrap_or_else(|| "the capture pipeline stopped unexpectedly".into())
+                )),
+            };
+            rec.state = next;
             rec.last_error = message.clone();
             if let Some(v) = rec.view.as_mut() {
                 v.live = false;
@@ -1111,17 +1201,291 @@ impl Inner {
         self.refresh_local_backlog();
         // The session changed state: let the server know soon.
         self.notify_uploader();
-        message
+        Finished { message, code }
+    }
+
+    /// What must hold before a recording may begin, checked under
+    /// `settings_io`: a change of server or data folder is committed under
+    /// the same lock after checking that nothing records (and `resuming`
+    /// counts as recording there), so a recording can never begin in the
+    /// middle of one. An automatic restart passes the same checks as a
+    /// start by the user.
+    fn start_gates(&self, core: &Core, settings: &Settings) -> EngineResult<()> {
+        if let Some(restart) = self.restart_required(settings) {
+            // Recording into the old folder now would leave those
+            // segments behind at the next start.
+            return Err(EngineFailure::Busy(format!(
+                "The data folder or server was changed. {restart}"
+            )));
+        }
+        // What is recorded here is uploaded to the server the folder
+        // belongs to: never record for one server into another's.
+        if !settings.server_url.is_empty() {
+            let server = &settings.server_url;
+            let folder = core.data_dir.display();
+            match Owner::of(&core.data_dir) {
+                Owner::Server(bound) if bound != *server => {
+                    return Err(EngineFailure::Invalid(format!(
+                        "The data folder {folder} holds recordings for {bound}, but this device is enrolled with {server}. Choose a different data folder in Settings, then restart segcap."
+                    )))
+                }
+                Owner::Unknown(why) => {
+                    return Err(EngineFailure::Invalid(format!(
+                        "{why} Choose a different data folder in Settings, then restart segcap."
+                    )))
+                }
+                Owner::Nobody | Owner::Server(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts a recorder with `settings` and describes its session. Can
+    /// take seconds. No lock is held.
+    fn launch(
+        self: &Arc<Self>,
+        core: &Core,
+        settings: &Settings,
+    ) -> anyhow::Result<(Box<dyn ActiveRecorder>, SessionView)> {
+        let mut cfg = recorder_config(&core.data_dir, core.journal.clone(), settings);
+        // A pause made from here on is seen when the pipeline goes live,
+        // before the recorder's input thread exists.
+        cfg.input_logging_pause_request = Some(self.input_paused.clone());
+        let weak: Weak<Inner> = Arc::downgrade(self);
+        cfg.on_sealed = Some(Box::new(move |sealed| {
+            if let Some(inner) = weak.upgrade() {
+                inner.on_sealed(&sealed);
+            }
+        }));
+        let active = catch_unwind(AssertUnwindSafe(|| self.backend.start(cfg)))
+            .unwrap_or_else(|payload| Err(anyhow::anyhow!(panic_reason(payload))))?;
+        let stats = active.stats();
+        let id = active.session_id();
+        // The session's own frame rate: a software encoder limit can make
+        // it lower than the setting.
+        let fps = core
+            .reads
+            .session(id)
+            .ok()
+            .flatten()
+            .map(|row| row.meta.fps)
+            .filter(|fps| *fps > 0)
+            .unwrap_or(settings.fps);
+        let view = SessionView {
+            id,
+            started: Instant::now(),
+            fps,
+            continued: None,
+            current: stats.current_segment,
+            tiles: Vec::new(),
+            stats,
+            live: true,
+            stopped_after: None,
+        };
+        Ok((active, view))
+    }
+
+    /// Makes a recorder that has just started the live one. The caller
+    /// holds the `rec` lock, which a later input logging toggle also takes.
+    ///
+    /// The recorder was configured from a snapshot taken before a start
+    /// that can take seconds. A pause made meanwhile was seen through the
+    /// shared flag when the pipeline went live, but a resume was not, and
+    /// neither was a pause followed by a resume (the snapshot and the
+    /// current choice agree, the recorder is paused). So the recorder is
+    /// always told the current choice.
+    fn go_live(&self, rec: &mut Rec, active: Box<dyn ActiveRecorder>, view: SessionView) {
+        active.set_input_logging(lock(&self.settings).input_logging);
+        rec.view = Some(view);
+        rec.active = Some(active);
+        rec.state = RecorderState::Recording;
+    }
+
+    /// A start by the user.
+    fn start_by_user(self: &Arc<Self>) -> EngineResult<()> {
+        let core = self.core()?;
+        let settings;
+        {
+            let _io = lock(&self.settings_io);
+            settings = lock(&self.settings).clone();
+            self.start_gates(core, &settings)?;
+            let mut rec = lock(&self.rec);
+            match rec.state {
+                RecorderState::Idle => {}
+                RecorderState::Recording => {
+                    return Err(EngineFailure::Busy("Already recording.".into()))
+                }
+                RecorderState::Starting => {
+                    return Err(EngineFailure::Busy("Recording is already starting.".into()))
+                }
+                RecorderState::Stopping => {
+                    return Err(EngineFailure::Busy(
+                        "The previous recording is still being saved. Try again in a moment."
+                            .into(),
+                    ))
+                }
+                RecorderState::Resuming => {
+                    return Err(EngineFailure::Busy(
+                        "The recording is about to restart on its own. Stop it first to start one by hand."
+                            .into(),
+                    ))
+                }
+            }
+            rec.state = RecorderState::Starting;
+            rec.last_error = None;
+            // The strip belongs to the session that is about to exist.
+            rec.view = None;
+        }
+        let guard = TransitionGuard::arm(self, START_INTERNAL_ERROR);
+        self.emit(EngineEvent::StateChanged);
+        match self.launch(core, &settings) {
+            Ok((active, view)) => {
+                self.go_live(&mut lock(&self.rec), active, view);
+                guard.disarm();
+                self.refresh_tiles();
+                // A new session to register with the server.
+                self.notify_uploader();
+                Ok(())
+            }
+            Err(e) => {
+                let message = format!("Recording could not start: {e:#}");
+                {
+                    let mut rec = lock(&self.rec);
+                    rec.state = RecorderState::Idle;
+                    rec.last_error = Some(message.clone());
+                }
+                guard.disarm();
+                Err(EngineFailure::Internal(message))
+            }
+        }
+    }
+
+    /// One attempt at the pending restart, on the monitor thread. The
+    /// state is `Resuming` with the restart marked in flight, and stays so
+    /// for the attempt. Every way out leaves a definite state:
+    ///
+    /// - the new session records (`Recording`), and its journal names the
+    ///   session it continues;
+    /// - the recorder could not start: the restart stays pending and is
+    ///   tried again later, until the policy gives up (`Idle`, with the
+    ///   reason);
+    /// - a gate refuses (the data folder or server was changed
+    ///   meanwhile): `Idle`, with the gate's reason;
+    /// - the user stopped in the meantime (the pending restart is gone and
+    ///   the state is `Stopping`): whatever was started is sealed at once,
+    ///   and the state is `Idle` without an error.
+    fn restart_attempt(self: &Arc<Self>) {
+        let guard = TransitionGuard::arm(self, START_INTERNAL_ERROR);
+        // Ends the attempt in `Idle`. `message` is dropped when the user
+        // has cancelled: they asked for idle and got it.
+        let end = |guard: TransitionGuard<'_>, code: &str, message: String| {
+            let shown = {
+                let mut rec = lock(&self.rec);
+                let cancelled = rec.pending.take().is_none();
+                rec.state = RecorderState::Idle;
+                if !cancelled {
+                    rec.last_error = Some(message.clone());
+                }
+                !cancelled
+            };
+            guard.disarm();
+            if shown {
+                self.emit(EngineEvent::Error(EngineError {
+                    code: code.into(),
+                    message,
+                }));
+            }
+            self.emit(EngineEvent::StateChanged);
+        };
+        let Some(core) = self.core.as_ref() else {
+            // Cannot happen (a session was recorded), but must not stick.
+            return end(
+                guard,
+                "restart_refused",
+                "Recording was not restarted: the data folder is not available.".into(),
+            );
+        };
+        let settings;
+        let gate = {
+            let _io = lock(&self.settings_io);
+            settings = lock(&self.settings).clone();
+            match self.start_gates(core, &settings) {
+                Err(refused) => Err(format!("Recording was not restarted. {refused}")),
+                Ok(()) => match lock(&self.rec).pending.as_ref() {
+                    Some(pending) => Ok((pending.reason, pending.previous)),
+                    // Cancelled by the user: nothing to say.
+                    None => Err(String::new()),
+                },
+            }
+        };
+        let (reason, previous) = match gate {
+            Ok(pending) => pending,
+            Err(message) => return end(guard, "restart_refused", message),
+        };
+        match self.launch(core, &settings) {
+            Ok((active, mut view)) => {
+                let mut rec = lock(&self.rec);
+                if rec.pending.take().is_none() {
+                    // Stopped by the user while this was starting.
+                    rec.view = Some(view);
+                    drop(rec);
+                    self.finish_stop(active, guard, StoppedBy::User);
+                    self.emit(EngineEvent::StateChanged);
+                    return;
+                }
+                let id = view.id;
+                view.continued = Some(restart::resumed_notice(reason));
+                rec.last_error = None;
+                self.go_live(&mut rec, active, view);
+                drop(rec);
+                guard.disarm();
+                // The link between the two sessions, for whoever reads the
+                // recording later: this one continues that one.
+                let _ = core.journal.log_event(
+                    id,
+                    "session_continues",
+                    &serde_json::json!({
+                        "previous_session_id": previous.to_string(),
+                        "reason": reason.as_str(),
+                        "at": now_rfc3339(),
+                    }),
+                );
+                self.refresh_tiles();
+                self.notify_uploader();
+                self.emit(EngineEvent::StateChanged);
+            }
+            Err(e) => {
+                let now = self.backend.clocks();
+                let retry = {
+                    let mut rec = lock(&self.rec);
+                    match rec.pending.as_mut() {
+                        Some(p) => p.attempt_failed(now, &self.restart_policy),
+                        None => false,
+                    }
+                };
+                if retry {
+                    // Still `Resuming`; the next try comes after a pause.
+                    guard.disarm();
+                    return;
+                }
+                end(
+                    guard,
+                    "restart_failed",
+                    restart::gave_up_message(reason, &format!("{e:#}")),
+                );
+            }
+        }
     }
 
     /// One monitor pass. A panic in it (a recorder's counters, a journal
     /// read) ends this pass, not the monitor: the next pass runs as usual.
-    fn tick(&self, n: u32) {
+    fn tick(self: &Arc<Self>, n: u32) {
         let _ = catch_unwind(AssertUnwindSafe(|| self.tick_pass(n)));
     }
 
-    fn tick_pass(&self, n: u32) {
-        // 1. A recorder that failed on its own: seal what it has, go idle.
+    fn tick_pass(self: &Arc<Self>, n: u32) {
+        // 1. A recorder that ended on its own: seal what it has. What
+        //    ended it decides between idle and a pending restart.
         let failed = {
             let mut rec = lock(&self.rec);
             let failed = rec.state == RecorderState::Recording
@@ -1137,13 +1501,34 @@ impl Inner {
             // Armed before anything else can fail: `stopping` never sticks.
             let guard = TransitionGuard::arm(self, STOP_INTERNAL_ERROR);
             self.emit(EngineEvent::StateChanged);
-            if let Some(message) = self.finish_stop(active, guard, StoppedBy::Monitor) {
+            let done = self.finish_stop(active, guard, StoppedBy::Monitor);
+            if let Some(message) = done.message {
                 self.emit(EngineEvent::Error(EngineError {
-                    code: "recorder_failed".into(),
+                    code: done.code.into(),
                     message,
                 }));
             }
             self.emit(EngineEvent::StateChanged);
+        }
+
+        // 1b. A pending restart whose moment has come. Looked at on every
+        //     pass: this is also how the machine sleeping and coming back
+        //     is noticed.
+        let due = {
+            let now = self.backend.clocks();
+            let mut guard = lock(&self.rec);
+            let rec = &mut *guard;
+            match rec.pending.as_mut() {
+                Some(p) if rec.state == RecorderState::Resuming => {
+                    let ready = p.ready(now, &self.restart_policy);
+                    p.in_flight |= ready;
+                    ready
+                }
+                _ => false,
+            }
+        };
+        if due {
+            self.restart_attempt();
         }
 
         // 2. Live counters (this is the only caller of `stats`).
@@ -1423,7 +1808,23 @@ impl Inner {
                 fresh_next_to: None,
                 leaves: None,
                 upload_here: self.core.is_some() && !open_conflict,
+                back_to_open: None,
             });
+        }
+        // The configured folder is another server's, but it is not in use
+        // yet (the move there waits for the restart) and the folder that
+        // is open is bound to this very server: the user is coming back.
+        // Recording and uploading simply continue where they are; a third
+        // folder would strand the backlog a second time.
+        if let Some(core) = self.core.as_ref().filter(|_| !configured_is_open) {
+            if matches!(Owner::of(&core.data_dir), Owner::Server(bound) if bound == url) {
+                return Ok(ServerPlan {
+                    fresh_next_to: None,
+                    leaves: None,
+                    upload_here: true,
+                    back_to_open: Some(core.data_dir.clone()),
+                });
+            }
         }
         let old_server = configured_owner.name();
         let mut leaves = None;
@@ -1452,6 +1853,7 @@ impl Inner {
             fresh_next_to: Some(configured),
             leaves,
             upload_here: false,
+            back_to_open: None,
         })
     }
 
@@ -1581,6 +1983,9 @@ impl Inner {
             next.data_dir = folder.to_string_lossy().into_owned();
             created_folder = Some(folder);
         }
+        if let Some(open) = &plan.back_to_open {
+            next.data_dir = open.to_string_lossy().into_owned();
+        }
         let to_bind = match (&created_folder, &self.core) {
             (Some(folder), _) => Some(folder.clone()),
             (None, Some(core)) if plan.upload_here => Some(core.data_dir.clone()),
@@ -1643,6 +2048,11 @@ impl Inner {
             )));
         }
         *lock(&self.enrollment) = Some(enrollment.clone());
+        if plan.back_to_open.is_some() {
+            // Nothing stays behind: the folder with the backlog is the one
+            // in use again, and its uploader starts right after this.
+            *lock(&self.pending_leave) = None;
+        }
         if let (Some(mut left), Some(folder)) = (plan.leaves, &created_folder) {
             left.new_folder = folder.clone();
             *lock(&self.pending_leave) = Some(left);
@@ -1677,7 +2087,16 @@ impl Engine for RealEngine {
             let rec = lock(&inner.rec);
             st.state = rec.state;
             st.last_error = rec.last_error.clone();
+            st.resuming = rec
+                .pending
+                .as_ref()
+                .filter(|_| rec.state == RecorderState::Resuming)
+                .map(|p| restart::resuming_label(p.reason).to_string());
             if let Some(v) = &rec.view {
+                if v.live {
+                    st.notices.extend(v.continued.clone());
+                    st.notices.extend(v.stats.notices.iter().cloned());
+                }
                 st.recent_segments = v.tiles.clone();
                 st.encoder_name = v.stats.encoder_name.clone().unwrap_or_default();
                 st.hardware_encoder = v.stats.hardware_encoder.unwrap_or(false);
@@ -1730,125 +2149,7 @@ impl Engine for RealEngine {
     }
 
     fn start_recording(&self) -> EngineResult<()> {
-        let inner = &self.inner;
-        let core = inner.core()?;
-        let settings;
-        {
-            // Under `settings_io`: a change of server or data folder is
-            // committed under the same lock after checking that nothing
-            // records, so a recording can never begin in the middle of one.
-            let _io = lock(&inner.settings_io);
-            settings = lock(&inner.settings).clone();
-            if let Some(restart) = inner.restart_required(&settings) {
-                // Recording into the old folder now would leave those
-                // segments behind at the next start.
-                return Err(EngineFailure::Busy(format!(
-                    "The data folder or server was changed. {restart}"
-                )));
-            }
-            // What is recorded here is uploaded to the server the folder
-            // belongs to: never record for one server into another's.
-            if !settings.server_url.is_empty() {
-                let server = &settings.server_url;
-                let folder = core.data_dir.display();
-                match Owner::of(&core.data_dir) {
-                    Owner::Server(bound) if bound != *server => {
-                        return Err(EngineFailure::Invalid(format!(
-                            "The data folder {folder} holds recordings for {bound}, but this device is enrolled with {server}. Choose a different data folder in Settings, then restart segcap."
-                        )))
-                    }
-                    Owner::Unknown(why) => {
-                        return Err(EngineFailure::Invalid(format!(
-                            "{why} Choose a different data folder in Settings, then restart segcap."
-                        )))
-                    }
-                    Owner::Nobody | Owner::Server(_) => {}
-                }
-            }
-            let mut rec = lock(&inner.rec);
-            match rec.state {
-                RecorderState::Idle => {}
-                RecorderState::Recording => {
-                    return Err(EngineFailure::Busy("Already recording.".into()))
-                }
-                RecorderState::Starting => {
-                    return Err(EngineFailure::Busy("Recording is already starting.".into()))
-                }
-                RecorderState::Stopping => {
-                    return Err(EngineFailure::Busy(
-                        "The previous recording is still being saved. Try again in a moment."
-                            .into(),
-                    ))
-                }
-            }
-            rec.state = RecorderState::Starting;
-            rec.last_error = None;
-            // The strip belongs to the session that is about to exist.
-            rec.view = None;
-        }
-        let guard = TransitionGuard::arm(inner, START_INTERNAL_ERROR);
-        inner.emit(EngineEvent::StateChanged);
-
-        let mut cfg = recorder_config(&core.data_dir, core.journal.clone(), &settings);
-        // A pause made from here on is seen when the pipeline goes live,
-        // before the recorder's input thread exists.
-        cfg.input_logging_pause_request = Some(inner.input_paused.clone());
-        let weak: Weak<Inner> = Arc::downgrade(inner);
-        cfg.on_sealed = Some(Box::new(move |sealed| {
-            if let Some(inner) = weak.upgrade() {
-                inner.on_sealed(&sealed);
-            }
-        }));
-
-        let started = catch_unwind(AssertUnwindSafe(|| inner.backend.start(cfg)))
-            .unwrap_or_else(|payload| Err(anyhow::anyhow!(panic_reason(payload))));
-        match started {
-            Ok(active) => {
-                let stats = active.stats();
-                let view = SessionView {
-                    id: active.session_id(),
-                    started: Instant::now(),
-                    fps: settings.fps,
-                    current: stats.current_segment,
-                    tiles: Vec::new(),
-                    stats,
-                    live: true,
-                    stopped_after: None,
-                };
-                {
-                    let mut rec = lock(&inner.rec);
-                    // The recorder was configured from a snapshot taken
-                    // before a start that can take seconds. A pause made
-                    // meanwhile was seen through the shared flag when the
-                    // pipeline went live; tell the recorder the current
-                    // choice all the same (a resume, or a pause that came
-                    // after that moment), under the lock a later toggle
-                    // also takes.
-                    let wanted = lock(&inner.settings).input_logging;
-                    if wanted != settings.input_logging {
-                        active.set_input_logging(wanted);
-                    }
-                    rec.view = Some(view);
-                    rec.active = Some(active);
-                    rec.state = RecorderState::Recording;
-                }
-                guard.disarm();
-                inner.refresh_tiles();
-                // A new session to register with the server.
-                inner.notify_uploader();
-                Ok(())
-            }
-            Err(e) => {
-                let message = format!("Recording could not start: {e:#}");
-                {
-                    let mut rec = lock(&inner.rec);
-                    rec.state = RecorderState::Idle;
-                    rec.last_error = Some(message.clone());
-                }
-                guard.disarm();
-                Err(EngineFailure::Internal(message))
-            }
-        }
+        self.inner.start_by_user()
     }
 
     fn stop_recording(&self) -> EngineResult<()> {
@@ -1857,6 +2158,22 @@ impl Engine for RealEngine {
             let mut rec = lock(&inner.rec);
             match rec.state {
                 RecorderState::Recording => {}
+                RecorderState::Resuming => {
+                    // The user's stop wins over a pending restart. One
+                    // that is being attempted right now cannot be
+                    // interrupted: it finds its restart gone, seals
+                    // whatever it started and goes idle.
+                    let in_flight = rec.pending.take().is_some_and(|p| p.in_flight);
+                    rec.last_error = None;
+                    rec.state = if in_flight {
+                        RecorderState::Stopping
+                    } else {
+                        RecorderState::Idle
+                    };
+                    drop(rec);
+                    inner.emit(EngineEvent::StateChanged);
+                    return Ok(());
+                }
                 RecorderState::Idle => return Err(EngineFailure::Busy("Not recording.".into())),
                 RecorderState::Starting => {
                     return Err(EngineFailure::Busy(
@@ -1879,7 +2196,7 @@ impl Engine for RealEngine {
         // Armed before anything else can fail: `stopping` never sticks.
         let guard = TransitionGuard::arm(inner, STOP_INTERNAL_ERROR);
         inner.emit(EngineEvent::StateChanged);
-        match inner.finish_stop(active, guard, StoppedBy::User) {
+        match inner.finish_stop(active, guard, StoppedBy::User).message {
             None => Ok(()),
             Some(message) => Err(EngineFailure::Internal(message)),
         }

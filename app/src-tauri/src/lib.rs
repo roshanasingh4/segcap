@@ -280,7 +280,10 @@ fn refresh_tray(app: &AppHandle, status: &Status) {
     let Some(t) = app.state::<AppState>().tray.lock().unwrap().clone() else {
         return;
     };
-    let recording = status.state == RecorderState::Recording;
+    let recording = matches!(
+        status.state,
+        RecorderState::Recording | RecorderState::Resuming
+    );
     let busy = matches!(
         status.state,
         RecorderState::Starting | RecorderState::Stopping
@@ -290,6 +293,7 @@ fn refresh_tray(app: &AppHandle, status: &Status) {
         RecorderState::Recording => "Stop recording",
         RecorderState::Starting => "Starting...",
         RecorderState::Stopping => "Stopping...",
+        RecorderState::Resuming => "Stop recording (restart pending)",
         RecorderState::Idle => "Start recording",
     });
     // The real recorder also works without a server (recordings stay on
@@ -311,9 +315,11 @@ fn toggle_recording(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let result = match engine.status().state {
-            RecorderState::Recording => engine.stop_recording(),
-            // Stopping is always allowed; starting is not while the app
-            // quits or installs an update.
+            // Stopping is always allowed, and stopping while a restart is
+            // pending cancels the restart.
+            RecorderState::Recording | RecorderState::Resuming => engine.stop_recording(),
+            // Starting is not allowed while the app quits or installs an
+            // update.
             RecorderState::Idle => match gate.enter_start() {
                 Ok(_permit) => engine.start_recording(),
                 Err(why) => Err(EngineFailure::Busy(why.message().into())),

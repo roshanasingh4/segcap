@@ -45,6 +45,8 @@ struct FakeSession {
     on_sealed: Mutex<Option<segcap_capture::config::OnSealed>>,
     failed: AtomicBool,
     error: Mutex<Option<String>>,
+    reason: Mutex<StopReason>,
+    notices: Mutex<Vec<String>>,
     input_logging: Mutex<Vec<bool>>,
 }
 
@@ -101,7 +103,14 @@ impl FakeSession {
 
     /// The pipeline dies, as when the encoder or the capture device fails.
     fn fail(&self, error: &str) {
+        self.fail_with(StopReason::Error, error);
+    }
+
+    /// The pipeline ends itself for `reason`, as the capture crate reports
+    /// a suspend or a lost display.
+    fn fail_with(&self, reason: StopReason, error: &str) {
         *self.error.lock().unwrap() = Some(error.into());
+        *self.reason.lock().unwrap() = reason;
         self.failed.store(true, Ordering::SeqCst);
     }
 }
@@ -118,6 +127,7 @@ impl ActiveRecorder for FakeRecorder {
             encoder_name: Some("Fake H.264".into()),
             hardware_encoder: Some(false),
             process_cpu_percent: Some(3.5),
+            notices: self.0.notices.lock().unwrap().clone(),
             ..RecorderStats::default()
         }
     }
@@ -127,7 +137,7 @@ impl ActiveRecorder for FakeRecorder {
     fn set_input_logging(&self, enabled: bool) {
         self.0.input_logging.lock().unwrap().push(enabled);
     }
-    fn stop(self: Box<Self>) -> anyhow::Result<Option<String>> {
+    fn stop(self: Box<Self>) -> anyhow::Result<StopOutcome> {
         let s = &self.0;
         let last = *s.next.lock().unwrap();
         let sealed = s.write_and_seal(last);
@@ -137,7 +147,10 @@ impl ActiveRecorder for FakeRecorder {
         if let Some(cb) = s.on_sealed.lock().unwrap().as_ref() {
             cb(sealed);
         }
-        Ok(s.error.lock().unwrap().clone())
+        Ok(StopOutcome {
+            reason: *s.reason.lock().unwrap(),
+            error: s.error.lock().unwrap().clone(),
+        })
     }
 }
 
@@ -164,11 +177,45 @@ struct FakeState {
     /// Whether the session started paused, asked the way the capture
     /// pipeline asks: at the moment it goes live.
     paused_when_live: Mutex<Option<bool>>,
+    /// The clocks automatic restarts go by, in seconds: (wall, awake).
+    /// They only move when a test moves them.
+    clocks: Mutex<(u64, u64)>,
+    /// The frame rate the fake session reports, when not the one asked for
+    /// (a software encoder limit).
+    effective_fps: Mutex<Option<u32>>,
+    /// Runs at the end of `start`: the pipeline is live, the engine does
+    /// not have the recorder yet.
+    after_live: Mutex<Option<Hook>>,
+}
+
+impl FakeState {
+    /// Time passes with the machine awake.
+    fn awake_for(&self, secs: u64) {
+        let mut c = self.clocks.lock().unwrap();
+        *c = (c.0 + secs, c.1 + secs);
+    }
+
+    /// The machine sleeps.
+    fn asleep_for(&self, secs: u64) {
+        self.clocks.lock().unwrap().0 += secs;
+    }
+
+    fn starts(&self) -> u32 {
+        self.starts.load(Ordering::SeqCst)
+    }
 }
 
 struct FakeBackend(Arc<FakeState>);
 
 impl RecorderBackend for FakeBackend {
+    fn clocks(&self) -> Clocks {
+        let (wall, awake) = *self.0.clocks.lock().unwrap();
+        Clocks {
+            wall: Duration::from_secs(wall),
+            awake: Duration::from_secs(awake),
+        }
+    }
+
     fn start(&self, cfg: RecorderConfig) -> anyhow::Result<Box<dyn ActiveRecorder>> {
         self.0.starts.fetch_add(1, Ordering::SeqCst);
         if let Some(why) = self.0.refuse.lock().unwrap().clone() {
@@ -189,7 +236,8 @@ impl RecorderBackend for FakeBackend {
         let id = SessionId::new();
         let dir = cfg.data_dir.join("sessions").join(id.to_string());
         std::fs::create_dir_all(&dir)?;
-        cfg.journal.create_session(&meta(id, cfg.fps), &dir)?;
+        let fps = self.0.effective_fps.lock().unwrap().unwrap_or(cfg.fps);
+        cfg.journal.create_session(&meta(id, fps), &dir)?;
         let session = Arc::new(FakeSession {
             journal: cfg.journal,
             id,
@@ -198,10 +246,15 @@ impl RecorderBackend for FakeBackend {
             on_sealed: Mutex::new(cfg.on_sealed),
             failed: AtomicBool::new(false),
             error: Mutex::new(None),
+            reason: Mutex::new(StopReason::Requested),
+            notices: Mutex::new(Vec::new()),
             input_logging: Mutex::new(Vec::new()),
         });
         session.begin(0);
         *self.0.session.lock().unwrap() = Some(session.clone());
+        if let Some(hook) = self.0.after_live.lock().unwrap().as_ref() {
+            hook();
+        }
         Ok(Box::new(FakeRecorder(session)))
     }
 }
@@ -257,6 +310,7 @@ impl Harness {
                 config_dir: self.config_dir(),
                 tokens: Box::new(FileTokenStore::new(&self.config_dir())),
                 recorder,
+                restart: RestartPolicy::default(),
             },
         )
     }
@@ -389,6 +443,8 @@ fn recovery_is_surfaced_at_startup() {
             on_sealed: Mutex::new(None),
             failed: AtomicBool::new(false),
             error: Mutex::new(None),
+            reason: Mutex::new(StopReason::Requested),
+            notices: Mutex::new(Vec::new()),
             input_logging: Mutex::new(Vec::new()),
         };
         crashed.begin(0);
@@ -655,9 +711,11 @@ fn input_logging_toggles_the_live_recorder_and_persists() {
     let mut s = e.settings();
     s.input_logging = true;
     e.save_settings(s, false).unwrap();
+    // The first entry is the choice as it stood when the session went
+    // live (the recorder is always told); the rest are the three changes.
     assert_eq!(
         *h.session().input_logging.lock().unwrap(),
-        [true, false, true]
+        [false, true, false, true]
     );
     e.stop_recording().unwrap();
 
@@ -840,6 +898,10 @@ struct HookedRecorder {
 }
 
 impl RecorderBackend for HookedBackend {
+    fn clocks(&self) -> Clocks {
+        self.fake.clocks()
+    }
+
     fn start(&self, cfg: RecorderConfig) -> anyhow::Result<Box<dyn ActiveRecorder>> {
         (self.hooks.start)();
         Ok(Box::new(HookedRecorder {
@@ -863,7 +925,7 @@ impl ActiveRecorder for HookedRecorder {
     fn set_input_logging(&self, enabled: bool) {
         self.inner.set_input_logging(enabled)
     }
-    fn stop(self: Box<Self>) -> anyhow::Result<Option<String>> {
+    fn stop(self: Box<Self>) -> anyhow::Result<StopOutcome> {
         (self.hooks.stop)();
         self.inner.stop()
     }
@@ -2092,8 +2154,12 @@ fn a_failed_settings_save_leaves_memory_and_recorder_as_they_were() {
     assert_eq!(now.fps, 30);
     assert!(e.status().input_logging);
     assert!(!e.inner.input_paused.load(Ordering::SeqCst));
-    // The recorder was told the new choice, then the old one again.
-    assert_eq!(*h.session().input_logging.lock().unwrap(), [false, true]);
+    // The recorder was told the choice when it went live, then the new
+    // one, then the old one again.
+    assert_eq!(
+        *h.session().input_logging.lock().unwrap(),
+        [true, false, true]
+    );
 
     // A pause is different: it holds even when it cannot be saved.
     assert!(matches!(
@@ -2233,4 +2299,400 @@ fn a_success_body_is_never_repeated_in_an_enrollment_error() {
         },
     );
     assert!(!failure.to_string().contains(TOKEN));
+}
+
+/* ------------------------------------------------------------------ */
+/* Interruptions and automatic restarts                                */
+/* ------------------------------------------------------------------ */
+
+fn wait_state(e: &RealEngine, state: RecorderState) {
+    wait_for(&format!("the engine to be {state:?}"), || {
+        e.status().state == state
+    });
+}
+
+fn link_events(e: &RealEngine, id: SessionId) -> Vec<serde_json::Value> {
+    let core = e.inner.core.as_ref().unwrap();
+    core.reads
+        .events(id)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, kind, _)| kind == "session_continues")
+        .map(|(_, _, detail)| detail)
+        .collect()
+}
+
+#[test]
+fn a_suspend_ends_the_session_quietly_and_a_new_one_starts_after_resume() {
+    let h = Harness::new();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    let first = h.session().id;
+    h.session().seal();
+    h.session()
+        .fail_with(StopReason::Suspend, "the system is suspending");
+
+    // Sealed and stopped, but not an error and not idle.
+    wait_state(&e, RecorderState::Resuming);
+    let st = e.status();
+    assert_eq!(st.resuming.as_deref(), Some("Resuming after sleep"));
+    assert!(st.last_error.is_none(), "{:?}", st.last_error);
+    assert!(h.errors().is_empty());
+    assert_eq!(e.recent_sessions()[0].state, SessionState::Stopped);
+    assert_eq!(st.recent_segments.len(), 2);
+    // A start by hand is refused while the restart is pending.
+    assert!(matches!(e.start_recording(), Err(EngineFailure::Busy(_))));
+
+    // The machine is still on its way to sleep: nothing starts.
+    h.fake.awake_for(2);
+    e.tick_now();
+    assert_eq!(h.fake.starts(), 1);
+    // It slept for an hour and has just come back: devices are settling.
+    h.fake.asleep_for(3600);
+    h.fake.awake_for(1);
+    e.tick_now();
+    assert_eq!(h.fake.starts(), 1);
+    assert_eq!(e.status().state, RecorderState::Resuming);
+    // Settled: a new session records.
+    h.fake.awake_for(3);
+    wait_state(&e, RecorderState::Recording);
+    assert_eq!(h.fake.starts(), 2);
+    let second = h.session().id;
+    assert_ne!(second, first);
+
+    // The new session says which one it continues, and why.
+    let links = link_events(&e, second);
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0]["previous_session_id"], first.to_string());
+    assert_eq!(links[0]["reason"], "suspend");
+    assert!(link_events(&e, first).is_empty());
+    let st = e.status();
+    assert_eq!(st.session_id, Some(second.to_string()));
+    assert!(st.resuming.is_none() && st.last_error.is_none());
+    assert_eq!(
+        st.notices,
+        ["Recording continued in a new session after the computer went to sleep."]
+    );
+    assert!(h.errors().is_empty());
+
+    e.stop_recording().unwrap();
+    let st = e.status();
+    assert_eq!(st.state, RecorderState::Idle);
+    assert!(st.notices.is_empty() && st.last_error.is_none());
+    // Nothing restarts after a stop by the user.
+    h.fake.awake_for(600);
+    e.tick_now();
+    assert_eq!(h.fake.starts(), 2);
+}
+
+#[test]
+fn the_sixth_interruption_in_ten_minutes_stops_with_a_message() {
+    let h = Harness::new();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    for restart in 1..=5u32 {
+        h.session()
+            .fail_with(StopReason::DisplayLost, "the monitor is gone");
+        wait_state(&e, RecorderState::Resuming);
+        assert_eq!(
+            e.status().resuming.as_deref(),
+            Some("Waiting for the display to come back")
+        );
+        h.fake.awake_for(2);
+        wait_state(&e, RecorderState::Recording);
+        assert_eq!(h.fake.starts(), 1 + restart);
+    }
+    assert!(h.errors().is_empty());
+
+    h.session()
+        .fail_with(StopReason::DisplayLost, "the monitor is gone");
+    wait_state(&e, RecorderState::Idle);
+    wait_for("the error event", || !h.errors().is_empty());
+    let st = e.status();
+    let shown = st.last_error.expect("the reason in status");
+    assert!(
+        shown.contains("interrupted more than 5 times in 10 minutes"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("the recorded display was disconnected"),
+        "{shown}"
+    );
+    assert!(shown.contains("Press Record"), "{shown}");
+    assert!(st.resuming.is_none());
+    let errors = h.errors();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].code, "restart_budget_exhausted");
+    assert_eq!(errors[0].message, shown);
+    // And it stays stopped.
+    h.fake.awake_for(120);
+    e.tick_now();
+    assert_eq!(h.fake.starts(), 6);
+    assert_eq!(e.status().state, RecorderState::Idle);
+
+    // The user can always start again; that clears the message.
+    e.start_recording().unwrap();
+    assert!(e.status().last_error.is_none());
+    e.stop_recording().unwrap();
+}
+
+#[test]
+fn a_stop_by_the_user_cancels_a_pending_restart() {
+    let h = Harness::new();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    h.session()
+        .fail_with(StopReason::Suspend, "the system is suspending");
+    wait_state(&e, RecorderState::Resuming);
+
+    e.stop_recording().unwrap();
+    let st = e.status();
+    assert_eq!(st.state, RecorderState::Idle);
+    assert!(st.resuming.is_none() && st.last_error.is_none());
+    // The machine sleeps and wakes: nothing starts.
+    h.fake.asleep_for(3600);
+    h.fake.awake_for(60);
+    e.tick_now();
+    assert_eq!(h.fake.starts(), 1);
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert!(h.errors().is_empty());
+    // Stopping again is refused like any stop while idle.
+    assert!(matches!(e.stop_recording(), Err(EngineFailure::Busy(_))));
+}
+
+#[test]
+fn a_stop_by_the_user_wins_over_a_restart_that_is_already_starting() {
+    let h = Harness::new();
+    let (gate, start) = Gate::new();
+    let e = h.hooked_engine(Hooks {
+        start,
+        ..Hooks::default()
+    });
+    let starter = {
+        let e = e.clone();
+        thread::spawn(move || e.start_recording())
+    };
+    gate.wait_entered();
+    gate.open();
+    starter.join().unwrap().unwrap();
+    let first = h.session().id;
+
+    h.session()
+        .fail_with(StopReason::DeviceLost, "the graphics device was reset");
+    wait_state(&e, RecorderState::Resuming);
+    h.fake.awake_for(2);
+    // The monitor is inside the recorder's start now.
+    wait_for("the restart to begin", || {
+        gate.entered.load(Ordering::SeqCst) == 2
+    });
+    e.stop_recording().unwrap();
+    assert_eq!(e.status().state, RecorderState::Stopping);
+    assert!(matches!(e.start_recording(), Err(EngineFailure::Busy(_))));
+    gate.open();
+
+    // What the restart started is sealed at once; nothing records.
+    wait_state(&e, RecorderState::Idle);
+    assert_eq!(h.fake.starts(), 2);
+    let second = h.session().id;
+    assert_ne!(second, first);
+    let sessions = e.recent_sessions();
+    assert_eq!(sessions[0].session_id, second.to_string());
+    assert_eq!(sessions[0].state, SessionState::Stopped);
+    let st = e.status();
+    assert!(st.last_error.is_none(), "{:?}", st.last_error);
+    assert!(h.errors().is_empty());
+    assert!(lock(&e.inner.rec).active.is_none());
+    h.fake.awake_for(600);
+    thread::sleep(TICK * 3);
+    assert_eq!(h.fake.starts(), 2);
+    assert_eq!(e.status().state, RecorderState::Idle);
+}
+
+#[test]
+fn a_failure_that_a_restart_would_repeat_is_an_error_and_nothing_restarts() {
+    let h = Harness::new();
+    let e = h.engine();
+    for (reason, text) in [
+        (StopReason::Error, "encoder: device removed"),
+        (StopReason::WriteError, "the disk is full"),
+        (
+            StopReason::SegmenterStall,
+            "the disk accepted nothing for 30 s",
+        ),
+    ] {
+        e.start_recording().unwrap();
+        let starts = h.fake.starts();
+        h.session().fail_with(reason, text);
+        wait_state(&e, RecorderState::Idle);
+        let st = e.status();
+        let shown = st.last_error.expect("the failure in status");
+        assert!(shown.contains(text), "{shown}");
+        assert!(shown.starts_with("Recording stopped because of an error"));
+        assert!(st.resuming.is_none());
+        h.fake.awake_for(700);
+        e.tick_now();
+        assert_eq!(h.fake.starts(), starts, "{reason}");
+        assert_eq!(e.status().state, RecorderState::Idle);
+    }
+    wait_for("the error events", || h.errors().len() == 3);
+    assert!(h.errors().iter().all(|e| e.code == "recorder_failed"));
+}
+
+#[test]
+fn a_restart_that_cannot_start_is_retried_with_a_pause_then_given_up() {
+    let h = Harness::new();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    h.session()
+        .fail_with(StopReason::DisplayLost, "the monitor is gone");
+    wait_state(&e, RecorderState::Resuming);
+
+    // The display is not back yet: the attempt fails, the restart stays.
+    *h.fake.refuse.lock().unwrap() = Some("no monitor is attached".into());
+    h.fake.awake_for(2);
+    wait_for("the first attempt", || h.fake.starts() == 2);
+    e.tick_now();
+    let st = e.status();
+    assert_eq!(st.state, RecorderState::Resuming);
+    assert!(st.last_error.is_none() && h.errors().is_empty());
+    // Not hammered: the next attempt comes two seconds later.
+    h.fake.awake_for(1);
+    e.tick_now();
+    assert_eq!(h.fake.starts(), 2);
+    h.fake.awake_for(1);
+    wait_for("the second attempt", || h.fake.starts() == 3);
+    // The display comes back.
+    *h.fake.refuse.lock().unwrap() = None;
+    h.fake.awake_for(4);
+    wait_state(&e, RecorderState::Recording);
+    assert_eq!(h.fake.starts(), 4);
+
+    // Next time it never comes back: after ten minutes of trying the
+    // engine says so and stops trying.
+    h.session()
+        .fail_with(StopReason::DisplayLost, "the monitor is gone");
+    wait_state(&e, RecorderState::Resuming);
+    *h.fake.refuse.lock().unwrap() = Some("no monitor is attached".into());
+    h.fake.awake_for(2);
+    wait_for("an attempt", || h.fake.starts() == 5);
+    h.fake.awake_for(600);
+    wait_state(&e, RecorderState::Idle);
+    wait_for("the error event", || !h.errors().is_empty());
+    let shown = e.status().last_error.expect("the reason in status");
+    assert!(
+        shown.starts_with("Recording could not resume after the recorded display was disconnected"),
+        "{shown}"
+    );
+    assert!(shown.contains("no monitor is attached"), "{shown}");
+    assert_eq!(h.errors()[0].code, "restart_failed");
+    let starts = h.fake.starts();
+    h.fake.awake_for(600);
+    e.tick_now();
+    assert_eq!(h.fake.starts(), starts);
+}
+
+#[test]
+fn status_shows_the_frame_rate_in_effect_and_the_recorder_notices() {
+    let h = Harness::new();
+    let e = h.engine();
+    assert_eq!(e.status().fps, 30);
+    // The software encoder limit halves the rate for this session.
+    *h.fake.effective_fps.lock().unwrap() = Some(15);
+    e.start_recording().unwrap();
+    assert_eq!(e.settings().fps, 30);
+    assert_eq!(e.status().fps, 15);
+    assert!(e.status().notices.is_empty());
+    let notice = "software encoder: recording at 15 fps instead of 30";
+    h.session().notices.lock().unwrap().push(notice.into());
+    e.tick_now();
+    assert_eq!(e.status().notices, [notice]);
+    assert!(e.status().last_error.is_none());
+    e.stop_recording().unwrap();
+    let st = e.status();
+    assert!(st.notices.is_empty());
+    assert_eq!(st.fps, 30);
+}
+
+#[test]
+fn a_pause_during_start_followed_by_a_resume_ends_with_logging_on() {
+    let h = Harness::new();
+    let (before, start) = Gate::new();
+    let (after, live) = Gate::new();
+    *h.fake.after_live.lock().unwrap() = Some(live);
+    let e = h.hooked_engine(Hooks {
+        start,
+        ..Hooks::default()
+    });
+    let starter = {
+        let e = e.clone();
+        thread::spawn(move || e.start_recording())
+    };
+    // Paused while the recorder is starting: the pipeline goes live paused.
+    before.wait_entered();
+    e.set_input_logging(false).unwrap();
+    before.open();
+    after.wait_entered();
+    assert_eq!(*h.fake.paused_when_live.lock().unwrap(), Some(true));
+    // Resumed before the engine has the recorder: there is nobody to tell
+    // yet, and the choice is back to what the recorder was configured with.
+    e.set_input_logging(true).unwrap();
+    after.open();
+    starter.join().unwrap().unwrap();
+
+    // The recorder was told the choice in force when it went live.
+    assert!(e.status().input_logging);
+    assert_eq!(
+        h.session().input_logging.lock().unwrap().last(),
+        Some(&true)
+    );
+    e.stop_recording().unwrap();
+}
+
+#[test]
+fn enrolling_with_the_first_server_again_before_the_restart_goes_back_to_its_folder() {
+    let h = Harness::new();
+    let first = fake_server("sct_first_server_token_0123456789");
+    let second = fake_server("sct_second_server_token_012345678");
+    let (e, id) = engine_with_a_backlog(&h, &first);
+    e.enroll(&second, "good-key-123", true).unwrap();
+    assert_eq!(PathBuf::from(e.settings().data_dir), h.sibling("data-2"));
+    assert!(e.status().restart_required.is_some());
+    assert!(lock(&e.inner.pending_leave).is_some());
+    assert_eq!(abandon_events(&e, id).len(), 1);
+
+    // A change of mind before restarting: no confirmation is needed, since
+    // nothing is left behind any more, and no third folder appears.
+    e.enroll(&first, "good-key-123", false).unwrap();
+    let s = e.settings();
+    assert_eq!(s.server_url, first);
+    assert_eq!(PathBuf::from(&s.data_dir), h.data_dir());
+    assert!(!h.sibling("data-3").exists());
+    assert!(lock(&e.inner.pending_leave).is_none());
+    let st = e.status();
+    assert!(st.restart_required.is_none(), "{:?}", st.restart_required);
+    assert!(st.last_error.is_none(), "{:?}", st.last_error);
+    // The backlog uploads again, to the server it was recorded for.
+    assert!(st.enrolled);
+    assert_eq!(lock(&e.inner.uploader).as_ref().unwrap().server, first);
+    assert_eq!(pending(&e), 2);
+    let core = e.inner.core.as_ref().unwrap();
+    let resumed = core
+        .reads
+        .events(id)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, kind, _)| kind == "backlog_resumed")
+        .count();
+    assert_eq!(resumed, 1);
+    // Recording continues in the same folder without a restart.
+    e.start_recording().unwrap();
+    e.stop_recording().unwrap();
+    h.close(e);
+
+    // And the restart finds everything in place.
+    let e = h.engine();
+    assert_eq!(e.inner.core.as_ref().unwrap().data_dir, h.data_dir());
+    let st = e.status();
+    assert!(st.enrolled && st.last_error.is_none());
+    h.close(e);
 }

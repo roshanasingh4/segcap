@@ -60,7 +60,9 @@ export function recorderView(app: App): View {
   const tc = h("div", { class: "tc big", "aria-hidden": "true" }, "00:00:00:00");
   const tcLive = h("span", { class: "visually-hidden", role: "timer", "aria-live": "off" });
   const sub = h("p", { class: "sub" });
-  const transport = h("section", { class: "unit transport", "aria-label": "Recording" }, recKey, h("div", { class: "readout" }, tc, tcLive, sub));
+  // What the running session wants known that is not an error.
+  const notes = h("p", { class: "priv-warn", hidden: true });
+  const transport = h("section", { class: "unit transport", "aria-label": "Recording" }, recKey, h("div", { class: "readout" }, tc, tcLive, sub, notes));
 
   /* Overhead */
   const cpu = meter("CPU");
@@ -123,9 +125,11 @@ export function recorderView(app: App): View {
     recKey.disabled = true;
     try {
       const recording = app.status.state === "recording";
-      app.status = await app.backend.invoke(recording ? "stop_recording" : "start_recording");
+      // Stop while a restart is pending cancels the restart.
+      const resuming = app.status.state === "resuming";
+      app.status = await app.backend.invoke(recording || resuming ? "stop_recording" : "start_recording");
       const stopped = app.status.enrolled ? "Recording stopped. Remaining segments keep uploading in the background." : "Recording stopped. Not connected to a server: the segments stay on this PC.";
-      app.say(recording ? stopped : "Recording started.");
+      app.say(resuming ? "The recording will not restart. Press Record to start a new one." : recording ? stopped : "Recording started.");
       update(app.status);
     } catch (e) {
       app.fail(e);
@@ -204,6 +208,7 @@ export function recorderView(app: App): View {
 
   const update = (s: Status) => {
     const recording = s.state === "recording";
+    const resuming = s.state === "resuming";
     base = { elapsed: s.elapsed_hns, at: performance.now(), recording, fps: s.fps };
     clock(recording);
     const secs = Math.floor(s.elapsed_hns / 10_000_000);
@@ -215,11 +220,13 @@ export function recorderView(app: App): View {
     if (!banner.hidden !== !!s.recovery || (s.recovery && !banner.childElementCount)) renderBanner(s);
 
     transport.classList.toggle("on-air", recording);
-    recLabel.textContent = recording ? "Stop" : s.state === "starting" ? "Starting" : s.state === "stopping" ? "Stopping" : "Record";
-    recKey.setAttribute("aria-label", recording ? "Stop recording" : "Start recording");
+    recLabel.textContent = recording || resuming ? "Stop" : s.state === "starting" ? "Starting" : s.state === "stopping" ? "Stopping" : "Record";
+    recKey.setAttribute("aria-label", recording ? "Stop recording" : resuming ? "Stop: do not restart the recording" : "Start recording");
     sub.textContent = recording
       ? `Writing segment ${s.current_segment ?? 0}. Closing this window keeps recording in the tray.`
-      : s.state === "stopping"
+      : resuming
+        ? `${s.resuming ?? "Restarting the recording"}. Everything recorded so far is saved; a new session starts on its own. Press Stop to leave it stopped.`
+        : s.state === "stopping"
         ? "Saving the last segment."
         : s.last_error || s.restart_required
           ? [s.last_error, s.restart_required].filter(Boolean).join(" ")
@@ -228,6 +235,9 @@ export function recorderView(app: App): View {
             : s.simulated
               ? "Enroll this device in Settings before recording."
               : "Not connected to a server. Recordings stay on this PC.";
+
+    notes.hidden = !s.notices.length;
+    notes.textContent = s.notices.join(" ");
 
     cpu.set(s.cpu_percent);
     gpu.set(s.gpu_percent);
@@ -249,7 +259,8 @@ export function recorderView(app: App): View {
     // Never claim an upload without a server: say where the segments are.
     backlogLabel.textContent = s.enrolled ? "Backlog" : "Server";
     if (s.enrolled) backlog.textContent = s.backlog_segments ? `${plural(s.backlog_segments, "segment")}, ${bytes(s.backlog_bytes)}` : "Empty. Every sealed segment is uploaded.";
-    else if (s.restart_required) backlog.textContent = `Uploads are off until segcap restarts${s.backlog_segments ? `. ${plural(s.backlog_segments, "segment")}, ${bytes(s.backlog_bytes)}, stay in the current folder` : ""}.`;
+    // "Uploads are off" only makes sense with a server: the device has a name once it is enrolled with one.
+    else if (s.restart_required && s.device_name) backlog.textContent = `Uploads are off until segcap restarts${s.backlog_segments ? `. ${plural(s.backlog_segments, "segment")}, ${bytes(s.backlog_bytes)}, stay in the current folder` : ""}.`;
     else backlog.textContent = `Not connected. Recordings stay on this PC${s.backlog_segments ? `: ${plural(s.backlog_segments, "segment")}, ${bytes(s.backlog_bytes)}` : ""}.`;
     upRate.textContent = s.enrolled && s.backlog_segments && s.upload_rate_bps ? `, uploading at ${rate(s.upload_rate_bps)}` : "";
     upError.hidden = !(s.enrolled && s.upload_error);

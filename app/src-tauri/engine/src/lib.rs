@@ -7,6 +7,7 @@
 //! * [`real`]: the production engine (capture, journal, recovery, uploads).
 //! * [`store`]: settings, the enrollment record and the device token.
 //! * [`binding`]: which server a data folder's recordings belong to.
+//! * [`restart`]: when a recording that was interrupted starts again.
 //! * [`shell`]: pure helpers for the tray and for quitting.
 //! * [`update`]: update decisions (channel, downgrade refusal, staged
 //!   rollout, halt, schedule) and the update state the window shows.
@@ -15,6 +16,7 @@
 pub mod binding;
 pub mod engine;
 pub mod real;
+pub mod restart;
 pub mod shell;
 pub mod store;
 pub mod update;
