@@ -47,6 +47,15 @@
 //! recovery can change codec parameters or break timestamp continuity at
 //! any file boundary. `#EXT-X-INDEPENDENT-SEGMENTS` is not declared: a
 //! fragment cut by the recorder's safety valve may not start on a keyframe.
+//!
+//! A hole in session time between two consecutive verified segments (the
+//! recorder dropped video for a while and declared a `video_gap`; the next
+//! segment starts at its own, later session time) needs nothing more: the
+//! discontinuity tag lets the player continue with the later timestamps,
+//! and no `#EXT-X-GAP` entry is written, because nothing is missing from
+//! storage. Playback runs straight from the last frame before the hole to
+//! the first after it; readers that want session time map each segment by
+//! its own start (the segment list of the API carries it).
 
 use segcap_core::fmp4::FragmentInfo;
 use segcap_core::model::{Hns, SegmentIndex, HNS_PER_SEC};
@@ -396,6 +405,129 @@ mod tests {
 #EXT-X-MEDIA-SEQUENCE:0
 #EXT-X-PLAYLIST-TYPE:EVENT
 ";
+
+    /// A recording with a 40 s hole in its video, made with the recorder's
+    /// own segmenter: (init length, fragments) of each segment after the
+    /// verifier's checks passed on the real files.
+    fn verified_gapped_recording() -> Vec<(u64, Vec<FragmentInfo>)> {
+        use segcap_core::journal::{Journal, JOURNAL_FILE_NAME};
+        use segcap_core::media::{EncodedSample, TrackKind, VideoTrackConfig};
+        use segcap_core::model::{SessionId, SessionMeta, VideoCodec};
+        use segcap_core::segmenter::{Segmenter, SegmenterConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&dir.path().join(JOURNAL_FILE_NAME)).unwrap();
+        let id = SessionId::new();
+        let session_dir = dir.path().join("sessions").join(id.to_string());
+        let meta = SessionMeta {
+            session_id: id,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            device_name: "t".into(),
+            os_version: "t".into(),
+            width: 64,
+            height: 64,
+            fps: 30,
+            video_codec: VideoCodec::H264,
+            encoder_name: "t".into(),
+            hardware_encoder: false,
+            audio: false,
+            input_events: true,
+            segment_target_hns: 4 * S,
+        };
+        journal.create_session(&meta, &session_dir).unwrap();
+        let cfg = SegmenterConfig {
+            session_id: id,
+            dir: session_dir,
+            segment_target: 4 * S,
+            video: VideoTrackConfig {
+                width: 64,
+                height: 64,
+                fps: 30,
+                sps: vec![0x67, 0x42, 0xc0, 0x1e, 0xda],
+                pps: vec![0x68, 0xce, 0x3c, 0x80],
+            },
+            audio: None,
+        };
+        let mut seg = Segmenter::new(cfg, journal.clone()).unwrap();
+        let frame = S / 30;
+        // 6 s of video, 40 s of nothing, 6 s of video.
+        for n in (0..180).chain(1380..1560) {
+            // One length-prefixed non-IDR slice NAL.
+            let mut data = 46u32.to_be_bytes().to_vec();
+            data.push(0x41);
+            data.resize(50, 1);
+            seg.push(EncodedSample {
+                track: TrackKind::Video,
+                pts: n * frame,
+                dts: n * frame,
+                duration: frame,
+                keyframe: n % 30 == 0,
+                data,
+            })
+            .unwrap();
+        }
+        seg.finish().unwrap();
+        journal
+            .segments(id)
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let info = row.info.as_ref().unwrap();
+                let report = segcap_core::fmp4::probe(&row.path).unwrap();
+                let checked = crate::verify::check_report(&report, info)
+                    .unwrap_or_else(|f| panic!("segment {}: {f:?}", row.index));
+                (checked.init_len, checked.fragment_ranges)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_recorded_video_gap_verifies_and_plays_across_the_hole() {
+        // The recorder's own limit is the server's.
+        assert_eq!(
+            crate::verify::MAX_FRAGMENT_HNS,
+            segcap_core::segmenter::MAX_FRAGMENT_HNS
+        );
+        let recorded = verified_gapped_recording();
+        // 0 to 4 s, 4 to 6 s, then 46 to 50 s and 50 to 52 s.
+        assert_eq!(recorded.len(), 4);
+        let segs: Vec<PlaylistSegment> = recorded
+            .into_iter()
+            .enumerate()
+            .map(|(i, (init_len, fragments))| PlaylistSegment {
+                index: i as u32,
+                state: SegState::Verified,
+                init_len: Some(init_len),
+                fragments,
+                gap_hns: None,
+                client_duration_hns: None,
+            })
+            .collect();
+        let before = end_of(&segs[1]).unwrap();
+        let after = first_start(&segs[2]).unwrap();
+        // Frame numbers 180 and 1380 at 30 fps: 6 s and 46 s.
+        assert!((before - 180 * (S / 30)).abs() <= 112, "{before}");
+        assert!((after - 1380 * (S / 30)).abs() <= 112, "{after}");
+        let r = render(&input(&segs, true), uri);
+        // Every file is listed, each after the first behind a discontinuity
+        // (which is what carries the player over the hole); nothing is
+        // reported missing and no entry is longer than the target duration.
+        assert_eq!(r.text.matches("#EXT-X-MAP").count(), 4);
+        assert_eq!(r.text.matches("#EXT-X-DISCONTINUITY").count(), 3);
+        assert!(!r.text.contains("#EXT-X-GAP"), "{}", r.text);
+        assert!(r.new_gaps.is_empty());
+        assert!(r.text.ends_with("#EXT-X-ENDLIST\n"));
+        let mut listed = 0.0;
+        for line in r.text.lines() {
+            if let Some(d) = line.strip_prefix("#EXTINF:") {
+                let d: f64 = d.trim_end_matches(',').parse().unwrap();
+                assert!(d > 0.0 && d <= TARGET_DURATION_SECS as f64, "{line}");
+                listed += d;
+            }
+        }
+        // 12 s of media: the 40 s hole takes no playback time.
+        assert!((listed - 12.0).abs() < 0.01, "{listed}");
+    }
 
     #[test]
     fn golden_finished_with_gap() {

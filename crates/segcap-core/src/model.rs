@@ -301,20 +301,33 @@ pub enum InputEventKind {
     /// track itself is continuous; it holds silence while no endpoint is open.
     AudioEndpoint {
         state: AudioEndpointState,
+        /// A short, stable, non-identifying tag for the endpoint (a hash of
+        /// its device id), so a reader can tell "the same device came back"
+        /// from "another device". Never the device's name: names are
+        /// personal text ("Anna's AirPods") and these events are recorded
+        /// even while input logging is paused.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device: Option<String>,
         /// Endpoint mix format, e.g. `48000 Hz 2 ch F32`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         format: Option<String>,
     },
-    /// Video frames were dropped because the disk writer could not keep up.
-    /// The gap starts at `start_hns` and video resumes with a keyframe
-    /// `duration_hns` later.
+    /// There is no video for a stretch of session time: the disk writer
+    /// could not keep up and frames were dropped, or the capture loop was
+    /// blocked (a driver call that took seconds). The gap starts at
+    /// `start_hns` and video resumes with a keyframe `duration_hns` later,
+    /// in a new segment. `dropped_frames` counts the frame slots lost.
     VideoGap {
         start_hns: Hns,
         duration_hns: Hns,
         dropped_frames: u32,
     },
+    /// A kind this build does not know (written by a newer recorder). Only
+    /// ever produced by reading: readers skip such events, as the API
+    /// contract asks, instead of failing on the whole file. The recorder
+    /// never writes it.
+    #[serde(other)]
+    Unknown,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -410,7 +423,10 @@ pub struct DisplayGeometry {
     /// Whether the mouse cursor is drawn into the video.
     #[serde(default)]
     pub cursor_in_video: bool,
-    /// Keyboard layout id (KLID) at session start, e.g. `00000409`.
+    /// Input locale of the foreground window's thread when this event was
+    /// written, as eight hex digits: layout handle in the high word,
+    /// language id in the low word, e.g. `04090409` (US English). It is a
+    /// snapshot; the user can switch layouts at any time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard_layout: Option<String>,
     /// Local time minus UTC, in minutes, at session start.
@@ -621,6 +637,35 @@ mod tests {
         })
         .unwrap();
         assert_eq!(j, serde_json::json!({"t_hns": 0, "type": "session_locked"}));
+    }
+
+    #[test]
+    fn unknown_event_kinds_are_read_as_unknown_not_as_errors() {
+        // A kind from a newer recorder, with fields this build never saw.
+        let line = r#"{"t_hns":12,"type":"gaze_point","x":0.5,"nested":{"a":[1,2]}}"#;
+        let e: InputEvent = serde_json::from_str(line).unwrap();
+        assert_eq!(e.t_hns, 12);
+        assert_eq!(e.kind, InputEventKind::Unknown);
+        // A whole sidecar with one unknown line in the middle still reads.
+        let file = [
+            r#"{"t_hns":1,"type":"mouse_move","x":1,"y":2}"#,
+            line,
+            r#"{"t_hns":20,"type":"session_locked"}"#,
+        ];
+        let kinds: Vec<InputEventKind> = file
+            .iter()
+            .map(|l| serde_json::from_str::<InputEvent>(l).unwrap().kind)
+            .filter(|k| *k != InputEventKind::Unknown)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                InputEventKind::MouseMove { x: 1, y: 2 },
+                InputEventKind::SessionLocked
+            ]
+        );
+        // A known kind with a broken payload is still an error.
+        assert!(serde_json::from_str::<InputEvent>(r#"{"t_hns":1,"type":"mouse_move"}"#).is_err());
     }
 
     #[test]

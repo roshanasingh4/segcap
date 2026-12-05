@@ -68,9 +68,11 @@ pub const MAX_START_HNS: Hns = 10 * 365 * 24 * 3600 * HNS_PER_SEC;
 
 /// Longest fragment accepted. The playlist's constant
 /// `#EXT-X-TARGETDURATION` is derived from it, so a longer fragment could
-/// never be listed. The recorder cuts fragments after
-/// [`segcap_core::segmenter::MAX_FRAGMENT_SPAN`] (10 s) of samples, plus at
-/// most one frame; 12 s leaves room for frame rates down to 0.5 fps.
+/// never be listed. It equals the longest fragment the recorder writes
+/// ([`segcap_core::segmenter::MAX_FRAGMENT_HNS`]): the recorder cuts a
+/// fragment after 10 s of samples and never holds one frame for more than
+/// 2 s; a longer hole in the video (a declared `video_gap`) ends the
+/// segment instead, so the hole lies between two segments.
 pub const MAX_FRAGMENT_HNS: Hns = crate::playlist::TARGET_DURATION_SECS * HNS_PER_SEC;
 
 /// How much of an events file the verifier parses as JSON Lines. Larger

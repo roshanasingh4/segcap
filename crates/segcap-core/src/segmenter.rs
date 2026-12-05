@@ -17,6 +17,16 @@
 //! - Video must be constant frame rate (CFR) and must not stop: the capture
 //!   side repeats the last frame when the screen is static. Audio is only
 //!   written together with video, so while video stalls audio piles up.
+//! - A video sample more than [`MAX_VIDEO_HOLD`] after the previous one is
+//!   a gap (the capture side dropped video under back-pressure, or its loop
+//!   was blocked). No sample is stretched over a gap: the open segment is
+//!   sealed with its last frame at a normal frame duration, and a new
+//!   segment starts at the next keyframe, at its own session time. The hole
+//!   therefore lies between two segments, never inside a fragment. Video
+//!   after the gap is dropped until that keyframe; audio that falls into
+//!   the hole is dropped, audio after it keeps its session timestamps, so
+//!   audio and video stay in sync. The capture side declares the gap with
+//!   a `video_gap` event.
 //!   Once a video sample has been seen, an audio sample more than
 //!   [`MAX_AUDIO_LEAD`] past the last video sample is rejected with an
 //!   error naming the stall. Before any video (a slow encoder start), up
@@ -30,8 +40,8 @@
 //!   cannot start without an IDR) and audio is held: everything before the
 //!   first video sample (within the bound above), then the last
 //!   [`PRE_KEYFRAME_AUDIO`] once non-keyframes are arriving. At the
-//!   keyframe, held audio older than the keyframe is dropped, so every
-//!   segment starts with video.
+//!   keyframe, held audio older than the keyframe is dropped (also when it
+//!   arrives late), so the recording starts with video.
 //! - A new segment starts at the first video keyframe at or after
 //!   `segment_target` since the current segment began. A new fragment
 //!   (moof+mdat) starts at every video keyframe, and also when the GOP
@@ -72,7 +82,8 @@
 //! - Sample durations: within a fragment each sample lasts until the next
 //!   sample of its track. The last video sample of a GOP is given the
 //!   exact gap to the keyframe that closes the GOP, so fragments and
-//!   segments tile the timeline with no holes. Where no next sample is
+//!   segments tile the timeline with no holes (except across a video gap,
+//!   see the contract above). Where no next sample is
 //!   known (end of recording) the nominal frame duration or 1024 AAC
 //!   samples is used. Segment start and duration are taken from the
 //!   writer's 90 kHz ticks, so they equal what `probe` reports.
@@ -131,6 +142,20 @@ pub const MAX_GOP_BYTES: usize = 64 * 1024 * 1024;
 /// stalled; such audio is rejected.
 pub const MAX_AUDIO_LEAD: Hns = 2 * HNS_PER_SEC;
 
+/// Longest time one video sample may be held for the next. A sample that
+/// arrives later than this after its predecessor is on the far side of a
+/// gap: the open segment is sealed and a new one starts at the next
+/// keyframe. A few skipped frame slots (a busy machine) stay well below
+/// this and only make one frame last longer.
+pub const MAX_VIDEO_HOLD: Hns = 2 * HNS_PER_SEC;
+
+/// Longest fragment this segmenter writes: the safety valve cuts once the
+/// buffered samples span [`MAX_FRAGMENT_SPAN`], and the sample that trips
+/// it starts at most [`MAX_VIDEO_HOLD`] after the one before. Servers must
+/// accept fragments up to this long (segcap-server's limit is exactly
+/// this; one of its tests ties the two together).
+pub const MAX_FRAGMENT_HNS: Hns = MAX_FRAGMENT_SPAN + MAX_VIDEO_HOLD;
+
 /// Audio buffered before the first video sample arrives (encoder start-up),
 /// measured from the oldest buffered sample.
 pub const MAX_AUDIO_BEFORE_VIDEO: Hns = 10 * HNS_PER_SEC;
@@ -171,10 +196,26 @@ pub struct Segmenter {
     last_audio_dts: Option<Hns>,
     /// dts of the first keyframe: the start of recorded media.
     media_start: Option<Hns>,
+    /// Start of the segment that began the recording or followed a gap.
+    /// Audio older than this arrives late from before that start (or from
+    /// inside the hole) and is dropped, so such a segment starts with video.
+    audio_floor: Hns,
     pending_events: VecDeque<InputEvent>,
     events_dropped: u64,
     nominal_video_hns: Hns,
     failed: bool,
+}
+
+/// Where the fragment being flushed ends.
+#[derive(Clone, Copy)]
+enum Cut {
+    /// At the dts of the next video sample: fragments tile with no hole.
+    Next(Hns),
+    /// A gap follows: the last frame keeps a normal duration, and audio and
+    /// events up to the end of that frame go with it.
+    Gap,
+    /// End of the recording: everything buffered goes out.
+    End,
 }
 
 impl Segmenter {
@@ -201,6 +242,7 @@ impl Segmenter {
             last_video_dts: None,
             last_audio_dts: None,
             media_start: None,
+            audio_floor: 0,
             pending_events: VecDeque::new(),
             events_dropped: 0,
             failed: false,
@@ -251,7 +293,9 @@ impl Segmenter {
             }
             TrackKind::Audio => {
                 self.last_audio_dts = Some(sample.dts);
-                self.push_audio(sample);
+                if sample.dts >= self.audio_floor {
+                    self.push_audio(sample);
+                }
                 Ok(None)
             }
         };
@@ -299,25 +343,36 @@ impl Segmenter {
     }
 
     fn push_video(&mut self, sample: EncodedSample) -> anyhow::Result<Option<SealedSegment>> {
+        // A hole in the video: close the segment at the last frame before
+        // it. What follows starts a new segment, like the first one did.
+        let mut sealed = None;
+        let after_gap = self
+            .gop
+            .last()
+            .is_some_and(|prev| sample.dts - prev.dts > MAX_VIDEO_HOLD);
+        if after_gap && self.current.is_some() {
+            self.flush_gop(Cut::Gap)?;
+            sealed = Some(self.seal_current()?);
+        }
         let Some(seg_start) = self.current.as_ref().map(|s| s.start_hns) else {
             if !sample.keyframe {
-                return Ok(None); // cannot start decoding here
+                return Ok(sealed); // cannot start decoding here
             }
-            self.media_start = Some(sample.dts);
+            self.media_start.get_or_insert(sample.dts);
+            self.audio_floor = sample.dts;
             self.audio.retain(|a| a.dts >= sample.dts);
             self.open_segment(sample.dts)?;
             self.gop_bytes = sample.data.len();
             self.gop.push(sample);
-            return Ok(None);
+            return Ok(sealed);
         };
         let valve = self.gop.first().is_some_and(|f| {
             sample.dts - f.dts >= MAX_FRAGMENT_SPAN
                 || self.gop.len() >= MAX_GOP_SAMPLES
                 || self.gop_bytes >= MAX_GOP_BYTES
         });
-        let mut sealed = None;
         if sample.keyframe || valve {
-            self.flush_gop(Some(sample.dts))?;
+            self.flush_gop(Cut::Next(sample.dts))?;
             // Half a frame of tolerance: timestamps quantized to HNS put
             // "exactly target" a few units early (30 frames of 333_333).
             let elapsed = sample.dts - seg_start + self.nominal_video_hns / 2;
@@ -350,6 +405,10 @@ impl Segmenter {
     /// Queue an input event for the segment that covers its time.
     pub fn push_event(&mut self, event: InputEvent) -> anyhow::Result<()> {
         self.ensure_usable()?;
+        // Only ever the result of reading a newer file; never written.
+        if event.kind == crate::model::InputEventKind::Unknown {
+            return Ok(());
+        }
         if self.pending_events.len() >= MAX_PENDING_EVENTS {
             self.pending_events.pop_front();
             if self.events_dropped == 0 {
@@ -366,7 +425,7 @@ impl Segmenter {
         // After a write failure the open segment cannot be sealed safely;
         // leave the session `recording` so crash recovery salvages it.
         self.ensure_usable()?;
-        self.flush_gop(None)?;
+        self.flush_gop(Cut::End)?;
         if self.current.is_none() && !self.pending_events.is_empty() {
             tracing::warn!(
                 count = self.pending_events.len(),
@@ -450,10 +509,9 @@ impl Segmenter {
         }
     }
 
-    /// Write the buffered GOP plus the audio before `next_video_dts` as one
-    /// fragment, then the events before it. `None` (end of recording)
-    /// takes all buffered audio and events.
-    fn flush_gop(&mut self, next_video_dts: Option<Hns>) -> anyhow::Result<()> {
+    /// Write the buffered GOP plus the audio that belongs to it as one
+    /// fragment, then the events up to where it ends (see [`Cut`]).
+    fn flush_gop(&mut self, cut: Cut) -> anyhow::Result<()> {
         if self.gop.is_empty() {
             return Ok(());
         }
@@ -462,15 +520,30 @@ impl Segmenter {
         };
         let mut samples = std::mem::take(&mut self.gop);
         self.gop_bytes = 0;
+        // Where this fragment ends on the session clock; `None` takes all.
+        let mut boundary = None;
         if let Some(last) = samples.last_mut() {
-            if let Some(next) = next_video_dts {
-                // Exact gap to the next keyframe, so segments tile with no holes.
-                last.duration = next - last.dts;
-            } else if last.duration <= 0 {
-                last.duration = self.nominal_video_hns;
+            match cut {
+                Cut::Next(next) => {
+                    // Exact gap to the next keyframe, so segments tile with no holes.
+                    last.duration = next - last.dts;
+                    boundary = Some(next);
+                }
+                Cut::Gap => {
+                    // Never stretched over the hole, whatever the sample says.
+                    if last.duration <= 0 || last.duration > MAX_VIDEO_HOLD {
+                        last.duration = self.nominal_video_hns;
+                    }
+                    boundary = Some(last.dts + last.duration);
+                }
+                Cut::End => {
+                    if last.duration <= 0 {
+                        last.duration = self.nominal_video_hns;
+                    }
+                }
             }
         }
-        let n_audio = match next_video_dts {
+        let n_audio = match boundary {
             Some(b) => self.audio.iter().take_while(|a| a.dts < b).count(),
             None => self.audio.len(),
         };
@@ -483,12 +556,13 @@ impl Segmenter {
         samples.append(&mut audio);
         seg.writer.write_fragment(&samples)?;
 
-        let n_events = match next_video_dts {
+        let n_events = match boundary {
             Some(b) => self
                 .pending_events
                 .iter()
                 // The boundary as the file records it (90 kHz ticks), so an
                 // event always falls inside its segment's journaled span.
+                // Events from inside a gap wait for the segment after it.
                 .take_while(|e| e.t_hns < quantize_hns(b))
                 .count(),
             None => self.pending_events.len(),
@@ -881,6 +955,216 @@ mod tests {
         assert!(a0 >= first * FRAME && a0 - first * FRAME < 1024 * HNS_PER_SEC / 48_000);
     }
 
+    /// (track id, base decode time in HNS) of every track fragment in a
+    /// file, in file order.
+    fn track_starts(path: &std::path::Path) -> Vec<(u32, Hns)> {
+        let data = std::fs::read(path).unwrap();
+        let find = |from: usize, tag: &[u8]| {
+            (from..data.len().saturating_sub(4)).find(|&i| data[i..].starts_with(tag))
+        };
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Some(tfhd) = find(at, b"tfhd") {
+            let track = u32::from_be_bytes(data[tfhd + 8..tfhd + 12].try_into().unwrap());
+            let tfdt = find(tfhd, b"tfdt").unwrap();
+            let ticks = u64::from_be_bytes(data[tfdt + 8..tfdt + 16].try_into().unwrap()) as i64;
+            let scale = if track == crate::fmp4::VIDEO_TRACK_ID {
+                i64::from(crate::fmp4::VIDEO_TIMESCALE)
+            } else {
+                48_000
+            };
+            out.push((track, ticks * HNS_PER_SEC / scale));
+            at = tfdt + 4;
+        }
+        out
+    }
+
+    /// What a server checks for every uploaded segment, on the real file:
+    /// the journal row equals the probe, fragments tile inside the segment
+    /// and none is longer than the accepted limit.
+    fn assert_acceptable(row: &crate::journal::SegmentRow) -> crate::fmp4::ProbeReport {
+        let info = row.info.as_ref().unwrap();
+        let p = probe(&row.path).unwrap();
+        assert_eq!(p.complete_len, info.size_bytes);
+        assert_eq!(p.start_hns, info.start_hns);
+        assert_eq!(p.duration_hns, info.duration_hns);
+        assert_eq!(p.fragment_ranges.len(), p.fragments as usize);
+        assert!(p.fragments > 0);
+        let mut next = info.start_hns;
+        for f in &p.fragment_ranges {
+            assert!(
+                f.duration_hns > 0 && f.duration_hns <= MAX_FRAGMENT_HNS,
+                "segment {}: fragment of {} HNS",
+                row.index,
+                f.duration_hns
+            );
+            // One 90 kHz tick of rounding at most.
+            assert!((f.start_hns - next).abs() <= 112, "segment {}", row.index);
+            next = f.start_hns + f.duration_hns;
+        }
+        p
+    }
+
+    /// Feed video frames `frames` (30 fps slot numbers) with audio that
+    /// never stops: audio frame `k` is pushed once video has passed it,
+    /// and audio the segmenter rejects (too far ahead of stalled video) is
+    /// dropped, as the capture gate does.
+    fn feed_with_running_audio(
+        seg: &mut Segmenter,
+        frames: impl Iterator<Item = i64>,
+        k: &mut i64,
+        key: impl Fn(i64) -> bool,
+    ) -> Vec<SealedSegment> {
+        let mut out = Vec::new();
+        for n in frames {
+            // Audio is produced in real time, whether or not video was.
+            while audio(*k).dts + 500_000 <= n * FRAME {
+                let _ = seg.push(audio(*k));
+                *k += 1;
+            }
+            let mut v = video(n);
+            v.keyframe = key(n);
+            v.duration = FRAME;
+            out.extend(seg.push(v).unwrap());
+        }
+        out
+    }
+
+    #[test]
+    fn fragment_limit_covers_the_valve_and_one_held_frame() {
+        assert_eq!(MAX_FRAGMENT_HNS, 12 * HNS_PER_SEC);
+        // A frame held for the longest time that is not a gap, right where
+        // the valve cuts: the fragment is still within the limit.
+        let (_d, j, mut seg) = setup(600, false);
+        let id = seg.cfg.session_id;
+        let mut v = video(0);
+        seg.push(v.clone()).unwrap();
+        let mut t = 0;
+        // Never a keyframe again, every frame held just under the limit.
+        while t < 40 * HNS_PER_SEC {
+            t += MAX_VIDEO_HOLD;
+            v.dts = t;
+            v.pts = t;
+            v.keyframe = false;
+            seg.push(v.clone()).unwrap();
+        }
+        seg.finish().unwrap().unwrap();
+        let rows = j.segments(id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_acceptable(&rows[0]);
+    }
+
+    #[test]
+    fn a_video_gap_falls_between_segments_and_av_stay_in_sync() {
+        // 20 s segments, so only the gap can explain a cut.
+        let (_d, j, mut seg) = setup(20, true);
+        let id = seg.cfg.session_id;
+        let mut k = 0;
+        let key = |n: i64| n % 30 == 0;
+        // 2.5 s of video, then nothing for 40 s (far longer than any
+        // fragment a server accepts), then video again from a keyframe.
+        let before = 75;
+        let resume = 30 * 42 + 15;
+        let mut sealed = feed_with_running_audio(&mut seg, 0..before, &mut k, key);
+        assert!(sealed.is_empty());
+        seg.push_event(InputEvent {
+            t_hns: 2 * HNS_PER_SEC,
+            kind: InputEventKind::MouseMove { x: 1, y: 1 },
+        })
+        .unwrap();
+        // An event from inside the hole, and the declaration of the gap,
+        // stamped at the resume time.
+        seg.push_event(InputEvent {
+            t_hns: 10 * HNS_PER_SEC,
+            kind: InputEventKind::MouseMove { x: 2, y: 2 },
+        })
+        .unwrap();
+        seg.push_event(InputEvent {
+            t_hns: resume * FRAME,
+            kind: InputEventKind::VideoGap {
+                start_hns: before * FRAME,
+                duration_hns: (resume - before) * FRAME,
+                dropped_frames: (resume - before) as u32,
+            },
+        })
+        .unwrap();
+        // The first frames after the gap are not keyframes: nothing can be
+        // decoded from them, so they are dropped. The keyframe that follows
+        // opens the next segment.
+        let key_after = |n: i64| n >= resume + 5 && (n == resume + 5 || n % 30 == 0);
+        sealed.extend(feed_with_running_audio(
+            &mut seg,
+            resume..resume + 100,
+            &mut k,
+            key_after,
+        ));
+        assert_eq!(sealed.iter().map(|s| s.index).collect::<Vec<_>>(), vec![0]);
+        assert_eq!(seg.finish().unwrap().unwrap().index, 1);
+
+        let rows = j.segments(id).unwrap();
+        assert_eq!(rows.len(), 2);
+        let (a, b) = (&rows[0], &rows[1]);
+        let (pa, pb) = (assert_acceptable(a), assert_acceptable(b));
+        let (ia, ib) = (a.info.as_ref().unwrap(), b.info.as_ref().unwrap());
+        // The segment before the gap ends one normal frame after its last
+        // sample; nothing was stretched over the hole.
+        assert_eq!(ia.start_hns, 0);
+        assert!((ia.start_hns + ia.duration_hns - before * FRAME).abs() <= 112);
+        assert_eq!(pa.video_samples, before as u32);
+        // The segment after it starts at the resume keyframe, at its own
+        // session time: the hole lies between the two.
+        let start_b = (resume + 5) * FRAME;
+        assert!((ib.start_hns - start_b).abs() <= 112);
+        assert_eq!(pb.video_samples, 95);
+
+        // Audio: present on both sides, nothing from inside the hole, and
+        // after the gap it starts with the video (within one AAC frame),
+        // on the same session clock.
+        let aac = 1024 * HNS_PER_SEC / 48_000;
+        let audio_starts = |row: &crate::journal::SegmentRow| -> Vec<Hns> {
+            track_starts(&row.path)
+                .into_iter()
+                .filter(|(track, _)| *track == crate::fmp4::AUDIO_TRACK_ID)
+                .map(|(_, t)| t)
+                .collect()
+        };
+        let (aa, ab) = (audio_starts(a), audio_starts(b));
+        assert!(pa.audio_samples > 100 && pb.audio_samples > 100);
+        assert!(aa.iter().all(|t| *t < before * FRAME));
+        assert!(ab[0] >= start_b - 250 && ab[0] - start_b < aac, "{}", ab[0]);
+        // The audio the first segment holds reaches the end of its video:
+        // about 2.5 s of AAC frames.
+        let expected = (before * FRAME / aac) as u32;
+        assert!(pa.audio_samples + 3 >= expected && pa.audio_samples <= expected + 1);
+
+        // Events: the one before the gap is in the first sidecar; the one
+        // from inside the hole and the declaration open the second.
+        let times = |row: &crate::journal::SegmentRow| -> Vec<Hns> {
+            std::fs::read_to_string(&row.events_path)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str::<InputEvent>(l).unwrap().t_hns)
+                .collect()
+        };
+        assert_eq!(times(a), vec![2 * HNS_PER_SEC]);
+        assert_eq!(times(b), vec![10 * HNS_PER_SEC, resume * FRAME]);
+    }
+
+    #[test]
+    fn a_short_stall_only_holds_a_frame() {
+        // Skipped slots (a busy machine) below the limit do not cut.
+        let (_d, j, mut seg) = setup(20, false);
+        let id = seg.cfg.session_id;
+        for n in (0..45).chain(100..160) {
+            seg.push(video(n)).unwrap();
+        }
+        seg.finish().unwrap().unwrap();
+        let rows = j.segments(id).unwrap();
+        assert_eq!(rows.len(), 1);
+        let p = assert_acceptable(&rows[0]);
+        assert_eq!(p.duration_hns / FRAME, 160);
+    }
+
     #[test]
     fn video_stall_rejects_audio_without_side_effects() {
         let (_d, _j, mut seg) = setup(60, true);
@@ -897,8 +1181,9 @@ mod tests {
         let queued = seg.audio.len();
         assert!(seg.push(audio(k)).is_err());
         assert_eq!(seg.audio.len(), queued);
-        // Video resumes: the same audio sample is accepted.
-        seg.push(video(70)).unwrap();
+        // Video resumes (within the time one frame may be held): the same
+        // audio sample is accepted.
+        seg.push(video(55)).unwrap();
         seg.push(audio(k)).unwrap();
         assert!(seg.finish().unwrap().is_some());
     }
