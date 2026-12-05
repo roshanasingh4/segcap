@@ -137,8 +137,11 @@ async fn start_recording(app: AppHandle, state: State<'_, AppState>) -> CmdResul
 #[tauri::command]
 async fn stop_recording(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Status> {
     let engine = state.engine.clone();
-    blocking(move || engine.stop_recording()).await?;
+    let stopped = blocking(move || engine.stop_recording()).await;
+    // A stop that ends with an error has still stopped: the tray and the
+    // window follow the state either way.
     after_state_change(&app);
+    stopped?;
     Ok(state.status())
 }
 

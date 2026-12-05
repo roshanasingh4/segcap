@@ -2233,6 +2233,53 @@ fn the_monitor_survives_a_panicking_pass() {
 }
 
 #[test]
+fn a_failure_is_reported_before_the_journal_is_read_again() {
+    let h = Harness::new();
+    // What the status said at the moment the error event arrived.
+    type AtError = (RecorderState, Option<String>, u32);
+    let seen: Arc<Mutex<Vec<AtError>>> = Arc::default();
+    let engine: Arc<Mutex<Option<Arc<RealEngine>>>> = Arc::default();
+    let (at_error, shared) = (seen.clone(), engine.clone());
+    let e = Arc::new(RealEngine::with_parts(
+        Arc::new(move |event| {
+            let engine = shared.lock().unwrap().clone();
+            if let (EngineEvent::Error(_), Some(e)) = (&event, engine) {
+                let st = e.status();
+                at_error
+                    .lock()
+                    .unwrap()
+                    .push((st.state, st.last_error, st.backlog_segments));
+            }
+        }),
+        EngineParts {
+            config_dir: h.config_dir(),
+            tokens: Box::new(FileTokenStore::new(&h.config_dir())),
+            recorder: Box::new(FakeBackend(h.fake.clone())),
+            restart: RestartPolicy::default(),
+        },
+    ));
+    *engine.lock().unwrap() = Some(e.clone());
+    e.start_recording().unwrap();
+    assert_eq!(e.status().backlog_segments, 0);
+    h.session().fail("encoder: device removed");
+    wait_for("the error event", || !seen.lock().unwrap().is_empty());
+
+    // The state was already settled when the event went out, and the
+    // segment the stop sealed had not been counted yet: the event does not
+    // wait for the journal reads that follow a stop.
+    let (state, last_error, backlog) = seen.lock().unwrap()[0].clone();
+    assert_eq!(state, RecorderState::Idle);
+    assert!(last_error.is_some_and(|m| m.contains("encoder: device removed")));
+    assert_eq!(backlog, 0);
+    wait_for("the sealed segment to be counted", || {
+        e.status().backlog_segments == 1
+    });
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // The sink no longer keeps the engine alive.
+    *engine.lock().unwrap() = None;
+}
+
+#[test]
 fn the_instance_guard_is_free_as_soon_as_it_is_dropped() {
     let dir = tempfile::tempdir().unwrap();
     // No waiting between the two: dropping joins the thread that owns the

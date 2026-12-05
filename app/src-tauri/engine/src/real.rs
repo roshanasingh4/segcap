@@ -353,8 +353,6 @@ impl Drop for TransitionGuard<'_> {
 struct Finished {
     /// The sentence that became `last_error`, if there is one.
     message: Option<String>,
-    /// The code of the error event that goes with it.
-    code: &'static str,
 }
 
 /// Who ended a recording.
@@ -1197,11 +1195,21 @@ impl Inner {
             }
         }
         guard.disarm();
+        // The state is settled and no lock is held: say so now. The journal
+        // reads below can be slow, and nothing in them may delay or lose
+        // the error. A user's stop returns its error instead.
+        if let (StoppedBy::Monitor, Some(message)) = (by, &message) {
+            self.emit(EngineEvent::Error(EngineError {
+                code: code.into(),
+                message: message.clone(),
+            }));
+        }
+        self.emit(EngineEvent::StateChanged);
         self.refresh_tiles();
         self.refresh_local_backlog();
         // The session changed state: let the server know soon.
         self.notify_uploader();
-        Finished { message, code }
+        Finished { message }
     }
 
     /// What must hold before a recording may begin, checked under
@@ -1430,7 +1438,6 @@ impl Inner {
                     rec.view = Some(view);
                     drop(rec);
                     self.finish_stop(active, guard, StoppedBy::User);
-                    self.emit(EngineEvent::StateChanged);
                     return;
                 }
                 let id = view.id;
@@ -1501,14 +1508,8 @@ impl Inner {
             // Armed before anything else can fail: `stopping` never sticks.
             let guard = TransitionGuard::arm(self, STOP_INTERNAL_ERROR);
             self.emit(EngineEvent::StateChanged);
-            let done = self.finish_stop(active, guard, StoppedBy::Monitor);
-            if let Some(message) = done.message {
-                self.emit(EngineEvent::Error(EngineError {
-                    code: done.code.into(),
-                    message,
-                }));
-            }
-            self.emit(EngineEvent::StateChanged);
+            // Emits the error, if there is one, and the new state.
+            self.finish_stop(active, guard, StoppedBy::Monitor);
         }
 
         // 1b. A pending restart whose moment has come. Looked at on every
