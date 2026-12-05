@@ -484,6 +484,7 @@ struct PlaylistDbRow {
     gap_hns: Option<i64>,
     init_len: Option<i64>,
     fragments: Option<SqlJson<Vec<FragmentInfo>>>,
+    video_expired: bool,
 }
 
 /// Most fragments one playlist response lists. At the recorder's default
@@ -768,7 +769,8 @@ pub async fn playlist(
     let mut cursor = from as i32;
     'read: while cursor < final_through {
         let rows: Vec<PlaylistDbRow> = sqlx::query_as(
-            "SELECT idx, state, duration_hns, gap_hns, init_len, fragments
+            "SELECT idx, state, duration_hns, gap_hns, init_len, fragments,
+                    video_expired_at IS NOT NULL AS video_expired
                FROM segments
               WHERE session_id = $1 AND idx >= $2 AND idx < $3
               ORDER BY idx LIMIT $4",
@@ -790,6 +792,7 @@ pub async fn playlist(
                 fragments: r.fragments.map(|f| f.0).unwrap_or_default(),
                 gap_hns: r.gap_hns,
                 client_duration_hns: r.duration_hns,
+                video_expired: r.video_expired,
             };
             if seg.state == SegState::Verified {
                 if segments.is_empty() && from > 0 && seg.index != from {

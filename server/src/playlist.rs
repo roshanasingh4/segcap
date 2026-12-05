@@ -6,6 +6,18 @@
 //! earlier one (ignoring `#EXT-X-ENDLIST`, which is only ever added). The
 //! property test at the bottom checks this over random histories.
 //!
+//! One thing changes lines that were already published, and it is not a
+//! state change: retention deleting a segment's file (`video_expired`,
+//! see `lifecycle.rs`). The file's entries then become `#EXT-X-GAP`
+//! entries, one for each of its fragments with the same durations, and
+//! its `#EXT-X-MAP` goes. The number of media segments, their durations
+//! and the number of discontinuities stay what they were, so media
+//! sequence numbers, discontinuity sequence numbers and every position
+//! on the timeline are the same before and after: a player that reloads
+//! the playlist finds each segment it knew at the same place, some of
+//! them now marked as gaps. Without this the playlist would keep
+//! pointing at a file that answers 410.
+//!
 //! How that is achieved:
 //! - The header is constant. `#EXT-X-TARGETDURATION` is
 //!   [`TARGET_DURATION_SECS`], and the verifier rejects any fragment longer
@@ -112,6 +124,9 @@ pub struct PlaylistSegment {
     /// Lost segments: the client's duration, if it sealed the segment
     /// before losing it. Only used for a trailing gap of an ended session.
     pub client_duration_hns: Option<Hns>,
+    /// Verified segments: retention deleted the file. Its fragments are
+    /// listed as gaps.
+    pub video_expired: bool,
 }
 
 pub struct PlaylistInput<'a> {
@@ -139,7 +154,12 @@ pub struct Rendered {
 
 enum Entry<'a> {
     Media(&'a PlaylistSegment),
-    Gap { index: SegmentIndex, duration: Hns },
+    /// A verified segment whose file retention deleted.
+    Expired(&'a PlaylistSegment),
+    Gap {
+        index: SegmentIndex,
+        duration: Hns,
+    },
 }
 
 fn first_start(s: &PlaylistSegment) -> Option<Hns> {
@@ -185,7 +205,12 @@ pub fn render(input: &PlaylistInput<'_>, media_uri: impl Fn(SegmentIndex) -> Str
         };
         match seg.state {
             SegState::Verified if is_listable(seg) => {
-                entries.push(Entry::Media(seg));
+                // The same place on the timeline either way.
+                entries.push(if seg.video_expired {
+                    Entry::Expired(seg)
+                } else {
+                    Entry::Media(seg)
+                });
                 prev_end = end_of(seg).unwrap_or(prev_end);
                 let Some(next_pos) = pos.checked_add(1) else {
                     break;
@@ -205,6 +230,8 @@ pub fn render(input: &PlaylistInput<'_>, media_uri: impl Fn(SegmentIndex) -> Str
                 let Some(after) = after else {
                     break; // the index space is exhausted; nothing can follow
                 };
+                // Its probed start closes the hole whether or not its
+                // file still exists.
                 let next = by_index.get(&after).copied().filter(|s| is_listable(s));
                 let durations: Vec<Hns> = if let Some(next) = next {
                     // The hole between our neighbours, shared by the run.
@@ -254,18 +281,24 @@ pub fn render(input: &PlaylistInput<'_>, media_uri: impl Fn(SegmentIndex) -> Str
     // looking again for each gap would be quadratic.
     let first_media: Option<&PlaylistSegment> = entries.iter().find_map(|e| match e {
         Entry::Media(seg) => Some(*seg),
-        Entry::Gap { .. } => None,
+        Entry::Expired(_) | Entry::Gap { .. } => None,
     });
     // The file whose map is in effect, if any.
     let mut map_of: Option<SegmentIndex> = None;
+    // Segment files listed so far, expired ones included. A discontinuity
+    // precedes every file but the first, whether or not the file still
+    // exists: expiry must not change how many there are.
+    let mut files = 0usize;
     for e in &entries {
         match e {
             Entry::Media(seg) => {
                 let uri = media_uri(seg.index);
+                if files > 0 {
+                    out.push_str("#EXT-X-DISCONTINUITY\n");
+                }
+                files += 1;
+                // Already in effect if a leading gap borrowed it.
                 if map_of != Some(seg.index) {
-                    if map_of.is_some() {
-                        out.push_str("#EXT-X-DISCONTINUITY\n");
-                    }
                     write_map(&mut out, &uri, seg);
                     map_of = Some(seg.index);
                 }
@@ -273,6 +306,27 @@ pub fn render(input: &PlaylistInput<'_>, media_uri: impl Fn(SegmentIndex) -> Str
                     let _ = writeln!(out, "#EXTINF:{},", secs(f.duration_hns.max(0)));
                     let _ = writeln!(out, "#EXT-X-BYTERANGE:{}@{}", f.len, f.offset);
                     let _ = writeln!(out, "{uri}");
+                }
+            }
+            Entry::Expired(seg) => {
+                if files > 0 {
+                    out.push_str("#EXT-X-DISCONTINUITY\n");
+                }
+                files += 1;
+                // Its own map is gone with the file. Like a leading gap,
+                // leading expired entries borrow the map of the first
+                // file that is still there.
+                if map_of.is_none() {
+                    if let Some(next) = first_media {
+                        write_map(&mut out, &media_uri(next.index), next);
+                        map_of = Some(next.index);
+                    }
+                }
+                let index = seg.index;
+                for (p, f) in seg.fragments.iter().enumerate() {
+                    out.push_str("#EXT-X-GAP\n");
+                    let _ = writeln!(out, "#EXTINF:{},", secs(f.duration_hns.max(0)));
+                    let _ = writeln!(out, "expired-{index:06}-{p}.mp4");
                 }
             }
             Entry::Gap { index, duration } => {
@@ -370,6 +424,7 @@ mod tests {
             ],
             gap_hns: None,
             client_duration_hns: None,
+            video_expired: false,
         }
     }
 
@@ -381,6 +436,7 @@ mod tests {
             fragments: vec![],
             gap_hns: None,
             client_duration_hns: None,
+            video_expired: false,
         }
     }
 
@@ -501,6 +557,7 @@ mod tests {
                 fragments,
                 gap_hns: None,
                 client_duration_hns: None,
+                video_expired: false,
             })
             .collect();
         let before = end_of(&segs[1]).unwrap();
@@ -746,6 +803,115 @@ segments/1/media
         let r = render_bounded(&input(&segs, true));
         assert_eq!(r.new_gaps, vec![(1, MAX_GAP_HNS)]);
         assert_eq!(r.text.matches("#EXT-X-GAP").count(), 360);
+    }
+
+    /// The lines of `text` that are media segment URIs, with the gap flag
+    /// and duration of each.
+    fn media_lines(text: &str) -> Vec<(bool, String)> {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut out = Vec::new();
+        let mut gap = false;
+        let mut inf = String::new();
+        for l in lines {
+            if l == "#EXT-X-GAP" {
+                gap = true;
+            } else if let Some(d) = l.strip_prefix("#EXTINF:") {
+                inf = d.to_owned();
+            } else if !l.starts_with('#') {
+                out.push((gap, std::mem::take(&mut inf)));
+                gap = false;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn an_expired_file_is_listed_as_gaps_in_place() {
+        let segs = vec![verified(0, 0), verified(1, 4 * S), verified(2, 8 * S)];
+        let before = render(&input(&segs, false), uri);
+        let mut expired = segs.clone();
+        expired[1].video_expired = true;
+        let after = render(&input(&expired, false), uri);
+        assert_eq!(
+            after.text,
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:12\n\
+             #EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n\
+             #EXT-X-MAP:URI=\"segments/0/media\",BYTERANGE=\"700@0\"\n\
+             #EXTINF:2.0000000,\n#EXT-X-BYTERANGE:1000@700\nsegments/0/media\n\
+             #EXTINF:2.0000000,\n#EXT-X-BYTERANGE:1200@1700\nsegments/0/media\n\
+             #EXT-X-DISCONTINUITY\n\
+             #EXT-X-GAP\n#EXTINF:2.0000000,\nexpired-000001-0.mp4\n\
+             #EXT-X-GAP\n#EXTINF:2.0000000,\nexpired-000001-1.mp4\n\
+             #EXT-X-DISCONTINUITY\n\
+             #EXT-X-MAP:URI=\"segments/2/media\",BYTERANGE=\"700@0\"\n\
+             #EXTINF:2.0000000,\n#EXT-X-BYTERANGE:1000@700\nsegments/2/media\n\
+             #EXTINF:2.0000000,\n#EXT-X-BYTERANGE:1200@1700\nsegments/2/media\n"
+        );
+        // Nothing points at the deleted file any more.
+        assert!(!after.text.contains("segments/1/media"));
+        // Same segments at the same places, same number of discontinuities.
+        let (b, a) = (media_lines(&before.text), media_lines(&after.text));
+        assert_eq!(b.len(), a.len());
+        for (i, (b, a)) in b.iter().zip(&a).enumerate() {
+            assert_eq!(b.1, a.1, "duration of media segment {i}");
+            assert_eq!(a.0, (2..4).contains(&i), "gap flag of media segment {i}");
+        }
+        let discs = |t: &str| t.matches("#EXT-X-DISCONTINUITY").count();
+        assert_eq!(discs(&before.text), discs(&after.text));
+        assert!(after.new_gaps.is_empty());
+    }
+
+    #[test]
+    fn expiry_keeps_counts_wherever_it_falls() {
+        // Every subset of four files expired, with a lost segment among
+        // them and after a leading gap.
+        let base = vec![
+            other(0, SegState::Lost),
+            verified(1, 4 * S),
+            verified(2, 8 * S),
+            other(3, SegState::Lost),
+            verified(4, 20 * S),
+            verified(5, 24 * S),
+        ];
+        let live = render(&input(&base, false), uri);
+        let files = [1usize, 2, 4, 5];
+        for mask in 1u32..16 {
+            let mut segs = base.clone();
+            for (bit, &i) in files.iter().enumerate() {
+                segs[i].video_expired = mask & (1 << bit) != 0;
+            }
+            let r = render(&input(&segs, false), uri);
+            let (b, a) = (media_lines(&live.text), media_lines(&r.text));
+            assert_eq!(b.len(), a.len(), "mask {mask}");
+            assert!(
+                b.iter().zip(&a).all(|(b, a)| b.1 == a.1),
+                "durations, mask {mask}"
+            );
+            assert_eq!(
+                live.text.matches("#EXT-X-DISCONTINUITY").count(),
+                r.text.matches("#EXT-X-DISCONTINUITY").count(),
+                "mask {mask}"
+            );
+            // Lost segments keep the gap they were given.
+            assert_eq!(live.new_gaps, r.new_gaps, "mask {mask}");
+            for (bit, &i) in files.iter().enumerate() {
+                let expired = mask & (1 << bit) != 0;
+                assert_eq!(
+                    r.text.contains(&format!("segments/{i}/media")),
+                    !expired,
+                    "file {i}, mask {mask}"
+                );
+            }
+            // A map is declared before the first entry that needs one,
+            // and never for a deleted file.
+            if mask != 15 {
+                let first_uri = r.text.lines().position(|l| !l.starts_with('#')).unwrap();
+                let first_map = r.text.lines().position(|l| l.starts_with("#EXT-X-MAP"));
+                assert!(first_map.is_some_and(|m| m < first_uri), "mask {mask}");
+            } else {
+                assert!(!r.text.contains("#EXT-X-MAP"));
+            }
+        }
     }
 
     /// A verified segment whose fragments start (and end past) i64::MAX.
