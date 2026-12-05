@@ -72,6 +72,31 @@ pub struct StorageConfig {
     /// to the database, and it is never shorter than the presigned URL
     /// lifetime, so no URL that could still write the key is alive.
     pub orphan_min_age: Duration,
+    /// The age threshold for an object under `verified/` that no row
+    /// explains: no session or segment row, or a copy of an upload the
+    /// row does not hold (`SEGCAP_STORAGE_ORPHAN_COPY_MIN_AGE_SECS`).
+    /// Much longer than `orphan_min_age`, never shorter: such an object
+    /// was a verified recording once, and if rows are missing by mistake
+    /// (a restored or wrong database) this is the time there is to
+    /// notice.
+    pub orphan_copy_min_age: Duration,
+    /// Most objects under `verified/` that no row explains before a run
+    /// refuses to delete any of them (`SEGCAP_STORAGE_MAX_ORPHAN_COPIES`).
+    /// Verified copies without rows are rare when things are right (a
+    /// verifier that died between its copy and its verdict) and many
+    /// when the database is not the one the bucket belongs to.
+    pub max_orphan_copies: u64,
+    /// The same limit as a share of all objects under `verified/`, in
+    /// percent (`SEGCAP_STORAGE_MAX_ORPHAN_COPY_PERCENT`). Either limit
+    /// refuses.
+    pub max_orphan_copy_percent: u64,
+    /// One-time confirmation that a bucket which already holds objects
+    /// but no deployment marker belongs to this database
+    /// (`SEGCAP_STORAGE_ADOPT_BUCKET`, the database's deployment id). The
+    /// job then writes the marker. Also re-binds a bucket after a
+    /// deliberate restore. `None`: an unmarked, non-empty bucket is never
+    /// deleted from.
+    pub adopt_bucket: Option<uuid::Uuid>,
     /// A multipart upload that a `pending` segment still refers to is
     /// aborted once both the upload and the segment's last upload start
     /// are older than this (`SEGCAP_STORAGE_MULTIPART_MAX_AGE_SECS`). The
@@ -101,6 +126,10 @@ impl Default for StorageConfig {
             mode: StorageJobMode::DryRun,
             interval: Duration::from_secs(3600),
             orphan_min_age: Duration::from_secs(24 * 3600),
+            orphan_copy_min_age: Duration::from_secs(30 * 24 * 3600),
+            max_orphan_copies: 100,
+            max_orphan_copy_percent: 10,
+            adopt_bucket: None,
             multipart_max_age: Duration::from_secs(7 * 24 * 3600),
             failed_grace: Duration::from_secs(7 * 24 * 3600),
             retention_video: None,
@@ -371,6 +400,17 @@ impl Config {
             ds.orphan_min_age.as_secs().max(age_floor),
             age_floor..=YEAR_SECS,
         )?;
+        let orphan_copy_min_age = num(
+            "SEGCAP_STORAGE_ORPHAN_COPY_MIN_AGE_SECS",
+            ds.orphan_copy_min_age.as_secs().max(orphan_min_age),
+            orphan_min_age..=YEAR_SECS,
+        )?;
+        let adopt_bucket = match opt("SEGCAP_STORAGE_ADOPT_BUCKET") {
+            None => None,
+            Some(v) => Some(v.parse::<uuid::Uuid>().context(
+                "SEGCAP_STORAGE_ADOPT_BUCKET must be the deployment id of this database (a UUID)",
+            )?),
+        };
         let multipart_max_age = num(
             "SEGCAP_STORAGE_MULTIPART_MAX_AGE_SECS",
             ds.multipart_max_age.as_secs().max(orphan_min_age),
@@ -415,6 +455,18 @@ impl Config {
                 60..=YEAR_SECS,
             )?),
             orphan_min_age: Duration::from_secs(orphan_min_age),
+            orphan_copy_min_age: Duration::from_secs(orphan_copy_min_age),
+            max_orphan_copies: num(
+                "SEGCAP_STORAGE_MAX_ORPHAN_COPIES",
+                ds.max_orphan_copies,
+                0..=100_000_000,
+            )?,
+            max_orphan_copy_percent: num(
+                "SEGCAP_STORAGE_MAX_ORPHAN_COPY_PERCENT",
+                ds.max_orphan_copy_percent,
+                0..=100,
+            )?,
+            adopt_bucket,
             multipart_max_age: Duration::from_secs(multipart_max_age),
             failed_grace: Duration::from_secs(failed_grace),
             retention_video: days("SEGCAP_RETENTION_VIDEO_DAYS")?,
@@ -533,7 +585,21 @@ mod tests {
         m.insert("SEGCAP_RETENTION_EVENTS_DAYS", "365");
         m.insert("SEGCAP_STORAGE_MAX_DELETES_PER_RUN", "50");
         m.insert("SEGCAP_STORAGE_PRICE_PER_GB_MONTH", "0.015");
+        m.insert("SEGCAP_STORAGE_ORPHAN_COPY_MIN_AGE_SECS", "604800");
+        m.insert("SEGCAP_STORAGE_MAX_ORPHAN_COPIES", "5");
+        m.insert("SEGCAP_STORAGE_MAX_ORPHAN_COPY_PERCENT", "2");
+        m.insert(
+            "SEGCAP_STORAGE_ADOPT_BUCKET",
+            "6f2b1c1e-58a4-4a52-9d0e-0c8a3a3f7b11",
+        );
         let s = load(&m).unwrap().storage;
+        assert_eq!(s.orphan_copy_min_age, Duration::from_secs(604_800));
+        assert_eq!(s.max_orphan_copies, 5);
+        assert_eq!(s.max_orphan_copy_percent, 2);
+        assert_eq!(
+            s.adopt_bucket,
+            Some("6f2b1c1e-58a4-4a52-9d0e-0c8a3a3f7b11".parse().unwrap())
+        );
         assert_eq!(s.mode, StorageJobMode::Enforce);
         assert_eq!(s.interval, Duration::from_secs(600));
         assert_eq!(s.orphan_min_age, Duration::from_secs(7200));
@@ -560,6 +626,10 @@ mod tests {
             ("SEGCAP_RETENTION_VIDEO_DAYS", "1.5"),
             ("SEGCAP_RETENTION_EVENTS_DAYS", "forever"),
             ("SEGCAP_STORAGE_MAX_DELETES_PER_RUN", "0"),
+            // Shorter than the (default) orphan age.
+            ("SEGCAP_STORAGE_ORPHAN_COPY_MIN_AGE_SECS", "3600"),
+            ("SEGCAP_STORAGE_MAX_ORPHAN_COPY_PERCENT", "101"),
+            ("SEGCAP_STORAGE_ADOPT_BUCKET", "yes"),
             ("SEGCAP_STORAGE_PRICE_PER_GB_MONTH", "-1"),
             ("SEGCAP_STORAGE_PRICE_PER_GB_MONTH", "NaN"),
         ] {
@@ -577,6 +647,7 @@ mod tests {
         let s = load(&m).unwrap().storage;
         assert_eq!(s.orphan_min_age, Duration::from_secs(172_800));
         assert!(s.multipart_max_age >= s.orphan_min_age);
+        assert!(s.orphan_copy_min_age >= s.orphan_min_age);
         assert!(s.failed_grace >= Duration::from_secs(172_800));
         m.insert("SEGCAP_STORAGE_ORPHAN_MIN_AGE_SECS", "86400");
         assert!(load(&m).is_err());

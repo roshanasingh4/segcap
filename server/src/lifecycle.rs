@@ -4,36 +4,57 @@
 //!
 //! One run, in this order:
 //!
-//! 1. Multipart uploads in progress under `uploads/`. An upload no row
+//! 1. Objects under `verified/` (the server's copies). Kept while they
+//!    are the copies of the segment's current upload and the segment is
+//!    not `failed`. Deleted when the segment failed, or when retention
+//!    already expired them. Objects no row explains (no session or
+//!    segment row, or a copy of an upload the segment does not hold) are
+//!    deleted only once older than `orphan_copy_min_age`, and only if
+//!    the circuit breaker (below) lets them go. The same pass notes
+//!    verified segments whose object is not in the bucket (`missing`);
+//!    nothing is deleted for those.
+//! 2. Multipart uploads in progress under `uploads/`. An upload no row
 //!    refers to is aborted once it is older than `orphan_min_age`. An
 //!    upload a `pending` segment refers to is aborted only once both the
 //!    upload and the segment's last upload start are older than
 //!    `multipart_max_age`; the client then starts over, which the upload
 //!    protocol already handles.
-//! 2. Objects under `uploads/` (what clients wrote). Kept, whatever their
+//! 3. Objects under `uploads/` (what clients wrote). Kept, whatever their
 //!    age, while the segment is `pending` or `uploaded`. Deleted when the
 //!    segment is `verified` (the verified copy is what is served; it is
 //!    checked to exist first), `failed` (after `failed_grace`), `lost`, or
 //!    when no session or segment row exists.
-//! 3. Objects under `verified/` (the server's copies). Kept while they
-//!    are the copies of the segment's current upload and the segment is
-//!    not `failed`. Deleted when no row exists, when they belong to an
-//!    upload the segment no longer holds, when the segment failed, or
-//!    when retention already expired them. The same pass notes verified
-//!    segments whose object is not in the bucket (`missing`); nothing is
-//!    deleted for those.
-//! 4. Retention, only if a window is configured: verified segments inside
-//!    the session's processed watermark whose verdict is older than the
-//!    window are marked expired, then their object is deleted.
+//! 4. Retention, only if a window is configured: verified segments that
+//!    the session's processed watermark passed longer ago than the
+//!    window are marked expired, then their object is deleted. The window
+//!    counts from the moment the watermark passed the segment
+//!    (`segments.offered_at`), not from the verdict: only from then can a
+//!    consumer of the feed fetch the segment, and only from then may the
+//!    recorder prune its own copy.
 //!
 //! Safety rules, each one covered by a test in `server/tests/storage.rs`:
 //!
+//! - Nothing is deleted from a bucket that is not known to belong to
+//!   this database. The bucket carries a marker object ([`MARKER_KEY`])
+//!   with the database's deployment id and the number of enforcing runs
+//!   it has admitted. An enforcing run that finds another id, a higher
+//!   number (the database was restored from an older backup), an
+//!   unreadable marker, or no marker in a bucket that holds objects,
+//!   runs as a dry run and records the refusal.
+//! - A circuit breaker for missing rows. Objects under `verified/`
+//!   without a row are rare when things are right and many when the
+//!   rows are gone. If their number or their share of `verified/`
+//!   exceeds the limits, the run deletes no row-less object at all
+//!   (under either prefix) and records the refusal.
 //! - Nothing is deleted on the listing alone. Every delete re-reads the
 //!   segment row under a lock on the session row and the segment row
 //!   (the lock order everywhere), re-reads the object's modification
-//!   time, and decides again. Upload start, the verifier's verdict and
-//!   retention take the same locks, so the row cannot change between the
-//!   decision and the delete.
+//!   time, and decides again. Every statement that changes a segment row
+//!   needs that row's lock: upload start and complete take the segment
+//!   row alone, the verifier's verdict, a tombstone and retention take
+//!   the session row first. The job holds both until storage has
+//!   answered, so the row cannot change between the decision and the
+//!   delete.
 //! - Every kind of garbage has an age threshold, applied to the object's
 //!   modification time and to the row's. The thresholds are never shorter
 //!   than the presigned URL lifetime (enforced when the configuration is
@@ -46,10 +67,15 @@
 //!   mark, and records what it would have done.
 //! - One run at a time across all server instances: a session-level
 //!   Postgres advisory lock on a dedicated connection, released by
-//!   Postgres itself if the process dies. The newest `storage_runs` row
-//!   keeps the interval across instances.
+//!   Postgres itself if the process dies. It needs a direct connection
+//!   or a pooler in session mode: behind a transaction-mode pooler the
+//!   lock would belong to whichever server connection ran the statement.
+//!   The newest `storage_runs` row keeps the interval across instances.
 //! - Every delete, abort and expiry writes a `storage_audit` row before
-//!   it happens; the row is completed when storage confirmed it.
+//!   it happens; the row is completed when storage confirmed it. While a
+//!   guarded delete holds row locks it uses one pool connection (the
+//!   transaction); the audit rows go through the job's own connection.
+//! - A shutdown stops the run before its next object.
 
 use crate::config::{StorageConfig, StorageJobMode};
 use crate::storage::{
@@ -99,6 +125,9 @@ impl Mode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Policy {
     pub orphan_min_age: Duration,
+    pub orphan_copy_min_age: Duration,
+    pub max_orphan_copies: u64,
+    pub max_orphan_copy_percent: u64,
     pub multipart_max_age: Duration,
     pub failed_grace: Duration,
     pub retention_video: Option<Duration>,
@@ -110,6 +139,9 @@ impl From<&StorageConfig> for Policy {
     fn from(c: &StorageConfig) -> Self {
         Self {
             orphan_min_age: c.orphan_min_age,
+            orphan_copy_min_age: c.orphan_copy_min_age,
+            max_orphan_copies: c.max_orphan_copies,
+            max_orphan_copy_percent: c.max_orphan_copy_percent,
             multipart_max_age: c.multipart_max_age,
             failed_grace: c.failed_grace,
             retention_video: c.retention_video,
@@ -183,6 +215,56 @@ impl Reason {
             Self::ExpiredEvents => "expired_events",
             Self::MissingVideo => "missing_video",
             Self::MissingEvents => "missing_events",
+        }
+    }
+}
+
+impl Reason {
+    /// An object under `verified/` that no row explains. If rows are
+    /// missing by mistake, these are recordings: they get the long age
+    /// threshold and the circuit breaker.
+    pub fn unexplained_copy(self) -> bool {
+        matches!(self, Self::OrphanCopy | Self::SupersededCopy)
+    }
+}
+
+/// Why a run declined to delete. A closed set: a metric label and the
+/// `reason` of a `refused` audit row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Refusal {
+    /// The bucket holds objects but no deployment marker.
+    MarkerAbsent,
+    /// The marker could not be read, parsed or written.
+    MarkerUnreadable,
+    /// The marker names another database.
+    MarkerMismatch,
+    /// The marker has seen more enforcing runs than this database has
+    /// admitted: the database was restored from an older backup.
+    DatabaseRewound,
+    /// `SEGCAP_STORAGE_ADOPT_BUCKET` names another database.
+    AdoptMismatch,
+    /// Too many objects under `verified/` that no row explains.
+    OrphanShare,
+}
+
+impl Refusal {
+    pub const ALL: [Refusal; 6] = [
+        Self::MarkerAbsent,
+        Self::MarkerUnreadable,
+        Self::MarkerMismatch,
+        Self::DatabaseRewound,
+        Self::AdoptMismatch,
+        Self::OrphanShare,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MarkerAbsent => "marker_absent",
+            Self::MarkerUnreadable => "marker_unreadable",
+            Self::MarkerMismatch => "marker_mismatch",
+            Self::DatabaseRewound => "database_rewound",
+            Self::AdoptMismatch => "adopt_mismatch",
+            Self::OrphanShare => "orphan_share",
         }
     }
 }
@@ -269,13 +351,15 @@ pub fn decide_verified_object(
     p: &Policy,
 ) -> Decision {
     let Some(seg) = seg.filter(|_| session_exists) else {
-        return aged(Reason::OrphanCopy, &[age], p.orphan_min_age);
+        return aged(Reason::OrphanCopy, &[age], p.orphan_copy_min_age);
     };
     let current = seg.upload_id.as_deref().map(upload_tag).as_deref() == Some(tag);
     if !current {
         // Upload ids are never reused, so a copy of another upload can
         // never become the served one.
-        return aged(Reason::SupersededCopy, &[age], p.orphan_min_age);
+        // But "another upload" is also what a recording looks like to
+        // a database restored from before it: the long threshold.
+        return aged(Reason::SupersededCopy, &[age], p.orphan_copy_min_age);
     }
     match seg.state.as_str() {
         "verified" => {
@@ -377,6 +461,22 @@ pub struct RunStats {
     /// The run stopped removing things at `max_deletes`; the counts above
     /// are then lower bounds.
     pub limit_reached: bool,
+    /// Objects under `verified/` that no row explains (no row, or a copy
+    /// of an upload the row does not hold), whatever their age.
+    pub unexplained_copies: Tally,
+    /// Removable, but withheld because the run refused row-less deletes
+    /// (`orphan_share` in `refusals`). Keyed like `eligible`; not counted
+    /// there.
+    pub refused: BTreeMap<String, Tally>,
+    /// Why this run declined to delete, if it did ([`Refusal::as_str`]).
+    /// A run asked to enforce that was refused by the bucket binding ran
+    /// as a dry run.
+    pub refusals: Vec<String>,
+    /// How the bucket is bound to this database: `bound`,
+    /// `unmarked_empty` (no marker and no objects; an enforcing run
+    /// writes the marker), `adoptable` (a dry run saw a valid
+    /// `SEGCAP_STORAGE_ADOPT_BUCKET`), or a [`Refusal`] label.
+    pub binding: String,
 }
 
 impl RunStats {
@@ -403,6 +503,15 @@ impl RunStats {
     pub fn eligible_total(&self) -> u64 {
         self.eligible.values().map(|t| t.objects).sum()
     }
+
+    /// Objects withheld for `reason` by a refusal.
+    pub fn refused_objects(&self, reason: Reason) -> u64 {
+        self.refused.get(reason.as_str()).map_or(0, |t| t.objects)
+    }
+
+    pub fn refused_by(&self, refusal: Refusal) -> bool {
+        self.refusals.iter().any(|r| r == refusal.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -414,7 +523,7 @@ pub struct RunReport {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunOutcome {
-    Ran(RunReport),
+    Ran(Box<RunReport>),
     /// Another instance holds the job lock.
     Busy,
     /// The last run started less than one interval ago.
@@ -465,6 +574,154 @@ impl RunLock {
     }
 }
 
+/// Name of the marker object, at the root of the bucket, outside both key
+/// spaces. It says which database the bucket belongs to.
+pub const MARKER_KEY: &str = "segcap-deployment.json";
+
+/// The share rule of the circuit breaker ignores this many unexplained
+/// copies: one stray object in a bucket of five is not a share of
+/// anything.
+pub const ORPHAN_SHARE_FLOOR: u64 = 10;
+
+/// Content of the marker object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Marker {
+    /// `storage_deployment.deployment_id` of the database that owns the
+    /// bucket.
+    pub deployment_id: Uuid,
+    /// That database's `enforce_seq` when it last admitted an enforcing
+    /// run.
+    pub enforce_seq: i64,
+}
+
+/// The `storage_deployment` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Deployment {
+    pub id: Uuid,
+    pub enforce_seq: i64,
+    /// When the storage migration ran: the offer time of segments that
+    /// were inside a watermark before then.
+    pub created_at: DateTime<Utc>,
+}
+
+pub async fn deployment(db: impl sqlx::PgExecutor<'_>) -> sqlx::Result<Deployment> {
+    let (id, enforce_seq, created_at) =
+        sqlx::query_as("SELECT deployment_id, enforce_seq, created_at FROM storage_deployment")
+            .fetch_one(db)
+            .await?;
+    Ok(Deployment {
+        id,
+        enforce_seq,
+        created_at,
+    })
+}
+
+/// What the marker says about this database, before anything is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Binding {
+    /// The marker names this database and is not ahead of it.
+    Bound,
+    /// No marker, and nothing under either key space: a new bucket.
+    UnmarkedEmpty,
+    /// The operator confirmed this database owns the bucket.
+    Adoptable,
+    Refused(Refusal),
+}
+
+impl Binding {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Bound => "bound",
+            Self::UnmarkedEmpty => "unmarked_empty",
+            Self::Adoptable => "adoptable",
+            Self::Refused(r) => r.as_str(),
+        }
+    }
+}
+
+/// Read the marker and compare. Writes nothing.
+async fn check_binding(state: &AppState, dep: &Deployment, adopt: Option<Uuid>) -> Binding {
+    let storage = &state.storage;
+    let marker = match storage.get_bytes(MARKER_KEY).await {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "the deployment marker could not be read");
+            return Binding::Refused(Refusal::MarkerUnreadable);
+        }
+    };
+    let found = match marker.as_deref().map(serde_json::from_slice::<Marker>) {
+        None => None,
+        Some(Ok(m)) => Some(m),
+        Some(Err(_)) => return Binding::Refused(Refusal::MarkerUnreadable),
+    };
+    if let Some(m) = &found {
+        if m.deployment_id == dep.id && m.enforce_seq <= dep.enforce_seq {
+            return Binding::Bound;
+        }
+    }
+    // Not bound. An explicit confirmation decides, in either direction.
+    if let Some(adopt) = adopt {
+        return if adopt == dep.id {
+            Binding::Adoptable
+        } else {
+            Binding::Refused(Refusal::AdoptMismatch)
+        };
+    }
+    match found {
+        Some(m) if m.deployment_id != dep.id => Binding::Refused(Refusal::MarkerMismatch),
+        Some(_) => Binding::Refused(Refusal::DatabaseRewound),
+        None => {
+            for prefix in [UPLOADS_PREFIX, VERIFIED_PREFIX] {
+                match storage.any_under(prefix).await {
+                    Ok(false) => {}
+                    Ok(true) => return Binding::Refused(Refusal::MarkerAbsent),
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "the bucket could not be listed");
+                        return Binding::Refused(Refusal::MarkerUnreadable);
+                    }
+                }
+            }
+            Binding::UnmarkedEmpty
+        }
+    }
+}
+
+/// Admit an enforcing run: count it in the database, then write the
+/// marker with the new count. In this order a marker is never ahead of
+/// the database that wrote it, and a database restored from a backup
+/// taken before this run is behind the marker.
+async fn write_marker(state: &AppState, conn: &mut PgConnection) -> anyhow::Result<()> {
+    let (deployment_id, enforce_seq): (Uuid, i64) = sqlx::query_as(
+        "UPDATE storage_deployment SET enforce_seq = enforce_seq + 1
+         RETURNING deployment_id, enforce_seq",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let marker = Marker {
+        deployment_id,
+        enforce_seq,
+    };
+    state
+        .storage
+        .put_bytes(MARKER_KEY, "application/json", serde_json::to_vec(&marker)?)
+        .await
+}
+
+/// Bind the bucket to this database on the operator's word: write the
+/// marker whatever the bucket holds or its marker says. `deployment_id`
+/// must be this database's (`GET /v1/storage` shows it); that is the
+/// check that the operator is looking at the database they mean. The job
+/// does the same when `SEGCAP_STORAGE_ADOPT_BUCKET` is set.
+pub async fn adopt_bucket(state: &AppState, deployment_id: Uuid) -> anyhow::Result<()> {
+    let mut conn = state.db.acquire().await?;
+    let dep = deployment(&mut *conn).await?;
+    anyhow::ensure!(
+        dep.id == deployment_id,
+        "{deployment_id} is not the deployment id of this database"
+    );
+    write_marker(state, &mut conn).await
+}
+
 /// Run the job if it is enabled and due. Called periodically by every
 /// instance (see [`spawn`]).
 pub async fn run_due(state: &AppState) -> anyhow::Result<RunOutcome> {
@@ -474,12 +731,38 @@ pub async fn run_due(state: &AppState) -> anyhow::Result<RunOutcome> {
         StorageJobMode::DryRun => Mode::DryRun,
         StorageJobMode::Enforce => Mode::Enforce,
     };
-    run_if_due(state, mode, &Policy::from(cfg), cfg.interval).await
+    let policy = Policy::from(cfg);
+    let ask = Ask {
+        mode,
+        policy: &policy,
+        interval: Some(cfg.interval),
+        adopt: cfg.adopt_bucket,
+    };
+    run(state, ask, &CancellationToken::new()).await
 }
 
 /// Run the job now, whatever the interval says. Still one run at a time.
+/// An enforcing run that the bucket binding refuses runs as a dry run
+/// (see [`RunStats::refusals`] and [`RunReport::mode`]).
 pub async fn run_now(state: &AppState, mode: Mode, policy: &Policy) -> anyhow::Result<RunOutcome> {
-    run(state, mode, policy, None, &CancellationToken::new()).await
+    run_until(state, mode, policy, &CancellationToken::new()).await
+}
+
+/// [`run_now`], stopping before the next object once `shutdown` is
+/// cancelled. The run then ends with an error; what it did is recorded.
+pub async fn run_until(
+    state: &AppState,
+    mode: Mode,
+    policy: &Policy,
+    shutdown: &CancellationToken,
+) -> anyhow::Result<RunOutcome> {
+    let ask = Ask {
+        mode,
+        policy,
+        interval: None,
+        adopt: None,
+    };
+    run(state, ask, shutdown).await
 }
 
 /// Run the job unless a run (by any instance) started less than
@@ -490,68 +773,144 @@ pub async fn run_if_due(
     policy: &Policy,
     interval: Duration,
 ) -> anyhow::Result<RunOutcome> {
-    run(
-        state,
+    let ask = Ask {
         mode,
         policy,
-        Some(interval),
-        &CancellationToken::new(),
+        interval: Some(interval),
+        adopt: None,
+    };
+    run(state, ask, &CancellationToken::new()).await
+}
+
+/// What a caller asks of one run.
+#[derive(Clone, Copy)]
+struct Ask<'a> {
+    mode: Mode,
+    policy: &'a Policy,
+    interval: Option<Duration>,
+    adopt: Option<Uuid>,
+}
+
+async fn started_within(db: impl sqlx::PgExecutor<'_>, interval: Duration) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM storage_runs
+                         WHERE started_at > now() - make_interval(secs => $1))",
     )
+    .bind(interval.as_secs_f64())
+    .fetch_one(db)
     .await
 }
 
 async fn run(
     state: &AppState,
-    mode: Mode,
-    policy: &Policy,
-    interval: Option<Duration>,
+    ask: Ask<'_>,
     shutdown: &CancellationToken,
 ) -> anyhow::Result<RunOutcome> {
+    let Ask {
+        mode: asked,
+        policy,
+        interval,
+        adopt,
+    } = ask;
+    // The common answer, without a connection of its own: every instance
+    // asks once a minute, and the lock needs a dedicated connection that
+    // is opened and closed around it.
+    if let Some(interval) = interval {
+        if started_within(&state.db, interval).await? {
+            return Ok(RunOutcome::NotDue);
+        }
+    }
     let Some(mut lock) = RunLock::try_acquire(&state.db).await? else {
         return Ok(RunOutcome::Busy);
     };
-    // Under the lock: of two instances that find the job due at the same
-    // moment, the second sees the first one's row here.
+    // Again under the lock: of two instances that find the job due at the
+    // same moment, the second sees the first one's row here.
     if let Some(interval) = interval {
-        let recent: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM storage_runs
-                             WHERE started_at > now() - make_interval(secs => $1))",
-        )
-        .bind(interval.as_secs_f64())
-        .fetch_one(&mut lock.conn)
-        .await?;
-        if recent {
+        if started_within(&mut lock.conn, interval).await? {
             lock.release().await;
             return Ok(RunOutcome::NotDue);
         }
+    }
+    let dep = deployment(&mut lock.conn).await?;
+    let mut stats = RunStats::default();
+    // Nothing is deleted from a bucket that is not known to belong to
+    // this database: the run then only reports.
+    let mut mode = asked;
+    let mut refusal = None;
+    let binding = check_binding(state, &dep, adopt).await;
+    stats.binding = binding.as_str().to_owned();
+    match (asked, binding) {
+        (Mode::DryRun, _) => {}
+        (Mode::Enforce, Binding::Refused(r)) => refusal = Some(r),
+        (Mode::Enforce, b) => {
+            if b == Binding::Adoptable {
+                tracing::warn!(
+                    deployment_id = %dep.id,
+                    "binding the bucket to this database as SEGCAP_STORAGE_ADOPT_BUCKET says; \
+                     remove the setting now"
+                );
+            }
+            match write_marker(state, &mut lock.conn).await {
+                Ok(()) => stats.binding = Binding::Bound.as_str().to_owned(),
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "the deployment marker could not be written");
+                    refusal = Some(Refusal::MarkerUnreadable);
+                    stats.binding = Refusal::MarkerUnreadable.as_str().to_owned();
+                }
+            }
+        }
+    }
+    if refusal.is_some() {
+        mode = Mode::DryRun;
     }
     let run_id: i64 =
         sqlx::query_scalar("INSERT INTO storage_runs (mode) VALUES ($1) RETURNING id")
             .bind(mode.as_str())
             .fetch_one(&mut lock.conn)
             .await?;
+    if let Some(r) = refusal {
+        stats.refusals.push(r.as_str().to_owned());
+        let detail = format!(
+            "asked to enforce, ran as a dry run: the bucket is not bound to this database \
+             (deployment {}, enforce_seq {})",
+            dep.id, dep.enforce_seq
+        );
+        audit_refusal(&mut lock.conn, run_id, r, MARKER_KEY, &detail, false).await?;
+        tracing::error!(
+            run = run_id,
+            cause = r.as_str(),
+            deployment_id = %dep.id,
+            "the storage job refused to enforce: nothing is deleted; see docs/storage.md"
+        );
+    }
     let mut cx = Cx {
         state,
         mode,
         policy,
         run_id,
-        stats: RunStats::default(),
+        stats,
         budget: policy.max_deletes,
         lock,
         shutdown,
+        offered_default: dep.created_at,
+        deferred: Vec::new(),
+        deferred_tally: BTreeMap::new(),
+        breaker_open: false,
     };
     let result = cx.passes().await;
     let error = result.as_ref().err().map(|e| format!("{e:#}"));
-    let stats = cx.stats;
+    let Cx { stats, lock, .. } = cx;
     sqlx::query(
         "UPDATE storage_runs SET finished_at = now(), stats = $2, error = $3 WHERE id = $1",
     )
     .bind(run_id)
     .bind(sqlx::types::Json(&stats))
     .bind(&error)
+    // No row lock is held here, and the lock connection may be the very
+    // thing that failed.
     .execute(&state.db)
     .await?;
-    cx.lock.release().await;
+    lock.release().await;
     state.metrics.storage_run(&stats, error.is_none());
     state.usage_cache.invalidate();
     tracing::info!(
@@ -562,15 +921,16 @@ async fn run(
         missing = stats.missing,
         errors = stats.errors,
         limit_reached = stats.limit_reached,
+        refusals = ?stats.refusals,
         error = ?error,
         "storage job run finished"
     );
     result?;
-    Ok(RunOutcome::Ran(RunReport {
+    Ok(RunOutcome::Ran(Box::new(RunReport {
         run_id,
         mode,
         stats,
-    }))
+    })))
 }
 
 /// Start the periodic job. `None` when it is off.
@@ -595,7 +955,13 @@ pub fn spawn(state: &AppState, shutdown: CancellationToken) -> Option<JoinHandle
             wait = poll;
             let cfg = &state.config.storage;
             let policy = Policy::from(cfg);
-            match run(&state, mode, &policy, Some(cfg.interval), &shutdown).await {
+            let ask = Ask {
+                mode,
+                policy: &policy,
+                interval: Some(cfg.interval),
+                adopt: cfg.adopt_bucket,
+            };
+            match run(&state, ask, &shutdown).await {
                 Ok(_) => {}
                 Err(e) => {
                     tracing::error!(error = %format!("{e:#}"), "storage job run failed")
@@ -603,6 +969,15 @@ pub fn spawn(state: &AppState, shutdown: CancellationToken) -> Option<JoinHandle
             }
         }
     }))
+}
+
+/// A removable object under `verified/` that no row explains, kept until
+/// the whole key space has been listed and the circuit breaker decided.
+struct Deferred {
+    object: ListedObject,
+    parsed: ParsedKey,
+    reason: Reason,
+    device: Option<Uuid>,
 }
 
 struct Cx<'a> {
@@ -615,6 +990,15 @@ struct Cx<'a> {
     budget: u64,
     lock: RunLock,
     shutdown: &'a CancellationToken,
+    /// Offer time of a segment inside a watermark whose `offered_at` is
+    /// not set (see migration `0003`).
+    offered_default: DateTime<Utc>,
+    /// At most `max_deletes` of them; more could not be deleted anyway.
+    deferred: Vec<Deferred>,
+    /// Every one of them, kept or not in `deferred`.
+    deferred_tally: BTreeMap<String, Tally>,
+    /// The circuit breaker tripped: no row-less delete in this run.
+    breaker_open: bool,
 }
 
 /// An object (or upload) and whose it is, for the audit trail.
@@ -684,9 +1068,11 @@ struct SessionView {
 
 impl<'a> Cx<'a> {
     async fn passes(&mut self) -> anyhow::Result<()> {
+        // `verified/` first: its listing decides whether row-less
+        // deletes are plausible at all, for `uploads/` too.
+        self.object_pass(VERIFIED_PREFIX).await?;
         self.multipart_pass().await?;
         self.object_pass(UPLOADS_PREFIX).await?;
-        self.object_pass(VERIFIED_PREFIX).await?;
         self.retention_pass(FileKind::Video).await?;
         self.retention_pass(FileKind::Events).await?;
         Ok(())
@@ -695,10 +1081,17 @@ impl<'a> Cx<'a> {
     /// Between pages: stop if the server is shutting down or the lock
     /// connection is gone.
     async fn checkpoint(&mut self) -> anyhow::Result<()> {
+        self.stop_if_shutting_down()?;
+        self.lock.check().await
+    }
+
+    /// Before every object: a shutdown does not wait for the rest of a
+    /// page (up to a thousand guarded deletes).
+    fn stop_if_shutting_down(&self) -> anyhow::Result<()> {
         if self.shutdown.is_cancelled() {
             anyhow::bail!("interrupted by shutdown");
         }
-        self.lock.check().await
+        Ok(())
     }
 
     /// Take one removal from the run's budget. `false`: the cap is
@@ -753,58 +1146,6 @@ impl<'a> Cx<'a> {
         })
     }
 
-    /// Write an audit row. `None`: the same dry-run finding or `missing`
-    /// observation is already on record.
-    async fn audit(
-        &self,
-        db: impl sqlx::PgExecutor<'_>,
-        action: &str,
-        reason: Reason,
-        s: &Subject<'_>,
-        dry_run: bool,
-    ) -> sqlx::Result<Option<i64>> {
-        sqlx::query_scalar(
-            "INSERT INTO storage_audit (run_id, action, reason, object_key, upload_id, bytes,
-                                        session_id, idx, device_id, dry_run)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-             ON CONFLICT (object_key, action, reason, (COALESCE(upload_id, '')))
-                   WHERE dry_run OR action = 'missing' DO NOTHING
-             RETURNING id",
-        )
-        .bind(self.run_id)
-        .bind(action)
-        .bind(reason.as_str())
-        .bind(s.key)
-        .bind(s.upload_id)
-        .bind(s.bytes.map(|b| b as i64))
-        .bind(s.session)
-        .bind(s.index as i32)
-        .bind(s.device)
-        .bind(dry_run)
-        .fetch_optional(db)
-        .await
-    }
-
-    async fn audit_done(&self, id: Option<i64>) -> sqlx::Result<()> {
-        if let Some(id) = id {
-            sqlx::query("UPDATE storage_audit SET completed_at = now() WHERE id = $1")
-                .bind(id)
-                .execute(&self.state.db)
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn audit_failed(&self, id: Option<i64>, err: &anyhow::Error) {
-        if let Some(id) = id {
-            let _ = sqlx::query("UPDATE storage_audit SET detail = $2 WHERE id = $1")
-                .bind(id)
-                .bind(format!("{err:#}"))
-                .execute(&self.state.db)
-                .await;
-        }
-    }
-
     // ---- 1. multipart uploads -------------------------------------------
 
     async fn multipart_pass(&mut self) -> anyhow::Result<()> {
@@ -817,6 +1158,7 @@ impl<'a> Cx<'a> {
                 .list_multipart_uploads(UPLOADS_PREFIX, marker)
                 .await?;
             for u in uploads {
+                self.stop_if_shutting_down()?;
                 self.stats.multipart_uploads += 1;
                 // Only segment files are uploaded in parts.
                 let Some(parsed) = parse_key(&u.key).filter(|p| p.kind == FileKind::Video) else {
@@ -862,8 +1204,15 @@ impl<'a> Cx<'a> {
                 RunStats::tally(&mut self.stats.eligible, reason, bytes.unwrap_or(0));
                 match self.mode {
                     Mode::DryRun => {
-                        self.audit(&self.state.db, "abort", reason, &subject, true)
-                            .await?;
+                        audit_insert(
+                            &mut self.lock.conn,
+                            self.run_id,
+                            "abort",
+                            reason,
+                            &subject,
+                            true,
+                        )
+                        .await?;
                     }
                     Mode::Enforce => tokio::time::timeout(
                         GUARD_TIMEOUT,
@@ -901,9 +1250,11 @@ impl<'a> Cx<'a> {
             self.stats.rechecked_kept += 1;
             return Ok(());
         }
-        let audit = self
-            .audit(&self.state.db, "abort", reason, s, false)
-            .await?;
+        // The audit row goes through the job's own connection: holding
+        // the row locks, the job never waits for a second connection of
+        // the pool that requests are waiting on too.
+        let audit =
+            audit_insert(&mut self.lock.conn, self.run_id, "abort", reason, s, false).await?;
         match self
             .state
             .storage
@@ -911,7 +1262,7 @@ impl<'a> Cx<'a> {
             .await
         {
             Ok(()) => {
-                self.audit_done(audit).await?;
+                audit_done(&mut self.lock.conn, audit).await?;
                 RunStats::tally(&mut self.stats.removed, reason, s.bytes.unwrap_or(0));
                 tracing::info!(
                     key = s.key,
@@ -922,7 +1273,7 @@ impl<'a> Cx<'a> {
             }
             Err(e) => {
                 self.stats.errors += 1;
-                self.audit_failed(audit, &e).await;
+                audit_failed(&mut self.lock.conn, audit, &e).await;
                 tracing::warn!(key = s.key, error = %format!("{e:#}"), "abort failed; a later run retries");
             }
         }
@@ -976,9 +1327,111 @@ impl<'a> Cx<'a> {
             self.judge_group(session, &group, verified).await?;
         }
         if verified {
+            self.settle_unexplained().await?;
             self.sessions_without_objects(&seen).await?;
         }
         Ok(())
+    }
+
+    /// The circuit breaker. With the whole of `verified/` listed: are the
+    /// objects no row explains few enough to be what they look like
+    /// (leftovers of a verifier that died, of a failed upload that was
+    /// retried)? If not, the rows are more likely missing than the
+    /// objects stray (two deployments on one bucket, a restored or wrong
+    /// database), and nothing row-less is deleted in this run.
+    async fn settle_unexplained(&mut self) -> anyhow::Result<()> {
+        let total = self.stats.verified_video.objects + self.stats.verified_events.objects;
+        let n = self.stats.unexplained_copies.objects;
+        let p = self.policy;
+        let over_count = n > p.max_orphan_copies;
+        let over_share = n > ORPHAN_SHARE_FLOOR
+            && (n as u128) * 100 > (p.max_orphan_copy_percent as u128) * (total as u128);
+        let deferred = std::mem::take(&mut self.deferred);
+        let tally = std::mem::take(&mut self.deferred_tally);
+        if over_count || over_share {
+            self.breaker_open = true;
+            self.stats.refused = tally;
+            self.stats
+                .refusals
+                .push(Refusal::OrphanShare.as_str().to_owned());
+            let detail = format!(
+                "{n} of {total} objects under {VERIFIED_PREFIX} have no row that explains them                  (limits: {} objects, {} percent); no row-less object is deleted in this run",
+                p.max_orphan_copies, p.max_orphan_copy_percent
+            );
+            audit_refusal(
+                &mut self.lock.conn,
+                self.run_id,
+                Refusal::OrphanShare,
+                VERIFIED_PREFIX,
+                &detail,
+                self.mode == Mode::DryRun,
+            )
+            .await?;
+            tracing::error!(
+                run = self.run_id,
+                unexplained = n,
+                total,
+                "the storage job refused row-less deletes: too many objects under verified/                  have no row; see docs/storage.md"
+            );
+            return Ok(());
+        }
+        let kept: u64 = deferred.len() as u64;
+        if tally.values().map(|t| t.objects).sum::<u64>() > kept {
+            self.stats.limit_reached = true;
+        }
+        for d in deferred {
+            self.stop_if_shutting_down()?;
+            if !self.take_budget() {
+                break;
+            }
+            let subject = Subject {
+                key: &d.object.key,
+                upload_id: None,
+                bytes: Some(d.object.size),
+                session: d.parsed.session.0,
+                index: d.parsed.index,
+                device: d.device,
+            };
+            self.remove_object(&subject, &d.parsed, d.reason).await?;
+        }
+        Ok(())
+    }
+
+    /// One object found removable: record it (dry run) or delete it
+    /// under the row locks.
+    async fn remove_object(
+        &mut self,
+        subject: &Subject<'_>,
+        parsed: &ParsedKey,
+        reason: Reason,
+    ) -> anyhow::Result<()> {
+        RunStats::tally(&mut self.stats.eligible, reason, subject.bytes.unwrap_or(0));
+        match self.mode {
+            Mode::DryRun => {
+                audit_insert(
+                    &mut self.lock.conn,
+                    self.run_id,
+                    "delete",
+                    reason,
+                    subject,
+                    true,
+                )
+                .await?;
+                Ok(())
+            }
+            // Past the timeout the transaction is dropped, which releases
+            // the row locks. A DeleteObject that was already on the wire
+            // can still take effect after that. It is the delete the
+            // locked recheck confirmed, of garbage old enough that no
+            // request can make it needed again (the age thresholds), so
+            // landing late changes nothing; its audit row stays without
+            // `completed_at`, which reads "outcome unknown".
+            Mode::Enforce => {
+                tokio::time::timeout(GUARD_TIMEOUT, self.delete_guarded(subject, parsed, reason))
+                    .await
+                    .context("a guarded delete took too long")?
+            }
+        }
     }
 
     async fn judge_group(
@@ -994,6 +1447,7 @@ impl<'a> Cx<'a> {
             .session_view(session, (!verified).then_some(indexes.as_slice()))
             .await?;
         for (obj, parsed) in group {
+            self.stop_if_shutting_down()?;
             let age = age_at(view.now, obj.last_modified);
             let seg = view.segs.get(&parsed.index);
             let decision = match &parsed.tag {
@@ -1002,6 +1456,11 @@ impl<'a> Cx<'a> {
                 }
                 None => decide_upload_object(view.exists, seg, age, self.policy),
             };
+            if let Decision::Young(r) | Decision::Remove(r) = decision {
+                if r.unexplained_copy() {
+                    self.stats.unexplained_copies.add(obj.size);
+                }
+            }
             let reason = match decision {
                 Decision::Keep(_) => continue,
                 Decision::Young(reason) => {
@@ -1010,10 +1469,27 @@ impl<'a> Cx<'a> {
                 }
                 Decision::Remove(reason) => reason,
             };
+            if reason.unexplained_copy() {
+                // Not before the circuit breaker has seen all of
+                // `verified/` (`settle_unexplained`).
+                RunStats::tally(&mut self.deferred_tally, reason, obj.size);
+                if (self.deferred.len() as u64) < self.policy.max_deletes {
+                    self.deferred.push(Deferred {
+                        object: obj.clone(),
+                        parsed: parsed.clone(),
+                        reason,
+                        device: view.device,
+                    });
+                }
+                continue;
+            }
+            if reason == Reason::OrphanUpload && self.breaker_open {
+                RunStats::tally(&mut self.stats.refused, reason, obj.size);
+                continue;
+            }
             if !self.take_budget() {
                 continue;
             }
-            RunStats::tally(&mut self.stats.eligible, reason, obj.size);
             let subject = Subject {
                 key: &obj.key,
                 upload_id: None,
@@ -1022,18 +1498,7 @@ impl<'a> Cx<'a> {
                 index: parsed.index,
                 device: view.device,
             };
-            match self.mode {
-                Mode::DryRun => {
-                    self.audit(&self.state.db, "delete", reason, &subject, true)
-                        .await?;
-                }
-                Mode::Enforce => tokio::time::timeout(
-                    GUARD_TIMEOUT,
-                    self.delete_guarded(&subject, parsed, reason),
-                )
-                .await
-                .context("a guarded delete took too long")??,
-            }
+            self.remove_object(&subject, parsed, reason).await?;
         }
         if verified && view.exists {
             let listed: HashSet<&str> = group.iter().map(|(o, _)| o.key.as_str()).collect();
@@ -1050,8 +1515,9 @@ impl<'a> Cx<'a> {
         parsed: &ParsedKey,
         reason: Reason,
     ) -> anyhow::Result<()> {
-        let storage = &self.state.storage;
-        let mut tx = self.state.db.begin().await?;
+        let state = self.state;
+        let storage = &state.storage;
+        let mut tx = state.db.begin().await?;
         let exists = crate::watermark::lock_session(&mut tx, s.session).await?;
         let (seg, now) = locked_segment(&mut tx, s.session, s.index).await?;
         let Some(head) = storage.head(s.key).await? else {
@@ -1083,12 +1549,20 @@ impl<'a> Cx<'a> {
             bytes: Some(head.size),
             ..*s
         };
-        let audit = self
-            .audit(&self.state.db, "delete", reason, &subject, false)
-            .await?;
+        // Through the job's own connection, not a second one of the pool
+        // (see `abort_guarded`).
+        let audit = audit_insert(
+            &mut self.lock.conn,
+            self.run_id,
+            "delete",
+            reason,
+            &subject,
+            false,
+        )
+        .await?;
         match storage.try_delete(s.key).await {
             Ok(()) => {
-                self.audit_done(audit).await?;
+                audit_done(&mut self.lock.conn, audit).await?;
                 RunStats::tally(&mut self.stats.removed, reason, head.size);
                 tracing::info!(
                     key = s.key,
@@ -1099,7 +1573,7 @@ impl<'a> Cx<'a> {
             }
             Err(e) => {
                 self.stats.errors += 1;
-                self.audit_failed(audit, &e).await;
+                audit_failed(&mut self.lock.conn, audit, &e).await;
                 tracing::warn!(key = s.key, error = %format!("{e:#}"), "delete failed; a later run retries");
             }
         }
@@ -1184,9 +1658,15 @@ impl<'a> Cx<'a> {
                     index,
                     device: view.device,
                 };
-                let first = self
-                    .audit(&self.state.db, "missing", reason, &subject, false)
-                    .await?;
+                let first = audit_insert(
+                    &mut self.lock.conn,
+                    self.run_id,
+                    "missing",
+                    reason,
+                    &subject,
+                    false,
+                )
+                .await?;
                 if first.is_some() {
                     tracing::error!(%session, index, key, "a verified segment's object is not in the bucket");
                 }
@@ -1244,9 +1724,14 @@ impl<'a> Cx<'a> {
         let Some(window) = window else {
             return Ok(());
         };
-        // Oldest verdict first, by the retention index. Only segments the
-        // processed watermark has passed: what a consumer of the feed has
-        // not been offered yet is never expired.
+        // Oldest verdict first, by the retention index. The window counts
+        // from the moment the processed watermark passed the segment
+        // (`offered_at`): from then a consumer of the feed can fetch it,
+        // and from then the recorder may prune its own copy. A segment
+        // verified long ago but held behind a hole has been offered to
+        // nobody, and gets the whole window once the hole closes. The
+        // verdict is never later than the offer, so the condition on
+        // `verified_at` excludes nothing; it is there for the index.
         let select = format!(
             "SELECT g.session_id, g.idx, g.upload_id, g.{size} AS bytes, g.verified_at,
                     s.device_id
@@ -1254,6 +1739,7 @@ impl<'a> Cx<'a> {
               WHERE g.state = 'verified' AND g.{column} IS NULL
                 AND g.verified_at < now() - make_interval(secs => $1)
                 AND g.idx < s.final_through AND g.upload_id IS NOT NULL
+                AND COALESCE(g.offered_at, $5) < now() - make_interval(secs => $1)
                 AND ($2::TIMESTAMPTZ IS NULL
                      OR (g.verified_at, g.session_id, g.idx) > ($2, $3, $4))
               ORDER BY g.verified_at, g.session_id, g.idx LIMIT 500"
@@ -1267,6 +1753,7 @@ impl<'a> Cx<'a> {
                 .bind(cursor.map(|c| c.0))
                 .bind(cursor.map(|c| c.1).unwrap_or_default())
                 .bind(cursor.map(|c| c.2).unwrap_or_default())
+                .bind(self.offered_default)
                 .fetch_all(&self.state.db)
                 .await?;
             let Some(last) = rows.last() else {
@@ -1274,6 +1761,7 @@ impl<'a> Cx<'a> {
             };
             cursor = Some((last.4, last.0, last.1));
             for (session, idx, upload_id, bytes, _, device) in rows {
+                self.stop_if_shutting_down()?;
                 if !self.take_budget() {
                     return Ok(());
                 }
@@ -1295,8 +1783,15 @@ impl<'a> Cx<'a> {
                 RunStats::tally(&mut self.stats.eligible, reason, bytes.unwrap_or(0));
                 match self.mode {
                     Mode::DryRun => {
-                        self.audit(&self.state.db, "delete", reason, &subject, true)
-                            .await?;
+                        audit_insert(
+                            &mut self.lock.conn,
+                            self.run_id,
+                            "delete",
+                            reason,
+                            &subject,
+                            true,
+                        )
+                        .await?;
                     }
                     Mode::Enforce => {
                         self.expire(&subject, &upload_id, column, window, reason)
@@ -1327,12 +1822,14 @@ impl<'a> Cx<'a> {
               WHERE session_id = $1 AND idx = $2 AND state = 'verified'
                 AND {column} IS NULL AND upload_id = $3
                 AND verified_at < now() - make_interval(secs => $4)
+                AND COALESCE(offered_at, $5) < now() - make_interval(secs => $4)
                 AND idx < (SELECT final_through FROM sessions WHERE id = $1)"
         ))
         .bind(s.session)
         .bind(s.index as i32)
         .bind(upload_id)
         .bind(window.as_secs_f64())
+        .bind(self.offered_default)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -1340,11 +1837,11 @@ impl<'a> Cx<'a> {
             self.stats.rechecked_kept += 1;
             return Ok(());
         }
-        let audit = self.audit(&mut *tx, "delete", reason, s, false).await?;
+        let audit = audit_insert(&mut *tx, self.run_id, "delete", reason, s, false).await?;
         tx.commit().await?;
         match self.state.storage.try_delete(s.key).await {
             Ok(()) => {
-                self.audit_done(audit).await?;
+                audit_done(&mut self.lock.conn, audit).await?;
                 RunStats::tally(&mut self.stats.removed, reason, s.bytes.unwrap_or(0));
                 tracing::info!(
                     key = s.key,
@@ -1354,11 +1851,89 @@ impl<'a> Cx<'a> {
             }
             Err(e) => {
                 self.stats.errors += 1;
-                self.audit_failed(audit, &e).await;
+                audit_failed(&mut self.lock.conn, audit, &e).await;
                 tracing::warn!(key = s.key, error = %format!("{e:#}"), "delete of an expired object failed; a later run retries");
             }
         }
         Ok(())
+    }
+}
+
+/// Write an audit row. `None`: the same dry-run finding or `missing`
+/// observation is already on record.
+async fn audit_insert(
+    db: impl sqlx::PgExecutor<'_>,
+    run_id: i64,
+    action: &str,
+    reason: Reason,
+    s: &Subject<'_>,
+    dry_run: bool,
+) -> sqlx::Result<Option<i64>> {
+    sqlx::query_scalar(
+        "INSERT INTO storage_audit (run_id, action, reason, object_key, upload_id, bytes,
+                                    session_id, idx, device_id, dry_run)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         ON CONFLICT (object_key, action, reason, (COALESCE(upload_id, '')))
+               WHERE dry_run OR action = 'missing' DO NOTHING
+         RETURNING id",
+    )
+    .bind(run_id)
+    .bind(action)
+    .bind(reason.as_str())
+    .bind(s.key)
+    .bind(s.upload_id)
+    .bind(s.bytes.map(|b| b as i64))
+    .bind(s.session)
+    .bind(s.index as i32)
+    .bind(s.device)
+    .bind(dry_run)
+    .fetch_optional(db)
+    .await
+}
+
+/// Record that a run declined to delete: one row per run and cause (in
+/// a dry run, one row per cause, like every dry-run finding).
+async fn audit_refusal(
+    conn: &mut PgConnection,
+    run_id: i64,
+    refusal: Refusal,
+    key: &str,
+    detail: &str,
+    dry_run: bool,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO storage_audit (run_id, action, reason, object_key, dry_run, detail)
+         VALUES ($1, 'refused', $2, $3, $4, $5)
+         ON CONFLICT (object_key, action, reason, (COALESCE(upload_id, '')))
+               WHERE dry_run OR action = 'missing' DO NOTHING",
+    )
+    .bind(run_id)
+    .bind(refusal.as_str())
+    .bind(key)
+    .bind(dry_run)
+    .bind(detail)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn audit_done(conn: &mut PgConnection, id: Option<i64>) -> sqlx::Result<()> {
+    if let Some(id) = id {
+        sqlx::query("UPDATE storage_audit SET completed_at = now() WHERE id = $1")
+            .bind(id)
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn audit_failed(conn: &mut PgConnection, id: Option<i64>, err: &anyhow::Error) {
+    if let Some(id) = id {
+        let _ = sqlx::query("UPDATE storage_audit SET detail = $2 WHERE id = $1")
+            .bind(id)
+            .bind(format!("{err:#}"))
+            .execute(conn)
+            .await;
     }
 }
 
@@ -1392,6 +1967,9 @@ mod tests {
     fn policy() -> Policy {
         Policy {
             orphan_min_age: DAY,
+            orphan_copy_min_age: 30 * DAY,
+            max_orphan_copies: 100,
+            max_orphan_copy_percent: 10,
             multipart_max_age: 7 * DAY,
             failed_grace: 3 * DAY,
             retention_video: None,

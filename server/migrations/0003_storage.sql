@@ -1,21 +1,28 @@
 -- Storage lifecycle: per-session accounting of stored bytes, retention
 -- marks on segments, and the bookkeeping of the storage job (runs and an
 -- audit trail). See `docs/storage.md` and `server/src/lifecycle.rs`.
+--
+-- Schema only: every statement here changes the catalog and nothing
+-- else, so the exclusive locks it takes on `segments` and `sessions` are
+-- held for milliseconds whatever the size of the tables. The work that
+-- reads rows is in the migrations after this one (`0004` fills the
+-- counters, `0005` and `0006` build the retention indexes without
+-- blocking writes). `docs/deploy.md` says what each costs.
 
 ALTER TABLE segments
     -- When retention removed the verified segment file. The row stays
     -- `verified` (final states never change); the media route answers 410.
     ADD COLUMN video_expired_at  TIMESTAMPTZ,
     -- The same for the verified events file.
-    ADD COLUMN events_expired_at TIMESTAMPTZ;
-
--- Retention scans: verified segments whose objects still exist, oldest
--- verdict first. A segment leaves an index when its object is expired, so
--- a scan never walks over what it already handled.
-CREATE INDEX segments_video_retention ON segments (verified_at, session_id, idx)
-    WHERE state = 'verified' AND video_expired_at IS NULL;
-CREATE INDEX segments_events_retention ON segments (verified_at, session_id, idx)
-    WHERE state = 'verified' AND events_expired_at IS NULL;
+    ADD COLUMN events_expired_at TIMESTAMPTZ,
+    -- When the session's processed watermark passed this segment: the
+    -- moment it was first offered to consumers of the watermark feed, and
+    -- the moment from which a recorder may prune its local copy. Set by
+    -- `watermark::advance` in the transaction that moves the watermark.
+    -- Retention windows count from here. NULL below the watermark means
+    -- "before this migration": such a segment counts as offered when the
+    -- migration ran (`storage_deployment.created_at`), never earlier.
+    ADD COLUMN offered_at        TIMESTAMPTZ;
 
 ALTER TABLE sessions
     -- Bytes of this session's verified objects that are in the bucket:
@@ -94,24 +101,26 @@ CREATE TRIGGER segments_account
     AFTER INSERT OR UPDATE OR DELETE ON segments
     FOR EACH ROW EXECUTE FUNCTION segments_account();
 
--- Segments that existed before this migration.
-UPDATE sessions s
-   SET stored_video_bytes  = t.video,
-       stored_events_bytes = t.events,
-       stored_segments     = t.n
-  FROM (SELECT session_id,
-               COALESCE(sum(size_bytes), 0)::BIGINT  AS video,
-               COALESCE(sum(events_size), 0)::BIGINT AS events,
-               count(*)::INTEGER                     AS n
-          FROM segments
-         WHERE state = 'verified'
-         GROUP BY session_id) t
- WHERE s.id = t.session_id;
-
 -- Per-device sums walk a device's sessions; the totals and the
 -- "sessions that should have objects" scan walk this index.
 CREATE INDEX sessions_stored ON sessions (id)
     WHERE stored_video_bytes > 0 OR stored_events_bytes > 0;
+
+-- One row: which deployment this database is. The storage job writes the
+-- id into a marker object in the bucket and refuses to delete anything
+-- when the bucket's marker names another database, or names a later
+-- `enforce_seq` than this one has (the database was restored from a
+-- backup taken before the bucket's current state).
+CREATE TABLE storage_deployment (
+    singleton     BOOLEAN PRIMARY KEY DEFAULT true CHECK (singleton),
+    deployment_id UUID NOT NULL DEFAULT gen_random_uuid(),
+    -- Counts the enforcing runs this database has admitted.
+    enforce_seq   BIGINT NOT NULL DEFAULT 0,
+    -- When this migration ran. Segments already inside a watermark then
+    -- count as offered at this time.
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO storage_deployment DEFAULT VALUES;
 
 -- One row per run of the storage job. The newest row tells every server
 -- instance when the job last started, so the interval is kept across
@@ -137,8 +146,11 @@ CREATE TABLE storage_audit (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     -- delete: an object was deleted. abort: a multipart upload was
     -- aborted. missing: a verified row's object is not in the bucket
-    -- (an observation; nothing was deleted).
-    action       TEXT NOT NULL CHECK (action IN ('delete', 'abort', 'missing')),
+    -- (an observation; nothing was deleted). refused: the run declined
+    -- to delete what the row describes (one row per refusal, not per
+    -- object; `object_key` is the prefix and `detail` says why).
+    action       TEXT NOT NULL
+                 CHECK (action IN ('delete', 'abort', 'missing', 'refused')),
     -- Why (see `Reason` in `server/src/lifecycle.rs`).
     reason       TEXT NOT NULL,
     object_key   TEXT NOT NULL,

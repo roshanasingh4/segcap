@@ -8,7 +8,9 @@ use common::*;
 use segcap_core::model::SessionId;
 use segcap_server::config::{StorageConfig, StorageJobMode};
 use segcap_server::jobs;
-use segcap_server::lifecycle::{self, Mode, Policy, Reason, RunOutcome, RunStats};
+use segcap_server::lifecycle::{
+    self, Marker, Mode, Policy, Reason, Refusal, RunOutcome, RunStats, MARKER_KEY,
+};
 use segcap_server::storage::{
     events_key, segment_key, upload_tag, verified_events_key, verified_segment_key,
 };
@@ -23,7 +25,8 @@ const DAY: Duration = Duration::from_secs(86_400);
 /// Older than every threshold of [`policy`].
 const ANCIENT: Duration = Duration::from_secs(400 * 86_400);
 
-async fn server() -> Option<TestServer> {
+/// A server whose bucket is not bound to its database yet: no marker.
+async fn unbound_server() -> Option<TestServer> {
     // No background workers and no periodic storage job: each test runs
     // verification and the job itself.
     TestServer::start_with(TestOptions {
@@ -33,9 +36,42 @@ async fn server() -> Option<TestServer> {
     .await
 }
 
-/// Thresholds as an operator would set them. No retention.
+/// A server whose (still empty) bucket carries the marker of its
+/// database, as after the first enforcing run of a new deployment.
+async fn server() -> Option<TestServer> {
+    let srv = unbound_server().await?;
+    let id = deployment_id(&srv).await;
+    lifecycle::adopt_bucket(&srv.state, id).await.unwrap();
+    Some(srv)
+}
+
+async fn deployment_id(srv: &TestServer) -> Uuid {
+    lifecycle::deployment(&srv.state.db).await.unwrap().id
+}
+
+/// Thresholds as an operator would set them, except that the circuit
+/// breaker is wide open and objects under `verified/` without a row get
+/// the same age threshold as other orphans: most tests here put a
+/// handful of objects in a bucket, where one orphan is a large share.
+/// The tests of the breaker and of the longer threshold use
+/// [`guarded_policy`]. No retention.
 fn policy() -> Policy {
     Policy {
+        orphan_copy_min_age: DAY,
+        max_orphan_copies: u64::MAX,
+        max_orphan_copy_percent: 100,
+        ..guarded_policy()
+    }
+}
+
+/// The thresholds of [`policy`] with the defaults of the settings that
+/// guard recordings whose rows are missing.
+fn guarded_policy() -> Policy {
+    let d = StorageConfig::default();
+    Policy {
+        orphan_copy_min_age: d.orphan_copy_min_age,
+        max_orphan_copies: d.max_orphan_copies,
+        max_orphan_copy_percent: d.max_orphan_copy_percent,
         orphan_min_age: DAY,
         multipart_max_age: 7 * DAY,
         failed_grace: 3 * DAY,
@@ -59,13 +95,13 @@ async fn enforce(srv: &TestServer, policy: &Policy) -> RunStats {
     run(srv, Mode::Enforce, policy).await
 }
 
-/// Every key in the bucket, sorted.
+/// Every key in the bucket except the deployment marker, sorted.
 async fn bucket(srv: &TestServer) -> Vec<String> {
     let mut keys = Vec::new();
     let mut token = None;
     loop {
         let (page, next) = srv.state.storage.list_objects("", token).await.unwrap();
-        keys.extend(page.into_iter().map(|o| o.key));
+        keys.extend(page.into_iter().map(|o| o.key).filter(|k| k != MARKER_KEY));
         match next {
             Some(t) => token = Some(t),
             None => break,
@@ -111,13 +147,16 @@ async fn age_bucket(srv: &TestServer, by: Duration) {
     }
 }
 
-/// Make the rows of a session's segments look `days` old.
+/// Make the rows of a session's segments look `days` old: last change,
+/// verdict, and the moment the watermark passed them.
 async fn age_rows(srv: &TestServer, sid: SessionId, days: i32) {
     sqlx::query(
         "UPDATE segments
             SET updated_at = now() - make_interval(days => $2),
                 verified_at = CASE WHEN verified_at IS NOT NULL
-                                   THEN now() - make_interval(days => $2) END
+                                   THEN now() - make_interval(days => $2) END,
+                offered_at = CASE WHEN offered_at IS NOT NULL
+                                  THEN now() - make_interval(days => $2) END
           WHERE session_id = $1",
     )
     .bind(sid.0)
@@ -926,10 +965,12 @@ async fn retention_expires_old_verified_segments_inside_the_watermark_only() {
         .await
         .unwrap();
     assert_eq!(through, 2);
-    // 0 and 3 were verified 40 days ago, 1 was verified 10 days ago.
+    // 0 was verified, and passed by the watermark, 40 days ago; 1, 10
+    // days ago. 3 was verified 40 days ago and has been offered to nobody.
     age_rows(&srv, sid, 40).await;
     sqlx::query(
-        "UPDATE segments SET verified_at = now() - interval '10 days'
+        "UPDATE segments SET verified_at = now() - interval '10 days',
+                             offered_at = now() - interval '10 days'
           WHERE session_id = $1 AND idx = 1",
     )
     .bind(sid.0)
@@ -942,7 +983,16 @@ async fn retention_expires_old_verified_segments_inside_the_watermark_only() {
     assert_eq!(usage["stored"]["video_bytes"], 3 * size);
     assert_eq!(usage["stored"]["events_bytes"], 3 * events_size);
 
-    // Video is kept 30 days after verification; events have no window.
+    let offered: Vec<bool> = sqlx::query_scalar(
+        "SELECT offered_at IS NOT NULL FROM segments WHERE session_id = $1 ORDER BY idx",
+    )
+    .bind(sid.0)
+    .fetch_all(&srv.state.db)
+    .await
+    .unwrap();
+    assert_eq!(offered, [true, true, false]);
+
+    // Video is kept 30 days after it was offered; events have no window.
     let video_only = Policy {
         retention_video: Some(30 * DAY),
         ..policy()
@@ -987,8 +1037,25 @@ async fn retention_expires_old_verified_segments_inside_the_watermark_only() {
         .get_raw(&format!("/v1/sessions/{sid}/segments/1/media"))
         .await;
     assert_eq!(ok.status(), 302);
-    // The playlist is what it was, and the watermark has not moved.
-    assert_eq!(viewer.playlist(sid).await, playlist_before);
+    // The playlist lists the same media segments at the same places,
+    // those of the deleted file as gaps: nothing points at it any more.
+    let playlist = viewer.playlist(sid).await;
+    assert_ne!(playlist, playlist_before);
+    assert!(playlist_before.contains("segments/0/media"));
+    assert!(!playlist.contains("segments/0/media"));
+    assert!(playlist.contains("#EXT-X-GAP\n"));
+    assert!(playlist.contains("\nexpired-000000-0.mp4\n"));
+    assert!(playlist.contains("segments/1/media"));
+    let entries = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| l.starts_with("#EXTINF"))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(entries(&playlist), entries(&playlist_before));
+    // The watermark has not moved.
+    let (_, wm) = viewer.get(&format!("/v1/sessions/{sid}/watermark")).await;
+    assert_eq!(wm["final_through"], 2, "{wm}");
     // Accounting follows.
     let (_, usage) = viewer.get("/v1/storage").await;
     assert_eq!(usage["stored"]["video_bytes"], 2 * size);
@@ -1015,13 +1082,89 @@ async fn retention_expires_old_verified_segments_inside_the_watermark_only() {
     assert_eq!(st, 410, "{body}");
     assert_eq!(bucket(&srv).await.len(), 4);
 
-    // The hole closes: segment 3 is now inside the watermark and old
-    // enough, so the next run expires it.
+    // The hole closes. Segment 3 was verified 40 days ago, but only now
+    // is it offered to consumers of the feed, and only now may the
+    // recorder prune its own copy: the window starts here. Expiring it
+    // in this run would delete the last copy of a recording nobody had
+    // the chance to fetch.
     upload_verified(&srv, &api, sid, 2).await;
+    let (_, wm) = viewer.get(&format!("/v1/sessions/{sid}/watermark")).await;
+    assert_eq!(wm["final_through"], 4, "{wm}");
+    let stats = run(&srv, Mode::DryRun, &both).await;
+    assert_eq!(stats.eligible_total(), 0, "{stats:?}");
     let stats = enforce(&srv, &both).await;
-    assert_eq!(stats.removed_objects(Reason::ExpiredVideo), 1);
-    assert_eq!(stats.removed_objects(Reason::ExpiredEvents), 1);
+    assert_eq!(stats.removed_total(), 0, "{stats:?}");
+    assert!(exists(&srv, &verified_segment_key(sid, 3, &u3)).await);
+    assert!(exists(&srv, &verified_events_key(sid, 3, &u3)).await);
+    let ok = viewer
+        .get_raw(&format!("/v1/sessions/{sid}/segments/3/media"))
+        .await;
+    assert_eq!(ok.status(), 302);
+
+    // One day short of the video window since the offer: still there.
+    let offered = |days: i32| {
+        sqlx::query(
+            "UPDATE segments SET offered_at = now() - make_interval(days => $2)
+              WHERE session_id = $1 AND idx = 3",
+        )
+        .bind(sid.0)
+        .bind(days)
+        .execute(&srv.state.db)
+    };
+    offered(29).await.unwrap();
+    assert_eq!(enforce(&srv, &both).await.removed_total(), 0);
+    assert!(exists(&srv, &verified_segment_key(sid, 3, &u3)).await);
+
+    // Past the video window, not yet past the events window.
+    offered(31).await.unwrap();
+    let stats = enforce(&srv, &both).await;
+    assert_eq!(stats.removed_objects(Reason::ExpiredVideo), 1, "{stats:?}");
+    assert_eq!(stats.removed_total(), 1);
     assert!(!exists(&srv, &verified_segment_key(sid, 3, &u3)).await);
+    assert!(exists(&srv, &verified_events_key(sid, 3, &u3)).await);
+    offered(36).await.unwrap();
+    let stats = enforce(&srv, &both).await;
+    assert_eq!(stats.removed_objects(Reason::ExpiredEvents), 1, "{stats:?}");
+    assert_eq!(stats.removed_total(), 1);
+}
+
+#[tokio::test]
+async fn a_segment_offered_before_the_offer_time_was_recorded_counts_from_the_migration() {
+    let Some(srv) = server().await else { return };
+    let (_, api) = device(&srv, "a").await;
+    let sid = session(&api).await;
+    let (u0, _, _) = upload_verified(&srv, &api, sid, 0).await;
+    // As a database that was migrated with this segment already inside
+    // the watermark: verified long ago, no offer time on record.
+    age_rows(&srv, sid, 400).await;
+    sqlx::query("UPDATE segments SET offered_at = NULL WHERE session_id = $1")
+        .bind(sid.0)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    age_bucket(&srv, ANCIENT).await;
+    let both = with_retention();
+    let key = verified_segment_key(sid, 0, &u0);
+
+    // The migration ran just now. Nobody could know, before it, that a
+    // window was running, so the window starts at the migration.
+    let stats = enforce(&srv, &both).await;
+    assert_eq!(stats.eligible_total(), 0, "{stats:?}");
+    assert!(exists(&srv, &key).await);
+
+    let migrated = |days: i32| {
+        sqlx::query("UPDATE storage_deployment SET created_at = now() - make_interval(days => $1)")
+            .bind(days)
+            .execute(&srv.state.db)
+    };
+    migrated(29).await.unwrap();
+    assert_eq!(enforce(&srv, &both).await.removed_total(), 0);
+    assert!(exists(&srv, &key).await);
+
+    migrated(31).await.unwrap();
+    let stats = enforce(&srv, &both).await;
+    assert_eq!(stats.removed_objects(Reason::ExpiredVideo), 1, "{stats:?}");
+    assert!(!exists(&srv, &key).await);
 }
 
 #[tokio::test]
@@ -1558,4 +1701,852 @@ async fn the_audit_trail_is_readable_and_paged() {
         .get(&format!("/v1/storage/audit?session_id={}", Uuid::new_v4()))
         .await;
     assert!(none["entries"].as_array().unwrap().is_empty());
+}
+
+// ---- the bucket belongs to one database -------------------------------------------
+
+async fn marker(srv: &TestServer) -> Option<Marker> {
+    let bytes = srv.state.storage.get_bytes(MARKER_KEY).await.unwrap()?;
+    Some(serde_json::from_slice(&bytes).unwrap())
+}
+
+/// Run and return the report whatever mode the run ended up in.
+async fn report(srv: &TestServer, mode: Mode, policy: &Policy) -> lifecycle::RunReport {
+    match lifecycle::run_now(&srv.state, mode, policy).await.unwrap() {
+        RunOutcome::Ran(report) => *report,
+        other => panic!("the job did not run: {other:?}"),
+    }
+}
+
+/// (reason, object key, dry_run) of the `refused` audit rows.
+async fn refusals(srv: &TestServer) -> Vec<(String, String, bool)> {
+    sqlx::query_as(
+        "SELECT reason, object_key, dry_run FROM storage_audit
+          WHERE action = 'refused' ORDER BY id",
+    )
+    .fetch_all(&srv.state.db)
+    .await
+    .unwrap()
+}
+
+/// The state of `srv` with other storage settings, as another instance
+/// would run with them.
+fn with_storage(srv: &TestServer, storage: StorageConfig) -> AppState {
+    let mut config = (*srv.state.config).clone();
+    config.storage = storage;
+    AppState::new(config, srv.state.db.clone(), srv.state.prober.clone())
+}
+
+#[tokio::test]
+async fn an_empty_bucket_is_bound_by_the_first_enforcing_run() {
+    let Some(srv) = unbound_server().await else {
+        return;
+    };
+    let id = deployment_id(&srv).await;
+    // A dry run looks and writes nothing.
+    let dry = run(&srv, Mode::DryRun, &guarded_policy()).await;
+    assert_eq!(dry.binding, "unmarked_empty");
+    assert_eq!(marker(&srv).await, None);
+
+    let stats = enforce(&srv, &guarded_policy()).await;
+    assert_eq!(stats.binding, "bound");
+    assert!(stats.refusals.is_empty());
+    assert_eq!(
+        marker(&srv).await,
+        Some(Marker {
+            deployment_id: id,
+            enforce_seq: 1
+        })
+    );
+    // Every enforcing run counts itself in the database and in the marker.
+    enforce(&srv, &guarded_policy()).await;
+    assert_eq!(marker(&srv).await.unwrap().enforce_seq, 2);
+    assert_eq!(
+        lifecycle::deployment(&srv.state.db)
+            .await
+            .unwrap()
+            .enforce_seq,
+        2
+    );
+    assert_eq!(
+        run(&srv, Mode::DryRun, &guarded_policy()).await.binding,
+        "bound"
+    );
+    assert_eq!(marker(&srv).await.unwrap().enforce_seq, 2);
+    // The marker is not an object of either key space: never judged.
+    assert!(bucket(&srv).await.is_empty());
+    let (_, summary) = Api::viewer(&srv).get("/v1/storage").await;
+    assert_eq!(summary["deployment_id"], id.to_string());
+    assert_eq!(summary["last_run"]["stats"]["binding"], "bound");
+}
+
+#[tokio::test]
+async fn a_bucket_with_objects_and_no_marker_is_never_deleted_from() {
+    let Some(srv) = unbound_server().await else {
+        return;
+    };
+    // Recordings of another deployment that uses the same bucket, or of
+    // this one before its database was replaced: no row knows them.
+    let other = SessionId(Uuid::new_v4());
+    let keys = [
+        segment_key(other, 0),
+        verified_events_key(other, 0, "u"),
+        verified_segment_key(other, 0, "u"),
+    ];
+    for key in &keys {
+        put(&srv, key, b"a recording").await;
+    }
+    age_bucket(&srv, ANCIENT).await;
+
+    // Even with the breaker wide open and the short age threshold.
+    let r = report(&srv, Mode::Enforce, &policy()).await;
+    assert_eq!(r.mode, Mode::DryRun, "refused to enforce");
+    assert!(r.stats.refused_by(Refusal::MarkerAbsent), "{:?}", r.stats);
+    assert_eq!(r.stats.binding, "marker_absent");
+    assert_eq!(r.stats.removed_total(), 0);
+    // It still reports what it sees, as any dry run.
+    assert_eq!(r.stats.eligible_total(), 3);
+    assert_eq!(bucket(&srv).await, keys);
+    assert_eq!(marker(&srv).await, None);
+    assert_eq!(
+        refusals(&srv).await,
+        vec![("marker_absent".into(), MARKER_KEY.into(), false)]
+    );
+    let stored_mode: String =
+        sqlx::query_scalar("SELECT mode FROM storage_runs ORDER BY id DESC LIMIT 1")
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    assert_eq!(stored_mode, "dry_run");
+    let text = metrics(&srv).await;
+    assert_eq!(
+        metric(
+            &text,
+            "segcap_storage_last_run_refused{cause=\"marker_absent\"}"
+        ),
+        1.0
+    );
+    assert_eq!(
+        metric(
+            &text,
+            "segcap_storage_last_run_refused{cause=\"orphan_share\"}"
+        ),
+        0.0
+    );
+    let causes = text
+        .lines()
+        .filter(|l| l.starts_with("segcap_storage_last_run_refused{"))
+        .count();
+    assert_eq!(causes, Refusal::ALL.len());
+
+    // Every run refuses again, and says so again.
+    report(&srv, Mode::Enforce, &policy()).await;
+    assert_eq!(refusals(&srv).await.len(), 2);
+    assert_eq!(bucket(&srv).await, keys);
+
+    // The operator confirms the bucket is this database's. Naming another
+    // database's id confirms nothing.
+    let id = deployment_id(&srv).await;
+    let enforce_cfg = |adopt| StorageConfig {
+        mode: StorageJobMode::Enforce,
+        adopt_bucket: Some(adopt),
+        orphan_copy_min_age: DAY,
+        max_orphan_copies: 1000,
+        max_orphan_copy_percent: 100,
+        ..StorageConfig::default()
+    };
+    // (`run_due` keeps the interval: forget the runs above.)
+    let forget_runs = || sqlx::query("DELETE FROM storage_runs").execute(&srv.state.db);
+    forget_runs().await.unwrap();
+    let wrong = with_storage(&srv, enforce_cfg(Uuid::new_v4()));
+    let RunOutcome::Ran(r) = lifecycle::run_due(&wrong).await.unwrap() else {
+        panic!("the job did not run");
+    };
+    assert_eq!(r.mode, Mode::DryRun);
+    assert!(r.stats.refused_by(Refusal::AdoptMismatch), "{:?}", r.stats);
+    assert_eq!(bucket(&srv).await, keys);
+    assert_eq!(marker(&srv).await, None);
+    assert!(lifecycle::adopt_bucket(&srv.state, Uuid::new_v4())
+        .await
+        .is_err());
+
+    forget_runs().await.unwrap();
+    let right = with_storage(&srv, enforce_cfg(id));
+    let RunOutcome::Ran(r) = lifecycle::run_due(&right).await.unwrap() else {
+        panic!("the job did not run");
+    };
+    assert_eq!(r.mode, Mode::Enforce);
+    assert_eq!(r.stats.binding, "bound");
+    assert_eq!(r.stats.removed_total(), 3, "{:?}", r.stats);
+    assert_eq!(marker(&srv).await.unwrap().deployment_id, id);
+    assert!(bucket(&srv).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_bucket_marked_by_another_database_is_never_deleted_from() {
+    let Some(srv) = server().await else { return };
+    let (_, api) = device(&srv, "a").await;
+    let sid = session(&api).await;
+    upload_verified(&srv, &api, sid, 0).await;
+    let ghost = SessionId(Uuid::new_v4());
+    put(&srv, &segment_key(ghost, 0), b"orphan").await;
+    age_bucket(&srv, ANCIENT).await;
+    age_rows(&srv, sid, 400).await;
+    let before = bucket(&srv).await;
+    assert_eq!(before.len(), 3);
+
+    // Another deployment took the bucket: its id is in the marker.
+    let theirs = Marker {
+        deployment_id: Uuid::new_v4(),
+        enforce_seq: 7,
+    };
+    put(&srv, MARKER_KEY, &serde_json::to_vec(&theirs).unwrap()).await;
+    for p in [policy(), with_retention()] {
+        let r = report(&srv, Mode::Enforce, &p).await;
+        assert_eq!(r.mode, Mode::DryRun);
+        assert!(r.stats.refused_by(Refusal::MarkerMismatch), "{:?}", r.stats);
+        assert_eq!(r.stats.removed_total(), 0);
+    }
+    assert_eq!(bucket(&srv).await, before);
+    // The marker of the other deployment is left alone.
+    assert_eq!(marker(&srv).await, Some(theirs));
+    let expired: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM segments WHERE video_expired_at IS NOT NULL")
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    assert_eq!(expired, 0, "retention is refused like every other delete");
+
+    // A marker nobody can read is no permission either.
+    put(&srv, MARKER_KEY, b"not json").await;
+    let r = report(&srv, Mode::Enforce, &policy()).await;
+    assert!(
+        r.stats.refused_by(Refusal::MarkerUnreadable),
+        "{:?}",
+        r.stats
+    );
+    assert_eq!(bucket(&srv).await, before);
+}
+
+#[tokio::test]
+async fn a_database_restored_from_an_older_backup_deletes_nothing() {
+    let Some(srv) = server().await else { return };
+    let (_, api) = device(&srv, "a").await;
+    let sid = session(&api).await;
+    let (upload_id, _, _) = upload_verified(&srv, &api, sid, 0).await;
+    // Two enforcing runs happen; the marker follows.
+    enforce(&srv, &policy()).await;
+    enforce(&srv, &policy()).await;
+    let seq = marker(&srv).await.unwrap().enforce_seq;
+    assert_eq!(seq, 3, "one adoption and two runs");
+
+    // The database is restored from a backup taken before the session
+    // existed and before those runs: the recording's rows are gone, and
+    // so is the count of the runs.
+    assert_eq!(
+        srv.sql("DELETE FROM sessions WHERE id = $1", sid.0).await,
+        1
+    );
+    sqlx::query("UPDATE storage_deployment SET enforce_seq = 1")
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    age_bucket(&srv, ANCIENT).await;
+    let recording = vec![
+        verified_events_key(sid, 0, &upload_id),
+        verified_segment_key(sid, 0, &upload_id),
+    ];
+
+    // To this database the recording is two orphans, old enough under
+    // any threshold. It is not deleted: the bucket has seen runs this
+    // database knows nothing of.
+    let r = report(&srv, Mode::Enforce, &policy()).await;
+    assert_eq!(r.mode, Mode::DryRun);
+    assert!(
+        r.stats.refused_by(Refusal::DatabaseRewound),
+        "{:?}",
+        r.stats
+    );
+    assert_eq!(r.stats.eligible_objects(Reason::OrphanCopy), 2);
+    assert_eq!(bucket(&srv).await, recording);
+    assert_eq!(marker(&srv).await.unwrap().enforce_seq, seq);
+    assert_eq!(
+        refusals(&srv).await,
+        vec![("database_rewound".into(), MARKER_KEY.into(), false)]
+    );
+
+    // After the operator has looked (docs/storage.md, "After a restore")
+    // and adopted the bucket again, the job enforces again. With the
+    // default thresholds the recording still has its 30 days.
+    lifecycle::adopt_bucket(&srv.state, deployment_id(&srv).await)
+        .await
+        .unwrap();
+    age_bucket(&srv, 29 * DAY).await;
+    let stats = enforce(&srv, &guarded_policy()).await;
+    assert_eq!(stats.binding, "bound");
+    assert_eq!(stats.removed_total(), 0);
+    assert_eq!(stats.young["orphan_copy"].objects, 2);
+    assert_eq!(bucket(&srv).await, recording);
+}
+
+// ---- recordings whose rows are missing ---------------------------------------------
+
+#[tokio::test]
+async fn row_less_verified_objects_wait_much_longer_than_other_orphans() {
+    let Some(srv) = server().await else { return };
+    let p = guarded_policy();
+    assert_eq!(p.orphan_min_age, DAY);
+    assert_eq!(p.orphan_copy_min_age, 30 * DAY);
+    let ghost = SessionId(Uuid::new_v4());
+    let upload = segment_key(ghost, 0);
+    let copies = vec![
+        verified_events_key(ghost, 0, "u"),
+        verified_segment_key(ghost, 0, "u"),
+    ];
+    // A copy of an upload the row does not hold is treated the same: to
+    // a database restored from before a re-upload, that is what the
+    // current recording looks like.
+    let (_, api) = device(&srv, "a").await;
+    let sid = session(&api).await;
+    upload_verified(&srv, &api, sid, 0).await;
+    let superseded = verified_segment_key(sid, 0, "an-earlier-upload");
+    put(&srv, &upload, b"orphan").await;
+    put(&srv, &superseded, b"old copy").await;
+    for key in &copies {
+        put(&srv, key, b"orphan").await;
+    }
+    age_rows(&srv, sid, 400).await;
+
+    // Two days: old for an orphan under uploads/, young under verified/.
+    age_bucket(&srv, 2 * DAY).await;
+    let stats = enforce(&srv, &p).await;
+    assert_eq!(stats.removed_objects(Reason::OrphanUpload), 1);
+    assert_eq!(stats.removed_total(), 1, "{stats:?}");
+    assert_eq!(stats.young["orphan_copy"].objects, 2);
+    assert_eq!(stats.young["superseded_copy"].objects, 1);
+    assert_eq!(stats.unexplained_copies.objects, 3);
+    assert!(!exists(&srv, &upload).await);
+
+    age_bucket(&srv, 29 * DAY).await;
+    assert_eq!(enforce(&srv, &p).await.removed_total(), 0);
+    for key in copies.iter().chain([&superseded]) {
+        assert!(exists(&srv, key).await, "{key}");
+    }
+
+    age_bucket(&srv, 31 * DAY).await;
+    let stats = enforce(&srv, &p).await;
+    assert_eq!(stats.removed_objects(Reason::OrphanCopy), 2, "{stats:?}");
+    assert_eq!(stats.removed_objects(Reason::SupersededCopy), 1);
+    assert!(stats.refusals.is_empty());
+    assert_eq!(bucket(&srv).await.len(), 2, "the served copies");
+}
+
+#[tokio::test]
+async fn too_many_row_less_verified_objects_and_none_of_them_is_deleted() {
+    let Some(srv) = server().await else { return };
+    // One real recording with a leftover original, which is garbage on
+    // the word of its row, not for the lack of one.
+    let (_, api) = device(&srv, "a").await;
+    let sid = session(&api).await;
+    let (_, size, _) = upload_verified(&srv, &api, sid, 0).await;
+    put(&srv, &segment_key(sid, 0), &vec![0u8; size as usize]).await;
+    // And what a wrong or emptied database makes of a bucket full of
+    // recordings: objects without rows, in both key spaces.
+    let mut lost_rows = Vec::new();
+    for _ in 0..2 {
+        let ghost = SessionId(Uuid::new_v4());
+        for index in 0..3 {
+            lost_rows.push(verified_segment_key(ghost, index, "u"));
+            lost_rows.push(verified_events_key(ghost, index, "u"));
+        }
+        lost_rows.push(segment_key(ghost, 9));
+    }
+    for key in &lost_rows {
+        put(&srv, key, b"a recording").await;
+    }
+    age_bucket(&srv, ANCIENT).await;
+    age_rows(&srv, sid, 400).await;
+    lost_rows.sort();
+
+    // 12 of the 14 objects under verified/ have no row. The default
+    // limits (100 objects, 10 percent) call that implausible.
+    let p = guarded_policy();
+    let dry = run(&srv, Mode::DryRun, &p).await;
+    assert!(dry.refused_by(Refusal::OrphanShare), "{dry:?}");
+    assert_eq!(dry.refused_objects(Reason::OrphanCopy), 12);
+    assert_eq!(dry.eligible_objects(Reason::OrphanCopy), 0);
+
+    let stats = enforce(&srv, &p).await;
+    assert_eq!(stats.binding, "bound");
+    assert!(stats.refused_by(Refusal::OrphanShare), "{stats:?}");
+    assert_eq!(stats.unexplained_copies.objects, 12);
+    assert_eq!(stats.refused_objects(Reason::OrphanCopy), 12);
+    // Row-less objects under uploads/ are withheld by the same refusal.
+    assert_eq!(stats.refused_objects(Reason::OrphanUpload), 2);
+    assert_eq!(stats.refused["orphan_copy"].bytes, 12 * 11);
+    // What a row vouches for is still cleaned up.
+    assert_eq!(stats.removed_objects(Reason::VerifiedOriginal), 1);
+    assert_eq!(stats.removed_total(), 1, "{stats:?}");
+    let left = bucket(&srv).await;
+    for key in &lost_rows {
+        assert!(left.contains(key), "{key}");
+    }
+    assert_eq!(left.len(), lost_rows.len() + 2);
+    assert_eq!(
+        refusals(&srv).await,
+        vec![
+            ("orphan_share".into(), "verified/".into(), true),
+            ("orphan_share".into(), "verified/".into(), false),
+        ]
+    );
+    let detail: String = sqlx::query_scalar(
+        "SELECT detail FROM storage_audit WHERE action = 'refused' AND NOT dry_run",
+    )
+    .fetch_one(&srv.state.db)
+    .await
+    .unwrap();
+    assert!(detail.starts_with("12 of 14 objects"), "{detail}");
+    let text = metrics(&srv).await;
+    assert_eq!(
+        metric(
+            &text,
+            "segcap_storage_last_run_refused{cause=\"orphan_share\"}"
+        ),
+        1.0
+    );
+    assert_eq!(metric(&text, "segcap_storage_unexplained_copies"), 12.0);
+    assert_eq!(metric(&text, "segcap_storage_refused_objects"), 14.0);
+
+    // The count limit alone refuses too, whatever the share.
+    let by_count = Policy {
+        max_orphan_copies: 11,
+        max_orphan_copy_percent: 100,
+        ..guarded_policy()
+    };
+    let stats = enforce(&srv, &by_count).await;
+    assert!(stats.refused_by(Refusal::OrphanShare), "{stats:?}");
+    assert_eq!(stats.removed_total(), 0);
+    assert_eq!(bucket(&srv).await, left);
+
+    // An operator who has checked that these really are garbage raises
+    // the limits for a run.
+    let raised = Policy {
+        max_orphan_copies: 12,
+        max_orphan_copy_percent: 100,
+        ..guarded_policy()
+    };
+    let stats = enforce(&srv, &raised).await;
+    assert!(stats.refusals.is_empty(), "{stats:?}");
+    assert_eq!(stats.removed_objects(Reason::OrphanCopy), 12);
+    assert_eq!(stats.removed_objects(Reason::OrphanUpload), 2);
+    assert_eq!(bucket(&srv).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_few_row_less_verified_objects_are_ordinary_garbage() {
+    let Some(srv) = server().await else { return };
+    // Ten strays and nothing else: all of verified/, but not more than
+    // the share rule ignores (`ORPHAN_SHARE_FLOOR`), and far below the
+    // count limit. A verifier that died leaves such things behind.
+    assert_eq!(lifecycle::ORPHAN_SHARE_FLOOR, 10);
+    let ghost = SessionId(Uuid::new_v4());
+    for index in 0..5 {
+        put(&srv, &verified_segment_key(ghost, index, "u"), b"stray").await;
+        put(&srv, &verified_events_key(ghost, index, "u"), b"stray").await;
+    }
+    age_bucket(&srv, ANCIENT).await;
+    let stats = enforce(&srv, &guarded_policy()).await;
+    assert!(stats.refusals.is_empty(), "{stats:?}");
+    assert_eq!(stats.removed_objects(Reason::OrphanCopy), 10);
+    assert!(bucket(&srv).await.is_empty());
+}
+
+// ---- shutdown, and the connections a run needs --------------------------------------
+
+/// Wait until some backend of this database waits for a lock.
+async fn lock_wait(db: &sqlx::PgPool) {
+    for _ in 0..400 {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap();
+        if n > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("nothing ever waited for a lock");
+}
+
+#[tokio::test]
+async fn a_shutdown_stops_the_run_before_the_next_object() {
+    let Some(srv) = server().await else { return };
+    // One listing page, one group: five objects of one session that no
+    // segment row knows. The session row exists and is held by another
+    // transaction, so the first guarded delete waits for it.
+    let db = &srv.state.db;
+    let (_, api) = device(&srv, "a").await;
+    let sid = session(&api).await;
+    for index in 0..5 {
+        put(&srv, &segment_key(sid, index), b"orphan").await;
+    }
+    age_bucket(&srv, ANCIENT).await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(sid.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let job = tokio::spawn({
+        let state = srv.state.clone();
+        let shutdown = shutdown.clone();
+        async move { lifecycle::run_until(&state, Mode::Enforce, &policy(), &shutdown).await }
+    });
+    lock_wait(db).await;
+    let before = bucket(&srv).await;
+    // The server is told to stop while the job waits for the row. The
+    // delete it is in the middle of completes; the next one never starts.
+    shutdown.cancel();
+    tx.commit().await.unwrap();
+    let err = job.await.unwrap().unwrap_err();
+    assert!(format!("{err:#}").contains("shutdown"), "{err:#}");
+    assert_eq!(before.len(), 5);
+    let after = bucket(&srv).await;
+    assert_eq!(after.len(), 4, "{after:?}");
+
+    // What it did is on record, the run is closed, the lock is free.
+    let (finished, error, stats): (bool, Option<String>, sqlx::types::Json<RunStats>) =
+        sqlx::query_as(
+            "SELECT finished_at IS NOT NULL, error, stats FROM storage_runs
+              ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert!(finished);
+    assert!(error.unwrap().contains("shutdown"));
+    assert_eq!(stats.0.removed_total(), 1);
+    let unfinished: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM storage_audit WHERE action = 'delete' AND completed_at IS NULL",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(unfinished, 0);
+    // The next run finishes the work.
+    let stats = enforce(&srv, &policy()).await;
+    assert_eq!(stats.removed_total(), 4);
+    assert!(bucket(&srv).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_server_does_not_wait_long_for_a_run_that_is_stuck() {
+    // The periodic job, enforcing, asked every 200 ms.
+    let Some(mut srv) = TestServer::start_with(TestOptions {
+        verify_workers: 0,
+        storage: StorageConfig {
+            mode: StorageJobMode::Enforce,
+            interval: Duration::from_millis(200),
+            orphan_min_age: DAY,
+            ..StorageConfig::default()
+        },
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let db = srv.state.db.clone();
+    // Its first run binds the empty bucket.
+    for _ in 0..400 {
+        if srv
+            .state
+            .storage
+            .get_bytes(MARKER_KEY)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(marker(&srv).await.is_some(), "the periodic job never ran");
+
+    let (_, api) = device(&srv, "a").await;
+    let sid = session(&api).await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(sid.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let key = segment_key(sid, 0);
+    put(&srv, &key, b"orphan").await;
+    srv.age_object(&key, ANCIENT);
+    // A run is now stuck behind the session row, for up to the guard
+    // timeout of 20 seconds.
+    lock_wait(&db).await;
+
+    let started = std::time::Instant::now();
+    let state = srv.state.clone();
+    srv.shut_down().await;
+    let took = started.elapsed();
+    assert!(
+        took < segcap_server::STORAGE_JOB_STOP_TIMEOUT + Duration::from_secs(8),
+        "shutdown took {took:?}"
+    );
+    assert!(
+        took >= segcap_server::STORAGE_JOB_STOP_TIMEOUT,
+        "the run was given its time to stop: {took:?}"
+    );
+    // The cancelled run deleted nothing and holds nothing.
+    tx.commit().await.unwrap();
+    assert!(state.storage.head_size(&key).await.unwrap().is_some());
+    let mut freed = false;
+    for _ in 0..200 {
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+              WHERE l.locktype = 'advisory' AND d.datname = current_database()",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        if held == 0 {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(freed, "the job lock outlived the cancelled run");
+}
+
+#[tokio::test]
+async fn a_guarded_delete_needs_one_pool_connection_not_two() {
+    let Some(srv) = server().await else { return };
+    let (_, api) = device(&srv, "a").await;
+    let sid = session(&api).await;
+    let (_, size, _) = upload_verified(&srv, &api, sid, 0).await;
+    // Every kind of removal: a delete, an abort, an expiry.
+    put(&srv, &segment_key(sid, 0), &vec![0u8; size as usize]).await;
+    let ghost = SessionId(Uuid::new_v4());
+    let upload = srv
+        .state
+        .storage
+        .create_multipart(&segment_key(ghost, 1), "video/mp4")
+        .await
+        .unwrap();
+    srv.age_upload(&upload, ANCIENT);
+    age_bucket(&srv, ANCIENT).await;
+    age_rows(&srv, sid, 400).await;
+
+    // An instance whose pool has a single connection, as a pool whose
+    // other connections are all taken by requests. A run that needed a
+    // second one while it holds a session row would wait for it until
+    // the acquire timeout, with the row locked all that time.
+    let mut state = srv.state.clone();
+    state.db = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(3))
+        .connect_with((*srv.state.db.connect_options()).clone())
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let RunOutcome::Ran(r) = lifecycle::run_now(&state, Mode::Enforce, &with_retention())
+        .await
+        .unwrap()
+    else {
+        panic!("the job did not run");
+    };
+    assert_eq!(r.stats.errors, 0, "{:?}", r.stats);
+    assert_eq!(r.stats.removed_objects(Reason::VerifiedOriginal), 1);
+    assert_eq!(r.stats.removed_objects(Reason::UnreferencedMultipart), 1);
+    assert_eq!(r.stats.removed_objects(Reason::ExpiredVideo), 1);
+    assert_eq!(r.stats.removed_objects(Reason::ExpiredEvents), 1);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let unfinished: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM storage_audit WHERE completed_at IS NULL")
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    assert_eq!(unfinished, 0);
+    state.db.close().await;
+}
+
+// ---- everything at once ----------------------------------------------------------------
+
+/// Real traffic against a job that enforces as fast as it can: devices
+/// upload (some uploads fail verification and are sent again), the
+/// verify workers run, retention expires video after two seconds, and
+/// enforcing runs follow one another without a pause. Whatever the
+/// interleaving, a row and the bucket must agree at the end: a file the
+/// row says is stored is there, whole; nothing else is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uploads_verification_and_enforcing_runs_at_once_lose_nothing() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let Some(srv) = TestServer::start_with(TestOptions {
+        verify_workers: 2,
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    lifecycle::adopt_bucket(&srv.state, deployment_id(&srv).await)
+        .await
+        .unwrap();
+    // Thresholds of seconds, so that the job has work while the traffic
+    // runs. Three seconds still cover the only moments in which storage
+    // is ahead of the rows (inside one request, inside one verification).
+    let secs = Duration::from_secs;
+    let p = Policy {
+        orphan_min_age: secs(3),
+        orphan_copy_min_age: secs(3),
+        max_orphan_copies: u64::MAX,
+        max_orphan_copy_percent: 100,
+        multipart_max_age: DAY,
+        failed_grace: secs(3),
+        retention_video: Some(secs(2)),
+        retention_events: None,
+        max_deletes: 100_000,
+    };
+
+    const DEVICES: usize = 4;
+    const TRAFFIC: Duration = Duration::from_secs(6);
+    let mut clients = Vec::new();
+    for d in 0..DEVICES {
+        let (_, api) = device(&srv, &format!("dev-{d}")).await;
+        clients.push(tokio::spawn(async move {
+            let sid = session(&api).await;
+            let started = std::time::Instant::now();
+            let mut index = 0u32;
+            while started.elapsed() < TRAFFIC && index < 60 {
+                let (data, info) = segment(sid, index, 2, 2000);
+                let events = events_jsonl();
+                if index % 3 == 1 {
+                    // A corrupted upload first; the client sends the
+                    // segment again once it is told.
+                    let mut bad = data.clone();
+                    let last = bad.len() - 1;
+                    bad[last] ^= 0xff;
+                    api.upload(&bad, &info, &events).await;
+                    wait_state(&api, sid, index, "failed").await;
+                }
+                api.upload(&data, &info, &events).await;
+                wait_state(&api, sid, index, "verified").await;
+                index += 1;
+            }
+            (sid, index)
+        }));
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let removed = Arc::new(AtomicU64::new(0));
+    let runs = Arc::new(AtomicU64::new(0));
+    let job = tokio::spawn({
+        let (state, p) = (srv.state.clone(), p.clone());
+        let (done, removed, runs) = (done.clone(), removed.clone(), runs.clone());
+        async move {
+            while !done.load(Ordering::Relaxed) {
+                let RunOutcome::Ran(r) = lifecycle::run_now(&state, Mode::Enforce, &p)
+                    .await
+                    .expect("a run failed")
+                else {
+                    panic!("the only job loop found the lock taken");
+                };
+                assert_eq!(r.mode, Mode::Enforce);
+                assert_eq!(r.stats.errors, 0, "{:?}", r.stats);
+                assert_eq!(r.stats.missing, 0, "{:?}", r.stats);
+                assert!(r.stats.refusals.is_empty(), "{:?}", r.stats);
+                removed.fetch_add(r.stats.removed_total(), Ordering::Relaxed);
+                runs.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+    let mut sessions = Vec::new();
+    for c in clients {
+        sessions.push(c.await.expect("a client failed"));
+    }
+    // Let the last garbage and the last windows age, with the job still
+    // running, then stop it.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    done.store(true, Ordering::Relaxed);
+    job.await.expect("the job loop failed");
+    let last = enforce(&srv, &p).await;
+    assert_eq!((last.errors, last.missing), (0, 0), "{last:?}");
+    let total: u32 = sessions.iter().map(|s| s.1).sum();
+    assert!(total >= 8, "only {total} segments were uploaded");
+    assert!(runs.load(Ordering::Relaxed) >= 5);
+    // Failed copies of the re-sent segments, at least.
+    assert!(removed.load(Ordering::Relaxed) > 0);
+
+    // Rows and bucket agree, object by object.
+    type Row = (Uuid, i32, String, String, i64, i64, bool, bool);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT session_id, idx, state, upload_id, size_bytes, events_size,
+                video_expired_at IS NOT NULL, events_expired_at IS NOT NULL
+           FROM segments ORDER BY session_id, idx",
+    )
+    .fetch_all(&srv.state.db)
+    .await
+    .unwrap();
+    assert_eq!(rows.len() as u32, total);
+    let mut want = Vec::new();
+    let (mut live_video, mut expired_video) = (0, 0);
+    let viewer = Api::viewer(&srv);
+    for (session, idx, state, upload_id, size, events_size, video_gone, events_gone) in rows {
+        let (sid, index) = (SessionId(session), idx as u32);
+        assert_eq!(state, "verified", "{sid} {index}");
+        assert!(!events_gone, "events have no window");
+        let events = verified_events_key(sid, index, &upload_id);
+        let head = srv.state.storage.head_size(&events).await.unwrap();
+        assert_eq!(head, Some(events_size as u64), "{events}");
+        want.push(events);
+        let video = verified_segment_key(sid, index, &upload_id);
+        let head = srv.state.storage.head_size(&video).await.unwrap();
+        let media = viewer
+            .get_raw(&format!("/v1/sessions/{sid}/segments/{index}/media"))
+            .await;
+        if video_gone {
+            expired_video += 1;
+            assert_eq!(head, None, "{video} is marked expired and still there");
+            assert_eq!(media.status(), 410);
+        } else {
+            live_video += 1;
+            assert_eq!(head, Some(size as u64), "{video}");
+            assert_eq!(media.status(), 302);
+            want.push(video);
+        }
+    }
+    // Retention did run during the traffic, and everything it has not
+    // reached is intact.
+    assert!(
+        expired_video > 0,
+        "{expired_video} expired, {live_video} live"
+    );
+    want.sort();
+    assert_eq!(bucket(&srv).await, want);
+    assert!(uploads_in_progress(&srv).await.is_empty());
+    // The accounting agrees with both.
+    let (stored, events_stored): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(sum(size_bytes) FILTER (WHERE video_expired_at IS NULL), 0)::BIGINT,
+                COALESCE(sum(events_size), 0)::BIGINT FROM segments",
+    )
+    .fetch_one(&srv.state.db)
+    .await
+    .unwrap();
+    let (_, usage) = viewer.get("/v1/storage").await;
+    assert_eq!(usage["stored"]["video_bytes"], stored);
+    assert_eq!(usage["stored"]["events_bytes"], events_stored);
+    // Every playlist still renders, with the expired files as gaps.
+    for (sid, _) in sessions {
+        let playlist = viewer.playlist(sid).await;
+        assert!(playlist.contains("#EXTINF"), "{playlist}");
+    }
 }

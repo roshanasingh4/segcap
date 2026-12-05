@@ -4,7 +4,7 @@
 //! The numbers come from the database, not from a bucket listing: every
 //! session row carries the bytes of its verified, unexpired objects
 //! (`stored_video_bytes`, `stored_events_bytes`), kept exact by a trigger
-//! on `segments` (migration `0003_storage.sql`). They are what the bucket
+//! on `segments` (migration `0003_storage.sql`; `0004` fills them for existing rows). They are what the bucket
 //! holds for good. What it holds in passing (uploads in flight, garbage
 //! awaiting the storage job) is measured by the job's listing and
 //! reported from its last run.
@@ -14,7 +14,7 @@
 //! `derived_bytes` is therefore always 0; it is reported so the split
 //! stays complete if a derived object is ever added.
 
-use crate::lifecycle::{Reason, RunStats};
+use crate::lifecycle::{Reason, Refusal, RunStats};
 use crate::AppState;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -348,6 +348,39 @@ pub async fn render_metrics(state: &AppState, out: &mut String) -> sqlx::Result<
         "Deletes and aborts storage refused in the last run.",
     );
     let _ = writeln!(out, "segcap_storage_last_run_errors {}", stats.errors);
+    head(
+        out,
+        "segcap_storage_last_run_refused",
+        "1 if the last run declined to delete for this cause (see docs/storage.md), else 0.",
+    );
+    for refusal in Refusal::ALL {
+        let _ = writeln!(
+            out,
+            "segcap_storage_last_run_refused{{cause=\"{}\"}} {}",
+            refusal.as_str(),
+            u8::from(stats.refused_by(refusal))
+        );
+    }
+    head(
+        out,
+        "segcap_storage_unexplained_copies",
+        "Objects under verified/ that no row explains, as the last run listed them.",
+    );
+    let _ = writeln!(
+        out,
+        "segcap_storage_unexplained_copies {}",
+        stats.unexplained_copies.objects
+    );
+    head(
+        out,
+        "segcap_storage_refused_objects",
+        "Removable objects the last run withheld because it refused row-less deletes.",
+    );
+    let _ = writeln!(
+        out,
+        "segcap_storage_refused_objects {}",
+        stats.refused.values().map(|t| t.objects).sum::<u64>()
+    );
     Ok(())
 }
 
@@ -359,9 +392,10 @@ mod tests {
     fn cost_is_bytes_in_decimal_gb_times_price() {
         assert_eq!(monthly_cost(0, 0.015), 0.0);
         assert_eq!(monthly_cost(1_000_000_000, 0.015), 0.015);
-        // 4.32 TB at 0.015 per GB-month: the worked example in docs/storage.md.
-        let cost = monthly_cost(4_320_000_000_000, 0.015);
-        assert!((cost - 64.8).abs() < 1e-9, "{cost}");
+        // The worked example in docs/storage.md: 3,762 GB at 0.015 per
+        // GB-month is 56.44.
+        let cost = monthly_cost(3_762_339_840_000, 0.015);
+        assert!((cost - 56.435_097_6).abs() < 1e-9, "{cost}");
         assert_eq!(monthly_cost(5_000_000_000, 0.0), 0.0);
     }
 

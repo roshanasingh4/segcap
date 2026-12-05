@@ -73,6 +73,12 @@ pub struct JobView {
     pub mode: String,
     pub interval_secs: u64,
     pub orphan_min_age_secs: u64,
+    /// The longer threshold for objects under `verified/` no row explains.
+    pub orphan_copy_min_age_secs: u64,
+    /// Circuit breaker: most such objects before a run refuses to delete
+    /// any row-less object.
+    pub max_orphan_copies: u64,
+    pub max_orphan_copy_percent: u64,
     pub multipart_max_age_secs: u64,
     pub failed_grace_secs: u64,
     /// `null`: verified segment files are kept forever.
@@ -87,6 +93,10 @@ pub struct StorageSummary {
     pub stored: StoredView,
     pub cost: CostView,
     pub job: JobView,
+    /// Which database this is, for the bucket's deployment marker
+    /// (`segcap-deployment.json`). `last_run.stats.binding` says whether
+    /// the marker agrees.
+    pub deployment_id: Uuid,
     /// The newest finished run of the storage job by any instance, with
     /// what it listed in the bucket. `null` before the first run.
     pub last_run: Option<LastRun>,
@@ -109,12 +119,16 @@ pub async fn summary(
             mode: c.mode.as_str().to_owned(),
             interval_secs: c.interval.as_secs(),
             orphan_min_age_secs: c.orphan_min_age.as_secs(),
+            orphan_copy_min_age_secs: c.orphan_copy_min_age.as_secs(),
+            max_orphan_copies: c.max_orphan_copies,
+            max_orphan_copy_percent: c.max_orphan_copy_percent,
             multipart_max_age_secs: c.multipart_max_age.as_secs(),
             failed_grace_secs: c.failed_grace.as_secs(),
             retention_video_days: days(c.retention_video),
             retention_events_days: days(c.retention_events),
             max_deletes_per_run: c.max_deletes_per_run,
         },
+        deployment_id: crate::lifecycle::deployment(&state.db).await?.id,
         last_run,
     }))
 }
@@ -266,7 +280,7 @@ pub struct AuditEntry {
     pub id: i64,
     pub run_id: i64,
     pub created_at: DateTime<Utc>,
-    /// `delete`, `abort` or `missing`.
+    /// `delete`, `abort`, `missing` or `refused`.
     pub action: String,
     pub reason: String,
     pub object_key: String,
@@ -278,7 +292,7 @@ pub struct AuditEntry {
     /// The job ran in dry-run mode: nothing was removed.
     pub dry_run: bool,
     /// When storage confirmed the removal. `null` on a dry-run row, on a
-    /// `missing` row, and on a removal that failed.
+    /// `missing` or `refused` row, and on a removal that failed.
     pub completed_at: Option<DateTime<Utc>>,
     pub detail: Option<String>,
 }

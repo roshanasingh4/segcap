@@ -178,6 +178,20 @@ pub async fn advance(
     .bind(lost)
     .execute(&mut **tx)
     .await?;
+    // From this moment the segments are offered to consumers of the feed
+    // and a recorder may prune its copies of them. Retention counts its
+    // windows from here (`lifecycle.rs`), never from the verdict: a
+    // segment can wait behind a hole long after it was verified.
+    sqlx::query(
+        "UPDATE segments
+            SET offered_at = (SELECT watermark_at FROM sessions WHERE id = $1)
+          WHERE session_id = $1 AND idx >= $2 AND idx < $3",
+    )
+    .bind(session)
+    .bind(start)
+    .bind(next)
+    .execute(&mut **tx)
+    .await?;
     notify(&mut **tx, session).await?;
     Ok(Some(next as u32))
 }
