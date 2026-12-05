@@ -17,6 +17,7 @@ shared clock. This file describes export schema version 2.
 | `DATASET_CARD.md` | A one-page summary of this export: how much is in it, what was redacted, known limitations, where it came from. |
 | `video/clip_NNNN.mp4` | The screen recording. Each clip is one unbroken stretch of video as a fragmented MP4 (H.264, plus AAC audio if the session recorded it). |
 | `video/clip_NNNN.frames.jsonl` | Only for a clip whose frames are not evenly spaced: the exact time of every frame. |
+| `frames/` | Only if the export was made with `--keyframes`: the frame before each click, drag and hotkey as a PNG. See Keyframes. |
 
 ## Clips and gaps
 
@@ -186,6 +187,21 @@ main program. The score is a sorting aid, nothing more.
 `frame_before`, `frame_after`, `app`. It holds nothing that is not also
 in the two JSON Lines files.
 
+## Keyframes
+
+An export made with `--keyframes` has a `frames/` directory:
+`frames/action_NNNNNNNN.png` is the `frame_before` of action `NNNNNNNN`
+(its `a`, padded to eight digits), at the size of the video. Only
+clicks of every kind, drags and hotkeys get one, and only those that
+have a `frame_before`; there is an upper limit (2000 unless changed), so
+a long session has pictures for its first actions only.
+`frames/index.jsonl` lists what is there: `action`, `file`, `frame`,
+`clip`, `clip_frame`, `bytes` and `sha256`.
+
+The pictures are a convenience. They are decoded from the clips, hold
+nothing the clips do not, and are not listed in `manifest.json`: the
+rest of the export is byte for byte the same with or without them.
+
 ## Redaction
 
 **Redaction covers the events file only. The video and audio are never
@@ -214,31 +230,44 @@ sensitive as the video itself.
 
 ## Loading it
 
-Python, standard library plus the `ffmpeg` command. This saves the frame
-that was on screen at the first mouse click:
+Python, standard library only. This loads the actions and shows which
+frame to look at for the first click, and when that frame is on screen:
 
 ```python
-import json, subprocess
+import json
 m = json.load(open("manifest.json"))
-events = [json.loads(line) for line in open("events.jsonl")]
-e = next(e for e in events if e["type"] == "mouse_button" and e["clip"] is not None)
-clip = m["clips"][e["clip"]]
-step = clip["frame_duration_ticks"] / m["clock"]["video_timescale"]  # cfr clips
-seek = max(0.0, (e["clip_frame"] - 0.5) * step)  # half a frame early: lands on the frame
-subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{seek:.6f}", "-i", clip["file"],
-                "-frames:v", "1", "frame.png"], check=True)
-print(f"t={e['t_s']}s is frame {e['frame']} of the session, saved as frame.png")
+actions = [json.loads(line) for line in open("actions.jsonl")]
+a = next(a for a in actions if a["type"] == "click" and a["frame_before"] is not None)
+clip = m["clips"][a["clip"]]
+k = a["frame_before"] - clip["first_frame"]  # index of the frame inside the clip file
+if clip["cfr"]:
+    pts = clip["start_ticks"] + k * clip["frame_duration_ticks"]
+else:  # uneven frames: line k of the clip's frame table
+    pts = json.loads(open(clip["frames_file"]).readlines()[k])["pts_ticks"]
+scale = m["clock"]["video_timescale"]  # ticks per second
+t = a["t_hns"] / m["clock"]["hns_per_second"]  # seconds on the session clock
+print(f"click at ({a['x']}, {a['y']}) at {t:.4f} s in {a['app']}")
+print(f"frame before it: frame {k} of {clip['file']}, on screen from {pts / scale:.4f} s")
+print(f"that is {(pts - clip['start_ticks']) / scale:.4f} s into the clip file")
 ```
 
-`-ss` before `-i` counts from the start of the clip file, which is why the
-snippet seeks by `clip_frame` and not by `t_s`. Decoders that address
-frames by number can use `clip_frame` directly; decoders that address
-them by timestamp can use `t_s`, since the timestamps in the file are
-session times.
+To save that picture with the `ffmpeg` command, seek half a frame before
+it, counted from the start of the clip file, and take one frame. With
+`step` the time between two frames in seconds
+(`frame_duration_ticks / video_timescale` for a `cfr` clip):
+
+    ffmpeg -ss <(k - 0.5) * step, not below 0> -i video/clip_0000.mp4 -frames:v 1 frame.png
+
+`-ss` before `-i` counts from the start of the clip file, which is why
+this seeks by the frame's index in the clip and not by session time.
+Decoders that address frames by number can use the index directly;
+decoders that address them by timestamp can use the session time, since
+the timestamps in the file are session times.
 
 ## Checking integrity
 
 `files` in the manifest lists the byte size and SHA-256 of every file
-except the manifest itself. The clips are plain fragmented MP4:
+except the manifest itself and the optional `frames/` directory, which
+has its own list in `frames/index.jsonl`. The clips are plain fragmented MP4:
 `ffprobe -count_frames -show_streams video/clip_0000.mp4` should report
 the clip's `frame_count` as `nb_read_frames` of the video stream.

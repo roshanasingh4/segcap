@@ -14,6 +14,7 @@
 //!   segments.jsonl                 the source segments and their checksums
 //!   DATASET_CARD.md                counts, limitations and provenance of this export
 //!   README.md                      the format in plain language
+//!   frames/                        only with `keyframes`: pre-action frames as PNG
 //! ```
 //!
 //! # How clips are made
@@ -80,6 +81,10 @@ pub const EPISODES_FILE: &str = "episodes.jsonl";
 pub const STEPS_FILE: &str = "steps.parquet";
 pub const SEGMENTS_FILE: &str = "segments.jsonl";
 pub const CARD_FILE: &str = "DATASET_CARD.md";
+/// Directory of the optional keyframes, and its index.
+pub const FRAMES_DIR: &str = "frames";
+pub const FRAMES_INDEX_FILE: &str = "frames/index.jsonl";
+pub const DEFAULT_MAX_KEYFRAMES: u32 = 2000;
 pub const README_FILE: &str = "README.md";
 pub const VIDEO_DIR: &str = "video";
 
@@ -153,6 +158,13 @@ pub struct ExportOptions {
     pub consent_version: Option<String>,
     /// Licence the content is offered under.
     pub content_license: Option<String>,
+    /// Also extract the pre-action frame of every click, drag and hotkey
+    /// as a PNG into `frames/`. Needs an `ffmpeg` binary on `PATH`, and
+    /// fails without one. Everything outside `frames/` is byte for byte
+    /// what it is without this option.
+    pub keyframes: bool,
+    /// At most this many keyframes are extracted (the first ones).
+    pub max_keyframes: u32,
 }
 
 impl Default for ExportOptions {
@@ -167,6 +179,8 @@ impl Default for ExportOptions {
             contributor_id: None,
             consent_version: None,
             content_license: None,
+            keyframes: false,
+            max_keyframes: DEFAULT_MAX_KEYFRAMES,
         }
     }
 }
@@ -478,6 +492,10 @@ pub fn export_session_with_stats(
             "the {name} must be one line of 1 to {MAX_LABEL_CHARS} characters"
         );
     }
+    if opts.keyframes {
+        // Before any work is done, not after an hour of copying.
+        require_ffmpeg()?;
+    }
     let row = journal
         .session(session)?
         .ok_or(ExportError::UnknownSession(session))?;
@@ -532,6 +550,10 @@ fn remove_dir_all_if_exists(dir: &Path) -> anyhow::Result<()> {
 /// Move the finished temporary directory into place.
 fn publish(tmp: &Path, out: &Path, parent: &Path) -> anyhow::Result<()> {
     fsutil::sync_dir(&tmp.join(VIDEO_DIR))?;
+    let frames = tmp.join(FRAMES_DIR);
+    if frames.is_dir() {
+        fsutil::sync_dir(&frames)?;
+    }
     fsutil::sync_dir(tmp)?;
     // `remove_dir` only removes an empty directory, so this cannot destroy
     // anything that appeared since the first check. (Renaming a directory
@@ -2087,10 +2109,147 @@ fn build(
     let mut json = serde_json::to_vec_pretty(&manifest)?;
     json.push(b'\n');
     write_small(root, MANIFEST_FILE, &json)?;
+    if opts.keyframes {
+        extract_keyframes(root, &manifest.clips, &timelines, opts.max_keyframes)?;
+    }
     let stats = ExportStats {
         peak_held_events: peak_held,
     };
     Ok((manifest, stats))
+}
+
+// ---------------------------------------------------------------------------
+// Keyframes
+// ---------------------------------------------------------------------------
+
+const FFMPEG: &str = "ffmpeg";
+
+/// Fail with a message a person can act on if ffmpeg cannot be run.
+fn require_ffmpeg() -> anyhow::Result<()> {
+    use std::process::{Command, Stdio};
+    let status = Command::new(FFMPEG)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => anyhow::bail!("keyframes need ffmpeg, and `ffmpeg -version` failed ({s})"),
+        Err(e) if e.kind() == ErrorKind::NotFound => anyhow::bail!(
+            "keyframes need an ffmpeg binary on PATH and none was found; \
+             install ffmpeg or export without --keyframes"
+        ),
+        Err(e) => Err(e).context("keyframes need ffmpeg, and it could not be started"),
+    }
+}
+
+/// Action types whose pre-action frame is extracted.
+const KEYFRAME_TYPES: [&str; 6] = [
+    "click",
+    "double_click",
+    "right_click",
+    "middle_click",
+    "drag",
+    "hotkey",
+];
+
+/// Where to seek in a clip file, in seconds from its first frame, so that
+/// the first frame decoded is frame `k`: half a frame before it starts.
+fn seek_seconds(t: &Timeline, k: u64) -> f64 {
+    if k == 0 {
+        return 0.0;
+    }
+    let (pts, prev) = (t.pts(k), t.pts(k - 1));
+    let target = (pts - t.start) as f64 - (pts - prev) as f64 / 2.0;
+    target.max(0.0) / f64::from(VIDEO_TIMESCALE)
+}
+
+/// Extract the pre-action frame of the first `max` clicks, drags and
+/// hotkeys into `frames/`, with an index. One ffmpeg run per distinct
+/// frame; consecutive actions on the same frame share the decode.
+fn extract_keyframes(
+    root: &Path,
+    clips: &[Clip],
+    timelines: &[Timeline],
+    max: u32,
+) -> anyhow::Result<()> {
+    use std::process::{Command, Stdio};
+    let dir = root.join(FRAMES_DIR);
+    std::fs::create_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let mut index = HashingWriter::create(root, FRAMES_INDEX_FILE)?;
+    let mut actions = JsonlReader::open(root.join(ACTIONS_FILE))?;
+    let mut previous: Option<(u64, PathBuf, FileEntry)> = None;
+    let mut done = 0u32;
+    while let Some(a) = actions.next()? {
+        if done >= max {
+            break;
+        }
+        let wanted = a["type"]
+            .as_str()
+            .is_some_and(|t| KEYFRAME_TYPES.contains(&t));
+        let (Some(n), Some(frame), Some(clip)) = (
+            a["a"].as_u64(),
+            a["frame_before"].as_u64(),
+            a["clip"].as_u64(),
+        ) else {
+            continue;
+        };
+        if !wanted {
+            continue;
+        }
+        let (Some(c), Some(t)) = (clips.get(clip as usize), timelines.get(clip as usize)) else {
+            anyhow::bail!("internal error: action {n} names clip {clip}");
+        };
+        let k = frame
+            .checked_sub(c.first_frame)
+            .filter(|k| *k < c.frame_count)
+            .with_context(|| format!("internal error: action {n} names frame {frame}"))?;
+        let rel = format!("{FRAMES_DIR}/action_{n:08}.png");
+        let path = root.join(&rel);
+        let entry = match &previous {
+            Some((same, from, entry)) if *same == frame => {
+                std::fs::copy(from, &path).with_context(|| format!("write {}", path.display()))?;
+                entry.clone()
+            }
+            _ => {
+                let seek = format!("{:.6}", seek_seconds(t, k));
+                let run = Command::new(FFMPEG)
+                    .args(["-nostdin", "-v", "error", "-y", "-ss", &seek, "-i"])
+                    .arg(root.join(&c.file))
+                    .args(["-an", "-frames:v", "1", "-f", "image2", "-c:v", "png"])
+                    .arg(&path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .output()
+                    .context("run ffmpeg")?;
+                let written = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                anyhow::ensure!(
+                    run.status.success() && written > 0,
+                    "ffmpeg could not extract frame {k} of {} ({}): {}",
+                    c.file,
+                    run.status,
+                    String::from_utf8_lossy(&run.stderr).trim()
+                );
+                let mut file = File::open(&path)?;
+                FileEntry {
+                    path: rel.clone(),
+                    bytes: written,
+                    sha256: fsutil::sha256_reader(&mut file)?,
+                }
+            }
+        };
+        let line = format!(
+            "{{\"action\":{n},\"file\":\"{rel}\",\"frame\":{frame},\"clip\":{clip},\
+             \"clip_frame\":{k},\"bytes\":{},\"sha256\":\"{}\"}}\n",
+            entry.bytes, entry.sha256
+        );
+        index.put(line.as_bytes())?;
+        previous = Some((frame, path, entry));
+        done += 1;
+    }
+    index.finish()?;
+    Ok(())
 }
 
 /// The README written into every export.

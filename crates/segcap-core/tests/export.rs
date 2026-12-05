@@ -6,8 +6,8 @@ mod common;
 
 use segcap_core::export::{
     export_session, export_session_with_stats, ExportError, ExportOptions, GapReason, Manifest,
-    ACTIONS_FILE, CARD_FILE, EPISODES_FILE, EVENTS_FILE, MANIFEST_FILE, SCHEMA_VERSION,
-    SEGMENTS_FILE, STEPS_FILE,
+    ACTIONS_FILE, CARD_FILE, EPISODES_FILE, EVENTS_FILE, FRAMES_INDEX_FILE, MANIFEST_FILE,
+    SCHEMA_VERSION, SEGMENTS_FILE, STEPS_FILE,
 };
 use segcap_core::fmp4;
 use segcap_core::fsutil::sha256_file;
@@ -375,12 +375,13 @@ fn check_export(out: &Path, m: &Manifest) -> Vec<Value> {
     assert_eq!(m.schema_version, SCHEMA_VERSION);
     assert_eq!(m.schema_version, 2);
 
-    // `files` lists everything but the manifest, with true sizes and hashes.
+    // `files` lists everything but the manifest and the optional
+    // keyframes, with true sizes and hashes.
     let listed: Vec<&str> = m.files.iter().map(|f| f.path.as_str()).collect();
     let present: Vec<&str> = files
         .keys()
         .map(String::as_str)
-        .filter(|p| *p != MANIFEST_FILE)
+        .filter(|p| *p != MANIFEST_FILE && !p.starts_with("frames/"))
         .collect();
     assert_eq!(listed, present);
     for f in &m.files {
@@ -2117,6 +2118,146 @@ fn readme_seek_recipe_lands_on_the_event_frame() {
     }
 }
 
+/// `keyframes` adds `frames/` and changes nothing else; each PNG is the
+/// pre-action frame of its action.
+#[test]
+fn keyframes_add_a_directory_and_change_nothing_else() {
+    if !common::have_tool("ffmpeg") {
+        eprintln!("note: ffmpeg not on PATH, skipping the keyframe check");
+        return;
+    }
+    let s = scripted_session();
+    s.export("plain", ExportOptions::default()).unwrap();
+    let with = ExportOptions {
+        keyframes: true,
+        ..Default::default()
+    };
+    let m = s.export("frames", with.clone()).unwrap();
+    let out = s.out("frames");
+    check_export(&out, &m);
+
+    let mut full = tree(&out);
+    let frames: BTreeMap<String, Vec<u8>> = full
+        .iter()
+        .filter(|(path, _)| path.starts_with("frames/"))
+        .map(|(path, bytes)| (path.clone(), bytes.clone()))
+        .collect();
+    full.retain(|path, _| !path.starts_with("frames/"));
+    assert!(full == tree(&s.out("plain")));
+    assert!(m.files.iter().all(|f| !f.path.starts_with("frames/")));
+
+    // One PNG per click, drag and hotkey, named by action index.
+    let actions = read_jsonl(&out, ACTIONS_FILE);
+    let wanted: Vec<&Value> = actions
+        .iter()
+        .filter(|a| {
+            let t = a["type"].as_str().unwrap();
+            (t.ends_with("click") || t == "drag" || t == "hotkey") && !a["frame_before"].is_null()
+        })
+        .collect();
+    assert_eq!(wanted.len(), 6);
+    let index = read_jsonl(&out, FRAMES_INDEX_FILE);
+    assert_eq!(index.len(), wanted.len());
+    assert_eq!(frames.len(), wanted.len() + 1);
+    let md5 = |input: &Path, filter: &[&str]| {
+        let done = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(input)
+            .args(filter)
+            .args([
+                "-an",
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "rgb24",
+                "-f",
+                "md5",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(done.status.success() && done.stderr.is_empty(), "{done:?}");
+        String::from_utf8(done.stdout).unwrap()
+    };
+    for (a, line) in wanted.iter().zip(&index) {
+        let n = a["a"].as_u64().unwrap();
+        let file = format!("frames/action_{n:08}.png");
+        assert_eq!(line["action"], a["a"]);
+        assert_eq!(line["file"], file.as_str());
+        assert_eq!(line["frame"], a["frame_before"]);
+        assert_eq!(line["clip"], a["clip"]);
+        let png = &frames[&file];
+        assert!(png.starts_with(b"\x89PNG"));
+        assert_eq!(line["bytes"], png.len());
+        let digest: String = Sha256::digest(png)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(line["sha256"], digest.as_str());
+        let clip = &m.clips[a["clip"].as_u64().unwrap() as usize];
+        let k = a["frame_before"].as_u64().unwrap() - clip.first_frame;
+        assert_eq!(line["clip_frame"], k);
+        let select = format!("select=eq(n\\,{k})");
+        assert_eq!(
+            md5(&out.join(&file), &[]),
+            md5(&out.join(&clip.file), &["-vf", &select]),
+            "{a}"
+        );
+    }
+
+    // Deterministic, and bounded by max_keyframes (the first ones).
+    s.export("frames2", with.clone()).unwrap();
+    assert!(tree(&out) == tree(&s.out("frames2")));
+    let few = ExportOptions {
+        max_keyframes: 2,
+        ..with
+    };
+    s.export("few", few).unwrap();
+    let few = tree(&s.out("few"));
+    let names: Vec<&str> = few
+        .keys()
+        .filter(|path| path.starts_with("frames/"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "frames/action_00000000.png",
+            "frames/action_00000001.png",
+            "frames/index.jsonl"
+        ]
+    );
+}
+
+/// The Python example in the export's README runs as printed and names
+/// the pre-action frame of the first click.
+#[test]
+fn readme_python_example_runs() {
+    let s = scripted_session();
+    s.export("py", ExportOptions::default()).unwrap();
+    let out = s.out("py");
+    let readme = std::fs::read_to_string(out.join("README.md")).unwrap();
+    let code = readme.split("```python\n").nth(1).unwrap();
+    let code = code.split("```").next().unwrap();
+    assert_eq!(code.lines().count(), 15);
+    let python = std::process::Command::new("python3")
+        .args(["-I", "-c", code])
+        .current_dir(&out)
+        .output();
+    let Ok(done) = python else {
+        eprintln!("note: python3 not on PATH, skipping the README example");
+        return;
+    };
+    assert!(done.status.success(), "{done:?}");
+    // The click at 1 s: frame 30 starts on that tick, so 29 is before it.
+    assert_eq!(
+        String::from_utf8(done.stdout).unwrap(),
+        "click at (100, 100) at 1.0000 s in editor.exe\n\
+         frame before it: frame 29 of video/clip_0000.mp4, on screen from 0.9667 s\n\
+         that is 0.9667 s into the clip file\n"
+    );
+}
+
 #[test]
 fn cli_export() {
     let mut s = Session::new(true);
@@ -2165,6 +2306,26 @@ fn cli_export() {
         "{stderr}"
     );
     assert!(!s.out("cli2").exists());
+
+    // Keyframes without ffmpeg: refused up front, with the way out.
+    let empty = s.tmp.path().join("no-tools");
+    std::fs::create_dir(&empty).unwrap();
+    let refused = std::process::Command::new(env!("CARGO_BIN_EXE_segcap-sim"))
+        .env("PATH", &empty)
+        .args(["export", "--include-lost-gaps", "--keyframes", "--data-dir"])
+        .arg(s.tmp.path())
+        .args(["--session", &s.id.to_string(), "--out"])
+        .arg(s.out("cli3"))
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("ffmpeg") && stderr.contains("--keyframes"),
+        "{stderr}"
+    );
+    assert!(!s.out("cli3").exists());
+
     let ok = run(&["--include-lost-gaps"], &s.out("cli2"));
     assert!(ok.status.success());
     let summary: Value = serde_json::from_slice(&ok.stdout).unwrap();

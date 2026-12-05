@@ -14,6 +14,7 @@ segcap-sim export --data-dir <dir> --session <id> --out <dir>
                   [--idle-gap-secs <seconds>]
                   [--contributor-id <id>] [--consent-version <v>]
                   [--content-license <name>]
+                  [--keyframes] [--max-keyframes <n>]
 ```
 
 ## Why this shape
@@ -64,6 +65,9 @@ Three further properties follow from the data being used for training:
     clip_0000.mp4
     clip_0001.mp4
     clip_0001.frames.jsonl     only if clip 1 is not constant frame rate
+  frames/                      only with --keyframes
+    action_00000000.png
+    index.jsonl
 ```
 
 `README.md` is a short plain-language version of this document for whoever
@@ -604,6 +608,40 @@ contain project and client names.
 The manifest leaves out the recording machine's name (`device_name` in
 the journal) and contains no file system paths.
 
+## Keyframes
+
+`--keyframes` adds a `frames/` directory with the pre-action frame of
+the actions most often looked at by eye, as PNG at the size of the
+video:
+
+- `frames/action_NNNNNNNN.png` is the `frame_before` of the action whose
+  `a` is `NNNNNNNN` (eight digits, zero padded).
+- Only `click`, `double_click`, `right_click`, `middle_click`, `drag`
+  and `hotkey` actions get one, and only if their `frame_before` is not
+  `null`.
+- At most `--max-keyframes` pictures are written (default 2000): those
+  of the first qualifying actions in file order. A long session
+  therefore has keyframes for its beginning only; raise the limit or
+  decode the rest from the clips.
+- `frames/index.jsonl` has one line per picture: `action`, `file`,
+  `frame` (session-wide), `clip`, `clip_frame`, `bytes`, `sha256`.
+
+The pictures are decoded by an `ffmpeg` binary found on `PATH`, one run
+per picture, using the seek described under Clips (half a frame before
+the frame's time, taken from the same frame times the exporter wrote).
+ffmpeg is never needed otherwise. With `--keyframes` and no ffmpeg the
+export fails before it reads anything, with a message that says so;
+without the flag ffmpeg is not looked for.
+
+Keyframes are a convenience copy, not part of the dataset proper. They
+are not in the manifest's `files`, do not count towards `totals.bytes`,
+and everything outside `frames/` is byte for byte what the same export
+without `--keyframes` contains. PNG bytes depend on the ffmpeg build
+that wrote them, so `frames/` is reproducible only on one machine; the
+decoded pixels are those of the clip.
+
+They are also unredacted screen content, like the clips themselves.
+
 ## Provenance and the dataset card
 
 `segments.jsonl` lists the source segments that went into the export,
@@ -830,22 +868,42 @@ or the number of waiting events above 400,000, is refused the same way.
 
 ## Reading an export
 
+Loading the actions and finding the pre-action frame of the first click,
+with nothing but the Python standard library (the same example is in the
+export's `README.md`):
+
 ```python
-import json, subprocess
+import json
 m = json.load(open("manifest.json"))
-events = [json.loads(line) for line in open("events.jsonl")]
-e = next(e for e in events if e["type"] == "mouse_button" and e["clip"] is not None)
-clip = m["clips"][e["clip"]]
-step = clip["frame_duration_ticks"] / m["clock"]["video_timescale"]  # cfr clips
-seek = max(0.0, (e["clip_frame"] - 0.5) * step)  # half a frame early: lands on the frame
-subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{seek:.6f}", "-i", clip["file"],
-                "-frames:v", "1", "frame.png"], check=True)
-print(f"t={e['t_s']}s is frame {e['frame']} of the session, saved as frame.png")
+actions = [json.loads(line) for line in open("actions.jsonl")]
+a = next(a for a in actions if a["type"] == "click" and a["frame_before"] is not None)
+clip = m["clips"][a["clip"]]
+k = a["frame_before"] - clip["first_frame"]  # index of the frame inside the clip file
+if clip["cfr"]:
+    pts = clip["start_ticks"] + k * clip["frame_duration_ticks"]
+else:  # uneven frames: line k of the clip's frame table
+    pts = json.loads(open(clip["frames_file"]).readlines()[k])["pts_ticks"]
+scale = m["clock"]["video_timescale"]  # ticks per second
+t = a["t_hns"] / m["clock"]["hns_per_second"]  # seconds on the session clock
+print(f"click at ({a['x']}, {a['y']}) at {t:.4f} s in {a['app']}")
+print(f"frame before it: frame {k} of {clip['file']}, on screen from {pts / scale:.4f} s")
+print(f"that is {(pts - clip['start_ticks']) / scale:.4f} s into the clip file")
 ```
 
-For training, the usual loop is per clip: decode frames in order, and for
-frame `k` take the events with `clip_frame == k` as the actions performed
-while that frame was on screen.
+To get the picture itself, seek half a frame before it in the clip file
+and decode one frame (`step` is the frame spacing in seconds):
+
+    ffmpeg -ss <(k - 0.5) * step, not below 0> -i <clip file> -frames:v 1 frame.png
+
+or export with `--keyframes` and read `frames/action_NNNNNNNN.png`.
+
+For training on actions, the usual loop is per episode of kind `active`:
+for each action, the model sees the frame `frame_before` (and whatever
+history you give it) and predicts the action's type and fields;
+`frame_after` shows the result. For training on raw input, the loop is
+per clip: decode frames in order, and for frame `k` take the events with
+`clip_frame == k` as the input that arrived while that frame was on
+screen.
 
 ## Not in this version
 

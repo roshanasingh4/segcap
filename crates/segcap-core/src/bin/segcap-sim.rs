@@ -110,6 +110,13 @@ enum Cmd {
         /// Licence the content is offered under.
         #[arg(long)]
         content_license: Option<String>,
+        /// Also write the pre-action frame of every click, drag and
+        /// hotkey as a PNG into frames/. Needs ffmpeg on PATH.
+        #[arg(long)]
+        keyframes: bool,
+        /// Stop after this many keyframes.
+        #[arg(long, value_name = "N", default_value_t = export::DEFAULT_MAX_KEYFRAMES)]
+        max_keyframes: u32,
     },
 }
 
@@ -159,6 +166,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             contributor_id,
             consent_version,
             content_license,
+            keyframes,
+            max_keyframes,
         } => {
             let journal_path = data_dir.join(JOURNAL_FILE_NAME);
             // Opening would create an empty journal in a mistyped directory.
@@ -180,6 +189,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 contributor_id,
                 consent_version,
                 content_license,
+                keyframes,
+                max_keyframes,
             };
             let m = export::export_session(&journal, session, &out, &opts)?;
             print_line(&json!({
