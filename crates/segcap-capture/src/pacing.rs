@@ -90,6 +90,16 @@ impl FramePacer {
         skipped
     }
 
+    /// Replace `stale`, the tick taken last and not used, by the slot that
+    /// is due at `now`. For a frame that was fetched by calls that
+    /// blocked: it belongs to now. `skipped` of the result counts the
+    /// slots given up by this call: `stale`'s own and those after it.
+    pub fn retick(&mut self, stale: Tick, now: Hns) -> Tick {
+        let mut tick = self.on_tick(now.max(stale.pts));
+        tick.skipped += 1;
+        tick
+    }
+
     /// Call when `now >= next_deadline()`. Returns the slot to emit.
     pub fn on_tick(&mut self, now: Hns) -> Tick {
         let latest = self.last_slot_at_or_before(now).max(self.next_slot);
@@ -236,6 +246,33 @@ mod tests {
         assert_eq!(t.pts, p.slot_time(t.slot));
         // The next slot follows directly.
         assert_eq!(p.on_tick(p.next_deadline()).skipped, 0);
+    }
+
+    #[test]
+    fn a_stale_tick_is_replaced_by_the_slot_due_now() {
+        let mut p = FramePacer::new(30, 0);
+        for _ in 0..30 {
+            p.on_tick(p.next_deadline());
+        }
+        // Slot 30 is due; the calls that fetch its frame block for 8 s.
+        let stale = p.on_tick(p.next_deadline());
+        assert_eq!((stale.slot, stale.pts), (30, HNS_PER_SEC));
+        let now = 9 * HNS_PER_SEC + p.interval() / 2;
+        let fresh = p.retick(stale, now);
+        assert_eq!(fresh.slot, 270);
+        assert_eq!(fresh.pts, 9 * HNS_PER_SEC);
+        assert!(fresh.pts <= now && now - fresh.pts < p.interval());
+        // Slots 30 to 269 were given up.
+        assert_eq!(fresh.skipped, 240);
+        assert_eq!(fresh.duration, p.slot_time(271) - fresh.pts);
+        // Pacing continues from there without a burst.
+        assert_eq!(p.next_deadline(), p.slot_time(271));
+        assert_eq!(p.on_tick(p.next_deadline()).skipped, 0);
+        // A clock that reads before the stale tick still moves forward.
+        let stale = p.on_tick(p.next_deadline());
+        let fresh = p.retick(stale, 0);
+        assert_eq!(fresh.slot, stale.slot + 1);
+        assert_eq!(fresh.skipped, 1);
     }
 
     #[test]

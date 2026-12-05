@@ -69,7 +69,7 @@ stopped on its own, and `RecorderHandle::stop_reason()` says why.
 |---|---|---|
 | `requested` | no | `stop()` was called. |
 | `suspend` | yes | The system suspended. The session is sealed before the machine sleeps where the notification allows it. |
-| `clock_jump` | yes | The capture loop asked to sleep for a frame and woke more than 5 seconds late while the machine was awake: the process was frozen (a debugger, a paused virtual machine). Time spent inside the recorder's own calls never counts; see "A blocked capture loop" below. |
+| `clock_jump` | yes | The process was frozen while the machine was awake (a debugger, a paused virtual machine): the capture loop asked to sleep for a frame and woke more than 5 seconds late, or one pass of its own work took more than 90 seconds. Up to 90 seconds inside the recorder's own calls is a blocked call, not a jump; see "A blocked capture loop" below. |
 | `display_lost` | yes | The recorded monitor went away. |
 | `device_lost` | yes | The graphics device was lost more than three times in ten minutes, or could not be rebuilt. |
 | `encoder_changed` | yes | The encoder's parameter sets changed mid-session (a rebuild selected a different encoder). |
@@ -101,14 +101,24 @@ the time went into:
   time does not. More than a second of difference between them over an
   interval means the machine slept: `suspend`;
 - a long interval with the machine awake that covers the loop's own calls
-  is a blocked call. The session continues;
+  is a blocked call, up to 90 seconds. The session continues;
 - a long interval with the machine awake that covers only the loop's
-  short sleep is a frozen process: `clock_jump`.
+  short sleep is a frozen process: `clock_jump`;
+- more than 90 seconds inside the loop's own calls with the machine awake
+  is treated as a frozen process too: `clock_jump`. No call the recorder
+  makes is known to take that long, a process frozen in the middle of its
+  work looks the same from the inside, and a session is not continued
+  across a hole of minutes or hours. Nothing is encoded after such an
+  interval; the app starts a new session.
 
 After a blocked call the video loop resynchronises to the clock, counts
 the frames it could not take as skipped, forces a keyframe and declares
 the time without video as a `video_gap` (`cause`: `capture_stalled`).
-`RecorderStats::loop_stalls` counts these. When the recorded monitor
+`RecorderStats::loop_stalls` counts these. A frame is stamped with the
+slot that is due when it was fetched, not the one that was due before
+the calls that fetched it: if the display check or the capture call
+blocked for more than 2 seconds, the frame they return is placed after
+the hole, never in front of it. When the recorded monitor
 cannot be found during a device rebuild the lookup is retried for 3
 seconds before the session ends with `display_lost`: during a hot-plug
 the monitor list is briefly empty.
@@ -136,9 +146,12 @@ lost (the session event also names the cause). In the files it appears like this
   falls into the hole stays with the earlier segment up to its end and is
   not carried into the next one, so audio and video start together again.
 
-No segment therefore spans more than 12 seconds, which is what the server
-accepts, however long the hole was. Players see the hole as a
-discontinuity: the playlist puts one before every segment file, and the
+No fragment (a segment file is written as a sequence of them) therefore
+spans more than 12 seconds, however long the hole was: a fragment is cut
+once it holds 10 seconds of video, and no frame in it is held for more
+than 2. That is the longest fragment the server accepts. A segment can be
+longer than its target when keyframes are late, but never across a hole.
+Players see the hole as a discontinuity: the playlist puts one before every segment file, and the
 dashboard places each segment on the timeline by its own start time.
 
 ## Automatic restart

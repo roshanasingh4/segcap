@@ -53,7 +53,7 @@ use crate::geometry::{
 };
 use crate::pacing::{decide, keyframe_due, FramePacer, SlotAction, Tick};
 use crate::source::{self, CapturedFrame, FrameSource};
-use crate::stall::{classify, Interval, Phase, Stamp};
+use crate::stall::{after_capture, classify, AfterCapture, Interval, Phase, Stamp, MAX_BLOCKED};
 use crate::stats::Counters;
 use crate::stop::{
     reason_of, retry_rebuild, stop_err, RecoveryBudget, StopReason, REBUILD_RETRY_EVERY,
@@ -620,7 +620,7 @@ impl VideoThread {
             // Set when the slots that pass during this iteration's work are
             // not owed: after a rebuild, or when a call blocked.
             let mut resync = false;
-            let step = self.step(&mut stack, &clock, &mut last, tick, session);
+            let step = self.step(&mut stack, &clock, &mut last, tick, &mut pacer, session);
             match step {
                 Ok(()) => {}
                 Err(e) if is_device_lost(&e) => {
@@ -667,8 +667,20 @@ impl VideoThread {
             // inside our own calls are not owed, and are no clock jump.
             let done = Stamp::now(&clock);
             match classify(woke, done, Phase::Work, self.counters.take_suspend_notice()) {
-                Interval::Normal | Interval::Jump { .. } => {}
+                Interval::Normal => {}
                 Interval::Slept { asleep } => return Err(slept(asleep)),
+                // Longer than any call is given: the process was frozen
+                // while it worked. Same answer as a freeze in the sleep.
+                Interval::Jump { gap } => {
+                    return Err(stop_err(
+                        StopReason::ClockJump,
+                        format!(
+                            "the capture loop was held up for {:.1} s inside a capture, encoder or display call although the machine was awake, longer than the {} s a blocked call is given (the process was frozen, or the clock jumped); ending the recording at the last frame before that",
+                            gap as f64 / HNS_PER_SEC as f64,
+                            MAX_BLOCKED / HNS_PER_SEC
+                        ),
+                    ))
+                }
                 Interval::Blocked { took } => {
                     self.counters.loop_stalls.fetch_add(1, Relaxed);
                     session.last_slot = None; // next frame is a forced IDR
@@ -779,9 +791,31 @@ impl VideoThread {
         clock: &SessionClock,
         last: &mut Option<VideoFrame>,
         tick: Tick,
+        pacer: &mut FramePacer,
         session: &mut Session,
     ) -> Result<()> {
         let (frame, arrived) = stack.source.poll(clock)?;
+        // `tick` was taken before the layout check and this poll. If they
+        // blocked, the frame is from now and gets the slot that is due
+        // now; the time in between becomes the gap in front of it.
+        let now = clock.now();
+        let tick = match after_capture(tick.pts, now, MAX_VIDEO_HOLD) {
+            AfterCapture::Keep => tick,
+            AfterCapture::Retick => {
+                let fresh = pacer.retick(tick, now);
+                self.counters
+                    .slots_skipped
+                    .fetch_add(fresh.skipped, Relaxed);
+                tracing::warn!(
+                    blocked_ms = (now - tick.pts) / segcap_core::model::HNS_PER_MS,
+                    "a display or capture call blocked before this frame; stamping the frame with the current slot"
+                );
+                fresh
+            }
+            // The loop ends the session when it classifies this interval;
+            // nothing is encoded across it.
+            AfterCapture::Abandon => return Ok(()),
+        };
         self.counters
             .frames_captured
             .fetch_add(arrived as u64, Relaxed);

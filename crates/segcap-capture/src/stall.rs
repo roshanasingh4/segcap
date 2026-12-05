@@ -23,6 +23,12 @@
 //! sleep, or the work that calls into the OS. A long interval with the
 //! machine awake is a blocked call when it covers the work, and a jump only
 //! when it covers the sleep.
+//!
+//! With one exception: a call that has not returned after [`MAX_BLOCKED`]
+//! is no longer treated as a slow call. A process frozen in the middle of
+//! its work looks exactly like that from the inside, and a session with a
+//! hole of minutes or hours in it is not one recording. Past the bound the
+//! interval is a jump, and the session ends restartably.
 
 use crate::stop::DISCONTINUITY_THRESHOLD;
 use segcap_core::model::{Hns, HNS_PER_SEC};
@@ -31,6 +37,20 @@ use segcap_core::model::{Hns, HNS_PER_SEC};
 /// The two clocks tick from the same hardware, so over one loop iteration
 /// they differ by a clock interrupt period at most (about 16 ms).
 pub const SLEEP_EVIDENCE: Hns = HNS_PER_SEC;
+
+/// The longest time inside the loop's own calls that still counts as a
+/// blocked call. Longer than that, with the machine awake, is a
+/// [`Interval::Jump`].
+///
+/// 90 seconds is beyond every wait these calls are known for (a display
+/// driver during a hot-plug, a GPU timeout and reset, an encoder rebuild:
+/// seconds to a few tens of seconds), so a slow machine does not lose its
+/// session to it. And it is short enough that what is left when it is
+/// exceeded, a process that was frozen while it happened to be working (a
+/// debugger, a paused virtual machine, a suspended process), ends the
+/// session like the same freeze caught in the loop's sleep does, instead
+/// of continuing it with one `video_gap` as long as the freeze.
+pub const MAX_BLOCKED: Hns = 90 * HNS_PER_SEC;
 
 /// One reading of both clocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,13 +88,15 @@ pub enum Interval {
     /// Nothing to act on (lateness below the threshold is ordinary
     /// overload; the pacer skips slots for it).
     Normal,
-    /// The machine was awake and our own calls took `took`: resynchronise
-    /// and declare the gap. Never a reason to end the session.
+    /// The machine was awake and our own calls took `took`, at most
+    /// [`MAX_BLOCKED`]: resynchronise and declare the gap. Never a reason
+    /// to end the session.
     Blocked { took: Hns },
     /// The machine slept for about `asleep`.
     Slept { asleep: Hns },
-    /// The loop slept `gap` longer than it meant to while the machine was
-    /// awake: the process was frozen or the clock jumped.
+    /// The loop did not run for `gap` while the machine was awake: it
+    /// slept that much longer than it meant to, or its work took longer
+    /// than [`MAX_BLOCKED`]. The process was frozen or the clock jumped.
     Jump { gap: Hns },
 }
 
@@ -103,7 +125,43 @@ pub fn classify(before: Stamp, after: Stamp, phase: Phase, suspend_notified: boo
     }
     match phase {
         Phase::Idle { .. } => Interval::Jump { gap: excess },
+        Phase::Work if wall > MAX_BLOCKED => Interval::Jump { gap: wall },
         Phase::Work => Interval::Blocked { took: wall },
+    }
+}
+
+/// What to do with a slot once the calls that fetch its frame returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterCapture {
+    /// The slot's time is still right for the frame: encode it there.
+    Keep,
+    /// The calls blocked for longer than a frame may be held: the frame
+    /// they returned belongs to now, not to the slot that was due when
+    /// they began. Take the slot that is due now and encode it there.
+    Retick,
+    /// The calls took longer than [`MAX_BLOCKED`]: encode nothing. The
+    /// loop classifies the interval next and ends the session.
+    Abandon,
+}
+
+/// Decide that for a slot whose presentation time is `slot_pts`, with the
+/// session clock reading `now` after the capture calls. `max_hold` is the
+/// longest one frame may be shown
+/// (`segcap_core::segmenter::MAX_VIDEO_HOLD`).
+///
+/// The slot is chosen before the display layout is checked and the source
+/// is polled. Either can block for seconds, and the frame that comes back
+/// shows the screen as it is afterwards. Stamped with the slot chosen
+/// before, it would appear in the recording seconds before it existed,
+/// in front of the very gap it follows.
+pub fn after_capture(slot_pts: Hns, now: Hns, max_hold: Hns) -> AfterCapture {
+    let late = now.saturating_sub(slot_pts);
+    if late > MAX_BLOCKED {
+        AfterCapture::Abandon
+    } else if late > max_hold {
+        AfterCapture::Retick
+    } else {
+        AfterCapture::Keep
     }
 }
 
@@ -173,6 +231,88 @@ mod tests {
         assert_eq!(
             classify(at(0, 0), at(FRAME, FRAME), idle, true),
             Interval::Normal
+        );
+    }
+
+    #[test]
+    fn a_call_that_never_seems_to_return_is_a_jump() {
+        let work = |took| {
+            classify(
+                at(7 * S, 3 * S),
+                at(7 * S + took, 3 * S + took),
+                Phase::Work,
+                false,
+            )
+        };
+        // Up to the bound, the bound included: a blocked call.
+        assert_eq!(
+            work(MAX_BLOCKED - 1),
+            Interval::Blocked {
+                took: MAX_BLOCKED - 1
+            }
+        );
+        assert_eq!(work(MAX_BLOCKED), Interval::Blocked { took: MAX_BLOCKED });
+        // One unit more: the process was frozen in its work phase.
+        assert_eq!(
+            work(MAX_BLOCKED + 1),
+            Interval::Jump {
+                gap: MAX_BLOCKED + 1
+            }
+        );
+        // Frozen for six hours while the machine counted as awake.
+        let hours = 6 * 3600 * S;
+        assert_eq!(work(hours), Interval::Jump { gap: hours });
+        // Real sleep is still sleep, however long.
+        assert_eq!(
+            classify(at(0, 0), at(hours, 10 * S), Phase::Work, false),
+            Interval::Slept {
+                asleep: hours - 10 * S
+            }
+        );
+        // And so is a long interval the system announced as a suspend.
+        assert_eq!(
+            classify(at(0, 0), at(hours, hours), Phase::Work, true),
+            Interval::Slept { asleep: hours }
+        );
+        assert_eq!(MAX_BLOCKED, 90 * S);
+        const { assert!(MAX_BLOCKED > DISCONTINUITY_THRESHOLD) };
+    }
+
+    #[test]
+    fn a_frame_fetched_after_a_blocked_call_is_not_stamped_before_it() {
+        let hold = 2 * S;
+        let pts = 100 * S;
+        // The calls returned at once, or within what a frame may be held:
+        // the slot stands (ordinary lateness, the pacer skips slots).
+        for late in [0, FRAME, S, hold] {
+            assert_eq!(
+                after_capture(pts, pts + late, hold),
+                AfterCapture::Keep,
+                "{late}"
+            );
+        }
+        // Longer: the frame belongs to a fresh slot.
+        for late in [hold + 1, 8 * S, MAX_BLOCKED] {
+            assert_eq!(
+                after_capture(pts, pts + late, hold),
+                AfterCapture::Retick,
+                "{late}"
+            );
+        }
+        // Past the bound nothing is encoded at all.
+        for late in [MAX_BLOCKED + 1, 3600 * S] {
+            assert_eq!(
+                after_capture(pts, pts + late, hold),
+                AfterCapture::Abandon,
+                "{late}"
+            );
+        }
+        // A clock reading before the slot (never observed) keeps the slot.
+        assert_eq!(after_capture(pts, pts - S, hold), AfterCapture::Keep);
+        assert_eq!(after_capture(i64::MAX, i64::MIN, hold), AfterCapture::Keep);
+        assert_eq!(
+            after_capture(i64::MIN, i64::MAX, hold),
+            AfterCapture::Abandon
         );
     }
 
