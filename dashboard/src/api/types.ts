@@ -131,6 +131,26 @@ export interface RefusedSegment {
   reason: string;
 }
 
+/**
+ * A segment the recorder uploaded without the input events it had recorded
+ * for it: the events file was gone from its disk for good. `sealed_count`
+ * and `sealed_size` are what the file held when the segment was sealed.
+ */
+export interface EventsLostSegment {
+  session_id: string;
+  index: number;
+  sealed_count: number;
+  sealed_size: number;
+  /** An events file has turned up on the device since; it is kept there. */
+  file_returned: boolean;
+}
+
+/** A lost segment whose file reappeared on the device too late; it is kept there. */
+export interface KeptLostFile {
+  session_id: string;
+  index: number;
+}
+
 export interface SegmentRow {
   index: number;
   state: SegmentState;
@@ -161,7 +181,10 @@ export interface SegmentRow {
 /**
  * Recorder lifecycle event. Kinds the recorder emits: `crash_recovered`
  * ({salvaged: [index], lost: [index], bytes_dropped}), `segment_lost`
- * ({index, reason}), `recorder_error`, `gpu_converter_fallback`. Events carry
+ * ({index, reason}), `events_lost` ({index, sealed_count, sealed_size,
+ * sealed_sha256}: the segment went up without its input events),
+ * `events_found`, `segment_recovered`, `lost_file_kept`, `recorder_error`,
+ * `gpu_converter_fallback`. Events carry
  * the server's receive time, not a session time, so the timeline places them
  * by segment index when they name one.
  */
@@ -186,6 +209,12 @@ export interface Heartbeat {
   parked: ParkedSession[];
   /** Single segments the server refused; their files stay on the device. */
   refused: RefusedSegment[];
+  /** Segments that went up without their input events. */
+  events_lost: EventsLostSegment[];
+  /** Lost segments whose file is back on the device and kept there. */
+  lost_files_kept: KeptLostFile[];
+  /** Sealed segments with a file that is missing, not yet given up. */
+  waiting_for_files: number;
 }
 
 /** `GET /v1/sessions/{id}`: summary fields plus detail. */

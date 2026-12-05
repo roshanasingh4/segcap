@@ -383,6 +383,9 @@ export class DemoApi implements Api {
       received_at: new Date(now - 1800).toISOString(),
       parked: [],
       refused: [],
+      events_lost: [],
+      lost_files_kept: [],
+      waiting_for_files: 0,
     };
   }
 
@@ -463,6 +466,9 @@ export class DemoApi implements Api {
           received_at: colorSeen,
           parked: [],
           refused: [],
+          events_lost: [],
+          lost_files_kept: [],
+          waiting_for_files: 0,
         },
         watermark: { sessions_behind: 0, lag_seconds: 0, recorded_head: null, blocked_on: null },
       },

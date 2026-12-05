@@ -43,6 +43,36 @@ export function countSegments(segments: readonly SegmentRow[]): SegmentCounts & 
   return c;
 }
 
+/**
+ * What a segment's `events_status` means, in words. null for `ok` and for
+ * segments that carry no status (not verified yet, lost, an older server).
+ */
+export function eventsStatusLabel(status: string | null | undefined): string | null {
+  if (!status || status === "ok") return null;
+  if (status === "missing") return "No input events";
+  if (status === "paused") return "Input logging paused";
+  if (status === "count_mismatch") return "Input events changed after recording";
+  const n = /^(dropped|invalid):(\d+)$/.exec(status);
+  if (n) return n[1] === "dropped" ? "Input events dropped by the recorder" : "Unreadable input event lines";
+  return `Input events: ${status}`;
+}
+
+/**
+ * Segments whose input events are not simply there, grouped by what is
+ * wrong, with the segment indexes (ascending) for each.
+ */
+export function eventsIssues(segments: readonly SegmentRow[]): { label: string; indexes: number[] }[] {
+  const by = new Map<string, number[]>();
+  for (const s of segments) {
+    const label = eventsStatusLabel(s.events_status);
+    if (!label) continue;
+    const list = by.get(label);
+    if (list) list.push(s.index);
+    else by.set(label, [s.index]);
+  }
+  return [...by].map(([label, indexes]) => ({ label, indexes: indexes.sort((a, b) => a - b) }));
+}
+
 export const SESSION_STATE_LABEL: Record<SessionState, string> = {
   recording: "Recording",
   stopped: "Stopped",
@@ -125,6 +155,11 @@ export function eventSegment(e: Pick<ClientEvent, "kind" | "detail">): number | 
 const EVENT_LABELS: Record<string, string> = {
   crash_recovered: "Recovered after crash",
   segment_lost: "Segment lost",
+  events_lost: "Input events lost",
+  events_found: "Input events found again",
+  segment_recovered: "Lost segment found again",
+  lost_file_kept: "File of a lost segment kept on the device",
+  prune_unconfirmed: "Local files kept",
   recorder_error: "Recorder error",
   gpu_converter_fallback: "Fell back from GPU color conversion",
 };

@@ -3,7 +3,7 @@ import { DemoPlayer, HlsPlayer, type Player } from "../components/player";
 import { Timeline } from "../components/timeline";
 import { h, replace } from "../dom";
 import { formatAgo, formatBytes, formatDateTime, formatEventTime, formatPercent } from "../lib/format";
-import { CELL_STYLES, countSegments, eventLabel, eventSegment, markers, segmentsEnd } from "../lib/segments";
+import { CELL_STYLES, countSegments, eventLabel, eventSegment, eventsIssues, markers, segmentsEnd } from "../lib/segments";
 import { buildMediaMap, formatClock, formatDuration, formatTimecode, liveElapsed, normalizeSegments, resolveSeek, type MediaMap } from "../lib/time";
 import { processedLine, watermarkFromSegments, watermarkTime } from "../lib/watermark";
 import type { Cleanup, Ctx } from "../main";
@@ -30,6 +30,23 @@ function eventDetail(e: ClientEvent): string | null {
     }
     case "segment_lost":
       return [typeof d["index"] === "number" ? `Segment ${d["index"]}.` : null, text("reason")].filter(Boolean).join(" ") || null;
+    case "events_lost": {
+      // The recorder gave up the segment's events file: it was gone from
+      // its disk for the whole grace period, so the video went up alone.
+      const count = d["sealed_count"];
+      const size = d["sealed_size"];
+      const held = typeof count === "number" ? `${plural(count, "event")}${typeof size === "number" ? ` (${formatBytes(size)})` : ""} recorded for it` : "The events recorded for it";
+      return [
+        typeof d["index"] === "number" ? `Segment ${d["index"]}.` : null,
+        `The events file was gone from the recorder's disk. ${held} were not uploaded; the video was.`,
+      ]
+        .filter(Boolean)
+        .join(" ");
+    }
+    case "events_found":
+      return typeof d["index"] === "number" ? `Segment ${d["index"]}. Its events file was back in time and was uploaded.` : null;
+    case "segment_recovered":
+      return typeof d["index"] === "number" ? `Segment ${d["index"]}. Its file was back before the loss was recorded here; it is uploaded.` : null;
     default:
       return text("message") ?? text("reason") ?? text("error");
   }
@@ -285,6 +302,9 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
           countRow("lost", "Lost", c.lost),
           countRow("unknown", CELL_STYLES.unknown.label, c.unknown),
           countRow("recovered", "Recovered", c.recovered),
+          // Segments whose input events are not simply there, by cause.
+          // The reason for a missing file is in the client events below.
+          eventsIssues(segments).flatMap((i) => fact(i.label, `${plural(i.indexes.length, "segment")} (${i.indexes.slice(0, 8).join(", ")}${i.indexes.length > 8 ? ", ..." : ""})`, "num")),
           fact("Stored", formatBytes(size), "num"),
           fact("Playable to", formatTimecode(map.playableEnd, m.fps), "tc"),
         ),

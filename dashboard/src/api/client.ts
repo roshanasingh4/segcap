@@ -209,6 +209,19 @@ function toHeartbeat(w: unknown): Heartbeat | null {
     refused: objects(h.refused)
       .filter((r) => typeof r.session_id === "string" && typeof r.index === "number")
       .map((r): RefusedSegment => ({ session_id: str(r.session_id), index: num(r.index), reason: str(r.reason, "No reason given") })),
+    events_lost: objects(h.events_lost)
+      .filter((r) => typeof r.session_id === "string" && typeof r.index === "number")
+      .map((r) => ({
+        session_id: str(r.session_id),
+        index: num(r.index),
+        sealed_count: num(r.sealed_count),
+        sealed_size: num(r.sealed_size),
+        file_returned: r.file_returned === true,
+      })),
+    lost_files_kept: objects(h.lost_files_kept)
+      .filter((r) => typeof r.session_id === "string" && typeof r.index === "number")
+      .map((r) => ({ session_id: str(r.session_id), index: num(r.index) })),
+    waiting_for_files: num(h.waiting_for_files),
   };
 }
 

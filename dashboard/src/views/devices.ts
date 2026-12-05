@@ -79,6 +79,9 @@ export function mountDevices(root: HTMLElement, ctx: Ctx): Cleanup {
       const behind = lagDetail(d.watermark, now);
       const parked = hb?.parked ?? [];
       const refused = hb?.refused ?? [];
+      const eventsLost = hb?.events_lost ?? [];
+      const kept = hb?.lost_files_kept ?? [];
+      const waiting = hb?.waiting_for_files ?? 0;
       return h(
         "tr",
         { class: on ? "row" : "row row-offline" },
@@ -97,6 +100,24 @@ export function mountDevices(root: HTMLElement, ctx: Ctx): Cleanup {
                 "span",
                 { class: "muted small", title: refused.map((r) => `${r.session_id} segment ${r.index}: ${r.reason}`).join("\n") },
                 `${refused.length} ${refused.length === 1 ? "segment" : "segments"} refused: ${refused[0].reason}`,
+              )
+            : null,
+          waiting ? h("span", { class: "muted small" }, `${waiting} ${waiting === 1 ? "segment waits" : "segments wait"} for a missing file`) : null,
+          eventsLost.length
+            ? h(
+                "span",
+                {
+                  class: "muted small",
+                  title: eventsLost.map((e) => `${e.session_id} segment ${e.index}: ${e.sealed_count} events lost${e.file_returned ? "; an events file is back on the device and kept" : ""}`).join("\n"),
+                },
+                `${eventsLost.length} ${eventsLost.length === 1 ? "segment" : "segments"} uploaded without input events`,
+              )
+            : null,
+          kept.length
+            ? h(
+                "span",
+                { class: "muted small", title: kept.map((k) => `${k.session_id} segment ${k.index}`).join("\n") },
+                `${kept.length} lost ${kept.length === 1 ? "segment has its file" : "segments have their files"} back on the device, kept`,
               )
             : null,
         ),

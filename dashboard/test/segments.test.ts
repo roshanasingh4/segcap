@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SegmentRow, SegmentState } from "../src/api/types";
-import { CELL_STYLES, countSegments, eventLabel, eventSegment, markers, segmentLabel } from "../src/lib/segments";
+import { CELL_STYLES, countSegments, eventLabel, eventSegment, eventsIssues, eventsStatusLabel, markers, segmentLabel } from "../src/lib/segments";
 
 const S = 10_000_000;
 const seg = (index: number, state: SegmentState, recovered = false): SegmentRow => ({
@@ -72,5 +72,43 @@ describe("markers", () => {
   it("labels known and unknown kinds", () => {
     expect(eventLabel({ kind: "crash_recovered" })).toBe("Recovered after crash");
     expect(eventLabel({ kind: "something_new" })).toBe("Something new");
+  });
+});
+
+describe("input events of a segment", () => {
+  it("says nothing for segments whose events are there or not known yet", () => {
+    expect(eventsStatusLabel("ok")).toBeNull();
+    expect(eventsStatusLabel(null)).toBeNull();
+    expect(eventsStatusLabel(undefined)).toBeNull();
+  });
+
+  it("names every status the server sends", () => {
+    expect(eventsStatusLabel("missing")).toBe("No input events");
+    expect(eventsStatusLabel("paused")).toBe("Input logging paused");
+    expect(eventsStatusLabel("count_mismatch")).toBe("Input events changed after recording");
+    expect(eventsStatusLabel("dropped:12")).toBe("Input events dropped by the recorder");
+    expect(eventsStatusLabel("invalid:3")).toBe("Unreadable input event lines");
+    expect(eventsStatusLabel("something_new")).toBe("Input events: something_new");
+  });
+
+  it("groups the segments without events by cause", () => {
+    const rows = [
+      { ...seg(4, "verified"), events_status: "missing" },
+      { ...seg(0, "verified"), events_status: "ok" },
+      { ...seg(1, "verified"), events_status: "missing" },
+      { ...seg(2, "verified"), events_status: "paused" },
+      { ...seg(3, "lost") },
+    ];
+    expect(eventsIssues(rows)).toEqual([
+      { label: "No input events", indexes: [1, 4] },
+      { label: "Input logging paused", indexes: [2] },
+    ]);
+    expect(eventsIssues([seg(0, "verified")])).toEqual([]);
+  });
+
+  it("labels the events a recorder sends about files it gave up", () => {
+    expect(eventLabel({ kind: "events_lost" })).toBe("Input events lost");
+    expect(eventLabel({ kind: "segment_recovered" })).toBe("Lost segment found again");
+    expect(eventSegment(ev("events_lost", { index: 3, sealed_count: 12, sealed_size: 900, sealed_sha256: "ab" }))).toBe(3);
   });
 });

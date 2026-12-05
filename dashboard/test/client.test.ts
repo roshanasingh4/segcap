@@ -264,4 +264,23 @@ describe("paged reads", () => {
     expect(d.last_heartbeat?.refused).toEqual([{ session_id: "s", index: 7, reason: "too large" }]);
     expect(toDevice({ device_id: "d", last_heartbeat: {} }).last_heartbeat?.refused).toEqual([]);
   });
+
+  it("reads segments without events and kept files from a heartbeat", () => {
+    const d = toDevice({
+      device_id: "d",
+      last_heartbeat: {
+        events_lost: [{ session_id: "s", index: 0, sealed_count: 12, sealed_size: 900, file_returned: true }, { index: 1 }, { session_id: "s", index: 2 }],
+        lost_files_kept: [{ session_id: "s", index: 5 }, { session_id: "s" }],
+        waiting_for_files: 2,
+      },
+    });
+    expect(d.last_heartbeat?.events_lost).toEqual([
+      { session_id: "s", index: 0, sealed_count: 12, sealed_size: 900, file_returned: true },
+      { session_id: "s", index: 2, sealed_count: 0, sealed_size: 0, file_returned: false },
+    ]);
+    expect(d.last_heartbeat?.lost_files_kept).toEqual([{ session_id: "s", index: 5 }]);
+    expect(d.last_heartbeat?.waiting_for_files).toBe(2);
+    const empty = toDevice({ device_id: "d", last_heartbeat: {} }).last_heartbeat;
+    expect([empty?.events_lost, empty?.lost_files_kept, empty?.waiting_for_files]).toEqual([[], [], 0]);
+  });
 });
