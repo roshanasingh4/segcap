@@ -8,12 +8,13 @@ the bill.
 
 Source: `server/src/storage.rs` (keys), `server/src/lifecycle.rs` (the
 job), `server/src/usage.rs` (accounting),
-`server/migrations/0003_storage.sql` (tables and the accounting trigger),
-`server/tests/storage.rs` (the tests named below).
+`server/migrations/0003_storage.sql` to `0006` (tables, the accounting
+trigger, the retention indexes), `server/tests/storage.rs` (the tests
+named below).
 
 ## What is stored
 
-In the bucket, two key spaces and nothing else:
+In the bucket, two key spaces and one marker object:
 
 | Key | Written by | Holds |
 |---|---|---|
@@ -25,6 +26,10 @@ In the bucket, two key spaces and nothing else:
 `{session}` is the session id (lowercase UUID), `{index}` the segment
 index, and `{tag}` the first 8 bytes of SHA-256 of the multipart upload
 id, in hex: every upload attempt of a segment gets copies of its own.
+
+`segcap-deployment.json`, at the root, is written by the storage job.
+It names the database the bucket belongs to (see "One bucket, one
+database"). It is about 80 bytes. Do not delete it.
 
 Besides objects, the bucket can hold **multipart uploads in progress**:
 parts of a segment file whose upload was started and neither completed
@@ -38,7 +43,8 @@ the accounting below is therefore always 0.
 
 In Postgres: devices, sessions, segment rows (state, sizes, hashes,
 fragment index), client events, the verification queue, and the storage
-job's own tables (`storage_runs`, `storage_audit`).
+job's own tables (`storage_runs`, `storage_audit`,
+`storage_deployment`).
 
 ## Lifecycle of a segment's objects
 
@@ -83,10 +89,14 @@ not done: two recordings do not produce the same bytes.
 
 A periodic job in every server process. One run:
 
-1. **Multipart uploads in progress** under `uploads/`.
-2. **Objects under `uploads/`**.
-3. **Objects under `verified/`**, and verified segments whose object is
-   not there.
+0. **The bucket's marker** is compared with the database. If they do
+   not agree, the run deletes nothing (see "One bucket, one database").
+1. **Objects under `verified/`**, and verified segments whose object is
+   not there. This pass comes first because it also decides whether
+   deleting objects without rows is plausible at all (see "Recordings
+   whose rows are missing").
+2. **Multipart uploads in progress** under `uploads/`.
+3. **Objects under `uploads/`**.
 4. **Retention**, only if a window is configured.
 
 What a run removes, and when:
@@ -99,8 +109,8 @@ What a run removes, and when:
 | `verified_original` | an uploaded file of a `verified` segment (the verifier's own delete failed) | the object and the verdict are older than the orphan age, **and** the verified copy is in the bucket with the registered size (or retention expired it) |
 | `failed_original` | an uploaded file of a `failed` segment | the object and the verdict are older than the failed grace |
 | `lost_original` | an uploaded file of a `lost` segment | the object and the tombstone are older than the orphan age |
-| `orphan_copy` | an object under `verified/` whose session or segment row does not exist | the object is older than the orphan age |
-| `superseded_copy` | a verified copy of an upload the segment no longer holds | the object is older than the orphan age |
+| `orphan_copy` | an object under `verified/` whose session or segment row does not exist | the object is older than the **orphan copy age** (30 days by default), and the run did not refuse row-less deletes |
+| `superseded_copy` | a verified copy of an upload the segment does not hold | the same |
 | `failed_copy` | a verified copy of the upload a `failed` segment holds | the object and the verdict are older than the orphan age |
 | `expired_video`, `expired_events` | a verified file past its retention window | see "Retention" |
 
@@ -116,6 +126,8 @@ What a run never removes:
   parse and format back to itself; `uploads/notes.txt`,
   `verified/{session}/seg_000000.mp4` and everything outside the two
   prefixes are never touched (the job does not even list other prefixes).
+- Anything at all, from a bucket whose marker does not name this
+  database.
 
 It also reports, without changing anything, verified segments whose
 object is **missing** from the bucket (`missing_video`,
@@ -134,7 +146,10 @@ server can do to bring the bytes back, so this is a metric to alert on
   have done: counters in the run's row and one `storage_audit` row per
   finding with `dry_run = true` (one row per finding however many runs
   find it again).
-- `enforce`: the job removes what the table above says.
+- `enforce`: the job removes what the table above says, provided the
+  bucket is bound to this database. If it is not, the run is a dry run
+  and says why (`refusals` in the run's counters, a `refused` audit row,
+  `segcap_storage_last_run_refused`).
 - `off`: the job does not run. Nothing is listed, so the bucket figures
   in the accounting stay at their last value.
 
@@ -160,12 +175,15 @@ Each property has a test in `server/tests/storage.rs`.
   (`an_upload_in_flight_is_never_deleted_however_old_its_objects_are`,
   `a_failed_segment_being_uploaded_again_keeps_its_files`).
 - **Decided twice.** The listing only nominates. Before each delete the
-  job locks the session row and the segment row (the lock order of every
-  other writer), reads the object's current modification time, and
-  decides again with the same rules. Upload start, the verifier's
-  verdict and retention take the same locks, so the row cannot change
-  between that decision and the delete
-  (`a_segment_that_changes_before_the_delete_keeps_its_files`).
+  job locks the session row and then the segment row, reads the
+  object's current modification time, and decides again with the same
+  rules. It holds both locks until storage has answered. Every
+  statement that changes a segment row needs that row's lock: upload
+  start and complete take the segment row alone; the verifier's verdict,
+  a tombstone and retention take the session row first. So the row
+  cannot change between that decision and the delete
+  (`a_segment_that_changes_before_the_delete_keeps_its_files`,
+  `uploads_verification_and_enforcing_runs_at_once_lose_nothing`).
 - **Age thresholds.** Every kind of garbage must be old, by the object's
   modification time and by the row's. A request that has written to
   storage but not yet to the database, or a verifier between its copy
@@ -182,25 +200,165 @@ Each property has a test in `server/tests/storage.rs`.
   10000) bounds deletes, aborts and expiries together. A wrong setting
   cannot empty a bucket in one pass; the run's row says
   `limit_reached` (`a_run_removes_at_most_its_cap`).
-- **One run at a time.** A run holds a Postgres advisory lock on a
-  connection of its own for its whole duration; a second instance that
-  tries gets `Busy` and does nothing. If the process dies, Postgres
-  releases the lock with the connection. The newest `storage_runs` row
-  is read under that lock, so of two instances that find the job due in
-  the same second exactly one runs, and neither runs again within the
-  interval
+- **One run at a time.** A run holds a session-level Postgres advisory
+  lock on a connection of its own for its whole duration; a second
+  instance that tries gets `Busy` and does nothing. If the process dies,
+  Postgres releases the lock with the connection. An instance first
+  reads the newest `storage_runs` row through its pool (so an instance
+  with nothing to do opens no extra connection), and reads it again
+  under the lock, so of two instances that find the job due in the same
+  second exactly one runs, and neither runs again within the interval
   (`two_instances_never_run_at_once_and_never_twice_per_interval`).
   Even without the lock two runs could only repeat each other's work:
   every delete is guarded as above and deleting twice changes nothing.
+  The lock needs a **direct connection or a pooler in session mode**
+  (see "Limitations").
 - **Held locks are bounded.** A guarded delete holds its row locks for
   one `HeadObject` and one `DeleteObject`, at most 20 seconds; past that
-  the run ends with an error and a later run starts over.
+  the run ends with an error, the locks are released, and a later run
+  starts over. A `DeleteObject` that was already on its way when the
+  time ran out can still take effect afterwards. It is the delete that
+  the locked recheck confirmed, of garbage past its age threshold, so
+  it removes nothing that a request could have made needed in the
+  meantime; its audit row stays without `completed_at`.
+- **One connection while a row is locked.** While a guarded delete
+  holds row locks it uses one connection of the pool (its transaction).
+  Its audit rows go through the job's own lock connection, so a run
+  never holds a session row while it waits for a second pool connection
+  that requests blocked on that row may be holding
+  (`a_guarded_delete_needs_one_pool_connection_not_two`).
+- **Shutdown.** A run checks for a shutdown before every object and
+  stops there, recording what it did
+  (`a_shutdown_stops_the_run_before_the_next_object`). The server waits
+  5 seconds for that and then cancels the run where it stands: the
+  transaction rolls back, the job lock goes with its connection
+  (`a_server_does_not_wait_long_for_a_run_that_is_stuck`).
+
+### One bucket, one database
+
+Everything above trusts the rows. If the rows are not the ones this
+bucket's objects belong to, every recording looks like garbage: two
+deployments pointed at one bucket, a `DATABASE_URL` that names the
+wrong database, a database restored from a backup. So the job deletes
+only from a bucket it knows to be its own.
+
+The migration gives each database a random **deployment id**
+(`storage_deployment.deployment_id`, shown as `deployment_id` in
+`GET /v1/storage`) and a counter of the enforcing runs it has admitted
+(`enforce_seq`). The bucket carries both in `segcap-deployment.json`.
+Each run, in either mode, reads the marker and reports what it found as
+`binding` in its counters:
+
+| `binding` | Found | An `enforce` run then |
+|---|---|---|
+| `bound` | the marker names this database, and its count is not ahead of the database's | counts itself in the database, rewrites the marker with the new count, and enforces |
+| `unmarked_empty` | no marker, and no object under `uploads/` or `verified/` | writes the marker and enforces: a new deployment binds itself on its first enforcing run |
+| `marker_absent` | no marker, but objects | **refuses** |
+| `marker_mismatch` | the marker names another database | **refuses** |
+| `database_rewound` | the marker has counted more enforcing runs than this database: the database was restored from a backup older than the bucket's state | **refuses** |
+| `marker_unreadable` | the marker could not be read, parsed or written | **refuses** |
+| `adopt_mismatch` | `SEGCAP_STORAGE_ADOPT_BUCKET` is set to another database's id | **refuses** |
+
+A run that refuses is a dry run in every respect: nothing is deleted,
+aborted or expired, retention included. It writes one `storage_audit`
+row with action `refused` and the cause as reason, logs an error, and
+sets `segcap_storage_last_run_refused{cause="..."}` to 1. Alert on that
+metric. (`a_bucket_with_objects_and_no_marker_is_never_deleted_from`,
+`a_bucket_marked_by_another_database_is_never_deleted_from`,
+`a_database_restored_from_an_older_backup_deletes_nothing`,
+`an_empty_bucket_is_bound_by_the_first_enforcing_run`.)
+
+**Binding a bucket that already holds objects** (an existing deployment
+upgrading to this version, or a marker someone deleted): check that
+`DATABASE_URL` is the database this bucket's recordings are registered
+in, read `deployment_id` from `GET /v1/storage`, set
+`SEGCAP_STORAGE_ADOPT_BUCKET=<that id>` on one instance, and let one
+enforcing run pass (`binding` becomes `bound`). Then remove the setting.
+While it is set, the instance rebinds the bucket to its database
+whatever the marker says, which is exactly the check this section is
+about, switched off.
+
+What the marker does not catch: a database restored from a backup taken
+after the bucket's last enforcing run (the counts agree), and rows
+deleted by hand. For those there are the two guards of the next
+section.
+
+### Recordings whose rows are missing
+
+An object under `verified/` that no row explains (`orphan_copy`: no
+session or segment row; `superseded_copy`: the row holds another
+upload) is one of two things. Usually it is a leftover: a verifier died
+between its copy and its verdict, or an upload failed verification and
+was sent again. Or it is a recording whose row is gone, and then
+deleting it deletes the only copy. The listing cannot tell them apart,
+so both of these apply:
+
+- **A long age.** Such objects are deleted only when older than
+  `SEGCAP_STORAGE_ORPHAN_COPY_MIN_AGE_SECS`, 30 days by default, where
+  other orphans wait one day. That is the time there is to notice
+  (`row_less_verified_objects_wait_much_longer_than_other_orphans`).
+- **A circuit breaker.** Leftovers are few. When a run has listed all
+  of `verified/` and finds more unexplained objects than
+  `SEGCAP_STORAGE_MAX_ORPHAN_COPIES` (default 100), or more than
+  `SEGCAP_STORAGE_MAX_ORPHAN_COPY_PERCENT` of the objects under
+  `verified/` (default 10; this rule ignores the first 10 objects, so
+  that one stray in a bucket of five is not a share), it deletes **no**
+  object without a row in that run, under `verified/` or `uploads/`,
+  young or old. Objects whose removal a row vouches for (originals of
+  verified segments, files of failed and lost segments, retention) are
+  still removed. The run records `orphan_share` in `refusals`, the
+  withheld objects in `refused`, a `refused` audit row with the counts,
+  and the metrics `segcap_storage_last_run_refused{cause="orphan_share"}`,
+  `segcap_storage_unexplained_copies` and
+  `segcap_storage_refused_objects`
+  (`too_many_row_less_verified_objects_and_none_of_them_is_deleted`,
+  `a_few_row_less_verified_objects_are_ordinary_garbage`).
+
+The breaker stays open, run after run, until the objects are explained
+or an operator who has checked that they really are garbage raises the
+two limits for a while. `GET /v1/storage/audit` shows the refusal;
+`last_run.stats.young` and `refused` show how many objects and bytes
+are concerned.
+
+### After a database restore
+
+Restoring the database to an earlier point makes every recording
+verified since then an object without a row, and every re-upload since
+then a "superseded" copy. Nothing in the bucket was lost by the restore,
+but the job, left alone, would eventually treat those objects as
+garbage. What happens, and what to do:
+
+1. If an enforcing run happened between the backup and the restore, the
+   job refuses to enforce (`database_rewound`). If none did, it keeps
+   running; the 30 days and the breaker are what protect the objects.
+   Either way, set `SEGCAP_STORAGE_JOB=dry-run` before starting the
+   restored server, so that nothing depends on which case it is.
+2. Look at a dry run: `last_run.stats.unexplained_copies` is the number
+   of objects under `verified/` that the restored rows do not explain,
+   and `GET /v1/storage/audit` lists those old enough to be deleted.
+3. Decide what the unexplained objects are worth. Segments that
+   recorders had already pruned exist only in the bucket. A recorder
+   that still holds a segment may or may not send it again, depending
+   on what its own upload state says; the server cannot ask for it. The
+   server has no tool that rebuilds rows from objects. If those
+   recordings matter, copy the unexplained objects somewhere else
+   before the next step, or restore a newer backup.
+4. When what is left unexplained is acceptable to lose, bind the bucket
+   again with `SEGCAP_STORAGE_ADOPT_BUCKET` as above and return to
+   `enforce`. The unexplained objects are then deleted once they are 30
+   days old, if they are few enough for the breaker, or stay until the
+   limits are raised.
+
+The same procedure applies after pointing a server at the wrong
+database by mistake: the marker refuses (`marker_mismatch`, or
+`marker_absent` for a bucket never bound), nothing is deleted, and the
+fix is the right `DATABASE_URL`, not an adoption.
 
 ### Audit trail
 
 `storage_audit` gets a row before each delete or abort: action
-(`delete`, `abort`, `missing`), reason, key, upload id, bytes, session,
-index, device, run, and whether it was a dry run. `completed_at` is set
+(`delete`, `abort`, `missing`, `refused`), reason, key, upload id,
+bytes, session, index, device, run, and whether it was a dry run. `completed_at` is set
 when storage confirmed the call. A row that is not a dry run and has no
 `completed_at` is a removal that failed (its `detail` holds the error);
 a later run tries again and writes a new row. For a retention expiry the
@@ -211,6 +369,21 @@ devices it is about. Read it with `GET /v1/storage/audit`.
 `storage_runs` has one row per run with its mode, times, error and
 counters (`RunStats`).
 
+**Growth.** Neither table is pruned. `storage_runs` grows by one row
+per run: 8,760 a year at the default hourly interval, a few hundred
+bytes each. `storage_audit` grows by one row per object removed, per
+upload aborted, per file expired, per missing object (once), per
+dry-run finding (once per finding, not per run) and per refusing run.
+With retention on, that is two rows per segment over its life (video
+and events): the 4K60 device of the cost model below adds about 14,400
+rows a day. A row is roughly 300 bytes with its two index entries (an
+estimate from the column sizes, not a measurement), so about 4 MB per
+device-day of 4K60 recording, 1.6 GB per device-year. Without retention
+the table only records garbage and stays small. To prune it, delete
+rows older than you need: `DELETE FROM storage_audit WHERE created_at <
+now() - interval '1 year'` is safe at any time, the job never reads old
+rows except to avoid repeating a dry-run finding or a `missing` report.
+
 ## Retention
 
 By default there is none: verified data is kept forever, in every mode
@@ -218,8 +391,8 @@ By default there is none: verified data is kept forever, in every mode
 
 | Variable | Effect |
 |---|---|
-| `SEGCAP_RETENTION_VIDEO_DAYS` | verified segment files are deleted this many days after verification |
-| `SEGCAP_RETENTION_EVENTS_DAYS` | verified events files are deleted this many days after verification |
+| `SEGCAP_RETENTION_VIDEO_DAYS` | verified segment files are deleted this many days after the segment was offered (see below) |
+| `SEGCAP_RETENTION_EVENTS_DAYS` | the same for verified events files |
 
 The two are independent: events files are small, and a common choice is
 to keep them much longer than video, or forever. Both take effect only
@@ -230,12 +403,22 @@ A file is expired when all of this holds, checked again on the locked
 row at the moment of expiry:
 
 - the segment is `verified` and the file is not expired yet;
-- the verdict is older than the window;
 - the segment is inside the session's processed watermark
-  (`index < final_through`). A verified segment behind a hole has not
-  been offered to a consumer of the watermark feed yet, and is kept
-  until the hole closes
-  (`retention_expires_old_verified_segments_inside_the_watermark_only`).
+  (`index < final_through`);
+- the watermark passed the segment longer ago than the window.
+
+**The window counts from the offer, not from the verdict.** The moment
+the processed watermark passes a segment is the moment the watermark
+feed first offers it to consumers, and the moment from which the
+recorder may prune its local copy. The server records it per segment
+(`segments.offered_at`, set in the transaction that moves the
+watermark). A segment can be verified long before that: it waits behind
+any earlier segment that is not final yet. Such a segment gets the
+whole window from the day the hole closes, however old its verdict is
+(`retention_expires_old_verified_segments_inside_the_watermark_only`).
+Segments that were inside a watermark before the server recorded offer
+times count from the moment the migration ran
+(`a_segment_offered_before_the_offer_time_was_recorded_counts_from_the_migration`).
 
 Expiry marks the row (`video_expired_at` or `events_expired_at`), writes
 the audit row, commits, and then deletes the object. If that delete
@@ -245,26 +428,37 @@ pass removes it
 
 What an expired segment looks like afterwards:
 
-- Its row stays `verified` (final states never change), so the watermark
-  and the playlist are what they were. Segment rows report
-  `video_expired_at` and `events_expired_at`.
+- Its row stays `verified` (final states never change), so the
+  watermark is what it was. Segment rows report `video_expired_at` and
+  `events_expired_at`.
+- In the playlist, the file's fragments become `#EXT-X-GAP` entries
+  with the durations they had, and its `#EXT-X-MAP` goes. The number of
+  media segments, their durations and the number of discontinuities are
+  unchanged, so every other segment keeps its sequence number and its
+  place on the timeline; a player skips the gap instead of requesting a
+  file that is gone. This is the one case in which lines of a playlist
+  that were already published change (`server/src/playlist.rs`).
 - `GET .../segments/{index}/media` answers `410 gone` once the video is
   expired; `GET .../segments/{index}/events` does once the events file
-  is. A player that reaches an expired part of a playlist gets `410` for
-  that segment.
+  is. The dashboard shows such a segment as expired and does not
+  request it.
 - The session's stored bytes go down by the file's size.
 
-The window counts from **verification**. The server has no notion of a
-dataset export (`segcap-sim export` works on a recorder's local data
-directory), so "N days after export" cannot be enforced here. If a
-downstream consumer copies data out of the bucket, set the window longer
-than that consumer's worst lag; the watermark condition above only
-guarantees the data was offered, not that it was taken.
+**Retention deletes the last copy, by design.** A recorder prunes its
+local files of a segment once the processed watermark has passed it;
+after that the bucket holds the only copy. When the window has passed
+since that same moment, the server deletes that copy too, and the
+recording no longer exists anywhere unless a consumer fetched it in
+between. That is what a retention window means here; the window is the
+time consumers have. Set it longer than the worst lag of the slowest
+consumer of the watermark feed, with margin for that consumer being
+down. The offer only guarantees the data could be taken, not that it
+was. The server has no notion of a dataset export (`segcap-sim export`
+works on a recorder's local data directory), so "N days after export"
+cannot be enforced here.
 
-Retention is destructive and the recorder is no backup: recorders prune
-their local files once the server vouches for a segment. Before
-enabling it, run in `dry-run` with the windows set and read what would
-go.
+Before enabling retention, run in `dry-run` with the windows set and
+read what would go.
 
 ## Settings
 
@@ -273,6 +467,10 @@ go.
 | `SEGCAP_STORAGE_JOB` | `dry-run` | `off`, `dry-run` or `enforce` |
 | `SEGCAP_STORAGE_JOB_INTERVAL_SECS` | 3600 | a run starts at most this often, across all instances (60 or more) |
 | `SEGCAP_STORAGE_ORPHAN_MIN_AGE_SECS` | 86400 | the orphan age: garbage younger than this is left alone. At least 3600 and at least `SEGCAP_PRESIGN_SECS` |
+| `SEGCAP_STORAGE_ORPHAN_COPY_MIN_AGE_SECS` | 2592000 | the orphan copy age: an object under `verified/` that no row explains is left alone until it is this old. At least the orphan age |
+| `SEGCAP_STORAGE_MAX_ORPHAN_COPIES` | 100 | circuit breaker: more unexplained objects under `verified/` than this, and the run deletes no object without a row (0 to 100000000) |
+| `SEGCAP_STORAGE_MAX_ORPHAN_COPY_PERCENT` | 10 | the same limit as a share of the objects under `verified/` (0 to 100; applies above 10 objects) |
+| `SEGCAP_STORAGE_ADOPT_BUCKET` | unset | this database's deployment id: bind the bucket to it whatever the marker says. For one run; see "One bucket, one database" |
 | `SEGCAP_STORAGE_MULTIPART_MAX_AGE_SECS` | 604800 | the multipart age: an upload of a `pending` segment that nobody continued for this long is aborted. At least the orphan age |
 | `SEGCAP_STORAGE_FAILED_GRACE_SECS` | 604800 | how long the uploaded files of a `failed` segment are kept for inspection. At least 3600 and at least `SEGCAP_PRESIGN_SECS` |
 | `SEGCAP_STORAGE_MAX_DELETES_PER_RUN` | 10000 | deletes, aborts and expiries per run |
@@ -309,8 +507,8 @@ in-progress parts are counted as uploads, not as bytes, until then.
 ### Routes (viewer token)
 
 - `GET /v1/storage`: totals (`stored`), the cost estimate (`cost`), the
-  job's settings (`job`) and its last finished run with its counters
-  (`last_run`).
+  job's settings (`job`), the database's `deployment_id`, and the last
+  finished run with its counters (`last_run`).
 - `GET /v1/storage/devices?limit=&after=`: per device, by id: sessions,
   stored segments, video, events and derived bytes, total, estimated
   monthly cost.
@@ -336,11 +534,14 @@ Shapes are in `docs/api.md`.
 | `segcap_storage_reclaimable_bytes{reason}`, `segcap_storage_reclaimable_objects{reason}` | what the last run found removable; in `dry-run`, what `enforce` would free |
 | `segcap_storage_missing_objects` | objects of verified segments the last run did not find. Should be 0 |
 | `segcap_storage_last_run_errors` | deletes and aborts storage refused in the last run |
+| `segcap_storage_last_run_refused{cause}` | 1 if the last run declined to delete for this cause: `marker_absent`, `marker_unreadable`, `marker_mismatch`, `database_rewound`, `adopt_mismatch`, `orphan_share`. Alert on any 1 |
+| `segcap_storage_unexplained_copies` | objects under `verified/` that no row explains, at the last run |
+| `segcap_storage_refused_objects` | removable objects the last run withheld because the circuit breaker was open |
 | `segcap_storage_removed_objects_total{reason}`, `segcap_storage_removed_bytes_total{reason}` | removed by this process since it started |
 | `segcap_storage_job_runs_total{result}` | runs in this process, `ok` or `error` |
 
-Cardinality is fixed: `kind`, `class`, `mode`, `result` and `reason` are
-closed sets, and `device_id` takes at most 11 values at a time however
+Cardinality is fixed: `kind`, `class`, `mode`, `result`, `cause` and
+`reason` are closed sets, and `device_id` takes at most 11 values at a time however
 many devices there are
 (`device_series_in_metrics_are_bounded`). Which ten devices have a
 series of their own can change over time; per-device and per-session
@@ -470,7 +671,9 @@ Settings, Object lifecycle rules), and the same on AWS S3:
    Retention of verified data belongs to the job, which marks rows,
    keeps the audit trail and respects the watermark. A bucket rule there
    deletes recordings behind the server's back; the job would then
-   report them as `missing`.
+   report them as `missing`. A bucket-wide rule would also delete
+   `segcap-deployment.json`, after which the job refuses to enforce
+   (`marker_absent`) until the bucket is adopted again.
 
 As JSON for `PutBucketLifecycleConfiguration`:
 
@@ -495,7 +698,33 @@ As JSON for `PutBucketLifecycleConfiguration`:
   `AbortMultipartUpload`) are standard S3 and documented as supported by
   R2, but pagination of those listings against a real service, and how
   R2 reports `Initiated` and `LastModified`, have not been exercised
-  here. Run `dry-run` first.
+  here. Run `dry-run` first. A listing page that says it is truncated
+  but carries no continuation token ends the run with an error instead
+  of being taken for the end of the listing.
+- **`LastModified` of a multipart object.** S3 documents the
+  `LastModified` of an object completed from a multipart upload as the
+  time the upload was **initiated**, not completed; R2's behaviour has
+  not been checked here. A segment file can therefore look older than
+  it is, by as long as its upload took (bounded by the multipart age,
+  7 days by default). This cannot cause a wrong delete of an upload in
+  flight, of a file awaiting verification or of a served copy: those
+  are kept on the word of their row, whatever their age, and every age
+  rule for a file with a row also requires the row's own time (verdict,
+  tombstone) to be old. It does shorten the effective age of an
+  `orphan_upload` segment file, whose only clock is the object's.
+  Verified copies are written with `CopyObject` and carry the time of
+  the copy.
+- **The job lock needs a session.** The run lock is a session-level
+  advisory lock on one connection. `DATABASE_URL` must be a direct
+  connection or a pooler in session mode. Behind a transaction-mode
+  pooler (PgBouncer in transaction mode, the pooled endpoint of Neon)
+  the lock is taken on whichever server connection ran that statement
+  and the unlock may go to another: the lock can stay held and every
+  later run then finds the job `Busy`
+  (`segcap_storage_last_run_timestamp_seconds` stops moving). Two runs
+  at once cannot result. If the instances serving requests must use a
+  transaction-mode pooler, set `SEGCAP_STORAGE_JOB=off` on them and run
+  one instance with a direct connection and the job on.
 - **After an abort, the local store cannot show the recorder's
   recovery.** On S3 and R2 a `complete` or a resumed start for an
   aborted upload gets `NoSuchUpload`, which the server turns into
@@ -509,15 +738,32 @@ As JSON for `PutBucketLifecycleConfiguration`:
 - **The listing is not a snapshot.** That is why nothing is deleted on
   the listing alone, and why a missing object is confirmed with a
   `HeadObject` and only reported for verdicts older than the orphan age.
-- **Retention counts from verification, not from export**, and does not
-  know whether a consumer has copied the data (see "Retention").
-- **Expired segments stay in the playlist.** The playlist is append-only
-  and never rewritten; the media route answers `410` for them.
+- **Retention counts from the offer, not from export**, and does not
+  know whether a consumer has copied the data. After the window the
+  last copy is gone (see "Retention").
+- **A playlist changes when a file expires.** The expired file's
+  entries turn into gaps in place. A player that holds an older copy of
+  the playlist and requests the file gets `410`.
+- **A restore taken after the last enforcing run is not detected** by
+  the marker; the orphan copy age and the circuit breaker are the
+  protection then (see "After a database restore"). Rows cannot be
+  rebuilt from objects.
+- **The circuit breaker can hold back real garbage.** A deployment
+  that legitimately accumulates more than the limits of unexplained
+  copies (many failed uploads that were sent again, within 30 days)
+  trips it and has to raise the limits.
+- **Rolling upgrade to this version.** A process of the previous
+  version that moves a watermark does not record the offer time. Such
+  segments count as offered when the migration ran, which is earlier
+  than their real offer by at most the time old processes kept
+  running. Do not turn on `enforce` with a retention window until every
+  instance runs this version.
 - **Stale `recording` sessions are not closed**, and nothing here
   deletes a session, a device or their rows. Retention removes objects,
   not rows: segment rows, client events, `storage_runs` and
   `storage_audit` grow without bound. Deleting a session row by hand
-  (rows cascade) turns its objects into orphans, which the job removes.
+  (rows cascade) turns its objects into orphans, which the job removes
+  after the orphan copy age if the circuit breaker allows.
 - **A missing object is reported, not repaired.**
 - **`pending` segments whose recorder never comes back** keep their
   events file under `uploads/` forever as far as the job is concerned

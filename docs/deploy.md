@@ -101,8 +101,18 @@ DATABASE_URL=postgres://user:password@ep-xxx.region.aws.neon.tech/segcap?sslmode
 
 Migrations (`server/migrations/`) are embedded in the binary and run at
 startup, so there is no separate migration step. Any Postgres 13+ works.
-Use the pooled endpoint if you run many instances; the server keeps at most
-16 connections per process.
+The server keeps at most 16 connections per process, plus one more while
+a run of the storage job is in progress.
+
+Use a **direct connection, or a pooler in session mode**. The server
+relies on connection state: the storage job's run lock is a
+session-level advisory lock (and the watermark listener uses `LISTEN`).
+Behind a transaction-mode pooler (PgBouncer in transaction mode, Neon's
+pooled endpoint) the job lock can be left held on a server connection
+the process no longer talks to, and from then on no run starts. If the
+instances that serve requests have to go through such a pooler, set
+`SEGCAP_STORAGE_JOB=off` on them and run one instance with a direct
+connection and the job enabled (`docs/storage.md`, "Limitations").
 
 **Upgrading to the watermark migration (`0002_watermark`).** Stop every
 server process of the previous version before the first process of the new
@@ -118,6 +128,51 @@ miss. Start the new version only once the old processes have exited; it
 runs the migration at startup, and further instances can be added as
 usual afterwards. While it runs, recorders keep their segments and upload
 when the server is back.
+
+**Upgrading to the storage migrations (`0003_storage` to
+`0006_storage_events_retention_index`).** No downtime is needed, but
+know what each does on a database that already holds many segments:
+
+| Migration | What it does | Locks | Cost |
+|---|---|---|---|
+| `0003_storage` | adds nullable columns to `segments` and columns with constant defaults to `sessions`, creates the accounting trigger, three small tables and a partial index on `sessions` | `ACCESS EXCLUSIVE` on `segments` and on `sessions`, for catalog changes only: no table is rewritten. The index on `sessions` is built under a lock that blocks writes to `sessions` | milliseconds for the columns and the trigger; the index is one pass over `sessions` (it is empty at that point: all counters are 0). The migration waits for transactions that hold the tables, and requests queue behind it while it waits, so run it when no long transaction is open |
+| `0004_storage_backfill` | fills the per-session counters from the verified segments | `SHARE ROW EXCLUSIVE` on `segments` for the whole migration: writes to `segments` wait (upload start, complete, verdicts, tombstones), reads do not (playlists, dashboard, watermark polls). Session rows it updates stay locked until it commits, so heartbeats of those sessions wait too | one pass over the verified segments plus one update per session that has any. Roughly a second per million segment rows on ordinary hardware; this is an estimate, not a measurement. Recorders retry what waited or timed out |
+| `0005_storage_video_retention_index`, `0006_storage_events_retention_index` | build the two indexes the retention scan walks | `CREATE INDEX CONCURRENTLY`: writes are not blocked. Each runs outside a transaction | two passes over `segments` each. If one is interrupted (the process is killed during the build) it leaves an invalid index behind, and the next start fails with "relation already exists" instead of quietly keeping an index that cannot be used: run `DROP INDEX CONCURRENTLY segments_video_retention` (or `segments_events_retention`, whichever the error names) and start again |
+
+Until `0005` and `0006` are done the server is not serving: migrations
+run before it listens. On a very large `segments` table, expect the
+first start of this version to take as long as those two index builds.
+
+Old and new processes can run side by side during the rollout, with two
+things to know. A process of the previous version does not record when
+a watermark passes a segment; retention then counts such a segment from
+the moment `0003` ran, which is a little early. And nothing binds the
+bucket yet. So: roll out every instance first, with
+`SEGCAP_STORAGE_JOB` unset (`dry-run`), then follow "Turning the storage
+job on" below.
+
+**Turning the storage job on for an existing deployment.** The job
+deletes only from a bucket that carries this database's marker
+(`docs/storage.md`, "One bucket, one database"). A new deployment binds
+its empty bucket by itself. A bucket that already holds recordings has
+to be adopted once:
+
+1. Run in `dry-run` (the default) and read `GET /v1/storage`:
+   `deployment_id`, and in `last_run.stats` what a run would remove and
+   `binding` (`marker_absent` for a bucket never bound).
+2. Set `SEGCAP_STORAGE_ADOPT_BUCKET=<deployment_id>` and
+   `SEGCAP_STORAGE_JOB=enforce` on one instance. Its next run writes
+   `segcap-deployment.json` to the bucket and enforces.
+3. Remove `SEGCAP_STORAGE_ADOPT_BUCKET` again.
+
+**After restoring the database from a backup**, set
+`SEGCAP_STORAGE_JOB=dry-run` before starting the server and follow
+"After a database restore" in `docs/storage.md`. To a restored database,
+recordings made since the backup look like objects nobody needs. The
+job refuses to enforce when it can tell (the bucket's marker has seen
+enforcing runs the database has not), keeps such objects for 30 days,
+and refuses to delete them when there are many; none of that replaces
+looking before enforcing again.
 
 ## 3. Secrets
 
@@ -176,12 +231,32 @@ and the cost estimate have their own settings, all optional:
 `SEGCAP_STORAGE_JOB` (`dry-run` by default: it reports and deletes
 nothing), `SEGCAP_STORAGE_JOB_INTERVAL_SECS`,
 `SEGCAP_STORAGE_ORPHAN_MIN_AGE_SECS`,
+`SEGCAP_STORAGE_ORPHAN_COPY_MIN_AGE_SECS`,
+`SEGCAP_STORAGE_MAX_ORPHAN_COPIES`,
+`SEGCAP_STORAGE_MAX_ORPHAN_COPY_PERCENT`, `SEGCAP_STORAGE_ADOPT_BUCKET`,
 `SEGCAP_STORAGE_MULTIPART_MAX_AGE_SECS`,
 `SEGCAP_STORAGE_FAILED_GRACE_SECS`, `SEGCAP_STORAGE_MAX_DELETES_PER_RUN`,
 `SEGCAP_RETENTION_VIDEO_DAYS`, `SEGCAP_RETENTION_EVENTS_DAYS` and
 `SEGCAP_STORAGE_PRICE_PER_GB_MONTH`. They are explained in
-[`docs/storage.md`](storage.md). No verified recording is deleted unless
-a retention window is set and the job runs in `enforce` mode.
+[`docs/storage.md`](storage.md).
+
+What `enforce` can delete under `verified/`, where the recordings are:
+
+- With a retention window: the files of verified segments, once the
+  window has passed since the segment was offered to consumers. After
+  that the recording exists nowhere (recorders prune their copies of
+  offered segments).
+- With or without a retention window: objects that no row of this
+  database explains, once they are 30 days old
+  (`SEGCAP_STORAGE_ORPHAN_COPY_MIN_AGE_SECS`). Normally those are
+  leftovers. If rows are missing (a restored database, a wrong
+  `DATABASE_URL`, a second deployment on the same bucket, rows deleted
+  by hand) they are recordings. The marker in the bucket and the limits
+  on how many such objects a run will delete are the guards against
+  that; they are described in `docs/storage.md` and they are not a
+  substitute for backups of the database.
+
+In `dry-run` and `off` nothing is deleted.
 
 A long poll over one of its caps is answered at once with the current
 state instead of waiting; it is never an error. Each waiting long poll
@@ -220,8 +295,10 @@ directory.
 - **Storage job**: every instance runs it; a Postgres advisory lock lets
   one run at a time and the last run's row keeps the interval across
   instances. Watch `segcap_storage_last_run_timestamp_seconds`,
-  `segcap_storage_missing_objects` and the `segcap_storage_reclaimable_*`
-  gauges (`docs/storage.md`).
+  `segcap_storage_missing_objects`, `segcap_storage_last_run_refused`
+  (any series at 1: the job declined to delete and needs a look) and the
+  `segcap_storage_reclaimable_*` gauges (`docs/storage.md`). The run
+  lock needs a direct or session-mode database connection (section 2).
 - **Rate limiting**: `POST /v1/devices` is limited per client address in
   memory (burst of 10, then one per 6 s; IPv6 grouped by /64). Behind a
   reverse proxy or load balancer, set `SEGCAP_TRUSTED_PROXY=true` so the

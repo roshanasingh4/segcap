@@ -373,7 +373,8 @@ flagged `stale`.
   segments. Each segment is self-contained fMP4: the playlist uses
   `#EXT-X-MAP:URI="segments/<index>/media",BYTERANGE="<init_len>@0"` per
   segment and `#EXT-X-BYTERANGE` for its fragments, `#EXT-X-GAP` for `lost`
-  segments, and is always `#EXT-X-PLAYLIST-TYPE:EVENT`. Media URIs are
+  segments and for segments whose file retention deleted, and is always
+  `#EXT-X-PLAYLIST-TYPE:EVENT`. Media URIs are
   stable paths relative to the playlist, never presigned URLs, so the
   playlist text does not change between requests and its links do not
   expire. `#EXT-X-ENDLIST` is added once the session is stopped or
@@ -1214,7 +1215,7 @@ The stable media URI the playlist lists. Answers `302 Found` with
 `Cache-Control: no-store`, so the playlist never changes and its links
 never expire. `404 not_found` unless the segment is `verified`; `410 gone`
 once the segment file was deleted after its retention window (the segment
-stays `verified` and stays in the playlist).
+stays `verified`; the playlist lists its fragments as gaps from then on).
 Players must not forward the viewer token to the storage host when
 following the redirect. Browsers and hls.js do not; a custom loader that
 copies headers must drop `Authorization` for other origins.
@@ -1233,9 +1234,12 @@ is in `docs/storage.md`.
   "cost": {"price_per_gb_month": null, "estimated_monthly": null,
            "bytes_per_gb": 1000000000.0},
   "job": {"mode": "dry_run", "interval_secs": 3600,
-          "orphan_min_age_secs": 86400, "multipart_max_age_secs": 604800,
+          "orphan_min_age_secs": 86400,
+          "orphan_copy_min_age_secs": 2592000, "max_orphan_copies": 100,
+          "max_orphan_copy_percent": 10, "multipart_max_age_secs": 604800,
           "failed_grace_secs": 604800, "retention_video_days": null,
           "retention_events_days": null, "max_deletes_per_run": 10000},
+  "deployment_id": "6f2b1c1e-58a4-4a52-9d0e-0c8a3a3f7b11",
   "last_run": null
 }
 ```
@@ -1243,14 +1247,22 @@ is in `docs/storage.md`.
 `stored` counts the verified files that are in the bucket, by their
 verified sizes; `derived_bytes` is always 0 (nothing derived is stored).
 `cost` is `null` twice unless `SEGCAP_STORAGE_PRICE_PER_GB_MONTH` is set.
-`job.mode` is `off`, `dry_run` or `enforce`. `last_run` is the newest
-finished run of the storage job by any instance:
+`job.mode` is `off`, `dry_run` or `enforce`. `deployment_id` identifies
+this database; the bucket's marker object must name it before the job
+deletes anything. `last_run` is the newest finished run of the storage
+job by any instance:
 `{"id", "started_at", "finished_at", "mode", "error", "stats"}`, where
-`stats` holds what the run listed and did: `uploads`, `verified_video`,
-`verified_events` and `unknown` as `{"objects", "bytes"}`,
-`multipart_uploads`, the maps `eligible`, `removed` and `young` from
-reason to `{"objects", "bytes"}`, and `missing`, `rechecked_kept`,
-`errors`, `limit_reached`.
+`mode` is the mode the run ended up in (`dry_run` for a run that was
+asked to enforce and refused) and `stats` holds what the run listed and
+did: `uploads`, `verified_video`, `verified_events`, `unknown` and
+`unexplained_copies` as `{"objects", "bytes"}`, `multipart_uploads`,
+the maps `eligible`, `removed`, `young` and `refused` from reason to
+`{"objects", "bytes"}`, `missing`, `rechecked_kept`, `errors`,
+`limit_reached`, `binding` (`bound`, `unmarked_empty`, `adoptable` or a
+refusal cause) and `refusals` (a list of causes: `marker_absent`,
+`marker_unreadable`, `marker_mismatch`, `database_rewound`,
+`adopt_mismatch`, `orphan_share`; empty when the run declined
+nothing).
 
 `GET /v1/storage/devices?limit=<1..1000, default 100>&after=<device id>` → `200`
 `{"devices": [{"device_id", "name", "sessions", "segments", "video_bytes",
@@ -1267,10 +1279,13 @@ store nothing. Pass `next_after` as `after`; it is `null` on the last page.
 `{"entries": [{"id", "run_id", "created_at", "action", "reason",
 "object_key", "upload_id", "bytes", "session_id", "index", "device_id",
 "dry_run", "completed_at", "detail"}], "next_before"}`, newest first.
-`action` is `delete`, `abort` or `missing`. `dry_run: true` means the job
-only recorded what it would have done. `completed_at` is when storage
-confirmed a removal; it is `null` on dry-run rows, on `missing` rows and
-on a removal that failed.
+`action` is `delete`, `abort`, `missing` or `refused`. `dry_run: true`
+means the job only recorded what it would have done. `completed_at` is
+when storage confirmed a removal; it is `null` on dry-run rows, on
+`missing` and `refused` rows and on a removal that failed. A `refused`
+row stands for a run, not an object: `reason` is the cause,
+`object_key` is the marker's key or the prefix concerned, `session_id`
+and `index` are `null`, and `detail` says what was found.
 
 ### `GET /v1/sessions/{id}/playlist.m3u8` → `200`
 `Content-Type: application/vnd.apple.mpegurl`, `Cache-Control: no-store`.
@@ -1310,7 +1325,16 @@ Rules:
 
 - Append-only: every rendering starts with the previous one; only
   `#EXT-X-ENDLIST` is ever added at the end. A property test in
-  `server/src/playlist.rs` checks this over random histories.
+  `server/src/playlist.rs` checks this over random histories. The one
+  exception is retention (off by default, `docs/storage.md`): when a
+  segment file is deleted, its entries change in place. Each of its
+  fragments becomes `#EXT-X-GAP`, `#EXTINF` with the same duration, and
+  a placeholder URI `expired-<index>-<n>.mp4`; its `#EXT-X-MAP` is
+  dropped and its `#EXT-X-DISCONTINUITY` stays. The number of media
+  segments, their durations and the number of discontinuities do not
+  change, so media sequence numbers and timeline positions are the same
+  before and after. If the first listed file is expired, the map of the
+  first file that still exists is declared before it.
 - The header is constant. `#EXT-X-TARGETDURATION` is always 12, and the
   verifier fails any segment with a longer fragment.
 - Only the contiguous prefix of final (`verified` or `lost`) segments is
