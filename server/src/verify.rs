@@ -16,8 +16,20 @@
 //!    [`MAX_FRAGMENT_HNS`] each, probed start/duration must match `info`
 //!    within one 90 kHz tick, and no time may exceed [`MAX_START_HNS`] /
 //!    [`MAX_SEGMENT_DURATION_HNS`].
-//! 5. Record init length, fragment ranges and probe facts for the playlist,
-//!    then delete the uploaded originals.
+//! 5. Record init length, fragment ranges and probe facts for the playlist
+//!    and advance the session's processed watermark, in one transaction
+//!    (see [`crate::watermark`]), then delete the uploaded originals.
+//!
+//! The events file is also read as JSON Lines while it is hashed (the
+//! first [`EVENTS_SCAN_BYTES`] of it): lines that are not JSON objects, or
+//! a count that differs from the one the client declared, are recorded in
+//! the segment's `events_status`. They do not fail the segment: the bytes
+//! are exactly what the client sent (the SHA-256 matched), so a re-upload
+//! could not fix them, and failing would throw away good video.
+//!
+//! If an original is missing but this upload's verified copy exists (an
+//! earlier run got as far as copying, then the original was removed), the
+//! copy is verified instead.
 //!
 //! Only a definite verdict about the bytes ([`FailCode`]) marks a segment
 //! `failed`. Anything else (storage or database unavailable, a truncated
@@ -27,6 +39,7 @@
 use crate::storage::{events_key, segment_key, verified_events_key, verified_segment_key};
 use crate::AppState;
 use anyhow::Context;
+use segcap_core::events::{JsonlScanner, JsonlSummary};
 use segcap_core::fmp4::ProbeReport;
 use segcap_core::model::{Hns, SegmentIndex, SegmentInfo, SessionId, HNS_PER_SEC};
 use sha2::{Digest, Sha256};
@@ -59,6 +72,10 @@ pub const MAX_START_HNS: Hns = 10 * 365 * 24 * 3600 * HNS_PER_SEC;
 /// [`segcap_core::segmenter::MAX_FRAGMENT_SPAN`] (10 s) of samples, plus at
 /// most one frame; 12 s leaves room for frame rates down to 0.5 fps.
 pub const MAX_FRAGMENT_HNS: Hns = crate::playlist::TARGET_DURATION_SECS * HNS_PER_SEC;
+
+/// How much of an events file the verifier parses as JSON Lines. Larger
+/// files are hashed in full but only this much is checked line by line.
+pub const EVENTS_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Inspects a segment file on local disk. Synchronous: called on a blocking
 /// thread.
@@ -140,6 +157,8 @@ struct Row {
     upload_id: Option<String>,
     events_size: Option<i64>,
     events_sha256: Option<String>,
+    events_count: Option<i64>,
+    events_status: Option<String>,
 }
 
 /// Verify one segment and record the verdict. `Err` means "try again later".
@@ -149,7 +168,7 @@ pub async fn verify_segment(
     index: SegmentIndex,
 ) -> anyhow::Result<Verdict> {
     let row: Option<Row> = sqlx::query_as(
-        "SELECT state, info, upload_id, events_size, events_sha256
+        "SELECT state, info, upload_id, events_size, events_sha256, events_count, events_status
            FROM segments WHERE session_id = $1 AND idx = $2",
     )
     .bind(session)
@@ -170,12 +189,14 @@ pub async fn verify_segment(
     let events = EventsExpect {
         size: row.events_size.unwrap_or(0).max(0) as u64,
         sha256: row.events_sha256.unwrap_or_default(),
+        count: row.events_count.map(|n| n.max(0) as u64),
+        status: row.events_status,
     };
     let sid = SessionId(session);
 
     let checked = check(state, sid, index, &upload_id, &info, &events).await?;
     let verdict = match checked {
-        Ok(report) => {
+        Ok((report, events_found)) => {
             let probe_json = serde_json::json!({
                 "width": report.width,
                 "height": report.height,
@@ -185,12 +206,20 @@ pub async fn verify_segment(
                 "fragments": report.fragments,
                 "start_hns": report.start_hns,
             });
-            // The upload_id guard ties the verdict to the upload examined.
+            let (events_count, events_status) = events_verdict(&events_found, &events);
+            // One transaction: the segment becomes final and the session's
+            // watermark moves over it (and over any later segments that
+            // were only waiting for this one). Session row first, then the
+            // segment row. The upload_id guard ties the verdict to the
+            // upload examined.
+            let mut tx = state.db.begin().await?;
+            crate::watermark::lock_session(&mut tx, session).await?;
             let done = sqlx::query(
                 "UPDATE segments
                     SET state = 'verified', init_len = $3, fragments = $4,
                         start_hns = $5, duration_hns = $6, probe = $7,
                         error = NULL, error_code = NULL,
+                        events_count = $9, events_status = $10,
                         verified_at = now(), updated_at = now()
                   WHERE session_id = $1 AND idx = $2 AND state = 'uploaded'
                     AND upload_id IS NOT DISTINCT FROM $8",
@@ -203,16 +232,41 @@ pub async fn verify_segment(
             .bind(report.duration_hns)
             .bind(probe_json)
             .bind(&upload_id)
-            .execute(&state.db)
+            .bind(events_count.map(|n| n as i64))
+            .bind(&events_status)
+            .execute(&mut *tx)
             .await?;
             if done.rows_affected() != 1 {
+                drop(tx);
                 tracing::info!(%session, index, "segment changed during verification; verdict dropped");
+                // If the row moved on to another upload, the copies made
+                // here belong to nobody.
+                let now: Option<Option<String>> = sqlx::query_scalar(
+                    "SELECT upload_id FROM segments WHERE session_id = $1 AND idx = $2",
+                )
+                .bind(session)
+                .bind(index as i32)
+                .fetch_optional(&state.db)
+                .await?;
+                if now.flatten().as_deref() != Some(upload_id.as_str()) {
+                    delete_verified_copies(state, sid, index, &upload_id).await;
+                }
                 return Ok(Verdict::Skipped);
+            }
+            let advanced = crate::watermark::advance(&mut tx, session).await?;
+            tx.commit().await?;
+            state.metrics.verdict("verified");
+            if advanced.is_some() {
+                state.metrics.watermark_advanced();
             }
             // The originals are no longer needed; the copies are served.
             state.storage.delete(&segment_key(sid, index)).await;
             state.storage.delete(&events_key(sid, index)).await;
-            tracing::info!(%session, index, "segment verified");
+            // Copies left behind by earlier uploads of this segment.
+            if let Err(e) = clean_stale_copies(state, session, index).await {
+                tracing::warn!(%session, index, error = %format!("{e:#}"), "stale copy cleanup failed; the sweep retries");
+            }
+            tracing::info!(%session, index, final_through = ?advanced, events = %events_status, "segment verified");
             Verdict::Verified
         }
         Err(failure) => {
@@ -231,12 +285,119 @@ pub async fn verify_segment(
             .await?;
             if marked.is_some() {
                 delete_verified_copies(state, sid, index, &upload_id).await;
+                state.metrics.verdict(failure.code.as_str());
+                // Waiting watermark readers see what blocks the session.
+                if let Err(e) = crate::watermark::notify(&state.db, session).await {
+                    tracing::debug!(error = %e, "watermark notify failed");
+                }
             }
             tracing::warn!(%session, index, code = failure.code.as_str(), reason = %failure.reason, "segment failed verification");
             Verdict::Failed(failure)
         }
     };
     Ok(verdict)
+}
+
+/// What the verifier found in an events file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventsFound {
+    pub summary: JsonlSummary,
+    /// The whole file was parsed (it fits in [`EVENTS_SCAN_BYTES`]).
+    pub complete: bool,
+}
+
+/// `(events_count, events_status)` to store for a verified segment.
+///
+/// The count is the verifier's own when it read the whole file, the
+/// client's otherwise. The status is `invalid:<n>` when `n` lines are not
+/// JSON objects, `count_mismatch` when the client declared another count,
+/// and otherwise what the client said (`ok`, `missing`, `paused`,
+/// `dropped:<n>`), `ok` if it said nothing.
+fn events_verdict(found: &EventsFound, expect: &EventsExpect) -> (Option<u64>, String) {
+    let count = if found.complete {
+        Some(found.summary.valid)
+    } else {
+        expect.count
+    };
+    let status = if found.summary.invalid > 0 {
+        format!("invalid:{}", found.summary.invalid)
+    } else if found.complete && expect.count.is_some_and(|c| c != found.summary.valid) {
+        "count_mismatch".to_owned()
+    } else {
+        expect.status.clone().unwrap_or_else(|| "ok".to_owned())
+    };
+    (count, status)
+}
+
+/// Delete the verified copies of uploads this segment held before its
+/// current one, then forget them. Returns how many uploads were cleaned.
+pub async fn clean_stale_copies(
+    state: &AppState,
+    session: Uuid,
+    index: SegmentIndex,
+) -> anyhow::Result<u64> {
+    let row: Option<(Option<String>, Vec<String>)> = sqlx::query_as(
+        "SELECT upload_id, stale_uploads FROM segments WHERE session_id = $1 AND idx = $2",
+    )
+    .bind(session)
+    .bind(index as i32)
+    .fetch_optional(&state.db)
+    .await?;
+    let Some((current, stale)) = row else {
+        return Ok(0);
+    };
+    if stale.is_empty() {
+        return Ok(0);
+    }
+    let sid = SessionId(session);
+    let mut cleaned = 0;
+    for old in &stale {
+        // Never the copies that are being served.
+        if current.as_deref() == Some(old.as_str()) {
+            continue;
+        }
+        state
+            .storage
+            .try_delete(&verified_segment_key(sid, index, old))
+            .await?;
+        state
+            .storage
+            .try_delete(&verified_events_key(sid, index, old))
+            .await?;
+        cleaned += 1;
+    }
+    // Only if nothing was added meanwhile; otherwise the next pass redoes
+    // it (deleting twice is harmless).
+    sqlx::query(
+        "UPDATE segments SET stale_uploads = '{}'
+          WHERE session_id = $1 AND idx = $2 AND stale_uploads = $3",
+    )
+    .bind(session)
+    .bind(index as i32)
+    .bind(&stale)
+    .execute(&state.db)
+    .await?;
+    state.metrics.stale_copies_deleted(cleaned);
+    Ok(cleaned)
+}
+
+/// Periodic sweep: clean up after superseded uploads of up to `limit`
+/// segments, whatever state they are in now (a tombstoned or still failed
+/// segment never reaches the cleanup that follows a verification).
+/// Workers call this when the queue is empty.
+pub async fn sweep_stale_copies(state: &AppState, limit: i64) -> anyhow::Result<u64> {
+    let rows: Vec<(Uuid, i32)> = sqlx::query_as(
+        "SELECT session_id, idx FROM segments WHERE stale_uploads <> '{}'
+          ORDER BY session_id, idx LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await?;
+    let mut cleaned = 0;
+    for (session, idx) in rows {
+        cleaned += clean_stale_copies(state, session, idx as u32).await?;
+    }
+    Ok(cleaned)
 }
 
 /// Record a definite verdict. The row must still be `uploaded` and, if
@@ -284,6 +445,9 @@ pub async fn delete_verified_copies(
 struct EventsExpect {
     size: u64,
     sha256: String,
+    /// Declared by the client at upload start, if it is new enough.
+    count: Option<u64>,
+    status: Option<String>,
 }
 
 /// Compare a stored size with the cap and the registered size.
@@ -305,16 +469,18 @@ fn check_size(what: &str, stored: Option<u64>, cap: u64, expected: u64) -> Resul
     }
 }
 
-/// Stream an object, hashing it and optionally writing it to `out`. Reads
-/// at most `expected` bytes: more is a definite size mismatch (the object
-/// is a verified copy nobody else can write). Fewer is a truncated read,
-/// which is transient.
+/// Stream an object, hashing it and optionally writing it to `out` and
+/// feeding the first [`EVENTS_SCAN_BYTES`] to `scan`. Reads at most
+/// `expected` bytes: more is a definite size mismatch (the object is a
+/// verified copy nobody else can write). Fewer is a truncated read, which
+/// is transient.
 async fn stream_sha256(
     state: &AppState,
     key: &str,
     what: &str,
     expected: u64,
     mut out: Option<&mut tokio::fs::File>,
+    mut scan: Option<&mut JsonlScanner>,
 ) -> anyhow::Result<Result<String, Failure>> {
     let mut body = state
         .storage
@@ -328,6 +494,12 @@ async fn stream_sha256(
         .await
         .with_context(|| format!("read {key}"))?
     {
+        if let Some(scan) = scan.as_deref_mut() {
+            let room = EVENTS_SCAN_BYTES
+                .saturating_sub(total)
+                .min(chunk.len() as u64);
+            scan.feed(&chunk[..room as usize]);
+        }
         total += chunk.len() as u64;
         if total > expected {
             return Ok(Err(fail(
@@ -346,6 +518,38 @@ async fn stream_sha256(
     Ok(Ok(hex::encode(hasher.finalize())))
 }
 
+/// Where the bytes of one object are verified from.
+enum Source {
+    /// The uploaded original: copy it to its verified key first.
+    Original,
+    /// The original is gone but this upload's verified copy is there.
+    Copy,
+}
+
+/// Decide the source of one object and check its size against the cap and
+/// the registered size. Nothing is copied or read here.
+async fn locate(
+    state: &AppState,
+    what: &str,
+    original: &str,
+    copy: &str,
+    cap: u64,
+    expected: u64,
+) -> anyhow::Result<Result<Source, Failure>> {
+    let stored = state.storage.head_size(original).await?;
+    if stored.is_none() {
+        let copied = state.storage.head_size(copy).await?;
+        if copied.is_some() {
+            tracing::info!(
+                key = original,
+                "uploaded original is missing; verifying this upload's copy"
+            );
+            return Ok(check_size(what, copied, cap, expected).map(|()| Source::Copy));
+        }
+    }
+    Ok(check_size(what, stored, cap, expected).map(|()| Source::Original))
+}
+
 /// Outer `Err`: transient. Inner `Err`: definite failure.
 async fn check(
     state: &AppState,
@@ -354,7 +558,7 @@ async fn check(
     upload_id: &str,
     info: &SegmentInfo,
     events: &EventsExpect,
-) -> anyhow::Result<Result<ProbeReport, Failure>> {
+) -> anyhow::Result<Result<(ProbeReport, EventsFound), Failure>> {
     let limits = &state.config.limits;
     let (key, ekey) = (segment_key(session, index), events_key(session, index));
     let (vkey, vekey) = (
@@ -363,17 +567,23 @@ async fn check(
     );
 
     // Sizes first: nothing is copied or read unless both are acceptable.
-    let stored = state.storage.head_size(&key).await?;
-    if let Err(f) = check_size("segment", stored, limits.max_segment_bytes, info.size_bytes) {
-        return Ok(Err(f));
-    }
-    let stored = state.storage.head_size(&ekey).await?;
-    if let Err(f) = check_size("events", stored, limits.max_events_bytes, events.size) {
-        return Ok(Err(f));
-    }
+    let max = limits.max_segment_bytes;
+    let video_from = match locate(state, "segment", &key, &vkey, max, info.size_bytes).await? {
+        Ok(s) => s,
+        Err(f) => return Ok(Err(f)),
+    };
+    let max = limits.max_events_bytes;
+    let events_from = match locate(state, "events", &ekey, &vekey, max, events.size).await? {
+        Ok(s) => s,
+        Err(f) => return Ok(Err(f)),
+    };
 
-    state.storage.copy(&key, &vkey).await?;
-    state.storage.copy(&ekey, &vekey).await?;
+    if matches!(video_from, Source::Original) {
+        state.storage.copy(&key, &vkey).await?;
+    }
+    if matches!(events_from, Source::Original) {
+        state.storage.copy(&ekey, &vekey).await?;
+    }
 
     // Stream the copy to a temp file, hashing on the way.
     let mut builder = tempfile::Builder::new();
@@ -384,7 +594,8 @@ async fn check(
     }
     .context("create temp file")?;
     let mut out = tokio::fs::File::from_std(tmp.reopen().context("reopen temp file")?);
-    let got = match stream_sha256(state, &vkey, "segment", info.size_bytes, Some(&mut out)).await? {
+    let size = info.size_bytes;
+    let got = match stream_sha256(state, &vkey, "segment", size, Some(&mut out), None).await? {
         Ok(sha) => sha,
         Err(f) => return Ok(Err(f)),
     };
@@ -397,7 +608,9 @@ async fn check(
         )));
     }
 
-    let got = match stream_sha256(state, &vekey, "events", events.size, None).await? {
+    let mut scanner = JsonlScanner::new();
+    let size = events.size;
+    let got = match stream_sha256(state, &vekey, "events", size, None, Some(&mut scanner)).await? {
         Ok(sha) => sha,
         Err(f) => return Ok(Err(f)),
     };
@@ -407,6 +620,17 @@ async fn check(
             format!("events sha256 is {got}, expected {}", events.sha256),
         )));
     }
+    let complete = events.size <= EVENTS_SCAN_BYTES;
+    let events_found = EventsFound {
+        // A file cut off by the scan limit ends in a partial line, which
+        // must not be counted as invalid.
+        summary: if complete {
+            scanner.finish()
+        } else {
+            scanner.summary()
+        },
+        complete,
+    };
 
     let prober = state.prober.clone();
     let path = tmp.path().to_owned();
@@ -430,7 +654,7 @@ async fn check(
         }
         Err(e) => return Err(anyhow::Error::new(e).context("probe task")),
     };
-    Ok(check_report(&report, info))
+    Ok(check_report(&report, info).map(|r| (r, events_found)))
 }
 
 /// Structural and timing checks on a probe report. Pure, so unit-testable.
@@ -674,6 +898,52 @@ mod tests {
         let info = info_for(&data, &r);
         let e = check_report(&r, &info).unwrap_err();
         assert_eq!(e.code, FailCode::LimitExceeded, "{e:?}");
+    }
+
+    #[test]
+    fn events_verdicts() {
+        let found = |valid, invalid, complete| EventsFound {
+            summary: JsonlSummary {
+                valid,
+                invalid,
+                ..Default::default()
+            },
+            complete,
+        };
+        let expect = |count, status: Option<&str>| EventsExpect {
+            size: 0,
+            sha256: String::new(),
+            count,
+            status: status.map(str::to_owned),
+        };
+        // An old client says nothing: the verifier's count, `ok`.
+        assert_eq!(
+            events_verdict(&found(3, 0, true), &expect(None, None)),
+            (Some(3), "ok".into())
+        );
+        // The client's status is kept when the bytes agree with it.
+        assert_eq!(
+            events_verdict(&found(0, 0, true), &expect(Some(0), Some("missing"))),
+            (Some(0), "missing".into())
+        );
+        assert_eq!(
+            events_verdict(&found(5, 0, true), &expect(Some(5), Some("dropped:2"))),
+            (Some(5), "dropped:2".into())
+        );
+        // Disagreement and bad lines are recorded, bad lines first.
+        assert_eq!(
+            events_verdict(&found(4, 0, true), &expect(Some(5), Some("ok"))),
+            (Some(4), "count_mismatch".into())
+        );
+        assert_eq!(
+            events_verdict(&found(4, 2, true), &expect(Some(5), Some("ok"))),
+            (Some(4), "invalid:2".into())
+        );
+        // A file larger than the scan limit: the count cannot be checked.
+        assert_eq!(
+            events_verdict(&found(100, 0, false), &expect(Some(900), Some("ok"))),
+            (Some(900), "ok".into())
+        );
     }
 
     #[test]

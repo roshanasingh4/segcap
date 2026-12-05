@@ -1,7 +1,13 @@
 //! Read routes. Viewer token only, except segment status, which the
 //! owning device may poll. Response shapes are documented in `docs/api.md`
-//! ("Response shapes").
+//! ("Response shapes"). The watermark routes are in [`super::watermark`].
+//!
+//! Every response here is bounded: the session detail carries at most
+//! [`DETAIL_EVENTS`] client events (the rest through the paged events
+//! route), and one playlist response lists at most
+//! [`MAX_PLAYLIST_FRAGMENTS`] fragments (the rest through `?from=`).
 
+use super::watermark::{device_watermark_sql, DeviceWatermark, DeviceWatermarkRow};
 use super::{parse_index, parse_session_id, Json, Path, Query};
 use crate::auth::{ViewerAuth, ViewerOrDevice};
 use crate::error::{ApiError, ApiResult};
@@ -19,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::types::Json as SqlJson;
 use uuid::Uuid;
 
-#[derive(Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Serialize, Deserialize)]
 pub struct DeviceView {
     pub device_id: Uuid,
     pub name: String,
@@ -27,6 +33,8 @@ pub struct DeviceView {
     pub created_at: DateTime<Utc>,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub last_heartbeat: Option<serde_json::Value>,
+    /// How far this device's recordings have been processed.
+    pub watermark: DeviceWatermark,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,12 +46,37 @@ pub async fn list_devices(
     _auth: ViewerAuth,
     State(state): State<AppState>,
 ) -> ApiResult<Json<DeviceList>> {
-    let devices = sqlx::query_as(
-        "SELECT id AS device_id, name, os_version, created_at, last_seen_at, last_heartbeat
-           FROM devices ORDER BY last_seen_at DESC NULLS LAST, created_at DESC",
-    )
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        device_id: Uuid,
+        name: String,
+        os_version: String,
+        created_at: DateTime<Utc>,
+        last_seen_at: Option<DateTime<Utc>>,
+        last_heartbeat: Option<serde_json::Value>,
+        #[sqlx(flatten)]
+        wm: DeviceWatermarkRow,
+    }
+    let rows: Vec<Row> = sqlx::query_as(&format!(
+        "SELECT d.id AS device_id, d.name, d.os_version, d.created_at, d.last_seen_at,
+                d.last_heartbeat, {}
+          ORDER BY d.last_seen_at DESC NULLS LAST, d.created_at DESC",
+        device_watermark_sql()
+    ))
     .fetch_all(&state.db)
     .await?;
+    let devices = rows
+        .into_iter()
+        .map(|r| DeviceView {
+            device_id: r.device_id,
+            name: r.name,
+            os_version: r.os_version,
+            created_at: r.created_at,
+            last_seen_at: r.last_seen_at,
+            watermark: r.wm.into_view(r.last_heartbeat.as_ref()),
+            last_heartbeat: r.last_heartbeat,
+        })
+        .collect();
     Ok(Json(DeviceList { devices }))
 }
 
@@ -79,6 +112,16 @@ pub struct SessionSummary {
     pub verified_duration_hns: i64,
     /// Sum of verified segment sizes.
     pub verified_bytes: i64,
+    /// Processed watermark: leading indexes that are all final.
+    pub final_through: i32,
+    /// `lost` segments among them.
+    pub lost_in_prefix: i32,
+    /// End of the last verified segment in that prefix, session clock.
+    pub watermark_hns: i64,
+    /// When the watermark last advanced.
+    pub watermark_at: Option<DateTime<Utc>>,
+    /// Recording, but silent for longer than the configured window.
+    pub stale: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -105,6 +148,11 @@ struct SummaryRow {
     lost: i64,
     verified_duration_hns: i64,
     verified_bytes: i64,
+    final_through: i32,
+    lost_in_prefix: i32,
+    watermark_hns: i64,
+    watermark_at: Option<DateTime<Utc>>,
+    stale: bool,
 }
 
 impl From<SummaryRow> for SessionSummary {
@@ -134,14 +182,24 @@ impl From<SummaryRow> for SessionSummary {
             },
             verified_duration_hns: r.verified_duration_hns,
             verified_bytes: r.verified_bytes,
+            final_through: r.final_through,
+            lost_in_prefix: r.lost_in_prefix,
+            watermark_hns: r.watermark_hns,
+            watermark_at: r.watermark_at,
+            stale: r.stale,
         }
     }
 }
 
-const SUMMARY_SQL: &str = "
-SELECT s.id, s.device_id, d.name AS device_name, s.state, s.started_at, s.created_at,
+/// Summary query without its `WHERE`. `stale_param` is the placeholder of
+/// the stale window in seconds.
+fn summary_sql(stale_param: &str) -> String {
+    format!(
+        "SELECT s.id, s.device_id, d.name AS device_name, s.state, s.started_at, s.created_at,
        s.updated_at, s.width, s.height, s.fps, s.video_codec, s.encoder_name,
        s.hardware_encoder, s.segment_count,
+       s.final_through, s.lost_in_prefix, s.watermark_hns, s.watermark_at,
+       {stale} AS stale,
        COALESCE(c.total, 0) AS total, COALESCE(c.pending, 0) AS pending,
        COALESCE(c.uploaded, 0) AS uploaded, COALESCE(c.verified, 0) AS verified,
        COALESCE(c.failed, 0) AS failed, COALESCE(c.lost, 0) AS lost,
@@ -160,7 +218,10 @@ SELECT s.id, s.device_id, d.name AS device_name, s.state, s.started_at, s.create
                   AS verified_duration_hns,
               COALESCE(sum(size_bytes) FILTER (WHERE state = 'verified'), 0)::BIGINT
                   AS verified_bytes
-         FROM segments g WHERE g.session_id = s.id) c ON true";
+         FROM segments g WHERE g.session_id = s.id) c ON true",
+        stale = crate::watermark::stale_sql(stale_param)
+    )
+}
 
 #[derive(Deserialize)]
 pub struct ListQuery {
@@ -183,13 +244,15 @@ pub async fn list_sessions(
         return Err(ApiError::invalid("limit must be between 1 and 500"));
     }
     let rows: Vec<SummaryRow> = sqlx::query_as(&format!(
-        "{SUMMARY_SQL}
+        "{}
           WHERE ($1::UUID IS NULL OR s.device_id = $1)
           ORDER BY s.started_at DESC, s.id DESC
-          LIMIT $2"
+          LIMIT $2",
+        summary_sql("$3")
     ))
     .bind(q.device_id)
     .bind(limit)
+    .bind(state.config.stale_after.as_secs_f64())
     .fetch_all(&state.db)
     .await?;
     Ok(Json(SessionList {
@@ -214,6 +277,13 @@ pub struct SegmentView {
     pub has_audio: Option<bool>,
     pub uploaded_at: Option<DateTime<Utc>>,
     pub verified_at: Option<DateTime<Utc>>,
+    /// Events in the events file: the verifier's count once verified, the
+    /// client's declared one before (`null` from clients that send none).
+    pub events_count: Option<i64>,
+    /// `ok`, `missing`, `paused`, `dropped:<n>`, `invalid:<n>` or
+    /// `count_mismatch`; `null` when the client said nothing and the
+    /// segment is not verified yet.
+    pub events_status: Option<String>,
 }
 
 /// A segment as the detail view needs it. The fragment list is only
@@ -233,13 +303,15 @@ struct SegmentDbRow {
     probe: Option<serde_json::Value>,
     uploaded_at: Option<DateTime<Utc>>,
     verified_at: Option<DateTime<Utc>>,
+    events_count: Option<i64>,
+    events_status: Option<String>,
 }
 
 const SEGMENTS_SQL: &str = "SELECT idx, state, start_hns, duration_hns, size_bytes, sha256,
         recovered, error, error_code,
         CASE WHEN jsonb_typeof(fragments) = 'array'
              THEN jsonb_array_length(fragments) END AS fragment_count,
-        probe, uploaded_at, verified_at
+        probe, uploaded_at, verified_at, events_count, events_status
    FROM segments WHERE session_id = $1 ORDER BY idx";
 
 /// A segment as the playlist needs it.
@@ -253,8 +325,16 @@ struct PlaylistDbRow {
     fragments: Option<SqlJson<Vec<FragmentInfo>>>,
 }
 
-const PLAYLIST_SQL: &str = "SELECT idx, state, duration_hns, gap_hns, init_len, fragments
-   FROM segments WHERE session_id = $1 ORDER BY idx";
+/// Most fragments one playlist response lists. At the recorder's default
+/// of one fragment per second that is almost 14 hours; a longer session
+/// continues at `?from=<index>` (see [`playlist`]).
+pub const MAX_PLAYLIST_FRAGMENTS: usize = 50_000;
+
+/// Segment rows read per round trip while assembling a playlist.
+const PLAYLIST_CHUNK: i64 = 512;
+
+/// Client events embedded in the session detail: the newest ones.
+pub const DETAIL_EVENTS: i64 = 1000;
 
 impl From<&SegmentDbRow> for SegmentView {
     fn from(r: &SegmentDbRow) -> Self {
@@ -275,12 +355,16 @@ impl From<&SegmentDbRow> for SegmentView {
             has_audio: p("has_audio").and_then(|v| v.as_bool()),
             uploaded_at: r.uploaded_at,
             verified_at: r.verified_at,
+            events_count: r.events_count,
+            events_status: r.events_status.clone(),
         }
     }
 }
 
 #[derive(Serialize, Deserialize, sqlx::FromRow)]
 pub struct EventView {
+    /// Server-side id: the cursor of the paged events route.
+    pub id: i64,
     pub client_event_id: i64,
     pub kind: String,
     pub detail: serde_json::Value,
@@ -293,7 +377,11 @@ pub struct SessionDetail {
     pub summary: SessionSummary,
     pub meta: SessionMeta,
     pub segments: Vec<SegmentView>,
+    /// The newest [`DETAIL_EVENTS`] client events, oldest first. Older
+    /// ones are read from `GET /v1/sessions/{id}/events`.
     pub events: Vec<EventView>,
+    /// Client events the session has in total.
+    pub events_total: i64,
     pub last_heartbeat: Option<serde_json::Value>,
     /// Path of the HLS playlist, absolute if `SEGCAP_PUBLIC_URL` is set.
     pub playlist_url: String,
@@ -305,27 +393,34 @@ pub async fn session_detail(
     Path(raw_id): Path<String>,
 ) -> ApiResult<Json<SessionDetail>> {
     let id = parse_session_id(&raw_id)?;
-    let row: Option<SummaryRow> = sqlx::query_as(&format!("{SUMMARY_SQL} WHERE s.id = $1"))
+    let row: Option<SummaryRow> = sqlx::query_as(&format!("{} WHERE s.id = $1", summary_sql("$2")))
         .bind(id)
+        .bind(state.config.stale_after.as_secs_f64())
         .fetch_optional(&state.db)
         .await?;
     let row = row.ok_or_else(|| ApiError::not_found("session not found"))?;
-    let (meta, last_heartbeat): (SqlJson<SessionMeta>, Option<serde_json::Value>) =
-        sqlx::query_as("SELECT meta, last_heartbeat FROM sessions WHERE id = $1")
-            .bind(id)
-            .fetch_one(&state.db)
-            .await?;
+    let (meta, last_heartbeat, events_total): (
+        SqlJson<SessionMeta>,
+        Option<serde_json::Value>,
+        i32,
+    ) = sqlx::query_as("SELECT meta, last_heartbeat, event_count FROM sessions WHERE id = $1")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await?;
     let segs: Vec<SegmentDbRow> = sqlx::query_as(SEGMENTS_SQL)
         .bind(id)
         .fetch_all(&state.db)
         .await?;
-    let events = sqlx::query_as(
-        "SELECT client_event_id, kind, detail, created_at FROM session_events
-          WHERE session_id = $1 ORDER BY created_at, id",
+    // Newest first from the index, then turned around: never the whole log.
+    let mut events: Vec<EventView> = sqlx::query_as(
+        "SELECT id, client_event_id, kind, detail, created_at FROM session_events
+          WHERE session_id = $1 ORDER BY id DESC LIMIT $2",
     )
     .bind(id)
+    .bind(DETAIL_EVENTS)
     .fetch_all(&state.db)
     .await?;
+    events.reverse();
     let path = format!("/v1/sessions/{id}/playlist.m3u8");
     let playlist_url = match &state.config.public_url {
         Some(base) => format!("{base}{path}"),
@@ -335,44 +430,167 @@ pub async fn session_detail(
         summary: row.into(),
         meta: meta.0,
         segments: segs.iter().map(SegmentView::from).collect(),
+        events_total: i64::from(events_total).max(events.len() as i64),
         events,
         last_heartbeat,
         playlist_url,
     }))
 }
 
+#[derive(Deserialize)]
+pub struct EventsQuery {
+    /// Return events older than this event id (from `next_before`).
+    pub before: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct EventPage {
+    /// Newest first.
+    pub events: Vec<EventView>,
+    /// Pass as `before` for the next (older) page; `null` at the end.
+    pub next_before: Option<i64>,
+}
+
+/// `GET /v1/sessions/{id}/events`: a session's client events, newest
+/// first, keyset-paged on the server's event id.
+pub async fn session_events(
+    _auth: ViewerAuth,
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    Query(q): Query<EventsQuery>,
+) -> ApiResult<Json<EventPage>> {
+    let id = parse_session_id(&raw_id)?;
+    let limit = q.limit.unwrap_or(200);
+    if !(1..=1000).contains(&limit) {
+        return Err(ApiError::invalid("limit must be between 1 and 1000"));
+    }
+    let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM sessions WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?;
+    if exists.is_none() {
+        return Err(ApiError::not_found("session not found"));
+    }
+    let mut events: Vec<EventView> = sqlx::query_as(
+        "SELECT id, client_event_id, kind, detail, created_at FROM session_events
+          WHERE session_id = $1 AND ($2::BIGINT IS NULL OR id < $2)
+          ORDER BY id DESC LIMIT $3",
+    )
+    .bind(id)
+    .bind(q.before)
+    .bind(limit + 1)
+    .fetch_all(&state.db)
+    .await?;
+    let more = events.len() as i64 > limit;
+    events.truncate(limit as usize);
+    let next_before = if more {
+        events.last().map(|e| e.id)
+    } else {
+        None
+    };
+    Ok(Json(EventPage {
+        events,
+        next_before,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct PlaylistQuery {
+    /// Start the playlist at this segment index instead of 0. Must name a
+    /// verified segment; the `X-Segcap-Next-From` header of a capped
+    /// response always does.
+    pub from: Option<u64>,
+}
+
+/// `GET .../playlist.m3u8`.
+///
+/// Everything the playlist lists lies below the session's stored
+/// watermark (`final_through`), so only those rows are read, in chunks,
+/// and reading stops once [`MAX_PLAYLIST_FRAGMENTS`] fragments are
+/// collected: neither the query nor the response grows with the session.
+/// A capped response has no `#EXT-X-ENDLIST` and names where the next
+/// page starts in `X-Segcap-Next-From`; `?from=<that index>` is a
+/// separate append-only playlist beginning there. The cut is always made
+/// just before a verified segment, and is a function of final rows only,
+/// so every page keeps the append-only guarantee.
 pub async fn playlist(
     _auth: ViewerAuth,
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
-) -> ApiResult<impl IntoResponse> {
+    Query(q): Query<PlaylistQuery>,
+) -> ApiResult<Response> {
     let id = parse_session_id(&raw_id)?;
-    let sess: Option<(String, i64, Option<i32>)> = sqlx::query_as(
-        "SELECT state, segment_target_hns, segment_count FROM sessions WHERE id = $1",
+    let from = match q.from {
+        Some(raw) => parse_index(raw)?,
+        None => 0,
+    };
+    let sess: Option<(String, i64, Option<i32>, i32)> = sqlx::query_as(
+        "SELECT state, segment_target_hns, segment_count, final_through
+           FROM sessions WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(&state.db)
     .await?;
-    let (sess_state, target, segment_count) =
+    let (sess_state, target, segment_count, final_through) =
         sess.ok_or_else(|| ApiError::not_found("session not found"))?;
-    let rows: Vec<PlaylistDbRow> = sqlx::query_as(PLAYLIST_SQL)
+
+    let mut segments: Vec<PlaylistSegment> = Vec::new();
+    let mut fragments = 0usize;
+    let mut next_from: Option<u32> = None;
+    let mut cursor = from as i32;
+    'read: while cursor < final_through {
+        let rows: Vec<PlaylistDbRow> = sqlx::query_as(
+            "SELECT idx, state, duration_hns, gap_hns, init_len, fragments
+               FROM segments
+              WHERE session_id = $1 AND idx >= $2 AND idx < $3
+              ORDER BY idx LIMIT $4",
+        )
         .bind(id)
+        .bind(cursor)
+        .bind(final_through)
+        .bind(PLAYLIST_CHUNK)
         .fetch_all(&state.db)
         .await?;
-    let segments: Vec<PlaylistSegment> = rows
-        .into_iter()
-        .map(|r| PlaylistSegment {
-            index: r.idx as u32,
-            state: SegState::parse(&r.state).unwrap_or(SegState::Pending),
-            init_len: r.init_len.map(|v| v.max(0) as u64),
-            fragments: r.fragments.map(|f| f.0).unwrap_or_default(),
-            gap_hns: r.gap_hns,
-            client_duration_hns: r.duration_hns,
-        })
-        .collect();
+        if rows.is_empty() {
+            break;
+        }
+        for r in rows {
+            let seg = PlaylistSegment {
+                index: r.idx as u32,
+                state: SegState::parse(&r.state).unwrap_or(SegState::Pending),
+                init_len: r.init_len.map(|v| v.max(0) as u64),
+                fragments: r.fragments.map(|f| f.0).unwrap_or_default(),
+                gap_hns: r.gap_hns,
+                client_duration_hns: r.duration_hns,
+            };
+            if seg.state == SegState::Verified {
+                if segments.is_empty() && from > 0 && seg.index != from {
+                    break 'read; // handled below: `from` is not verified
+                }
+                if fragments >= MAX_PLAYLIST_FRAGMENTS {
+                    next_from = Some(seg.index);
+                    break 'read;
+                }
+            }
+            fragments += seg.fragments.len().max(1);
+            cursor = r.idx + 1;
+            segments.push(seg);
+        }
+    }
+    if from > 0
+        && segments
+            .first()
+            .is_none_or(|s| s.index != from || s.state != SegState::Verified)
+    {
+        return Err(ApiError::invalid(
+            "from must be the index of a verified segment below the watermark",
+        ));
+    }
     let rendered = playlist::render(
         &PlaylistInput {
             segments: &segments,
+            first_index: from,
             ended: sess_state != "recording",
             segment_count: segment_count.map(|n| n as u32),
             segment_target_hns: target,
@@ -381,25 +599,39 @@ pub async fn playlist(
     );
     // Fix newly published gaps so every later rendering repeats them.
     // Concurrent renderings compute the same values from the same final
-    // rows, and the guard keeps the first one stored.
-    for (index, gap) in &rendered.new_gaps {
+    // rows, and the guard keeps the first one stored. One statement,
+    // however many gaps there are.
+    if !rendered.new_gaps.is_empty() {
+        let (indexes, gaps): (Vec<i32>, Vec<i64>) = rendered
+            .new_gaps
+            .iter()
+            .map(|(index, gap)| (*index as i32, *gap))
+            .unzip();
         sqlx::query(
-            "UPDATE segments SET gap_hns = $3
-              WHERE session_id = $1 AND idx = $2 AND state = 'lost' AND gap_hns IS NULL",
+            "UPDATE segments g SET gap_hns = n.gap
+               FROM unnest($2::INTEGER[], $3::BIGINT[]) AS n(idx, gap)
+              WHERE g.session_id = $1 AND g.idx = n.idx
+                AND g.state = 'lost' AND g.gap_hns IS NULL",
         )
         .bind(id)
-        .bind(*index as i32)
-        .bind(*gap)
+        .bind(&indexes)
+        .bind(&gaps)
         .execute(&state.db)
         .await?;
     }
-    Ok((
+    let mut res = (
         [
             (header::CONTENT_TYPE, "application/vnd.apple.mpegurl"),
             (header::CACHE_CONTROL, "no-store"),
         ],
         rendered.text,
-    ))
+    )
+        .into_response();
+    if let Some(next) = next_from {
+        res.headers_mut()
+            .insert("x-segcap-next-from", HeaderValue::from(next));
+    }
+    Ok(res)
 }
 
 /// `GET .../segments/{index}/media`: the stable URI the playlist lists.

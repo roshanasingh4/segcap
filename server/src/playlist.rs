@@ -107,6 +107,9 @@ pub struct PlaylistSegment {
 
 pub struct PlaylistInput<'a> {
     pub segments: &'a [PlaylistSegment],
+    /// Index the playlist starts at: 0, or the first segment of a later
+    /// page (which must be verified, so the page opens with its own map).
+    pub first_index: SegmentIndex,
     /// Session is `stopped` or `interrupted`.
     pub ended: bool,
     /// Segments the session produced, as reported with its final state.
@@ -162,7 +165,7 @@ pub fn render(input: &PlaylistInput<'_>, media_uri: impl Fn(SegmentIndex) -> Str
     let mut prev_end: Hns = 0;
     let mut gap_budget: Hns = MAX_TOTAL_GAP_HNS;
     let mut complete = false;
-    let mut pos: SegmentIndex = 0;
+    let mut pos: SegmentIndex = input.first_index;
     loop {
         if final_count == Some(pos) {
             complete = true;
@@ -237,9 +240,16 @@ pub fn render(input: &PlaylistInput<'_>, media_uri: impl Fn(SegmentIndex) -> Str
     let _ = writeln!(out, "#EXT-X-TARGETDURATION:{TARGET_DURATION_SECS}");
     out.push_str("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n");
 
+    // A leading gap borrows the map of the first file after it. Found
+    // once: in a session that lost every segment there is none, and
+    // looking again for each gap would be quadratic.
+    let first_media: Option<&PlaylistSegment> = entries.iter().find_map(|e| match e {
+        Entry::Media(seg) => Some(*seg),
+        Entry::Gap { .. } => None,
+    });
     // The file whose map is in effect, if any.
     let mut map_of: Option<SegmentIndex> = None;
-    for (i, e) in entries.iter().enumerate() {
+    for e in &entries {
         match e {
             Entry::Media(seg) => {
                 let uri = media_uri(seg.index);
@@ -258,11 +268,10 @@ pub fn render(input: &PlaylistInput<'_>, media_uri: impl Fn(SegmentIndex) -> Str
             }
             Entry::Gap { index, duration } => {
                 if map_of.is_none() {
-                    // A leading gap borrows the map of the first file
-                    // after it; it is only rendered once that file exists.
-                    if let Some(Entry::Media(next)) =
-                        entries[i..].iter().find(|e| matches!(e, Entry::Media(_)))
-                    {
+                    // No map yet means no media entry came before this
+                    // gap, so the first media entry of all is the first
+                    // one after it.
+                    if let Some(next) = first_media {
                         write_map(&mut out, &media_uri(next.index), next);
                         map_of = Some(next.index);
                     }
@@ -373,6 +382,7 @@ mod tests {
     fn input(segments: &[PlaylistSegment], ended: bool) -> PlaylistInput<'_> {
         PlaylistInput {
             segments,
+            first_index: 0,
             ended,
             // What a client reports with the final state.
             segment_count: ended.then_some(segments.len() as u32),
@@ -698,6 +708,50 @@ segments/1/media
         assert!(again.new_gaps.is_empty());
     }
 
+    #[test]
+    fn all_lost_session_renders_in_linear_time() {
+        // 100 000 tombstones and no media: every gap used to rescan the
+        // rest of the list for a map to borrow.
+        let segs: Vec<PlaylistSegment> = (0..100_000).map(|i| other(i, SegState::Lost)).collect();
+        let r = render_bounded(&input(&segs, true));
+        assert_eq!(r.new_gaps.len(), 100_000);
+        assert!(!r.text.contains("#EXT-X-MAP"));
+        assert!(r.text.ends_with("#EXT-X-ENDLIST\n"));
+    }
+
+    #[test]
+    fn a_later_page_starts_at_its_first_index() {
+        let segs = vec![
+            verified(0, 0),
+            verified(1, 4 * S),
+            other(2, SegState::Lost),
+            verified(3, 12 * S),
+        ];
+        let whole = render(&input(&segs, true), uri);
+        let mut page = input(&segs[1..], true);
+        page.first_index = 1;
+        page.segment_count = Some(4);
+        let r = render(&page, uri);
+        assert!(r
+            .text
+            .starts_with(&format!("{HEADER}#EXT-X-MAP:URI=\"segments/1/media\"")));
+        assert!(!r.text.contains("segments/0/media"));
+        assert!(r.text.ends_with("#EXT-X-ENDLIST\n"));
+        // The page lists exactly what the whole playlist lists from there,
+        // with the same gap between 1 and 3.
+        let tail = whole.text.split_once("#EXT-X-DISCONTINUITY\n").unwrap().1;
+        assert_eq!(r.text.strip_prefix(HEADER).unwrap(), tail);
+        assert_eq!(r.new_gaps, vec![(2, 4 * S)]);
+
+        // A first page cut short (as the handler does at its fragment cap)
+        // is a prefix of the whole playlist and never ends.
+        let mut cut = input(&segs[..1], true);
+        cut.segment_count = Some(4);
+        let r = render(&cut, uri);
+        assert!(whole.text.starts_with(&r.text));
+        assert!(!r.text.contains("ENDLIST"));
+    }
+
     // ---- property test: append-only over random histories ----
 
     /// Server-side segment as the model sees it.
@@ -801,6 +855,7 @@ segments/1/media
                 let r = render(
                     &PlaylistInput {
                         segments: &view,
+                        first_index: 0,
                         ended,
                         segment_count: counted.then_some(n),
                         segment_target_hns: 4 * S,
@@ -840,6 +895,7 @@ segments/1/media
                 let again = render(
                     &PlaylistInput {
                         segments: &view,
+                        first_index: 0,
                         ended,
                         segment_count: counted.then_some(n),
                         segment_target_hns: 4 * S,

@@ -93,13 +93,42 @@ pub struct Heartbeat {
     pub gpu_percent: Option<f64>,
     pub encoder: Option<String>,
     pub app_version: Option<String>,
+    /// Highest sealed segment index of `session_id`: how far the recorder
+    /// has got. With `sealed_hns` it is the device's recorded head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sealed_index: Option<u32>,
+    /// Session time the last sealed segment ends at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_hns: Option<i64>,
+    /// Sessions the uploader stopped retrying, with the reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parked: Vec<ParkedSession>,
 }
+
+#[derive(Deserialize, Serialize)]
+pub struct ParkedSession {
+    pub session_id: Uuid,
+    pub reason: String,
+}
+
+/// Most parked sessions kept from one heartbeat, and the longest reason.
+const MAX_PARKED: usize = 16;
+const MAX_PARKED_REASON: usize = 300;
 
 pub async fn heartbeat(
     auth: DeviceAuth,
     State(state): State<AppState>,
-    Json(hb): Json<Heartbeat>,
+    Json(mut hb): Json<Heartbeat>,
 ) -> ApiResult<StatusCode> {
+    hb.parked.truncate(MAX_PARKED);
+    for p in &mut hb.parked {
+        if p.reason.len() > MAX_PARKED_REASON {
+            p.reason = p.reason.chars().take(MAX_PARKED_REASON).collect();
+        }
+    }
+    if hb.sealed_hns.is_some_and(|h| h < 0) {
+        return Err(ApiError::invalid("sealed_hns must be >= 0"));
+    }
     let mut value = serde_json::to_value(&hb).map_err(ApiError::internal)?;
     value["received_at"] = serde_json::Value::String(chrono::Utc::now().to_rfc3339());
     let mut tx = state.db.begin().await?;
@@ -112,12 +141,15 @@ pub async fn heartbeat(
         // Only the owning device's heartbeat is attached to a session; a
         // stale or foreign id is ignored rather than rejected, so a
         // heartbeat never fails because of it.
-        sqlx::query("UPDATE sessions SET last_heartbeat = $3 WHERE id = $1 AND device_id = $2")
-            .bind(sid)
-            .bind(auth.device_id)
-            .bind(&value)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE sessions SET last_heartbeat = $3, last_heartbeat_at = now()
+              WHERE id = $1 AND device_id = $2",
+        )
+        .bind(sid)
+        .bind(auth.device_id)
+        .bind(&value)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)

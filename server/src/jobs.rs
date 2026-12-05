@@ -48,15 +48,33 @@ pub struct VerifyPayload {
     pub index: u32,
 }
 
+/// Priority of segments uploaded while their session is recording.
+pub const PRIORITY_LIVE: i16 = 0;
+/// Priority of everything else (a backlog being caught up).
+pub const PRIORITY_BACKFILL: i16 = 1;
+
+/// Queue the verification of one segment. Segments of a session that is
+/// recording right now go to the live class, which is claimed first, so a
+/// device working through a large backlog never delays anyone's live
+/// stream (its own included).
 pub async fn enqueue_verify(
     tx: &mut Transaction<'_, Postgres>,
     payload: &VerifyPayload,
 ) -> sqlx::Result<()> {
-    sqlx::query("INSERT INTO jobs (kind, payload) VALUES ($1, $2)")
-        .bind(KIND_VERIFY_SEGMENT)
-        .bind(sqlx::types::Json(payload))
-        .execute(&mut **tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO jobs (kind, payload, priority, device_id)
+         VALUES ($1, $2,
+                 COALESCE((SELECT CASE WHEN state = 'recording' THEN $4 ELSE $5 END
+                             FROM sessions WHERE id = $3), $5),
+                 (SELECT device_id FROM sessions WHERE id = $3))",
+    )
+    .bind(KIND_VERIFY_SEGMENT)
+    .bind(sqlx::types::Json(payload))
+    .bind(payload.session_id)
+    .bind(PRIORITY_LIVE)
+    .bind(PRIORITY_BACKFILL)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -71,19 +89,29 @@ pub struct Job {
     pub lock_token: Uuid,
 }
 
+/// Claim the next runnable job: the live class before backfill, and within
+/// a class the device that was served longest ago (round-robin by device),
+/// then the oldest job. The chosen device's turn is recorded in the same
+/// statement.
 pub async fn claim(db: &sqlx::PgPool) -> sqlx::Result<Option<Job>> {
     sqlx::query_as(
-        "UPDATE jobs
+        "WITH pick AS (
+                SELECT j.id, j.device_id
+                  FROM jobs j
+                  LEFT JOIN devices d ON d.id = j.device_id
+                 WHERE j.dead_at IS NULL AND j.run_at <= now()
+                   AND j.attempts < j.max_attempts
+                   AND (j.locked_until IS NULL OR j.locked_until < now())
+                 ORDER BY j.priority, d.verify_claimed_at NULLS FIRST, j.run_at, j.id
+                 LIMIT 1
+                 FOR UPDATE OF j SKIP LOCKED),
+              turn AS (
+                UPDATE devices SET verify_claimed_at = clock_timestamp()
+                 WHERE id = (SELECT device_id FROM pick))
+         UPDATE jobs
             SET lock_token = $1, attempts = attempts + 1,
                 locked_until = now() + make_interval(secs => $2)
-          WHERE id = (
-                SELECT id FROM jobs
-                 WHERE dead_at IS NULL AND run_at <= now()
-                   AND attempts < max_attempts
-                   AND (locked_until IS NULL OR locked_until < now())
-                 ORDER BY run_at, id
-                 LIMIT 1
-                 FOR UPDATE SKIP LOCKED)
+          WHERE id = (SELECT id FROM pick)
       RETURNING id, kind, payload, attempts, max_attempts, retries, lock_token",
     )
     .bind(Uuid::new_v4())
@@ -185,26 +213,45 @@ pub async fn bury_crashed(state: &AppState) -> anyhow::Result<u64> {
     .await?;
     // (session, index, upload id) of the segments failed here.
     let mut failed = Vec::new();
-    for (_, kind, payload, attempts, _) in &dead {
-        if kind == KIND_VERIFY_SEGMENT {
-            if let Ok(p) = serde_json::from_value::<VerifyPayload>(payload.clone()) {
-                let reason = format!(
-                    "verification did not finish in {attempts} attempts (the file crashes or hangs the verifier)"
-                );
-                let marked = crate::verify::mark_failed(
-                    &mut *tx,
-                    p.session_id,
-                    p.index,
-                    None,
-                    FailCode::Malformed,
-                    &reason,
-                )
-                .await?;
-                if let Some(upload_id) = marked {
-                    failed.push((p.session_id, p.index, upload_id));
-                }
-            }
+    // Session rows are locked before segment rows, in id order, like
+    // everywhere else.
+    let mut verify: Vec<(VerifyPayload, i32)> = dead
+        .iter()
+        .filter(|d| d.1 == KIND_VERIFY_SEGMENT)
+        .filter_map(|d| Some((serde_json::from_value(d.2.clone()).ok()?, d.3)))
+        .collect();
+    verify.sort_by_key(|(p, _)| (p.session_id, p.index));
+    for (p, attempts) in &verify {
+        if !crate::watermark::lock_session(&mut tx, p.session_id).await? {
+            continue;
         }
+        let reason = format!(
+            "verification did not finish in {attempts} attempts (the file crashes or hangs the verifier)"
+        );
+        let marked = crate::verify::mark_failed(
+            &mut *tx,
+            p.session_id,
+            p.index,
+            None,
+            FailCode::Malformed,
+            &reason,
+        )
+        .await?;
+        if let Some(upload_id) = marked {
+            failed.push((p.session_id, p.index, upload_id));
+            state.metrics.verdict(FailCode::Malformed.as_str());
+        }
+        // `failed` is not final, so the watermark normally stays where it
+        // is, now blocked on this index with an error code. Advancing here
+        // anyway keeps the rule simple: every transaction that changes a
+        // segment's verdict brings the stored watermark up to date.
+        if crate::watermark::advance(&mut tx, p.session_id)
+            .await?
+            .is_some()
+        {
+            state.metrics.watermark_advanced();
+        }
+        crate::watermark::notify(&mut *tx, p.session_id).await?;
     }
     tx.commit().await?;
     for (id, kind, _, attempts, last_error) in &dead {
@@ -319,6 +366,9 @@ pub fn spawn_workers(
                         Ok(false) => {
                             if let Err(e) = bury_crashed(&state).await {
                                 tracing::error!(worker = i, error = %format!("{e:#}"), "bury_crashed failed");
+                            }
+                            if let Err(e) = crate::verify::sweep_stale_copies(&state, 64).await {
+                                tracing::warn!(worker = i, error = %format!("{e:#}"), "stale copy sweep failed");
                             }
                         }
                         Err(e) => {

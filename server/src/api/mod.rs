@@ -1,9 +1,10 @@
 //! HTTP routes. The contract is `docs/api.md`.
 
 mod devices;
-mod read;
+pub mod read;
 mod sessions;
 mod uploads;
+pub mod watermark;
 
 use crate::config::MAX_SEGMENT_INDEX;
 use crate::error::{ApiError, ApiResult};
@@ -91,6 +92,22 @@ async fn admission(State(state): State<AppState>, req: Request, next: Next) -> R
     }
 }
 
+/// Per-request counter for `/metrics`, labelled with the route template
+/// (never the raw path: ids would make the label set unbounded).
+async fn count_requests(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let method = req.method().as_str().to_owned();
+    let route = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_else(|| "unmatched".to_owned());
+    let res = next.run(req).await;
+    state
+        .metrics
+        .request(&method, &route, res.status().as_u16());
+    res
+}
+
 async fn healthz() -> &'static str {
     "ok"
 }
@@ -109,7 +126,19 @@ pub fn router(state: AppState) -> Router {
             put(sessions::register).get(read::session_detail),
         )
         .route("/sessions/{session_id}/state", post(sessions::set_state))
-        .route("/sessions/{session_id}/events", post(sessions::post_event))
+        .route(
+            "/sessions/{session_id}/events",
+            post(sessions::post_event).get(read::session_events),
+        )
+        .route(
+            "/sessions/{session_id}/watermark",
+            get(watermark::session_watermark),
+        )
+        .route("/watermarks", get(watermark::feed))
+        .route(
+            "/devices/{device_id}/watermark",
+            get(watermark::device_watermark),
+        )
         .route("/sessions/{session_id}/playlist.m3u8", get(read::playlist))
         .route(
             "/sessions/{session_id}/segments/{index}",
@@ -137,6 +166,10 @@ pub fn router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             admission,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            count_requests,
         ));
 
     // The dashboard may be hosted elsewhere; it authenticates with a bearer
@@ -145,11 +178,22 @@ pub fn router(state: AppState) -> Router {
         .allow_origin(AllowOrigin::any())
         .allow_methods([Method::GET, Method::OPTIONS])
         // Range: players fetch fragments of the media route by byte range.
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::RANGE,
+            header::IF_NONE_MATCH,
+        ])
+        .expose_headers([
+            header::ETAG,
+            axum::http::HeaderName::from_static("x-segcap-next-from"),
+        ])
         .max_age(Duration::from_secs(3600));
 
     let mut app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(watermark::readyz))
+        .route("/metrics", get(watermark::metrics))
         .nest("/v1", v1)
         .layer(cors)
         .layer(TraceLayer::new_for_http());

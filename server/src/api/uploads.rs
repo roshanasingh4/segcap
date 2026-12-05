@@ -39,6 +39,24 @@ pub struct StartRequest {
     pub events_size_bytes: u64,
     pub events_sha256: String,
     pub part_size: u64,
+    /// Events (JSON object lines) in the events file. Optional: clients
+    /// that predate it do not send it. The verifier checks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_count: Option<u64>,
+    /// What the client knows about the events file: `ok`, `missing` (no
+    /// sidecar was found, an empty file is uploaded in its place),
+    /// `paused` (input logging was off) or `dropped:<n>` (`n` events
+    /// recorded at seal are no longer in the file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_status: Option<String>,
+}
+
+/// Whether `s` is a status a client may declare for its events file.
+pub fn is_client_events_status(s: &str) -> bool {
+    matches!(s, "ok" | "missing" | "paused")
+        || s.strip_prefix("dropped:").is_some_and(|n| {
+            !n.is_empty() && n.len() <= 12 && n.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -144,6 +162,18 @@ fn validate_start(
             "events_size_bytes {} is over the {} byte events limit",
             req.events_size_bytes, limits.max_events_bytes
         )));
+    }
+    if req.events_count.is_some_and(|n| n > req.events_size_bytes) {
+        return Err(ApiError::invalid(
+            "events_count cannot exceed events_size_bytes",
+        ));
+    }
+    if let Some(status) = &req.events_status {
+        if !is_client_events_status(status) {
+            return Err(ApiError::invalid(
+                "events_status must be ok, missing, paused or dropped:<n>",
+            ));
+        }
     }
     if !(MIN_PART_SIZE..=MAX_PART_SIZE).contains(&req.part_size) {
         return Err(ApiError::invalid(format!(
@@ -315,7 +345,8 @@ async fn try_start(
             sqlx::query(
                 "UPDATE segments
                     SET info = $3, start_hns = $4, duration_hns = $5, recovered = $6,
-                        events_size = $7, events_sha256 = $8, updated_at = now()
+                        events_size = $7, events_sha256 = $8, events_count = $9,
+                        events_status = $10, updated_at = now()
                   WHERE session_id = $1 AND idx = $2 AND state = 'pending'",
             )
             .bind(session)
@@ -326,6 +357,8 @@ async fn try_start(
             .bind(req.info.recovered)
             .bind(req.events_size_bytes as i64)
             .bind(&req.events_sha256)
+            .bind(req.events_count.map(|n| n as i64))
+            .bind(&req.events_status)
             .execute(&mut *tx)
             .await?;
             (upload_id, part_size, size, None)
@@ -343,8 +376,14 @@ async fn try_start(
                     state = 'pending', info = EXCLUDED.info, sha256 = EXCLUDED.sha256,
                     size_bytes = EXCLUDED.size_bytes, start_hns = EXCLUDED.start_hns,
                     duration_hns = EXCLUDED.duration_hns, recovered = EXCLUDED.recovered,
+                    stale_uploads = CASE WHEN segments.upload_id IS NULL
+                                         THEN segments.stale_uploads
+                                         ELSE array_append(segments.stale_uploads,
+                                                           segments.upload_id) END,
                     upload_id = EXCLUDED.upload_id, part_size = EXCLUDED.part_size,
                     events_size = EXCLUDED.events_size, events_sha256 = EXCLUDED.events_sha256,
+                    events_count = EXCLUDED.events_count,
+                    events_status = EXCLUDED.events_status,
                     init_len = NULL, fragments = NULL, probe = NULL, error = NULL,
                     error_code = NULL, uploaded_at = NULL, verified_at = NULL,
                     updated_at = now()
@@ -353,8 +392,10 @@ async fn try_start(
             let written = sqlx::query(&format!(
                 "INSERT INTO segments (session_id, idx, state, info, sha256, size_bytes,
                                        start_hns, duration_hns, recovered, upload_id,
-                                       part_size, events_size, events_sha256)
-                 VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                                       part_size, events_size, events_sha256,
+                                       events_count, events_status)
+                 VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+                         $13, $14)
                  {on_conflict}"
             ))
             .bind(session)
@@ -369,6 +410,8 @@ async fn try_start(
             .bind(req.part_size as i64)
             .bind(req.events_size_bytes as i64)
             .bind(&req.events_sha256)
+            .bind(req.events_count.map(|n| n as i64))
+            .bind(&req.events_status)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -526,6 +569,11 @@ pub async fn complete(
     }
 
     let mut tx = state.db.begin().await?;
+    // Session row first, then the segment row: the lock order everywhere.
+    sqlx::query("UPDATE sessions SET updated_at = now() WHERE id = $1")
+        .bind(session)
+        .execute(&mut *tx)
+        .await?;
     let marked = sqlx::query(
         "UPDATE segments SET state = 'uploaded', uploaded_at = now(), updated_at = now()
           WHERE session_id = $1 AND idx = $2 AND state = 'pending' AND upload_id = $3",
@@ -563,10 +611,6 @@ pub async fn complete(
         },
     )
     .await?;
-    sqlx::query("UPDATE sessions SET updated_at = now() WHERE id = $1")
-        .bind(session)
-        .execute(&mut *tx)
-        .await?;
     tx.commit().await?;
     state.jobs_notify.notify_one();
     tracing::info!(%session, index, "segment uploaded, verification queued");
@@ -602,5 +646,23 @@ mod tests {
         assert!(is_sha256_hex(&"a".repeat(64)));
         assert!(!is_sha256_hex(&"a".repeat(63)));
         assert!(!is_sha256_hex(&"g".repeat(64)));
+    }
+
+    #[test]
+    fn client_events_statuses() {
+        for ok in ["ok", "missing", "paused", "dropped:0", "dropped:17"] {
+            assert!(is_client_events_status(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "invalid:3",
+            "count_mismatch",
+            "dropped:",
+            "dropped:-1",
+            "dropped:1x",
+            "OK",
+        ] {
+            assert!(!is_client_events_status(bad), "{bad}");
+        }
     }
 }

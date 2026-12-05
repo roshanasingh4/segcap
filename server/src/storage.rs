@@ -308,6 +308,30 @@ impl Storage {
         }
     }
 
+    /// Delete an object and report failure. Deleting a key that does not
+    /// exist succeeds.
+    pub async fn try_delete(&self, key: &str) -> anyhow::Result<()> {
+        self.client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+            .with_context(|| format!("DeleteObject {key}"))?;
+        Ok(())
+    }
+
+    /// Whether the bucket answers. For the readiness probe.
+    pub async fn reachable(&self) -> anyhow::Result<()> {
+        self.client
+            .head_bucket()
+            .bucket(&self.bucket)
+            .send()
+            .await
+            .context("HeadBucket")?;
+        Ok(())
+    }
+
     /// Object body as a stream, or `None` if it does not exist.
     pub async fn get_stream(&self, key: &str) -> anyhow::Result<Option<ByteStream>> {
         match self

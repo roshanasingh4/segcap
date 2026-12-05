@@ -9,6 +9,7 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod jobs;
+pub mod metrics;
 pub mod mp4scan;
 pub mod playlist;
 pub mod ratelimit;
@@ -16,8 +17,10 @@ pub mod storage;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod verify;
+pub mod watermark;
 
 use crate::config::Config;
+use crate::metrics::Metrics;
 use crate::ratelimit::RateLimiter;
 use crate::storage::Storage;
 use crate::verify::SegmentProber;
@@ -29,7 +32,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{broadcast, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -46,6 +49,11 @@ pub struct AppState {
     pub enroll_limiter: Arc<RateLimiter>,
     /// Admission control: one permit per running API request.
     pub request_slots: Arc<Semaphore>,
+    /// Process-local counters for `/metrics`.
+    pub metrics: Arc<Metrics>,
+    /// Ids of sessions whose watermark changed, fanned out from Postgres
+    /// `NOTIFY` by [`watermark::spawn_listener`] to waiting long polls.
+    pub watermark_tx: broadcast::Sender<uuid::Uuid>,
 }
 
 impl AppState {
@@ -61,6 +69,8 @@ impl AppState {
             // 10 attempts at once, then one every 6 s, per client address.
             enroll_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(6))),
             request_slots,
+            metrics: Arc::new(Metrics::default()),
+            watermark_tx: broadcast::channel(1024).0,
         }
     }
 }
@@ -85,6 +95,7 @@ pub async fn serve(
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
     let workers = jobs::spawn_workers(&state, state.config.verify_workers, shutdown.clone());
+    let listener_task = watermark::spawn_listener(&state, shutdown.clone());
     let app: Router = api::router(state);
     let addr = listener.local_addr()?;
     tracing::info!(%addr, "listening");
@@ -99,6 +110,7 @@ pub async fn serve(
     for w in workers {
         let _ = w.await;
     }
+    let _ = listener_task.await;
     tracing::info!("shut down cleanly");
     result.context("HTTP server")
 }

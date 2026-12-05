@@ -191,6 +191,9 @@ pub async fn set_state(
     .bind(new_count)
     .execute(&mut *tx)
     .await?;
+    // Ending the session, or declaring its count, can complete its
+    // watermark: let waiting readers look again.
+    crate::watermark::notify(&mut *tx, id).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -303,6 +306,7 @@ pub async fn post_event(
         // A retry of an event we already have: nothing to do.
         return Ok(StatusCode::NO_CONTENT);
     }
+    // Also locks the session row, before any segment row is touched.
     let counted = sqlx::query(
         "UPDATE sessions SET event_count = event_count + 1, updated_at = now()
           WHERE id = $1 AND event_count < $2",
@@ -313,10 +317,23 @@ pub async fn post_event(
     .await?
     .rows_affected();
     if counted == 0 {
-        return Err(ApiError::quota(format!(
-            "a session may have at most {} events",
-            state.config.limits.max_events_per_session
-        )));
+        if lost.is_none() {
+            return Err(ApiError::quota(format!(
+                "a session may have at most {} events",
+                state.config.limits.max_events_per_session
+            )));
+        }
+        // A tombstone is never refused: it is the only way the server
+        // learns that a segment will not come. Over the quota the event
+        // row itself is not kept (so the log stays bounded), but the
+        // segment is still recorded as lost. A retry then finds no row
+        // and applies the tombstone again, which changes nothing.
+        sqlx::query("DELETE FROM session_events WHERE session_id = $1 AND client_event_id = $2")
+            .bind(id)
+            .bind(req.client_event_id)
+            .execute(&mut *tx)
+            .await?;
+        crate::watermark::lock_session(&mut tx, id).await?;
     }
 
     let mut abort_upload = None;
@@ -336,11 +353,18 @@ pub async fn post_event(
             Some("uploaded" | "verified")
         );
         if applies {
+            // An upload the row held may have left verified copies behind
+            // (a failed verification whose cleanup did not finish): the
+            // sweep deletes them.
             sqlx::query(
                 "INSERT INTO segments (session_id, idx, state, error)
                  VALUES ($1, $2, 'lost', $3)
                  ON CONFLICT (session_id, idx) DO UPDATE
                     SET state = 'lost', error = EXCLUDED.error, error_code = NULL,
+                        stale_uploads = CASE WHEN segments.upload_id IS NULL
+                                             THEN segments.stale_uploads
+                                             ELSE array_append(segments.stale_uploads,
+                                                               segments.upload_id) END,
                         upload_id = NULL, updated_at = now()",
             )
             .bind(id)
@@ -348,6 +372,11 @@ pub async fn post_event(
             .bind(&reason)
             .execute(&mut *tx)
             .await?;
+            // `lost` is final: the watermark may move over this index and
+            // over verified segments that were waiting behind it.
+            if crate::watermark::advance(&mut tx, id).await?.is_some() {
+                state.metrics.watermark_advanced();
+            }
             abort_upload = prev.and_then(|p| p.1).map(|u| (index, u));
             tracing::warn!(session = %id, index, %reason, "segment reported lost");
         }

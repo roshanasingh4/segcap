@@ -38,6 +38,8 @@ pub struct TestOptions {
     pub verify_workers: usize,
     pub presign_ttl: Duration,
     pub limits: Limits,
+    pub stale_after: Duration,
+    pub metrics_token: Option<String>,
 }
 
 impl Default for TestOptions {
@@ -47,6 +49,8 @@ impl Default for TestOptions {
             verify_workers: 1,
             presign_ttl: Duration::from_secs(900),
             limits: Limits::default(),
+            stale_after: Duration::from_secs(600),
+            metrics_token: None,
         }
     }
 }
@@ -157,6 +161,8 @@ impl TestServer {
             dashboard_dir: None,
             trusted_proxy: false,
             tmp_dir: None,
+            stale_after: opts.stale_after,
+            metrics_token: opts.metrics_token,
             limits: opts.limits,
         };
         let state = AppState::new(config, db, opts.prober);

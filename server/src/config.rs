@@ -23,6 +23,13 @@ pub struct Config {
     pub trusted_proxy: bool,
     /// Where the verifier downloads segments. `None`: the system temp dir.
     pub tmp_dir: Option<PathBuf>,
+    /// A recording session with no heartbeat and no segment activity for
+    /// this long is flagged `stale` in read responses
+    /// (`SEGCAP_STALE_AFTER_SECS`). Nothing is closed automatically.
+    pub stale_after: Duration,
+    /// Extra bearer token accepted by `/metrics` only
+    /// (`SEGCAP_METRICS_TOKEN`). The viewer token always works.
+    pub metrics_token: Option<String>,
     pub limits: Limits,
 }
 
@@ -90,6 +97,7 @@ impl std::fmt::Debug for Config {
             .field("dashboard_dir", &self.dashboard_dir)
             .field("trusted_proxy", &self.trusted_proxy)
             .field("tmp_dir", &self.tmp_dir)
+            .field("stale_after", &self.stale_after)
             .field("limits", &self.limits)
             .finish_non_exhaustive()
     }
@@ -223,6 +231,18 @@ impl Config {
             )?),
         };
 
+        let stale_after =
+            Duration::from_secs(num("SEGCAP_STALE_AFTER_SECS", 600, 10..=31_536_000)?);
+        let metrics_token = opt("SEGCAP_METRICS_TOKEN");
+        if let Some(t) = &metrics_token {
+            if t.len() < MIN_SECRET_LEN {
+                bail!("SEGCAP_METRICS_TOKEN must be at least {MIN_SECRET_LEN} characters");
+            }
+            if *t == enroll_key {
+                bail!("SEGCAP_METRICS_TOKEN and SEGCAP_ENROLL_KEY must differ");
+            }
+        }
+
         Ok(Self {
             database_url: req("DATABASE_URL")?,
             s3: S3Config {
@@ -242,6 +262,8 @@ impl Config {
             dashboard_dir: opt("SEGCAP_DASHBOARD_DIR").map(PathBuf::from),
             trusted_proxy,
             tmp_dir: opt("SEGCAP_TMP_DIR").map(PathBuf::from),
+            stale_after,
+            metrics_token,
             limits,
         })
     }
@@ -279,6 +301,29 @@ mod tests {
         assert!(!c.trusted_proxy);
         assert_eq!(c.limits.max_segment_bytes, 2 << 30);
         assert_eq!(c.limits.max_events_bytes, 64 << 20);
+        assert_eq!(c.stale_after, Duration::from_secs(600));
+        assert!(c.metrics_token.is_none());
+    }
+
+    #[test]
+    fn metrics_token_and_stale_window() {
+        let mut m = base();
+        m.insert("SEGCAP_METRICS_TOKEN", "metrics-token-0123456789");
+        m.insert("SEGCAP_STALE_AFTER_SECS", "120");
+        let c = load(&m).unwrap();
+        assert_eq!(c.metrics_token.as_deref(), Some("metrics-token-0123456789"));
+        assert_eq!(c.stale_after, Duration::from_secs(120));
+        assert!(!format!("{c:?}").contains("metrics-token"));
+
+        for (k, v) in [
+            ("SEGCAP_METRICS_TOKEN", "short"),
+            ("SEGCAP_METRICS_TOKEN", "enroll-key-0123456789"),
+            ("SEGCAP_STALE_AFTER_SECS", "1"),
+        ] {
+            let mut m = base();
+            m.insert(k, v);
+            assert!(load(&m).is_err(), "{k}={v} should be rejected");
+        }
     }
 
     #[test]

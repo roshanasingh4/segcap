@@ -187,6 +187,9 @@ pub fn events_jsonl() -> Vec<u8> {
 pub async fn try_put(url: &str, data: Vec<u8>) -> (StatusCode, String) {
     let resp = reqwest::Client::new()
         .put(url)
+        // Explicit, as the uploader does: the length is part of the
+        // signature, and an empty body would otherwise carry none.
+        .header(reqwest::header::CONTENT_LENGTH, data.len())
         .body(data)
         .send()
         .await
