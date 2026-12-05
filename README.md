@@ -15,7 +15,9 @@ The recorder (`app/`) is a small Tauri window and tray icon.
 
 ![Recorder window while recording, after a crash recovery](docs/screenshots/recorder-dark.png)
 
-Design notes: [`docs/design.md`](docs/design.md).
+Design notes: [`docs/design.md`](docs/design.md). What the server keeps in
+object storage, how it is cleaned up and what it costs:
+[`docs/storage.md`](docs/storage.md).
 
 ## Releases
 

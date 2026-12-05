@@ -30,10 +30,13 @@ tiers and no egress fees, but nothing in the code is specific to them.
      offline leave partial uploads behind. The server notices an aborted
      upload when a recorder resumes and starts a new one, so any age longer
      than a recorder's realistic offline period is safe.
-   - **Delete objects under `uploads/` after 30 days** (recommended; the
-     server does not sweep this prefix itself). Events files of uploads
-     that were never completed, and originals of rejected or abandoned
-     uploads, otherwise stay forever. Keep the age well above the longest
+   - **Delete objects under `uploads/` after 30 days** (optional, as a
+     second line behind the server's storage job; see `docs/storage.md`).
+     The job removes originals of rejected, lost and verified segments
+     and objects without a row once it runs with
+     `SEGCAP_STORAGE_JOB=enforce`; it keeps the events file of an upload
+     that was never completed, which this rule removes. Keep the age well
+     above the longest
      time a segment can wait in the verification queue during an outage:
      an object expired before it is verified fails with `size_mismatch`
      and the recorder has to upload it again. Scope the rule to the
@@ -168,6 +171,18 @@ See the "Limits" table in `docs/api.md` for the responses.
 | `SEGCAP_STALE_AFTER_SECS` | 600 | a `recording` session with no heartbeat and no change for this long is flagged `stale` (10 to 31536000); nothing is closed automatically |
 | `SEGCAP_METRICS_TOKEN` | unset | a second bearer token accepted by `/metrics` only, so the scraper does not hold the viewer token |
 
+The storage job (stale multipart uploads, orphaned objects, retention)
+and the cost estimate have their own settings, all optional:
+`SEGCAP_STORAGE_JOB` (`dry-run` by default: it reports and deletes
+nothing), `SEGCAP_STORAGE_JOB_INTERVAL_SECS`,
+`SEGCAP_STORAGE_ORPHAN_MIN_AGE_SECS`,
+`SEGCAP_STORAGE_MULTIPART_MAX_AGE_SECS`,
+`SEGCAP_STORAGE_FAILED_GRACE_SECS`, `SEGCAP_STORAGE_MAX_DELETES_PER_RUN`,
+`SEGCAP_RETENTION_VIDEO_DAYS`, `SEGCAP_RETENTION_EVENTS_DAYS` and
+`SEGCAP_STORAGE_PRICE_PER_GB_MONTH`. They are explained in
+[`docs/storage.md`](storage.md). No verified recording is deleted unless
+a retention window is set and the job runs in `enforce` mode.
+
 A long poll over one of its caps is answered at once with the current
 state instead of waiting; it is never an error. Each waiting long poll
 holds a connection and a little memory but no database connection, so the
@@ -202,6 +217,11 @@ directory.
   queue uses `FOR UPDATE SKIP LOCKED` with leases, so verification work is
   shared without double processing. `SEGCAP_VERIFY_WORKERS` sets workers
   per instance (default 2).
+- **Storage job**: every instance runs it; a Postgres advisory lock lets
+  one run at a time and the last run's row keeps the interval across
+  instances. Watch `segcap_storage_last_run_timestamp_seconds`,
+  `segcap_storage_missing_objects` and the `segcap_storage_reclaimable_*`
+  gauges (`docs/storage.md`).
 - **Rate limiting**: `POST /v1/devices` is limited per client address in
   memory (burst of 10, then one per 6 s; IPv6 grouped by /64). Behind a
   reverse proxy or load balancer, set `SEGCAP_TRUSTED_PROXY=true` so the

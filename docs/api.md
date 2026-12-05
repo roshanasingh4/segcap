@@ -29,7 +29,8 @@ Non-2xx responses have body `{"error": "<code>", "message": "<human text>"}`.
 Clients branch on `error`, falling back to the HTTP status when the body is
 not JSON (proxy errors, storage PUT failures).
 Codes: `unauthorized`, `forbidden`, `not_found`, `conflict`, `invalid`, `upload_expired`,
-`checksum_mismatch`, `internal`.
+`checksum_mismatch`, `internal`, and `gone` (`410`: a file that existed and
+was deleted after its retention window; see `docs/storage.md`).
 
 ## Endpoints
 
@@ -134,6 +135,7 @@ Each row says which bytes it is about, for both files of the segment:
 |---|---|
 | `sha256`, `size_bytes` | SHA-256 (lowercase hex) and size of the video file |
 | `events_sha256`, `events_size` | SHA-256 (lowercase hex) and size of the events file. An empty file has size 0 and the SHA-256 of no bytes |
+| `video_expired_at`, `events_expired_at` | when retention deleted the verified segment file or events file; `null` while it is stored (always, unless a retention window is configured; see `docs/storage.md`) |
 | `events_status`, `events_count` | see "Events integrity" |
 
 All four checksum and size fields are the values the client registered
@@ -389,6 +391,10 @@ flagged `stale`.
 - `GET /v1/sessions/{id}/segments/{index}/events` → JSON array of `InputEvent`
 - `GET /v1/devices?limit=<1..500, default 100>&after=<cursor>` → devices
   with last heartbeat and watermark, paged
+- `GET /v1/storage`, `GET /v1/storage/devices`, `GET /v1/storage/sessions`,
+  `GET /v1/storage/audit` → stored bytes in total, per device and per
+  session, a cost estimate, and what the storage job removed (shapes under
+  "Storage routes")
 
 ### `GET /healthz` → `200 ok` (no auth)
 Liveness: the process is up.
@@ -421,6 +427,7 @@ zero; queue gauges are read from the database on each request.
 | `segcap_segments_failed_total{code}` | counter | segments failed, by `error_code` |
 | `segcap_watermark_advances_total` | counter | watermark advances |
 | `segcap_stale_verified_copies_deleted_total` | counter | copies of replaced uploads deleted |
+| `segcap_storage_*` | gauges and counters | stored bytes by kind and by device, the cost estimate, and the storage job's last run; listed in `docs/storage.md` |
 | `segcap_http_requests_total{method,route,status}` | counter | requests answered; see below for the labels |
 
 Every label of `segcap_http_requests_total` comes from a closed set, so
@@ -430,7 +437,9 @@ route template (never a path with ids) or `unmatched` for a path no route
 has; `status` is one of the status codes the server uses, or the class
 (`2xx`, `4xx`, ...) for any other. The number of series is capped at 2048
 as well; past that, requests are counted in one series whose three labels
-are all `other`.
+are all `other`. The `segcap_storage_*` series are bounded the same way:
+their labels are closed sets, and `device_id` names at most the ten
+devices that store most plus `other`.
 
 ## Recorder behaviour
 
@@ -1077,7 +1086,8 @@ A JSON array with one element per line of the events file (`InputEvent`
 objects, passed through as stored), streamed from the verifier's copy.
 Only for `verified` segments (`404 not_found` otherwise): bytes that have
 not been checked are never served. Lines that are not JSON objects (a line
-torn by a crash) and lines over 1 MiB are skipped.
+torn by a crash) and lines over 1 MiB are skipped. `410 gone` once the
+events file was deleted after its retention window.
 
 #### Input event kinds
 
@@ -1202,10 +1212,65 @@ expected to start one. See [capture.md](capture.md).
 The stable media URI the playlist lists. Answers `302 Found` with
 `Location: <presigned GET of the verified copy>` and
 `Cache-Control: no-store`, so the playlist never changes and its links
-never expire. `404 not_found` unless the segment is `verified`.
+never expire. `404 not_found` unless the segment is `verified`; `410 gone`
+once the segment file was deleted after its retention window (the segment
+stays `verified` and stays in the playlist).
 Players must not forward the viewer token to the storage host when
 following the redirect. Browsers and hls.js do not; a custom loader that
 copies headers must drop `Authorization` for other origins.
+
+### Storage routes
+
+Viewer token. What the numbers mean, and the storage job they describe,
+is in `docs/storage.md`.
+
+`GET /v1/storage` → `200`
+
+```json
+{
+  "stored": {"video_bytes": 0, "events_bytes": 0, "derived_bytes": 0,
+             "total_bytes": 0, "segments": 0},
+  "cost": {"price_per_gb_month": null, "estimated_monthly": null,
+           "bytes_per_gb": 1000000000.0},
+  "job": {"mode": "dry_run", "interval_secs": 3600,
+          "orphan_min_age_secs": 86400, "multipart_max_age_secs": 604800,
+          "failed_grace_secs": 604800, "retention_video_days": null,
+          "retention_events_days": null, "max_deletes_per_run": 10000},
+  "last_run": null
+}
+```
+
+`stored` counts the verified files that are in the bucket, by their
+verified sizes; `derived_bytes` is always 0 (nothing derived is stored).
+`cost` is `null` twice unless `SEGCAP_STORAGE_PRICE_PER_GB_MONTH` is set.
+`job.mode` is `off`, `dry_run` or `enforce`. `last_run` is the newest
+finished run of the storage job by any instance:
+`{"id", "started_at", "finished_at", "mode", "error", "stats"}`, where
+`stats` holds what the run listed and did: `uploads`, `verified_video`,
+`verified_events` and `unknown` as `{"objects", "bytes"}`,
+`multipart_uploads`, the maps `eligible`, `removed` and `young` from
+reason to `{"objects", "bytes"}`, and `missing`, `rechecked_kept`,
+`errors`, `limit_reached`.
+
+`GET /v1/storage/devices?limit=<1..1000, default 100>&after=<device id>` → `200`
+`{"devices": [{"device_id", "name", "sessions", "segments", "video_bytes",
+"events_bytes", "derived_bytes", "total_bytes", "estimated_monthly"}],
+"next_after"}`, by device id. Every device is listed, also those that
+store nothing. Pass `next_after` as `after`; it is `null` on the last page.
+
+`GET /v1/storage/sessions?device_id=<uuid>&limit=<1..1000, default 100>&after=<session id>` → `200`
+`{"sessions": [{"session_id", "device_id", "state", "started_at",
+"segments", "video_bytes", "events_bytes", "derived_bytes", "total_bytes",
+"estimated_monthly"}], "next_after"}`, by session id.
+
+`GET /v1/storage/audit?session_id=<uuid>&limit=<1..1000, default 100>&before=<id>` → `200`
+`{"entries": [{"id", "run_id", "created_at", "action", "reason",
+"object_key", "upload_id", "bytes", "session_id", "index", "device_id",
+"dry_run", "completed_at", "detail"}], "next_before"}`, newest first.
+`action` is `delete`, `abort` or `missing`. `dry_run: true` means the job
+only recorded what it would have done. `completed_at` is when storage
+confirmed a removal; it is `null` on dry-run rows, on `missing` rows and
+on a removal that failed.
 
 ### `GET /v1/sessions/{id}/playlist.m3u8` → `200`
 `Content-Type: application/vnd.apple.mpegurl`, `Cache-Control: no-store`.
