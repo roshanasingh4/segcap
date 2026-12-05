@@ -1,4 +1,4 @@
-import type { ApiError, Device, Heartbeat, InputEvent, SegmentRow, SessionDetail, SessionSummary } from "./types";
+import type { ApiError, Device, Heartbeat, InputEvent, SegmentRow, SegmentState, SessionDetail, SessionState, SessionSummary } from "./types";
 
 export interface Api {
   readonly demo: boolean;
@@ -85,11 +85,23 @@ export function normalizeBase(raw: string): string | null {
 const num = (v: unknown, d = 0): number => (typeof v === "number" && Number.isFinite(v) ? v : d);
 const str = (v: unknown, d = ""): string => (typeof v === "string" ? v : d);
 type Loose = Record<string, unknown>;
+const isObj = (v: unknown): v is Loose => !!v && typeof v === "object" && !Array.isArray(v);
+/** Object elements of an array; null and other non-object elements are skipped. */
+const objects = (v: unknown): Loose[] => (Array.isArray(v) ? v.filter(isObj) : []);
+
+const SESSION_STATES: readonly SessionState[] = ["recording", "stopped", "interrupted"];
+const SEGMENT_STATES: readonly SegmentState[] = ["pending", "uploaded", "verified", "failed", "lost"];
 
 export function toSummary(w: Loose): SessionSummary {
   const c = (w.segment_counts ?? {}) as Loose;
   return {
     ...(w as unknown as SessionSummary),
+    session_id: str(w.session_id),
+    device_name: str(w.device_name, "Unknown device"),
+    // A state this build does not know is shown as stopped: nothing here
+    // claims a live recording it cannot confirm.
+    state: SESSION_STATES.includes(w.state as SessionState) ? (w.state as SessionState) : "stopped",
+    started_at: str(w.started_at),
     segment_counts: {
       total: num(c.total),
       pending: num(c.pending),
@@ -106,6 +118,10 @@ export function toSummary(w: Loose): SessionSummary {
 function toSegment(w: Loose): SegmentRow {
   return {
     ...(w as unknown as SegmentRow),
+    index: num(w.index),
+    // The timeline and labels index a fixed table by state, so a state this
+    // build does not know is drawn as pending.
+    state: SEGMENT_STATES.includes(w.state as SegmentState) ? (w.state as SegmentState) : "pending",
     start_hns: num(w.start_hns),
     duration_hns: num(w.duration_hns),
     size_bytes: num(w.size_bytes),
@@ -123,15 +139,18 @@ function toHeartbeat(w: unknown): Heartbeat | null {
     backlog_bytes: num(h.backlog_bytes),
     cpu_percent: num(h.cpu_percent),
     gpu_percent: num(h.gpu_percent),
-    encoder: str(h.encoder),
-    app_version: str(h.app_version),
+    encoder: typeof h.encoder === "string" && h.encoder ? h.encoder : null,
+    app_version: typeof h.app_version === "string" && h.app_version ? h.app_version : null,
     received_at: str(h.received_at),
   };
 }
 
 export function toDetail(w: Loose): SessionDetail {
-  const segments = (Array.isArray(w.segments) ? (w.segments as Loose[]) : []).map(toSegment).sort((a, b) => a.index - b.index);
-  const events = (Array.isArray(w.events) ? (w.events as Loose[]) : []).map((e) => ({
+  if (!isObj(w.meta)) {
+    throw new ApiFailure(200, "bad_response", "the session detail has no meta object, so the recording cannot be shown");
+  }
+  const segments = objects(w.segments).map(toSegment).sort((a, b) => a.index - b.index);
+  const events = objects(w.events).map((e) => ({
     client_event_id: num(e.client_event_id),
     kind: str(e.kind, "unknown"),
     detail: e.detail && typeof e.detail === "object" ? (e.detail as Loose) : {},
@@ -139,7 +158,7 @@ export function toDetail(w: Loose): SessionDetail {
   }));
   return {
     ...toSummary(w),
-    meta: w.meta as SessionDetail["meta"],
+    meta: w.meta as unknown as SessionDetail["meta"],
     segments,
     events,
     last_heartbeat: toHeartbeat(w.last_heartbeat),
@@ -222,7 +241,7 @@ export class HttpApi implements Api {
 
   async listSessions(): Promise<SessionSummary[]> {
     const r = await this.get<{ sessions?: Loose[] }>("/v1/sessions?limit=50");
-    return (r.sessions ?? []).map(toSummary);
+    return objects(r.sessions).map(toSummary);
   }
 
   async getSession(id: string): Promise<SessionDetail> {
@@ -236,7 +255,7 @@ export class HttpApi implements Api {
 
   async listDevices(): Promise<Device[]> {
     const r = await this.get<{ devices?: Loose[] }>("/v1/devices");
-    return (r.devices ?? []).map(toDevice);
+    return objects(r.devices).map(toDevice);
   }
 
   /**

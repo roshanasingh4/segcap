@@ -106,8 +106,9 @@ export interface Heartbeat {
   backlog_bytes: number;
   cpu_percent: number;
   gpu_percent: number;
-  encoder: string;
-  app_version: string;
+  /** null when the recorder did not report it. */
+  encoder: string | null;
+  app_version: string | null;
   received_at: string;
 }
 

@@ -1,7 +1,7 @@
 /**
  * Video playback on the session clock. `HlsPlayer` plays the server's HLS
- * playlist through hls.js (native HLS as a fallback). `DemoPlayer` runs a
- * simulated clock and draws a schematic frame for sample data.
+ * playlist through hls.js. `DemoPlayer` runs a simulated clock and draws a
+ * schematic frame for sample data.
  *
  * Both speak session time (HNS since session start); the media-time mapping
  * lives in lib/time.ts.
@@ -123,24 +123,12 @@ export class HlsPlayer implements Player {
       });
       hls.loadSource(this.opts.url);
       hls.attachMedia(this.video);
-    } else if (this.video.canPlayType("application/vnd.apple.mpegurl")) {
-      // Native HLS cannot add headers, so fetch the playlist with the token
-      // and hand the text over as a data: URL. Segment URLs are presigned.
-      // A data: URL never reloads, so live sessions cannot play this way.
-      if (this.opts.live()) {
-        this.opts.onFatal("This browser cannot play sessions that are still recording. Use Chrome, Edge or Firefox, or open the session after it stops.");
-        return;
-      }
-      try {
-        const res = await fetch(this.opts.url, { headers: { Authorization: `Bearer ${this.opts.token() ?? ""}` } });
-        if (!res.ok) throw new Error(`${res.status}`);
-        const text = await res.text();
-        this.video.src = `data:application/vnd.apple.mpegurl;base64,${btoa(text)}`;
-      } catch (err) {
-        this.opts.onError(`Could not load the playlist (${(err as Error).message}). Reload the page to try again.`);
-      }
     } else {
-      this.opts.onError("This browser cannot play HLS video. Use a current Chrome, Edge, Firefox or Safari.");
+      // No Media Source Extensions, so hls.js cannot run. Native HLS is not
+      // an option: the playlist lists relative `/v1/.../media` URLs that
+      // need the bearer header, and a video element can neither send it nor
+      // resolve those URLs from a data: playlist.
+      this.opts.onError("This browser cannot play this recording. Use a current Chrome, Edge, Firefox or Safari.");
     }
   }
 

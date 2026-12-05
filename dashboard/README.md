@@ -54,6 +54,8 @@ The playlist lists stable API URLs, `/v1/sessions/{id}/segments/{index}/media`,
 which answer `302` to a freshly presigned storage URL. hls.js sends the bearer
 token only to API-origin `/v1/` URLs (playlist and media); browsers drop the
 `Authorization` header on the cross-origin redirect, so storage never sees it.
+Dropping the header there is Fetch behaviour from 2022 onwards, so a current
+browser is required.
 Storage must allow CORS (including `Range`) from the dashboard's origin.
 
 `HlsPlayer.onHlsError` (`src/components/player.ts`):
@@ -70,8 +72,10 @@ Storage must allow CORS (including `Range`) from the dashboard's origin.
   fragment resets the count. Media errors get two recoveries, earned back
   after a minute of clean loading. Past that, loading stops and the page says
   "Playback stopped. Reload to try again." with a Reload button.
-- Safari's native HLS cannot attach the token or reload a playlist, so it
-  plays finished sessions only and says so for live ones.
+- Native HLS is not used: it cannot attach the token to the media URLs. A
+  browser where hls.js cannot run (no Media Source Extensions) gets "This
+  browser cannot play this recording. Use a current Chrome, Edge, Firefox or
+  Safari."
 
 When playback reaches the end of a finished session the page says "That is
 the end of the recording."

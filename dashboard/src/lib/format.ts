@@ -15,7 +15,11 @@ const dateFmt = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "sho
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" });
 const dayFmt = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" });
 
-export const formatDateTime = (iso: string): string => dateFmt.format(new Date(iso));
+/** "Unknown" for a missing or unparseable time (Intl throws on an invalid date). */
+export function formatDateTime(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "Unknown" : dateFmt.format(d);
+}
 export const formatTime = (iso: string): string => timeFmt.format(new Date(iso));
 
 /** Time of day; prefixed with the date when it is not the session's start day. */

@@ -300,7 +300,7 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
                 const seg = eventSegment(e);
                 return h(
                   "li",
-                  { class: `event event-${e.kind}` },
+                  { class: `event event-${e.kind.toLowerCase().replace(/[^a-z0-9_-]/g, "")}` },
                   // Local time the server received the event; events carry no
                   // session time.
                   h("span", { class: "event-time num", title: "Time the server received it" }, e.created_at ? formatEventTime(Date.parse(e.created_at), started) : "Unknown"),
