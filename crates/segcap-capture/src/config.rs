@@ -8,6 +8,8 @@ use serde::Serialize;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Which monitor to record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -123,6 +125,13 @@ pub struct RecorderConfig {
     /// `RecorderHandle::set_input_logging(true)`. The stream starts with an
     /// `InputLogging { enabled: false }` event.
     pub input_logging_paused: bool,
+    /// A pause request shared with the caller. `Recorder::start` can take
+    /// seconds, and the caller has no handle to pause until it returns; this
+    /// flag is read when the pipeline goes live, just before the input
+    /// thread is created. If it is `true` then, the session starts paused
+    /// exactly as with `input_logging_paused`. After the start, pausing and
+    /// resuming go through `RecorderHandle::set_input_logging`.
+    pub input_logging_pause_request: Option<Arc<AtomicBool>>,
     pub segment_target: Hns,
     pub on_sealed: Option<OnSealed>,
 }
@@ -149,9 +158,20 @@ impl RecorderConfig {
             input_events: true,
             capture_window_titles: true,
             input_logging_paused: false,
+            input_logging_pause_request: None,
             segment_target: Self::DEFAULT_SEGMENT_TARGET,
             on_sealed: None,
         }
+    }
+
+    /// Whether the session starts with input logging paused, asked at the
+    /// moment the pipeline goes live: the static choice, or a pause the
+    /// caller requested through the shared flag in the meantime.
+    pub fn starts_paused(&self) -> bool {
+        starts_paused(
+            self.input_logging_paused,
+            self.input_logging_pause_request.as_deref(),
+        )
     }
 
     /// Reject configurations the pipeline cannot honour. Called by
@@ -165,6 +185,10 @@ impl RecorderConfig {
             self.segment_target,
         )
     }
+}
+
+pub(crate) fn starts_paused(paused: bool, request: Option<&AtomicBool>) -> bool {
+    paused || request.is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
 pub(crate) fn validate_parts(
@@ -218,6 +242,13 @@ impl fmt::Debug for RecorderConfig {
             .field("input_events", &self.input_events)
             .field("capture_window_titles", &self.capture_window_titles)
             .field("input_logging_paused", &self.input_logging_paused)
+            .field(
+                "input_logging_pause_request",
+                &self
+                    .input_logging_pause_request
+                    .as_ref()
+                    .map(|flag| flag.load(Ordering::Acquire)),
+            )
             .field("segment_target", &self.segment_target)
             .field("on_sealed", &self.on_sealed.is_some())
             .finish_non_exhaustive()
@@ -250,6 +281,21 @@ mod tests {
             validate_parts(30, None, CodecChoice::H264, Some((1921, 1080)), HNS_PER_SEC).is_err()
         );
         assert!(validate_parts(30, None, CodecChoice::H264, None, HNS_PER_SEC / 2).is_err());
+    }
+
+    #[test]
+    fn a_pause_requested_while_starting_is_seen_when_the_pipeline_goes_live() {
+        assert!(!starts_paused(false, None));
+        // The caller keeps the flag and flips it while `start` is running.
+        let request = AtomicBool::new(false);
+        assert!(!starts_paused(false, Some(&request)));
+        request.store(true, Ordering::Release);
+        assert!(starts_paused(false, Some(&request)));
+        request.store(false, Ordering::Release);
+        assert!(!starts_paused(false, Some(&request)));
+        // The static choice still works on its own.
+        assert!(starts_paused(true, None));
+        assert!(starts_paused(true, Some(&request)));
     }
 
     #[test]

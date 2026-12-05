@@ -401,8 +401,14 @@ mod win {
         if let Some(g) = audio_go {
             let _ = g.send(clock);
         }
-        let (logging, paused_event) =
-            initial_input_logging(cfg.input_events, cfg.input_logging_paused, clock.now());
+        // Asked here, not earlier: a pause the caller requested while the
+        // devices were coming up is honoured before any input is recorded.
+        // (`cfg` is partly moved by now, hence the free function.)
+        let paused = crate::config::starts_paused(
+            cfg.input_logging_paused,
+            cfg.input_logging_pause_request.as_deref(),
+        );
+        let (logging, paused_event) = initial_input_logging(cfg.input_events, paused, clock.now());
         let input_enabled = Arc::new(AtomicBool::new(logging));
         let mut input_thread = None;
         // Before the input thread exists, so nothing can precede it.

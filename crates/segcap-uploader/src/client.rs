@@ -208,10 +208,23 @@ pub async fn enroll(
         .json(&serde_json::json!({"name": name, "os_version": os_version}))
         .send()
         .await?;
-    if resp.status().as_u16() != 201 {
+    let status = resp.status();
+    if status.is_success() && status.as_u16() != 201 {
+        // A success body can hold a device token: it is never copied into
+        // an error, which may be shown or logged.
+        return Err(ApiError::Protocol(format!(
+            "expected 201 Created for an enrollment, got {}",
+            status.as_u16()
+        )));
+    }
+    if !status.is_success() {
         return Err(server_error(resp).await);
     }
-    Ok(resp.json().await?)
+    // A body that does not parse is reported without its content, for the
+    // same reason.
+    let body = resp.bytes().await?;
+    serde_json::from_slice(&body)
+        .map_err(|_| ApiError::Protocol("the enrollment response was not understood".into()))
 }
 
 /// Default for [`ApiClient::with_stall_timeout`].
