@@ -3,7 +3,8 @@
 //!
 //! 1. `HeadObject` both uploaded objects: sizes must be within the caps
 //!    and equal the registered sizes. Nothing is downloaded before that.
-//! 2. Copy both objects to their `verified/` keys (see [`crate::storage`]).
+//! 2. Copy both objects to their `verified/` keys, which are specific to
+//!    this upload attempt (see [`crate::storage`]).
 //!    Everything below reads the copies, so the bytes that pass are exactly
 //!    the bytes that are served, whatever a client does with an old
 //!    presigned URL afterwards.
@@ -12,8 +13,9 @@
 //! 4. Probe the fMP4 (pluggable [`SegmentProber`]): every byte must belong
 //!    to the init section or a complete fragment, fragment ranges must tile
 //!    the file, at most [`MAX_FRAGMENTS`] fragments of at most
-//!    [`MAX_FRAGMENT_HNS`] each, and probed start/duration must match
-//!    `info` within one 90 kHz tick.
+//!    [`MAX_FRAGMENT_HNS`] each, probed start/duration must match `info`
+//!    within one 90 kHz tick, and no time may exceed [`MAX_START_HNS`] /
+//!    [`MAX_SEGMENT_DURATION_HNS`].
 //! 5. Record init length, fragment ranges and probe facts for the playlist,
 //!    then delete the uploaded originals.
 //!
@@ -36,8 +38,20 @@ use uuid::Uuid;
 /// ticks, so they are compared with the client's values using this slack.
 pub const TIME_TOLERANCE_HNS: i64 = 112;
 
-/// Most fragments one segment may hold.
-pub const MAX_FRAGMENTS: usize = 10_000;
+/// Most fragments one segment may hold. A regular 4 s segment has 4 (one
+/// per 1 s GOP); 600 leaves room for long segments (10 minutes at that
+/// rate) while keeping a segment's playlist entry and its `fragments` row
+/// small.
+pub const MAX_FRAGMENTS: usize = 600;
+
+/// Longest segment accepted, as claimed in `info` and as probed. Far above
+/// anything the recorder writes; it exists so no duration the server
+/// stores can be absurd (the playlist derives gap lengths from them).
+pub const MAX_SEGMENT_DURATION_HNS: Hns = 3600 * HNS_PER_SEC;
+
+/// Latest start time accepted (10 years of session time), as claimed in
+/// `info` and as probed.
+pub const MAX_START_HNS: Hns = 10 * 365 * 24 * 3600 * HNS_PER_SEC;
 
 /// Longest fragment accepted. The playlist's constant
 /// `#EXT-X-TARGETDURATION` is derived from it, so a longer fragment could
@@ -149,13 +163,17 @@ pub async fn verify_segment(
         return Ok(Verdict::Skipped);
     }
     let info = row.info.context("uploaded segment without info")?.0;
+    let upload_id = row
+        .upload_id
+        .clone()
+        .context("uploaded segment without upload id")?;
     let events = EventsExpect {
         size: row.events_size.unwrap_or(0).max(0) as u64,
         sha256: row.events_sha256.unwrap_or_default(),
     };
     let sid = SessionId(session);
 
-    let checked = check(state, sid, index, &info, &events).await?;
+    let checked = check(state, sid, index, &upload_id, &info, &events).await?;
     let verdict = match checked {
         Ok(report) => {
             let probe_json = serde_json::json!({
@@ -184,7 +202,7 @@ pub async fn verify_segment(
             .bind(report.start_hns)
             .bind(report.duration_hns)
             .bind(probe_json)
-            .bind(&row.upload_id)
+            .bind(&upload_id)
             .execute(&state.db)
             .await?;
             if done.rows_affected() != 1 {
@@ -198,12 +216,21 @@ pub async fn verify_segment(
             Verdict::Verified
         }
         Err(failure) => {
-            if mark_failed(state, session, index, failure.code, &failure.reason).await? {
-                state
-                    .storage
-                    .delete(&verified_segment_key(sid, index))
-                    .await;
-                state.storage.delete(&verified_events_key(sid, index)).await;
+            // The copies belong to this upload alone (their keys carry
+            // its tag), so deleting them cannot touch a later upload of the
+            // same segment, even one already verified by the time the
+            // deletes land. The verdict is likewise tied to this upload.
+            let marked = mark_failed(
+                &state.db,
+                session,
+                index,
+                Some(&upload_id),
+                failure.code,
+                &failure.reason,
+            )
+            .await?;
+            if marked.is_some() {
+                delete_verified_copies(state, sid, index, &upload_id).await;
             }
             tracing::warn!(%session, index, code = failure.code.as_str(), reason = %failure.reason, "segment failed verification");
             Verdict::Failed(failure)
@@ -212,26 +239,46 @@ pub async fn verify_segment(
     Ok(verdict)
 }
 
-/// Record a definite verdict. Returns whether the row changed (it must
-/// still be `uploaded`).
-pub async fn mark_failed(
-    state: &AppState,
+/// Record a definite verdict. The row must still be `uploaded` and, if
+/// `upload_id` is given, still hold that upload. Returns the upload id of
+/// the row that was marked, or `None` if nothing changed.
+pub async fn mark_failed<'e>(
+    db: impl sqlx::PgExecutor<'e>,
     session: Uuid,
     index: SegmentIndex,
+    upload_id: Option<&str>,
     code: FailCode,
     reason: &str,
-) -> anyhow::Result<bool> {
-    let r = sqlx::query(
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
         "UPDATE segments SET state = 'failed', error = $3, error_code = $4, updated_at = now()
-          WHERE session_id = $1 AND idx = $2 AND state = 'uploaded'",
+          WHERE session_id = $1 AND idx = $2 AND state = 'uploaded'
+            AND ($5::TEXT IS NULL OR upload_id = $5)
+      RETURNING COALESCE(upload_id, '')",
     )
     .bind(session)
     .bind(index as i32)
     .bind(reason)
     .bind(code.as_str())
-    .execute(&state.db)
-    .await?;
-    Ok(r.rows_affected() == 1)
+    .bind(upload_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// Best-effort removal of the verified copies of one rejected upload.
+pub async fn delete_verified_copies(
+    state: &AppState,
+    session: SessionId,
+    index: SegmentIndex,
+    upload_id: &str,
+) {
+    let storage = &state.storage;
+    storage
+        .delete(&verified_segment_key(session, index, upload_id))
+        .await;
+    storage
+        .delete(&verified_events_key(session, index, upload_id))
+        .await;
 }
 
 struct EventsExpect {
@@ -304,14 +351,15 @@ async fn check(
     state: &AppState,
     session: SessionId,
     index: SegmentIndex,
+    upload_id: &str,
     info: &SegmentInfo,
     events: &EventsExpect,
 ) -> anyhow::Result<Result<ProbeReport, Failure>> {
     let limits = &state.config.limits;
     let (key, ekey) = (segment_key(session, index), events_key(session, index));
     let (vkey, vekey) = (
-        verified_segment_key(session, index),
-        verified_events_key(session, index),
+        verified_segment_key(session, index, upload_id),
+        verified_events_key(session, index, upload_id),
     );
 
     // Sizes first: nothing is copied or read unless both are acceptable.
@@ -442,7 +490,13 @@ fn check_layout(r: &ProbeReport, info: &SegmentInfo) -> Result<(), String> {
         if f.duration_hns <= 0 {
             return Err(format!("fragment {i} has no duration"));
         }
-        expect += f.len;
+        if !(0..=MAX_START_HNS + MAX_SEGMENT_DURATION_HNS).contains(&f.start_hns) {
+            return Err(format!(
+                "fragment {i} starts at {} HNS, outside the accepted range",
+                f.start_hns
+            ));
+        }
+        expect = expect.saturating_add(f.len);
     }
     if expect != r.complete_len {
         return Err(format!(
@@ -450,13 +504,26 @@ fn check_layout(r: &ProbeReport, info: &SegmentInfo) -> Result<(), String> {
             r.complete_len
         ));
     }
-    if (r.start_hns - info.start_hns).abs() > TIME_TOLERANCE_HNS {
+    if r.start_hns > MAX_START_HNS {
+        return Err(format!(
+            "file starts at {} HNS, later than the {MAX_START_HNS} HNS limit",
+            r.start_hns
+        ));
+    }
+    if r.duration_hns > MAX_SEGMENT_DURATION_HNS {
+        return Err(format!(
+            "file covers {} HNS, longer than the {MAX_SEGMENT_DURATION_HNS} HNS limit",
+            r.duration_hns
+        ));
+    }
+    let tolerance = TIME_TOLERANCE_HNS.unsigned_abs();
+    if r.start_hns.abs_diff(info.start_hns) > tolerance {
         return Err(format!(
             "start time mismatch: file starts at {} HNS, client says {}",
             r.start_hns, info.start_hns
         ));
     }
-    if (r.duration_hns - info.duration_hns).abs() > TIME_TOLERANCE_HNS {
+    if r.duration_hns.abs_diff(info.duration_hns) > tolerance {
         return Err(format!(
             "duration mismatch: file covers {} HNS, client says {}",
             r.duration_hns, info.duration_hns
@@ -522,6 +589,52 @@ mod tests {
             .unwrap_err()
             .reason
             .contains("duration"));
+    }
+
+    #[test]
+    fn rejects_times_over_the_caps() {
+        let data = synth::simple_segment(2, 30, 10, 0);
+        let good = scan(&mut Cursor::new(&data)).unwrap().into_probe_report();
+
+        // Even when the client's info agrees with the file.
+        for (start, duration) in [
+            (MAX_START_HNS + 1, good.duration_hns),
+            (i64::MAX, good.duration_hns),
+            (good.start_hns, MAX_SEGMENT_DURATION_HNS + 1),
+            (good.start_hns, i64::MAX),
+            (i64::MAX, i64::MAX),
+        ] {
+            let mut r = good.clone();
+            r.start_hns = start;
+            r.duration_hns = duration;
+            let info = info_for(&data, &r);
+            let e = check_report(&r, &info).unwrap_err();
+            assert_eq!(e.code, FailCode::Malformed, "{e:?}");
+        }
+
+        // A fragment far in the future inside an otherwise modest report.
+        let mut r = good.clone();
+        r.fragment_ranges[1].start_hns = i64::MAX;
+        let info = info_for(&data, &r);
+        let e = check_report(&r, &info).unwrap_err();
+        assert_eq!(e.code, FailCode::Malformed, "{e:?}");
+        assert!(e.reason.contains("fragment 1"), "{e:?}");
+
+        // Extreme disagreement must not overflow the comparison.
+        let mut info = info_for(&data, &good);
+        info.start_hns = i64::MIN;
+        info.duration_hns = i64::MIN;
+        assert!(check_report(&good, &info).is_err());
+
+        // The caps themselves are fine.
+        let mut r = good;
+        let shift = MAX_START_HNS - r.start_hns;
+        r.start_hns += shift;
+        for f in &mut r.fragment_ranges {
+            f.start_hns += shift;
+        }
+        let info = info_for(&data, &r);
+        assert!(check_report(&r, &info).is_ok());
     }
 
     #[test]

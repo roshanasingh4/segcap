@@ -216,6 +216,8 @@ pub struct SegmentView {
     pub verified_at: Option<DateTime<Utc>>,
 }
 
+/// A segment as the detail view needs it. The fragment list is only
+/// counted, in the database, never loaded.
 #[derive(sqlx::FromRow)]
 struct SegmentDbRow {
     idx: i32,
@@ -227,16 +229,31 @@ struct SegmentDbRow {
     recovered: bool,
     error: Option<String>,
     error_code: Option<String>,
-    gap_hns: Option<i64>,
-    init_len: Option<i64>,
-    fragments: Option<SqlJson<Vec<FragmentInfo>>>,
+    fragment_count: Option<i32>,
     probe: Option<serde_json::Value>,
     uploaded_at: Option<DateTime<Utc>>,
     verified_at: Option<DateTime<Utc>>,
 }
 
 const SEGMENTS_SQL: &str = "SELECT idx, state, start_hns, duration_hns, size_bytes, sha256,
-        recovered, error, error_code, gap_hns, init_len, fragments, probe, uploaded_at, verified_at
+        recovered, error, error_code,
+        CASE WHEN jsonb_typeof(fragments) = 'array'
+             THEN jsonb_array_length(fragments) END AS fragment_count,
+        probe, uploaded_at, verified_at
+   FROM segments WHERE session_id = $1 ORDER BY idx";
+
+/// A segment as the playlist needs it.
+#[derive(sqlx::FromRow)]
+struct PlaylistDbRow {
+    idx: i32,
+    state: String,
+    duration_hns: Option<i64>,
+    gap_hns: Option<i64>,
+    init_len: Option<i64>,
+    fragments: Option<SqlJson<Vec<FragmentInfo>>>,
+}
+
+const PLAYLIST_SQL: &str = "SELECT idx, state, duration_hns, gap_hns, init_len, fragments
    FROM segments WHERE session_id = $1 ORDER BY idx";
 
 impl From<&SegmentDbRow> for SegmentView {
@@ -252,7 +269,7 @@ impl From<&SegmentDbRow> for SegmentView {
             recovered: r.recovered,
             error: r.error.clone(),
             error_code: r.error_code.clone(),
-            fragment_count: r.fragments.as_ref().map(|f| f.0.len()),
+            fragment_count: r.fragment_count.map(|n| n.max(0) as usize),
             width: p("width").and_then(|v| v.as_u64()).map(|v| v as u32),
             height: p("height").and_then(|v| v.as_u64()).map(|v| v as u32),
             has_audio: p("has_audio").and_then(|v| v.as_bool()),
@@ -338,7 +355,7 @@ pub async fn playlist(
     .await?;
     let (sess_state, target, segment_count) =
         sess.ok_or_else(|| ApiError::not_found("session not found"))?;
-    let rows: Vec<SegmentDbRow> = sqlx::query_as(SEGMENTS_SQL)
+    let rows: Vec<PlaylistDbRow> = sqlx::query_as(PLAYLIST_SQL)
         .bind(id)
         .fetch_all(&state.db)
         .await?;
@@ -347,7 +364,7 @@ pub async fn playlist(
         .map(|r| PlaylistSegment {
             index: r.idx as u32,
             state: SegState::parse(&r.state).unwrap_or(SegState::Pending),
-            init_len: r.init_len.map(|v| v as u64),
+            init_len: r.init_len.map(|v| v.max(0) as u64),
             fragments: r.fragments.map(|f| f.0).unwrap_or_default(),
             gap_hns: r.gap_hns,
             client_duration_hns: r.duration_hns,
@@ -395,18 +412,19 @@ pub async fn segment_media(
 ) -> ApiResult<Response> {
     let id = parse_session_id(&raw_id)?;
     let index = parse_index(raw_index)?;
-    let seg_state: Option<String> =
-        sqlx::query_scalar("SELECT state FROM segments WHERE session_id = $1 AND idx = $2")
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT state, upload_id FROM segments WHERE session_id = $1 AND idx = $2")
             .bind(id)
             .bind(index as i32)
             .fetch_optional(&state.db)
             .await?;
-    if seg_state.as_deref() != Some("verified") {
-        return Err(ApiError::not_found("no verified segment with this index"));
-    }
+    let upload_id = match row {
+        Some((s, Some(upload_id))) if s == "verified" => upload_id,
+        _ => return Err(ApiError::not_found("no verified segment with this index")),
+    };
     let url = state
         .storage
-        .presign_get(&verified_segment_key(SessionId(id), index))
+        .presign_get(&verified_segment_key(SessionId(id), index, &upload_id))
         .await?;
     let location = HeaderValue::try_from(url).map_err(ApiError::internal)?;
     Ok((
@@ -469,20 +487,22 @@ pub async fn segment_events(
 ) -> ApiResult<Response> {
     let id = parse_session_id(&raw_id)?;
     let index = parse_index(raw_index)?;
-    let row: Option<(String, Option<i64>)> = sqlx::query_as(
-        "SELECT state, events_size FROM segments WHERE session_id = $1 AND idx = $2",
+    let row: Option<(String, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT state, events_size, upload_id FROM segments WHERE session_id = $1 AND idx = $2",
     )
     .bind(id)
     .bind(index as i32)
     .fetch_optional(&state.db)
     .await?;
-    let size = match row {
-        Some((s, size)) if s == "verified" => size.unwrap_or(0).max(0) as u64,
+    let (size, upload_id) = match row {
+        Some((s, size, Some(upload_id))) if s == "verified" => {
+            (size.unwrap_or(0).max(0) as u64, upload_id)
+        }
         _ => return Err(ApiError::not_found("no verified events for this segment")),
     };
     let body = state
         .storage
-        .get_stream(&verified_events_key(SessionId(id), index))
+        .get_stream(&verified_events_key(SessionId(id), index, &upload_id))
         .await?
         .ok_or_else(|| ApiError::internal("verified events object is missing"))?;
     let stream = JsonLinesToArray::new(body, size, id, index).into_stream();

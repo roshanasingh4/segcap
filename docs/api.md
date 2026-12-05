@@ -130,16 +130,23 @@ Body:
   events, last heartbeat)
 - `GET /v1/sessions/{id}/playlist.m3u8` → HLS media playlist over verified
   segments. Each segment is self-contained fMP4: the playlist uses
-  `#EXT-X-MAP:URI="<presigned>",BYTERANGE="<init_len>@0"` per segment and
-  `#EXT-X-BYTERANGE` for its fragments, presigned GET URLs, `#EXT-X-GAP` for
-  `lost` segments, `#EXT-X-PLAYLIST-TYPE:EVENT` while recording and
-  `#EXT-X-ENDLIST` once stopped/interrupted and all segments are final.
+  `#EXT-X-MAP:URI="segments/<index>/media",BYTERANGE="<init_len>@0"` per
+  segment and `#EXT-X-BYTERANGE` for its fragments, `#EXT-X-GAP` for `lost`
+  segments, and is always `#EXT-X-PLAYLIST-TYPE:EVENT`. Media URIs are
+  stable paths relative to the playlist, never presigned URLs, so the
+  playlist text does not change between requests and its links do not
+  expire. `#EXT-X-ENDLIST` is added once the session is stopped or
+  interrupted, the client has reported its `segment_count`, and all of
+  those segments are final.
   An EVENT playlist is append-only, so it lists only the contiguous prefix
   of final (`verified` or `lost`) segments: if segment 5 verifies before 4,
   neither 5 nor anything after it appears until 4 is final. Every segment
   file has its own init section, so each one after the first is preceded by
-  `#EXT-X-DISCONTINUITY`. Presigned URLs in the playlist expire; players
-  reload the playlist to get fresh ones.
+  `#EXT-X-DISCONTINUITY`. Full rules are under "Response shapes".
+- `GET /v1/sessions/{id}/segments/{index}/media` → `302 Found` to a
+  short-lived presigned GET of the verified copy (`Cache-Control:
+  no-store`). This is the route the playlist's media URIs point to; players
+  send `Range` requests, which the redirect and the storage host honour.
 - `GET /v1/sessions/{id}/segments/{index}/events` → JSON array of `InputEvent`
 - `GET /v1/devices` → devices with last heartbeat
 
@@ -195,7 +202,11 @@ contract above. Fields may be added; clients must ignore unknown fields.
   `{"state": "stopped", "segment_count": 12}`. It is fixed once set
   (`409` for a different value), `400 invalid` if a segment with a higher
   index already exists, and afterwards any index at or above it is
-  rejected. It lets the playlist end at a trailing lost segment.
+  rejected. The playlist ends (`#EXT-X-ENDLIST`) only after the count is
+  set: without it the server cannot know that no further segment will be
+  registered. A client that reaches a final state before its last segment
+  is sealed sends the state first and repeats it with `segment_count` once
+  the count is known.
 
 ### Limits
 
@@ -207,6 +218,8 @@ Defaults; each is configurable (see `docs/deploy.md`).
 | Events file | 64 MiB | `413 limit_exceeded` at start |
 | Parts per upload | 1000 | `413 limit_exceeded` at start (raise `part_size`) |
 | Segment index | 999999 | `400 invalid` |
+| `info.duration_hns` | 36000000000 (1 hour, fixed) | `400 invalid` at start |
+| `info.start_hns` | 3153600000000000 (10 years, fixed) | `400 invalid` at start |
 | Segments per session | 100000 | `429 limit_exceeded` |
 | New sessions per device per 24 h | 500 | `429 limit_exceeded` (re-registering an existing session is always allowed) |
 | Events per session | 100000 | `429 limit_exceeded` |
@@ -215,9 +228,17 @@ Defaults; each is configurable (see `docs/deploy.md`).
 | Concurrent requests per process | 512 | `503 unavailable` |
 | Request deadline | 30 s | `503 unavailable` |
 
-The verifier also enforces limits on what a file contains: at most 10000
+The verifier also enforces limits on what a file contains: at most 600
 fragments and no fragment longer than 12 s. A file over either limit is
-`failed` with `error_code: "limit_exceeded"`.
+`failed` with `error_code: "limit_exceeded"`. The duration and start caps
+above apply to the probed values too: a file that covers more than 1 hour,
+or whose start (or any fragment's start) lies beyond the 10 year cap, is
+`failed` with `error_code: "malformed"`.
+
+The playlist bounds gap lengths on its own as well, whatever is stored: one
+lost segment's gap, and the hole shared by a run of lost segments, is at
+most 1 hour, and all gaps of one playlist together at most 24 hours (gaps
+past that have length zero).
 
 ### Verification failures
 
@@ -228,7 +249,7 @@ segment status then carries an `error_code`:
 |---|---|
 | `size_mismatch` | A stored object's size differs from the declared size |
 | `checksum_mismatch` | A SHA-256 differs from the declared one |
-| `malformed` | The file is not a valid fMP4 segment, its probe disagrees with `info`, or it repeatedly crashed the verifier |
+| `malformed` | The file is not a valid fMP4 segment, its probe disagrees with `info`, its times exceed the duration or start cap, or it repeatedly crashed or hung the verifier |
 | `limit_exceeded` | Too many fragments, or a fragment longer than 12 s |
 
 Transient trouble (storage or database unavailable, a worker restart) never
@@ -340,7 +361,7 @@ gap-000001-0.mp4
 ...
 #EXT-X-ENDLIST
 ```
-Rules (these supersede the playlist paragraph under "Read routes"):
+Rules:
 
 - Append-only: every rendering starts with the previous one; only
   `#EXT-X-ENDLIST` is ever added at the end. A property test in
@@ -359,13 +380,16 @@ Rules (these supersede the playlist paragraph under "Read routes"):
   remainder. A run of lost segments is published once the next segment is
   verified (the hole between its neighbours' probed times is split evenly
   across the run) or, when the run is at the end, once the session has
-  ended (the client's declared duration, else `segment_target_hns`). A
-  gap's duration is stored when first published and never recomputed.
+  ended and declared its `segment_count` (the client's declared duration,
+  else `segment_target_hns`). A gap's duration is stored when first
+  published and never recomputed. Gap lengths are bounded: at most 1 hour
+  per lost segment and per shared hole, 24 hours per playlist.
 - A leading gap (segment 0 lost) is published together with the first
   verified segment, and that segment's `#EXT-X-MAP` is declared before the
   gap, so every entry has a map.
-- `#EXT-X-ENDLIST` appears once the session is `stopped` or `interrupted`
-  and every segment is final; with a declared `segment_count`, every index
-  below it must be final.
+- `#EXT-X-ENDLIST` appears once the session is `stopped` or `interrupted`,
+  its `segment_count` has been declared, and every index below the count
+  is final. Never without a `segment_count`: until then more segments may
+  be registered, and an ended playlist must not grow.
 - Browser players fetch media from the storage host, so the bucket needs a
   CORS rule (see `docs/deploy.md`).

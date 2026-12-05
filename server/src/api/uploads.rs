@@ -17,6 +17,7 @@ use crate::config::Limits;
 use crate::error::{ApiError, ApiResult};
 use crate::jobs::{enqueue_verify, VerifyPayload};
 use crate::storage::{events_key, segment_key, CompleteError};
+use crate::verify::{MAX_SEGMENT_DURATION_HNS, MAX_START_HNS};
 use crate::AppState;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -121,6 +122,16 @@ fn validate_start(
     }
     if info.duration_hns < 0 || info.start_hns < 0 {
         return Err(ApiError::invalid("start_hns and duration_hns must be >= 0"));
+    }
+    if info.duration_hns > MAX_SEGMENT_DURATION_HNS {
+        return Err(ApiError::invalid(format!(
+            "duration_hns must be at most {MAX_SEGMENT_DURATION_HNS} (1 hour)"
+        )));
+    }
+    if info.start_hns > MAX_START_HNS {
+        return Err(ApiError::invalid(format!(
+            "start_hns must be at most {MAX_START_HNS} (10 years)"
+        )));
     }
     if info.size_bytes > limits.max_segment_bytes {
         return Err(ApiError::too_large(format!(

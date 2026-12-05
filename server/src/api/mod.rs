@@ -144,7 +144,8 @@ pub fn router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::any())
         .allow_methods([Method::GET, Method::OPTIONS])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        // Range: players fetch fragments of the media route by byte range.
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
         .max_age(Duration::from_secs(3600));
 
     let mut app = Router::new()

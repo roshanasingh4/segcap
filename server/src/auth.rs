@@ -24,6 +24,14 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 const TOKEN_PREFIX: &str = "sct_";
+/// Length of a device token: the prefix plus 32 bytes in unpadded base64.
+const TOKEN_LEN: usize = TOKEN_PREFIX.len() + 43;
+
+/// Whether `token` has the shape of a device token. Not a secret check:
+/// it only keeps anything else from costing a database query.
+fn looks_like_device_token(token: &str) -> bool {
+    token.len() == TOKEN_LEN && token.starts_with(TOKEN_PREFIX)
+}
 
 /// A fresh device token: prefix + 32 random bytes, base64url.
 pub fn generate_token() -> String {
@@ -76,6 +84,9 @@ pub struct DeviceAuth {
 }
 
 async fn device_from_token(token: &str, state: &AppState) -> Result<Option<Uuid>, ApiError> {
+    if !looks_like_device_token(token) {
+        return Ok(None);
+    }
     // One round trip: resolve the token and touch last_seen_at (at most every
     // 30 s, to avoid a write per request).
     let id = sqlx::query_scalar(
@@ -152,7 +163,18 @@ mod tests {
         let b = generate_token();
         assert_ne!(a, b);
         assert!(a.starts_with(TOKEN_PREFIX));
-        assert_eq!(a.len(), TOKEN_PREFIX.len() + 43);
+        assert_eq!(a.len(), TOKEN_LEN);
+    }
+
+    #[test]
+    fn token_shape() {
+        assert!(looks_like_device_token(&generate_token()));
+        let t = generate_token();
+        assert!(!looks_like_device_token(&t[..t.len() - 1]));
+        assert!(!looks_like_device_token(&format!("{t}x")));
+        assert!(!looks_like_device_token(&t.replacen("sct_", "xct_", 1)));
+        assert!(!looks_like_device_token(""));
+        assert!(!looks_like_device_token("viewer-token"));
     }
 
     #[test]

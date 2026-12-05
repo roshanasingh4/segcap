@@ -24,6 +24,17 @@
 //!   them, and later renderings use the stored value. A gap is cut into
 //!   [`GAP_PIECE_HNS`] pieces plus a remainder, a function of its own
 //!   duration only.
+//! - Gap lengths derive from client-influenced numbers (a lost segment's
+//!   claimed duration, the distance between two probed starts), so they are
+//!   bounded here whatever the database holds: one gap, and the hole shared
+//!   by a run of lost segments, is at most [`MAX_GAP_HNS`], and all gaps of
+//!   a playlist together at most [`MAX_TOTAL_GAP_HNS`]. Both limits are
+//!   applied in playlist order to final values only, so they cannot change
+//!   an entry that was already published. All time arithmetic saturates.
+//! - `#EXT-X-ENDLIST` is written only once the session has ended, the
+//!   client has reported its `segment_count`, and every one of those
+//!   segments is listed. Without the count the server cannot know that no
+//!   further segment will arrive, and an ended playlist must never grow.
 //! - A leading gap (segment 0 lost) has no previous `#EXT-X-MAP` to belong
 //!   to, so it is published only together with the first verified segment,
 //!   whose map is declared before the gap.
@@ -47,6 +58,15 @@ pub const TARGET_DURATION_SECS: i64 = 12;
 
 /// Gaps are listed in pieces of this length plus a shorter remainder.
 pub const GAP_PIECE_HNS: Hns = 10 * HNS_PER_SEC;
+
+/// Longest gap listed for one lost segment, and for the hole shared by one
+/// run of lost segments. Longer ones are cut to this.
+pub const MAX_GAP_HNS: Hns = 3600 * HNS_PER_SEC;
+
+/// Most gap time one playlist lists in total; later gaps get length zero.
+/// Bounds the size of the playlist (at most 8640 full gap pieces plus one
+/// remainder per lost segment) no matter how many holes a session has.
+pub const MAX_TOTAL_GAP_HNS: Hns = 24 * MAX_GAP_HNS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SegState {
@@ -90,8 +110,8 @@ pub struct PlaylistInput<'a> {
     /// Session is `stopped` or `interrupted`.
     pub ended: bool,
     /// Segments the session produced, as reported with its final state.
-    /// Without it, an ended session is taken to have exactly the segments
-    /// the server knows about.
+    /// Until it is known the playlist stays open (no `#EXT-X-ENDLIST`, no
+    /// trailing gap): more segments may still be registered.
     pub segment_count: Option<u32>,
     /// Fallback gap length for a trailing lost segment with no duration.
     pub segment_target_hns: Hns,
@@ -115,7 +135,14 @@ fn first_start(s: &PlaylistSegment) -> Option<Hns> {
 }
 
 fn end_of(s: &PlaylistSegment) -> Option<Hns> {
-    s.fragments.last().map(|f| f.start_hns + f.duration_hns)
+    s.fragments
+        .last()
+        .map(|f| f.start_hns.saturating_add(f.duration_hns))
+}
+
+/// A lost segment's stored gap, bounded like a freshly computed one.
+fn stored_gap(s: &PlaylistSegment) -> Option<Hns> {
+    s.gap_hns.map(|g| g.clamp(0, MAX_GAP_HNS))
 }
 
 fn is_listable(s: &PlaylistSegment) -> bool {
@@ -127,18 +154,13 @@ fn is_listable(s: &PlaylistSegment) -> bool {
 pub fn render(input: &PlaylistInput<'_>, media_uri: impl Fn(SegmentIndex) -> String) -> Rendered {
     let by_index: BTreeMap<SegmentIndex, &PlaylistSegment> =
         input.segments.iter().map(|s| (s.index, s)).collect();
-    let final_count: Option<u32> = input.ended.then(|| {
-        input.segment_count.unwrap_or_else(|| {
-            by_index
-                .keys()
-                .next_back()
-                .map_or(0, |&i| i.saturating_add(1))
-        })
-    });
+    // Known only once the session ended and the client reported its count.
+    let final_count: Option<u32> = input.segment_count.filter(|_| input.ended);
 
     let mut entries: Vec<Entry<'_>> = Vec::new();
     let mut new_gaps = Vec::new();
     let mut prev_end: Hns = 0;
+    let mut gap_budget: Hns = MAX_TOTAL_GAP_HNS;
     let mut complete = false;
     let mut pos: SegmentIndex = 0;
     loop {
@@ -153,30 +175,38 @@ pub fn render(input: &PlaylistInput<'_>, media_uri: impl Fn(SegmentIndex) -> Str
             SegState::Verified if is_listable(seg) => {
                 entries.push(Entry::Media(seg));
                 prev_end = end_of(seg).unwrap_or(prev_end);
-                pos += 1;
+                let Some(next_pos) = pos.checked_add(1) else {
+                    break;
+                };
+                pos = next_pos;
             }
             SegState::Lost => {
                 let mut run = vec![seg];
-                while let Some(&s) = by_index
-                    .get(&(pos + run.len() as u32))
+                let mut after = pos.checked_add(1);
+                while let Some(&s) = after
+                    .and_then(|a| by_index.get(&a))
                     .filter(|s| s.state == SegState::Lost)
                 {
                     run.push(s);
+                    after = after.and_then(|a| a.checked_add(1));
                 }
-                let after = pos + run.len() as u32;
+                let Some(after) = after else {
+                    break; // the index space is exhausted; nothing can follow
+                };
                 let next = by_index.get(&after).copied().filter(|s| is_listable(s));
-                let durations = if let Some(next) = next {
+                let durations: Vec<Hns> = if let Some(next) = next {
                     // The hole between our neighbours, shared by the run.
-                    let hole = first_start(next).unwrap_or(prev_end) - prev_end;
-                    share_hole(&run, hole.max(0))
+                    let hole = first_start(next)
+                        .unwrap_or(prev_end)
+                        .saturating_sub(prev_end);
+                    share_hole(&run, hole.clamp(0, MAX_GAP_HNS))
                 } else if final_count == Some(after) {
                     run.iter()
                         .map(|s| {
-                            s.gap_hns.unwrap_or_else(|| {
+                            stored_gap(s).unwrap_or_else(|| {
                                 s.client_duration_hns
                                     .filter(|d| *d > 0)
                                     .unwrap_or(input.segment_target_hns)
-                                    .max(0)
                             })
                         })
                         .collect()
@@ -184,6 +214,9 @@ pub fn render(input: &PlaylistInput<'_>, media_uri: impl Fn(SegmentIndex) -> Str
                     break; // wait for the neighbour, so the gap is final
                 };
                 for (s, &d) in run.iter().zip(&durations) {
+                    // In playlist order, so an earlier gap never changes.
+                    let d = d.clamp(0, MAX_GAP_HNS).min(gap_budget);
+                    gap_budget -= d;
                     if s.gap_hns.is_none() {
                         new_gaps.push((s.index, d));
                     }
@@ -191,7 +224,7 @@ pub fn render(input: &PlaylistInput<'_>, media_uri: impl Fn(SegmentIndex) -> Str
                         index: s.index,
                         duration: d,
                     });
-                    prev_end += d;
+                    prev_end = prev_end.saturating_add(d);
                 }
                 pos = after;
             }
@@ -218,7 +251,7 @@ pub fn render(input: &PlaylistInput<'_>, media_uri: impl Fn(SegmentIndex) -> Str
                     map_of = Some(seg.index);
                 }
                 for f in &seg.fragments {
-                    let _ = writeln!(out, "#EXTINF:{},", secs(f.duration_hns));
+                    let _ = writeln!(out, "#EXTINF:{},", secs(f.duration_hns.max(0)));
                     let _ = writeln!(out, "#EXT-X-BYTERANGE:{}@{}", f.len, f.offset);
                     let _ = writeln!(out, "{uri}");
                 }
@@ -234,7 +267,7 @@ pub fn render(input: &PlaylistInput<'_>, media_uri: impl Fn(SegmentIndex) -> Str
                         map_of = Some(next.index);
                     }
                 }
-                for (p, d) in gap_pieces(*duration).into_iter().enumerate() {
+                for (p, d) in gap_pieces(*duration).enumerate() {
                     out.push_str("#EXT-X-GAP\n");
                     let _ = writeln!(out, "#EXTINF:{},", secs(d));
                     let _ = writeln!(out, "gap-{index:06}-{p}.mp4");
@@ -259,13 +292,17 @@ fn write_map(out: &mut String, uri: &str, seg: &PlaylistSegment) {
 /// Durations for a run of lost segments sharing `hole`. Stored durations
 /// are kept; the rest of the hole is split evenly among the others.
 fn share_hole(run: &[&PlaylistSegment], hole: Hns) -> Vec<Hns> {
-    let stored: Hns = run.iter().filter_map(|s| s.gap_hns).sum();
-    let open = run.iter().filter(|s| s.gap_hns.is_none()).count() as Hns;
-    let rest = (hole - stored).max(0);
+    let stored = run
+        .iter()
+        .filter_map(|s| stored_gap(s))
+        .fold(0, Hns::saturating_add);
+    // At least 1: only divided by when some segment has no stored gap.
+    let open = (run.iter().filter(|s| s.gap_hns.is_none()).count() as Hns).max(1);
+    let rest = hole.saturating_sub(stored).max(0);
     let mut k = 0;
     run.iter()
         .map(|s| {
-            s.gap_hns.unwrap_or_else(|| {
+            stored_gap(s).unwrap_or_else(|| {
                 let d = rest / open + Hns::from(k < rest % open);
                 k += 1;
                 d
@@ -274,14 +311,13 @@ fn share_hole(run: &[&PlaylistSegment], hole: Hns) -> Vec<Hns> {
         .collect()
 }
 
-/// [`GAP_PIECE_HNS`] pieces, then the remainder. Empty for zero.
-pub fn gap_pieces(duration: Hns) -> Vec<Hns> {
-    let mut v = vec![GAP_PIECE_HNS; (duration.max(0) / GAP_PIECE_HNS) as usize];
-    let rem = duration.max(0) % GAP_PIECE_HNS;
-    if rem > 0 {
-        v.push(rem);
-    }
-    v
+/// [`GAP_PIECE_HNS`] pieces, then the remainder. Empty for zero or less.
+/// Lazy and clamped to [`MAX_GAP_HNS`]: at most 360 items, nothing
+/// allocated, whatever the argument.
+pub fn gap_pieces(duration: Hns) -> impl Iterator<Item = Hns> {
+    let d = duration.clamp(0, MAX_GAP_HNS);
+    let rem = d % GAP_PIECE_HNS;
+    std::iter::repeat_n(GAP_PIECE_HNS, (d / GAP_PIECE_HNS) as usize).chain((rem > 0).then_some(rem))
 }
 
 fn secs(hns: Hns) -> String {
@@ -338,7 +374,8 @@ mod tests {
         PlaylistInput {
             segments,
             ended,
-            segment_count: None,
+            // What a client reports with the final state.
+            segment_count: ended.then_some(segments.len() as u32),
             segment_target_hns: 4 * S,
         }
     }
@@ -491,9 +528,174 @@ segments/1/media
 
     #[test]
     fn gap_piece_lengths() {
-        assert_eq!(gap_pieces(0), Vec::<Hns>::new());
-        assert_eq!(gap_pieces(GAP_PIECE_HNS), vec![GAP_PIECE_HNS]);
-        assert_eq!(gap_pieces(25 * S), vec![10 * S, 10 * S, 5 * S]);
+        let pieces = |d| gap_pieces(d).collect::<Vec<Hns>>();
+        assert_eq!(pieces(0), Vec::<Hns>::new());
+        assert_eq!(pieces(-5), Vec::<Hns>::new());
+        assert_eq!(pieces(Hns::MIN), Vec::<Hns>::new());
+        assert_eq!(pieces(GAP_PIECE_HNS), vec![GAP_PIECE_HNS]);
+        assert_eq!(pieces(25 * S), vec![10 * S, 10 * S, 5 * S]);
+        // Clamped, and lazy: this would otherwise be 9e11 pieces.
+        assert_eq!(gap_pieces(Hns::MAX).count(), 360);
+        assert_eq!(gap_pieces(Hns::MAX).sum::<Hns>(), MAX_GAP_HNS);
+    }
+
+    #[test]
+    fn no_endlist_without_segment_count() {
+        let mut lost = other(1, SegState::Lost);
+        lost.client_duration_hns = Some(5 * S);
+        let segs = vec![verified(0, 0), lost];
+        let mut inp = input(&segs, true);
+        inp.segment_count = None;
+        let r = render(&inp, uri);
+        assert!(!r.text.contains("ENDLIST"), "{}", r.text);
+        // The trailing gap waits too: segment 2 may still be registered.
+        assert!(!r.text.contains("#EXT-X-GAP"), "{}", r.text);
+        assert!(r.new_gaps.is_empty());
+        assert!(r.text.contains("segments/0/media"));
+
+        // An empty ended session is not complete either until it says so.
+        let mut inp = input(&[], true);
+        inp.segment_count = None;
+        assert_eq!(render(&inp, uri).text, HEADER);
+
+        // A count is ignored while the session is still recording.
+        let mut inp = input(&segs, false);
+        inp.segment_count = Some(2);
+        assert!(!render(&inp, uri).text.contains("ENDLIST"));
+    }
+
+    /// Renders, checks the output is small and came back quickly, and
+    /// returns it.
+    fn render_bounded(inp: &PlaylistInput<'_>) -> Rendered {
+        let t = std::time::Instant::now();
+        let r = render(inp, uri);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        assert!(r.text.len() < 1 << 20, "{} bytes", r.text.len());
+        for (_, d) in &r.new_gaps {
+            assert!((0..=MAX_GAP_HNS).contains(d), "{d}");
+        }
+        r
+    }
+
+    #[test]
+    fn huge_lost_duration_is_clamped() {
+        // The attack: info with an absurd duration, then a tombstone, then
+        // stop. Also with absurd stored values and targets.
+        for (client, stored, target) in [
+            (Some(Hns::MAX), None, 4 * S),
+            (Some(9_000_000_000_000_000_000), None, 4 * S),
+            (None, Some(Hns::MAX), 4 * S),
+            (None, None, Hns::MAX),
+            (Some(Hns::MIN), Some(Hns::MIN), Hns::MIN),
+        ] {
+            let mut lost = other(1, SegState::Lost);
+            lost.client_duration_hns = client;
+            lost.gap_hns = stored;
+            let segs = vec![verified(0, 0), lost];
+            let mut inp = input(&segs, true);
+            inp.segment_target_hns = target;
+            let r = render_bounded(&inp);
+            assert!(r.text.ends_with("#EXT-X-ENDLIST\n"));
+            assert!(r.text.matches("#EXT-X-GAP").count() <= 360);
+        }
+        let mut lost = other(1, SegState::Lost);
+        lost.client_duration_hns = Some(Hns::MAX);
+        let segs = vec![verified(0, 0), lost];
+        let r = render_bounded(&input(&segs, true));
+        assert_eq!(r.new_gaps, vec![(1, MAX_GAP_HNS)]);
+        assert_eq!(r.text.matches("#EXT-X-GAP").count(), 360);
+    }
+
+    /// A verified segment whose fragments start (and end past) i64::MAX.
+    fn far(index: u32) -> PlaylistSegment {
+        let mut seg = verified(index, 0);
+        for f in &mut seg.fragments {
+            f.start_hns = Hns::MAX;
+        }
+        seg
+    }
+
+    #[test]
+    fn huge_starts_and_holes_are_clamped() {
+        // A lost run followed by a segment that starts at the end of time.
+        let segs = vec![
+            verified(0, 0),
+            other(1, SegState::Lost),
+            other(2, SegState::Lost),
+            verified(3, Hns::MAX - 4 * S),
+            other(4, SegState::Lost),
+            // Its fragments end past i64::MAX.
+            far(5),
+            other(6, SegState::Lost),
+        ];
+        let r = render_bounded(&input(&segs, true));
+        // The first hole is cut to an hour and shared, the second is empty,
+        // the trailing one is the session target.
+        assert_eq!(
+            r.new_gaps,
+            vec![
+                (1, MAX_GAP_HNS / 2),
+                (2, MAX_GAP_HNS / 2),
+                (4, 0),
+                (6, 4 * S)
+            ]
+        );
+        assert!(r.text.ends_with("#EXT-X-ENDLIST\n"));
+
+        // Timeline running backwards from the far future, stored gaps that
+        // exceed the hole, a leading gap before a far-future start.
+        let mut a = other(0, SegState::Lost);
+        a.gap_hns = Some(Hns::MAX);
+        let mut b = other(1, SegState::Lost);
+        b.gap_hns = Some(Hns::MAX);
+        let segs = vec![
+            a,
+            b,
+            other(2, SegState::Lost),
+            far(3),
+            other(4, SegState::Lost),
+            verified(5, 0),
+            other(u32::MAX, SegState::Lost),
+        ];
+        let r = render_bounded(&input(&segs, false));
+        assert_eq!(r.new_gaps, vec![(2, 0), (4, 0)]);
+        assert!(r.text.contains("segments/5/media"));
+    }
+
+    #[test]
+    fn index_space_edge_does_not_overflow() {
+        let segs = vec![other(u32::MAX, SegState::Lost)];
+        let mut inp = input(&segs, true);
+        inp.segment_count = Some(u32::MAX);
+        assert_eq!(render_bounded(&inp).text, HEADER);
+    }
+
+    #[test]
+    fn total_gap_time_is_bounded() {
+        // Alternating lost and verified segments, each hole over an hour:
+        // only MAX_TOTAL_GAP_HNS of gaps is listed, the rest have length 0.
+        let n = 200u32;
+        let mut segs = Vec::new();
+        let mut t = 0;
+        for i in 0..n {
+            segs.push(other(2 * i, SegState::Lost));
+            t += 2 * MAX_GAP_HNS;
+            segs.push(verified(2 * i + 1, t));
+        }
+        let r = render_bounded(&input(&segs, true));
+        let total: Hns = r.new_gaps.iter().map(|g| g.1).sum();
+        assert_eq!(total, MAX_TOTAL_GAP_HNS);
+        assert_eq!(r.new_gaps.len(), n as usize);
+        assert_eq!(r.text.matches("#EXT-X-GAP").count(), 24 * 360);
+        assert!(r.text.ends_with("#EXT-X-ENDLIST\n"));
+
+        // Stored and re-rendered: identical.
+        for (i, d) in &r.new_gaps {
+            segs[*i as usize].gap_hns = Some(*d);
+        }
+        let again = render_bounded(&input(&segs, true));
+        assert_eq!(again.text, r.text);
+        assert!(again.new_gaps.is_empty());
     }
 
     // ---- property test: append-only over random histories ----
@@ -525,15 +727,24 @@ segments/1/media
 
     /// Apply one random transition the server allows. Returns false if
     /// nothing could change any more.
-    fn step(rng: &mut StdRng, segs: &mut [Model], ended: &mut bool) -> bool {
+    ///
+    /// `counted`: the client has reported the session's segment count. That
+    /// happens with the final state or, if segments were still being sealed
+    /// then, some time after it.
+    fn step(rng: &mut StdRng, segs: &mut [Model], ended: &mut bool, counted: &mut bool) -> bool {
         let open: Vec<usize> = (0..segs.len())
             .filter(|&i| !matches!(segs[i].seg.state, SegState::Verified | SegState::Lost))
             .collect();
-        if open.is_empty() && *ended {
+        if open.is_empty() && *ended && *counted {
             return false;
         }
         if !*ended && (open.is_empty() || rng.random_ratio(1, 20)) {
             *ended = true;
+            *counted = rng.random_ratio(1, 2);
+            return true;
+        }
+        if *ended && !*counted && (open.is_empty() || rng.random_ratio(1, 4)) {
+            *counted = true;
             return true;
         }
         let i = open[rng.random_range(0..open.len())];
@@ -582,6 +793,7 @@ segments/1/media
                 }
             }
             let mut ended = false;
+            let mut counted = false;
             let mut prev = String::new();
             let mut steps = 0;
             loop {
@@ -590,7 +802,7 @@ segments/1/media
                     &PlaylistInput {
                         segments: &view,
                         ended,
-                        segment_count: ended.then_some(n),
+                        segment_count: counted.then_some(n),
                         segment_target_hns: 4 * S,
                     },
                     uri,
@@ -608,6 +820,12 @@ segments/1/media
                 if prev.ends_with("#EXT-X-ENDLIST\n") {
                     assert_eq!(r.text, prev, "seed {seed}: changed after ENDLIST");
                 }
+                if !counted {
+                    assert!(
+                        !r.text.contains("#EXT-X-ENDLIST"),
+                        "seed {seed} step {steps}: ended without a segment count"
+                    );
+                }
                 for line in r.text.lines() {
                     if let Some(v) = line.strip_prefix("#EXTINF:") {
                         let secs: f64 = v.trim_end_matches(',').parse().unwrap();
@@ -623,7 +841,7 @@ segments/1/media
                     &PlaylistInput {
                         segments: &view,
                         ended,
-                        segment_count: ended.then_some(n),
+                        segment_count: counted.then_some(n),
                         segment_target_hns: 4 * S,
                     },
                     uri,
@@ -632,7 +850,7 @@ segments/1/media
                 assert!(again.new_gaps.is_empty());
                 prev = r.text;
                 steps += 1;
-                if !step(&mut rng, &mut segs, &mut ended) {
+                if !step(&mut rng, &mut segs, &mut ended, &mut counted) {
                     break;
                 }
             }

@@ -8,9 +8,13 @@
 //! - `uploads/{session}/...`: where clients write, through presigned URLs
 //!   with the exact `Content-Length` signed in. A client holding an old URL
 //!   can still overwrite these, so nothing is ever served from here.
-//! - `verified/{session}/...`: server-side copies made by the verifier
-//!   before it checks the bytes. Nobody else can write there, so what was
-//!   verified is what is served.
+//! - `verified/{session}/{upload tag}/...`: server-side copies made by the
+//!   verifier before it checks the bytes. Nobody else can write there, so
+//!   what was verified is what is served. The upload tag (a digest of the
+//!   multipart upload id) gives every upload attempt its own copies: a
+//!   verifier cleaning up after a rejected upload can only ever delete that
+//!   upload's copies, never those of a re-upload that was verified in the
+//!   meantime, however the two interleave.
 
 use crate::config::S3Config;
 use anyhow::Context;
@@ -22,6 +26,7 @@ use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use segcap_core::model::{events_file_name, segment_file_name, SegmentIndex, SessionId};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 /// Upload target of a segment file.
@@ -34,14 +39,28 @@ pub fn events_key(session: SessionId, index: SegmentIndex) -> String {
     format!("uploads/{session}/{}", events_file_name(index))
 }
 
-/// Immutable, verified copy of a segment file.
-pub fn verified_segment_key(session: SessionId, index: SegmentIndex) -> String {
-    format!("verified/{session}/{}", segment_file_name(index))
+/// Key component naming one upload attempt. Upload ids are chosen by the
+/// storage service and may hold any characters, so a digest is used.
+fn upload_tag(upload_id: &str) -> String {
+    hex::encode(&Sha256::digest(upload_id.as_bytes())[..8])
 }
 
-/// Immutable, verified copy of a segment's events file.
-pub fn verified_events_key(session: SessionId, index: SegmentIndex) -> String {
-    format!("verified/{session}/{}", events_file_name(index))
+/// Immutable, verified copy of the segment file sent as `upload_id`.
+pub fn verified_segment_key(session: SessionId, index: SegmentIndex, upload_id: &str) -> String {
+    format!(
+        "verified/{session}/{}/{}",
+        upload_tag(upload_id),
+        segment_file_name(index)
+    )
+}
+
+/// Immutable, verified copy of the events file that came with `upload_id`.
+pub fn verified_events_key(session: SessionId, index: SegmentIndex, upload_id: &str) -> String {
+    format!(
+        "verified/{session}/{}/{}",
+        upload_tag(upload_id),
+        events_file_name(index)
+    )
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -19,8 +19,10 @@ tiers and no egress fees, but nothing in the code is specific to them.
      Nothing here is ever served. The verifier deletes these objects after
      copying them, so anything left is a partial, abandoned, or rejected
      upload.
-   - `verified/{session}/...`: copies the verifier made and checked. Only
-     these are served (playlist media and input events).
+   - `verified/{session}/{upload tag}/...`: copies the verifier made and
+     checked, one set per upload attempt. Only these are served (playlist
+     media and input events). The copies of a rejected upload are deleted
+     by the verifier.
 
    Add:
    - **Abort incomplete multipart uploads after 7 days** (R2 dashboard:
@@ -28,15 +30,32 @@ tiers and no egress fees, but nothing in the code is specific to them.
      offline leave partial uploads behind. The server notices an aborted
      upload when a recorder resumes and starts a new one, so any age longer
      than a recorder's realistic offline period is safe.
-   - **Delete objects under `uploads/` after 30 days.** Leftovers of
-     failed or abandoned uploads. Keep this well above the longest time a
-     segment can wait in the verification queue during an outage.
+   - **Delete objects under `uploads/` after 30 days** (recommended; the
+     server does not sweep this prefix itself). Events files of uploads
+     that were never completed, and originals of rejected or abandoned
+     uploads, otherwise stay forever. Keep the age well above the longest
+     time a segment can wait in the verification queue during an outage:
+     an object expired before it is verified fails with `size_mismatch`
+     and the recorder has to upload it again. Scope the rule to the
+     `uploads/` prefix exactly; a bucket-wide expiration would delete
+     recordings.
    - Never expire `verified/` automatically unless you mean to delete
      recordings.
 
    On AWS S3 the equivalents are `AbortIncompleteMultipartUpload
    { DaysAfterInitiation: 7 }` and an `Expiration { Days: 30 }` rule with
-   prefix `uploads/`.
+   prefix `uploads/`:
+
+   ```json
+   {"Rules": [
+     {"ID": "abort-stale-multipart", "Status": "Enabled",
+      "Filter": {"Prefix": ""},
+      "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}},
+     {"ID": "expire-uploads", "Status": "Enabled",
+      "Filter": {"Prefix": "uploads/"},
+      "Expiration": {"Days": 30}}
+   ]}
+   ```
 4. CORS. The recorder is a native client and needs none. A browser player
    (hls.js in the dashboard) follows each playlist entry's redirect to the
    storage host and fetches byte ranges from it, so the bucket needs a rule
@@ -143,10 +162,10 @@ directory.
   backoff capped at 10 minutes, indefinitely; the segment stays `uploaded`
   and recorders keep waiting. A storage outage therefore delays
   verification but loses nothing.
-- A job that kills its worker (out of memory, a crash) five times in a row
-  is buried: its segment is marked `failed` with `malformed`, and the job
+- A job that kills its worker (out of memory, a crash) or runs into the
+  one hour job timeout five times in a row is buried: its segment is
+  marked `failed` with `malformed` in the same transaction, and the job
   keeps `dead_at` and `last_error` in the `jobs` table for inspection.
-- A verifier job runs for at most one hour before it is retried.
 
 ## 7. Scaling and operations
 

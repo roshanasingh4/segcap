@@ -335,13 +335,13 @@ async fn multipart_upload_verify_and_serve() {
     let s = sid;
     assert_eq!(
         storage
-            .head_size(&verified_segment_key(s, 0))
+            .head_size(&verified_segment_key(s, 0, upload_id))
             .await
             .unwrap(),
         Some(data.len() as u64)
     );
     assert!(storage
-        .head_size(&verified_events_key(s, 0))
+        .head_size(&verified_events_key(s, 0, upload_id))
         .await
         .unwrap()
         .is_some());
@@ -535,10 +535,11 @@ async fn checksum_mismatch_fails_then_reupload_succeeds() {
     assert!(srv
         .state
         .storage
-        .head_size(&verified_segment_key(sid, 0))
+        .head_size(&verified_segment_key(sid, 0, &upload_id))
         .await
         .unwrap()
         .is_none());
+    let rejected = upload_id.clone();
     // complete on a failed segment asks for a new upload.
     let (st, _) = dev
         .post(&complete, json!({"upload_id": upload_id, "parts": parts}))
@@ -558,6 +559,44 @@ async fn checksum_mismatch_fails_then_reupload_succeeds() {
     assert_eq!(st, 202);
     let v = wait_state(&dev, sid, 0, "verified").await;
     assert_eq!(v["error_code"], Value::Null);
+
+    // Verified copies are kept per upload, so cleaning up after the
+    // rejected upload, however late, cannot remove the accepted one.
+    let storage = &srv.state.storage;
+    assert_ne!(
+        verified_segment_key(sid, 0, &rejected),
+        verified_segment_key(sid, 0, &upload_id)
+    );
+    segcap_server::verify::delete_verified_copies(&srv.state, sid, 0, &rejected).await;
+    assert_eq!(
+        storage
+            .head_size(&verified_segment_key(sid, 0, &upload_id))
+            .await
+            .unwrap(),
+        Some(data.len() as u64)
+    );
+    assert!(storage
+        .head_size(&verified_events_key(sid, 0, &upload_id))
+        .await
+        .unwrap()
+        .is_some());
+    // A verdict for the rejected upload no longer applies to the row.
+    let stale = segcap_server::verify::mark_failed(
+        &srv.state.db,
+        sid.0,
+        0,
+        Some(&rejected),
+        segcap_server::verify::FailCode::Malformed,
+        "stale",
+    )
+    .await
+    .unwrap();
+    assert_eq!(stale, None);
+    let viewer = Api::viewer(&srv);
+    let resp = viewer
+        .get_raw(&format!("/v1/sessions/{sid}/segments/0/media"))
+        .await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
 }
 
 #[tokio::test]
@@ -682,6 +721,36 @@ async fn upload_request_validation() {
     );
     let (st, _) = dev.post(&up, json!({"info": info})).await;
     assert_eq!(st, 400);
+    // Times over the caps: 1 hour of duration, 10 years of start.
+    use segcap_server::verify::{MAX_SEGMENT_DURATION_HNS, MAX_START_HNS};
+    for (start, duration) in [
+        (0, MAX_SEGMENT_DURATION_HNS + 1),
+        (0, 9_000_000_000_000_000_000),
+        (0, i64::MAX),
+        (MAX_START_HNS + 1, 0),
+        (i64::MAX, 0),
+        (-1, 0),
+        (0, -1),
+    ] {
+        let mut wrong = info.clone();
+        wrong.start_hns = start;
+        wrong.duration_hns = duration;
+        let (st, v) = dev.post(&up, start_body(&wrong, &events, 5 * MIB)).await;
+        assert_eq!(
+            (st, v["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("invalid")),
+            "start {start} duration {duration}: {v}"
+        );
+    }
+    // Nothing was registered by the rejected requests.
+    let (st, _) = dev.get(&format!("/v1/sessions/{sid}/segments/0")).await;
+    assert_eq!(st, 404);
+    // The caps themselves are accepted.
+    let mut edge = info.clone();
+    edge.start_hns = MAX_START_HNS;
+    edge.duration_hns = MAX_SEGMENT_DURATION_HNS;
+    let (st, v) = dev.post(&up, start_body(&edge, &events, 5 * MIB)).await;
+    assert_eq!(st, 200, "{v}");
     // Unknown session.
     let other = SessionId::new();
     let mut i2 = info.clone();
@@ -823,4 +892,98 @@ async fn events_are_idempotent_and_segment_lost_is_a_tombstone() {
         done.ends_with("gap-000002-0.mp4\n#EXT-X-ENDLIST\n"),
         "{done}"
     );
+}
+
+/// Rows written before the duration cap existed (or by any other path) may
+/// hold absurd durations. The playlist must stay small and answer at once.
+#[tokio::test]
+async fn playlist_is_bounded_whatever_the_stored_durations() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let (_, token) = srv.enroll("A").await;
+    let dev = Api::new(&srv, &token);
+    let viewer = Api::viewer(&srv);
+    let sid = SessionId::new();
+    dev.register(sid).await;
+    let events = events_jsonl();
+
+    // Segment 0 verified; 1 and 2 registered, then lost.
+    let (data, info) = segment(sid, 0, 1, 500);
+    dev.upload(&data, &info, &events).await;
+    wait_state(&dev, sid, 0, "verified").await;
+    for i in 1..=2u32 {
+        let (_, info) = segment(sid, i, 1, 500);
+        let (st, v) = dev
+            .post(
+                &format!("/v1/sessions/{sid}/segments/{i}/uploads"),
+                start_body(&info, &events, 5 * MIB),
+            )
+            .await;
+        assert_eq!(st, 200, "{v}");
+    }
+    sqlx::query("UPDATE segments SET duration_hns = $2 WHERE session_id = $1 AND idx = 1")
+        .bind(sid.0)
+        .bind(i64::MAX)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE segments SET duration_hns = $2 WHERE session_id = $1 AND idx = 2")
+        .bind(sid.0)
+        .bind(9_000_000_000_000_000_000i64)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(dev.tombstone(sid, 1, 1).await, 204);
+    assert_eq!(dev.tombstone(sid, 2, 2).await, 204);
+    assert_eq!(
+        dev.set_state(sid, json!({"state": "stopped", "segment_count": 3}))
+            .await,
+        204
+    );
+
+    let t = std::time::Instant::now();
+    let text = viewer.playlist(sid).await;
+    assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    assert!(text.len() < 64 * 1024, "{} bytes", text.len());
+    assert!(text.ends_with("#EXT-X-ENDLIST\n"));
+    // One hour each: 360 pieces of 10 s.
+    assert_eq!(text.matches("#EXT-X-GAP").count(), 720);
+    let gaps: Vec<(i32, Option<i64>)> =
+        sqlx::query_as("SELECT idx, gap_hns FROM segments WHERE session_id = $1 ORDER BY idx")
+            .bind(sid.0)
+            .fetch_all(&srv.state.db)
+            .await
+            .unwrap();
+    let hour = segcap_server::playlist::MAX_GAP_HNS;
+    assert_eq!(gaps, vec![(0, None), (1, Some(hour)), (2, Some(hour))]);
+    assert_eq!(viewer.playlist(sid).await, text, "stable once published");
+}
+
+/// hls.js sends `Range` (and the bearer token) on fragment requests, so the
+/// preflight must allow both.
+#[tokio::test]
+async fn cors_preflight_allows_range() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let sid = SessionId::new();
+    let resp = reqwest::Client::new()
+        .request(
+            reqwest::Method::OPTIONS,
+            srv.url(&format!("/v1/sessions/{sid}/segments/0/media")),
+        )
+        .header("origin", "https://dashboard.example")
+        .header("access-control-request-method", "GET")
+        .header("access-control-request-headers", "authorization,range")
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let allowed = resp.headers()["access-control-allow-headers"]
+        .to_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(allowed.contains("range"), "{allowed}");
+    assert!(allowed.contains("authorization"), "{allowed}");
 }

@@ -11,14 +11,16 @@
 //! - `retries`: transient failures (storage or database unavailable). They
 //!   never give up; the delay grows to [`MAX_BACKOFF_SECS`] and stays there.
 //! - `attempts`: claims that ended without any outcome, because the worker
-//!   panicked, the process died, or the lease ran out. It is incremented at
-//!   claim and reset whenever the job returns. A job that keeps killing its
-//!   worker reaches `max_attempts`, is no longer claimed, and is buried by
+//!   panicked, the process died, the lease ran out, or the job hit
+//!   [`JOB_TIMEOUT`]. It is incremented at claim and reset whenever the job
+//!   returns. A job that keeps killing or hanging its worker reaches
+//!   `max_attempts`, is no longer claimed, and is buried by
 //!   [`bury_crashed`]; for verification that is a definite `malformed`
 //!   verdict, since the input is what crashes the worker.
 
 use crate::verify::FailCode;
 use crate::AppState;
+use segcap_core::model::SessionId;
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 use std::time::Duration;
@@ -32,7 +34,8 @@ pub const KIND_VERIFY_SEGMENT: &str = "verify_segment";
 const LEASE: Duration = Duration::from_secs(300);
 /// Renewal interval while a job runs.
 const RENEW_EVERY: Duration = Duration::from_secs(60);
-/// A job running longer than this is cancelled and retried later.
+/// A job running longer than this is cancelled and counted like a crash:
+/// an input that hangs the verifier must end up buried, not retried forever.
 const JOB_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Idle poll interval; enqueues also wake workers through `jobs_notify`.
 const IDLE_POLL: Duration = Duration::from_secs(2);
@@ -166,32 +169,50 @@ async fn release_crashed(db: &sqlx::PgPool, job: &Job, err: &str) -> sqlx::Resul
 
 /// Bury jobs that used up `max_attempts` without ever returning, and give
 /// their segments a definite verdict. Returns how many were buried.
+///
+/// One transaction: a job is never left dead with its segment still
+/// `uploaded` (which nothing would ever look at again). If anything fails,
+/// nothing is buried and the next call starts over.
 pub async fn bury_crashed(state: &AppState) -> anyhow::Result<u64> {
+    let mut tx = state.db.begin().await?;
     let dead: Vec<(i64, String, serde_json::Value, i32, Option<String>)> = sqlx::query_as(
         "UPDATE jobs SET dead_at = now(), lock_token = NULL, locked_until = NULL
           WHERE dead_at IS NULL AND attempts >= max_attempts
             AND (locked_until IS NULL OR locked_until < now())
       RETURNING id, kind, payload, attempts, last_error",
     )
-    .fetch_all(&state.db)
+    .fetch_all(&mut *tx)
     .await?;
-    for (id, kind, payload, attempts, last_error) in &dead {
-        tracing::error!(job = id, %kind, attempts, last_error = ?last_error, "job buried: it never finished");
+    // (session, index, upload id) of the segments failed here.
+    let mut failed = Vec::new();
+    for (_, kind, payload, attempts, _) in &dead {
         if kind == KIND_VERIFY_SEGMENT {
             if let Ok(p) = serde_json::from_value::<VerifyPayload>(payload.clone()) {
                 let reason = format!(
                     "verification did not finish in {attempts} attempts (the file crashes or hangs the verifier)"
                 );
-                crate::verify::mark_failed(
-                    state,
+                let marked = crate::verify::mark_failed(
+                    &mut *tx,
                     p.session_id,
                     p.index,
+                    None,
                     FailCode::Malformed,
                     &reason,
                 )
                 .await?;
+                if let Some(upload_id) = marked {
+                    failed.push((p.session_id, p.index, upload_id));
+                }
             }
         }
+    }
+    tx.commit().await?;
+    for (id, kind, _, attempts, last_error) in &dead {
+        tracing::error!(job = id, %kind, attempts, last_error = ?last_error, "job buried: it never finished");
+    }
+    // Whatever a crashed run copied is specific to that upload.
+    for (session, index, upload_id) in failed {
+        crate::verify::delete_verified_copies(state, SessionId(session), index, &upload_id).await;
     }
     Ok(dead.len() as u64)
 }
@@ -241,8 +262,12 @@ async fn run_one_until(state: &AppState, shutdown: &CancellationToken) -> anyhow
                 Err(e) => tracing::warn!(job = job.id, error = %e, "lease renewal failed"),
             },
             _ = &mut deadline => {
+                // Not `retry_later`: that would reset `attempts`, and a
+                // file that hangs the verifier would be retried forever.
                 task.abort();
-                break Some(Ok(Err(anyhow::anyhow!("timed out after {JOB_TIMEOUT:?}"))));
+                release_crashed(&state.db, &job, &format!("timed out after {JOB_TIMEOUT:?}"))
+                    .await?;
+                break None;
             }
             _ = shutdown.cancelled() => {
                 task.abort();
