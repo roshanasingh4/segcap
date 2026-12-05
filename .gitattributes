@@ -1,0 +1,4 @@
+# Media fixtures and segments are binary: never diff or normalize them.
+*.h264 binary
+*.aac binary
+*.mp4 binary

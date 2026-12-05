@@ -9,3 +9,7 @@
 !.env.example
 /recordings
 /.claude/worktrees/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+segcap.lock
