@@ -448,6 +448,8 @@ fn recovery_does_not_count_a_missing_file_as_kept() {
             on_sealed: Mutex::new(None),
             failed: AtomicBool::new(false),
             error: Mutex::new(None),
+            reason: Mutex::new(StopReason::Requested),
+            notices: Mutex::new(Vec::new()),
             input_logging: Mutex::new(Vec::new()),
         };
         for i in 0..3 {
@@ -464,10 +466,62 @@ fn recovery_does_not_count_a_missing_file_as_kept() {
         (
             report.kept_segments,
             report.missing_segments,
+            report.unreachable_segments,
             report.repaired_segments,
             report.lost_segments
         ),
-        (2, 1, 0, 0)
+        (2, 1, 0, 0, 0)
+    );
+}
+
+/// Recordings on storage that is away when the app starts (the session
+/// folder is a link to a volume that is not mounted) are not missing:
+/// nothing gives them up, and the banner must not say it would.
+#[cfg(unix)]
+#[test]
+fn recovery_tells_storage_that_is_away_from_a_missing_file() {
+    let h = Harness::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let id = SessionId::new();
+    {
+        let data = h.data_dir();
+        let journal = Journal::open(&data.join(JOURNAL_FILE_NAME)).unwrap();
+        let storage = elsewhere.path().join(id.to_string());
+        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::create_dir_all(data.join("sessions")).unwrap();
+        let dir = data.join("sessions").join(id.to_string());
+        std::os::unix::fs::symlink(&storage, &dir).unwrap();
+        journal.create_session(&meta(id, 30), &dir).unwrap();
+        let crashed = FakeSession {
+            journal,
+            id,
+            dir,
+            next: Mutex::new(0),
+            on_sealed: Mutex::new(None),
+            failed: AtomicBool::new(false),
+            error: Mutex::new(None),
+            reason: Mutex::new(StopReason::Requested),
+            notices: Mutex::new(Vec::new()),
+            input_logging: Mutex::new(Vec::new()),
+        };
+        for i in 0..2 {
+            crashed.begin(i);
+            crashed.write_and_seal(i);
+        }
+        // The volume goes away.
+        std::fs::remove_dir_all(&storage).unwrap();
+    }
+
+    let e = h.engine();
+    let report = e.status().recovery.expect("recovery report in status");
+    assert_eq!(
+        (
+            report.kept_segments,
+            report.missing_segments,
+            report.unreachable_segments,
+            report.lost_segments
+        ),
+        (0, 0, 2, 0)
     );
 }
 

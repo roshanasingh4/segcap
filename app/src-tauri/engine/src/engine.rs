@@ -309,11 +309,18 @@ pub struct RecoveryReport {
     /// Sealed segments that survived intact: their files are there, or
     /// the server already has them.
     pub kept_segments: u32,
-    /// Sealed segments whose video file was not found. Nothing is
-    /// decided about them here: they are uploaded if the file returns
-    /// and given up as lost if it stays away.
+    /// Sealed segments whose video file is certainly not there: its
+    /// folder is there without it. Nothing is decided about them here:
+    /// they are uploaded if the file returns and given up as lost if
+    /// it stays away.
     #[serde(default)]
     pub missing_segments: u32,
+    /// Sealed segments whose video file cannot be seen because the
+    /// storage it is on is away (an unplugged drive, a share that is
+    /// down). They are never given up for that: they are uploaded when
+    /// the storage is back.
+    #[serde(default)]
+    pub unreachable_segments: u32,
     /// Partial segments cut back to their last complete fragment.
     pub repaired_segments: u32,
     /// Segments with nothing playable, recorded as lost.
@@ -559,6 +566,7 @@ impl MockEngine {
             session_id: "0193a3b0-1f52-7c88-8e21-94d0b6f3a210".into(),
             kept_segments: 6,
             missing_segments: 0,
+            unreachable_segments: 0,
             repaired_segments: 1,
             lost_segments: 0,
             recovered_at: now_rfc3339(),

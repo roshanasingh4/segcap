@@ -613,11 +613,30 @@ fn open_core(settings: &Settings) -> Result<Core, String> {
     })
 }
 
-/// Whether a segment still needs its video file on this PC (it is not
-/// uploaded yet) and the file is not found.
-fn file_is_missing(s: &segcap_core::journal::SegmentRow) -> bool {
-    matches!(s.state, SegmentState::Sealed | SegmentState::Uploading)
-        && matches!(std::fs::metadata(&s.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+/// Where the video file of a segment that survived a crash is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileAfterCrash {
+    /// There, or no longer needed on this PC (the server has it).
+    Kept,
+    /// Certainly not there: its folder is there without it. The
+    /// uploader waits for it and then gives the segment up.
+    Missing,
+    /// Not to be seen, and neither is its folder: the storage may only
+    /// be away. Never given up for that.
+    Unreachable,
+}
+
+fn file_after_crash(journal: &Journal, s: &SegmentRow) -> FileAfterCrash {
+    let needed = matches!(s.state, SegmentState::Sealed | SegmentState::Uploading);
+    let not_found =
+        || matches!(std::fs::metadata(&s.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if !needed || !not_found() {
+        return FileAfterCrash::Kept;
+    }
+    match journal.classify_absence(&s.path) {
+        segcap_core::fsutil::Absence::Gone => FileAfterCrash::Missing,
+        segcap_core::fsutil::Absence::Unsure => FileAfterCrash::Unreachable,
+    }
 }
 
 /// What the uploader says about segments whose files are not where
@@ -649,18 +668,21 @@ fn summarize_recovery(
         // Recovery leaves a sealed segment whose file is not there to
         // the uploader, which waits for the file before it gives the
         // segment up. Such a segment was not kept, and is not lost yet.
-        let (missing, kept): (Vec<_>, Vec<_>) = sessions
+        let files: Vec<FileAfterCrash> = sessions
             .iter()
             .filter_map(|id| reads.segments(*id).ok())
             .flatten()
             .filter(|s| {
                 s.state != SegmentState::Lost && !s.info.as_ref().is_some_and(|i| i.recovered)
             })
-            .partition(file_is_missing);
+            .map(|s| file_after_crash(reads, &s))
+            .collect();
+        let count = |what| files.iter().filter(|f| **f == what).count() as u32;
         RecoveryReport {
             session_id: latest.to_string(),
-            kept_segments: kept.len() as u32,
-            missing_segments: missing.len() as u32,
+            kept_segments: count(FileAfterCrash::Kept),
+            missing_segments: count(FileAfterCrash::Missing),
+            unreachable_segments: count(FileAfterCrash::Unreachable),
             repaired_segments: report.segments_salvaged.len() as u32,
             lost_segments: report.segments_lost.len() as u32,
             recovered_at: now_rfc3339(),
