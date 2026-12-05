@@ -8,13 +8,13 @@
 //! capture is reopened and the gap is filled with silence, so the audio
 //! track stays aligned with the session clock.
 
-use crate::aac::{aac_lc_asc, asc_from_mf_user_data, AAC_FRAME_SAMPLES};
+use crate::aac::{aac_lc_asc, asc_from_mf_user_data, priming_frames, AAC_FRAME_SAMPLES};
 use crate::clock::SessionClock;
 use crate::mf::{self, Output};
 use crate::pcm::{downmix_to_stereo, f32_to_i16_bytes, to_f32, SampleFormat, StereoResampler};
 use crate::timeline::{frames_to_hns, AudioTimeline};
 use crate::winerr::{hr_error, HrExt};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use segcap_core::media::{AudioTrackConfig, EncodedSample, TrackKind};
 use segcap_core::model::{Hns, HNS_PER_MS};
 use serde::Serialize;
@@ -303,11 +303,21 @@ impl Drop for Loopback {
 
 /// Media Foundation AAC-LC encoder, 48 kHz stereo 16-bit in, 128 kbit/s raw
 /// AAC out. Output timestamps are derived from the frame count.
+///
+/// Encoder delay: Media Foundation has no standard way to report AAC
+/// priming. If the MFT stamps its first output with a negative time we
+/// treat that as the priming length and drop that many whole frames, so
+/// audio stays aligned with video. The in-box Microsoft encoder reports
+/// nothing, in which case its delay (about one frame, 21 ms at 48 kHz) is
+/// left in the stream: audio then plays that much late, well below the
+/// lip-sync detection threshold.
 pub struct AacEncoder {
     mft: IMFTransform,
     in_stream: u32,
     out_stream: u32,
-    out_alloc: u32,
+    out_alloc: mf::OutputAlloc,
+    /// Priming frames still to drop; `None` until the first output arrives.
+    priming_left: Option<u64>,
     asc: Vec<u8>,
     pub name: String,
     frames_in: u64,
@@ -408,14 +418,8 @@ impl AacEncoder {
                     aac_lc_asc(OUT_RATE, OUT_CHANNELS)?
                 }
             };
-            let info = mft
-                .GetOutputStreamInfo(out_stream)
-                .ctx("AAC IMFTransform::GetOutputStreamInfo")?;
-            let provides = info.dwFlags
-                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
-                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
-                != 0;
-            let out_alloc = if provides { 0 } else { info.cbSize.max(8192) };
+            let out_alloc = mf::OutputAlloc::for_stream(&mft, out_stream, 8192)
+                .context("AAC encoder output stream info")?;
             let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
             let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
             tracing::info!(
@@ -430,6 +434,7 @@ impl AacEncoder {
                 in_stream,
                 out_stream,
                 out_alloc,
+                priming_left: None,
                 asc,
                 name,
                 frames_in: 0,
@@ -471,12 +476,31 @@ impl AacEncoder {
 
     fn collect(&mut self, out: &mut Vec<EncodedSample>) -> Result<()> {
         loop {
-            match mf::process_output(&self.mft, self.out_stream, self.out_alloc)? {
+            match mf::process_output(&self.mft, self.out_stream, &mut self.out_alloc)? {
                 Output::Sample(s) => {
                     let data = mf::sample_bytes(&s)?;
                     if data.is_empty() {
                         continue;
                     }
+                    let left = match self.priming_left {
+                        Some(n) => n,
+                        None => {
+                            // SAFETY: plain attribute query.
+                            let t0 = unsafe { s.GetSampleTime() }.ok();
+                            let n = priming_frames(t0, OUT_RATE);
+                            tracing::info!(
+                                first_output_time_hns = ?t0,
+                                priming_frames_dropped = n,
+                                "AAC encoder first output"
+                            );
+                            n
+                        }
+                    };
+                    if left > 0 {
+                        self.priming_left = Some(left - 1);
+                        continue;
+                    }
+                    self.priming_left = Some(0);
                     let start = self.frames_out * AAC_FRAME_SAMPLES;
                     let pts = frames_to_hns(start, OUT_RATE);
                     let duration = frames_to_hns(start + AAC_FRAME_SAMPLES, OUT_RATE) - pts;
@@ -504,7 +528,9 @@ impl AacEncoder {
         let mut out = Vec::new();
         // SAFETY: plain COM calls.
         unsafe {
-            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self
+                .mft
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, self.in_stream as usize);
             self.mft
                 .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
                 .ctx("AAC ProcessMessage(COMMAND_DRAIN)")?;
@@ -627,9 +653,13 @@ impl AudioThread {
         };
         let _ = ready.send(Ok(format!("{} via {}", loopback.name, encoder.name)));
         let Ok(clock) = go.recv() else { return };
-        let _ = self.tx.send(crate::gate::SinkMsg::AudioConfig(Some(
-            encoder.track_config(),
-        )));
+        if let Err(e) = crate::gate::send(
+            &self.tx,
+            crate::gate::SinkMsg::AudioConfig(Some(encoder.track_config())),
+        ) {
+            tracing::error!(error = %format!("{e:#}"), "could not announce the audio track");
+            return;
+        }
         if let Err(e) = self.capture_loop(clock, encoder, loopback) {
             tracing::error!(error = %format!("{e:#}"), "audio capture stopped; the audio track ends here");
         }
@@ -639,9 +669,7 @@ impl AudioThread {
         use std::sync::atomic::Ordering::Relaxed;
         for s in samples {
             self.counters.audio_frames_encoded.fetch_add(1, Relaxed);
-            self.tx
-                .send(crate::gate::SinkMsg::Sample(s))
-                .map_err(|_| anyhow!("segmenter thread is gone"))?;
+            crate::gate::send(&self.tx, crate::gate::SinkMsg::Sample(s))?;
         }
         Ok(())
     }

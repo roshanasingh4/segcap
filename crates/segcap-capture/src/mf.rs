@@ -239,21 +239,74 @@ pub enum Output {
     StreamChange,
 }
 
-/// Call `ProcessOutput` on `stream`, allocating the output sample when the
-/// MFT does not provide its own (`alloc_size` > 0).
-pub fn process_output(mft: &IMFTransform, stream: u32, alloc_size: u32) -> Result<Output> {
-    let provided = if alloc_size > 0 {
+/// Output samples for MFTs that do not allocate their own. One sample and
+/// buffer are kept and reused across `ProcessOutput` calls: callers copy the
+/// payload out (`sample_bytes`) before the next call, so reuse is safe and
+/// saves an allocation per encoded frame.
+pub struct OutputAlloc {
+    size: u32,
+    cached: Option<IMFSample>,
+}
+
+impl OutputAlloc {
+    /// `size` 0 means the MFT provides its own samples.
+    pub fn new(size: u32) -> Self {
+        Self { size, cached: None }
+    }
+
+    /// Ask the MFT how output samples are allocated (after the output type
+    /// is set or renegotiated). `min_size` is a floor for the buffer size.
+    pub fn for_stream(mft: &IMFTransform, stream: u32, min_size: u32) -> Result<Self> {
+        // SAFETY: plain COM call.
+        let info =
+            unsafe { mft.GetOutputStreamInfo(stream) }.ctx("IMFTransform::GetOutputStreamInfo")?;
+        let provides = info.dwFlags
+            & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
+                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
+            != 0;
+        Ok(Self::new(if provides {
+            0
+        } else {
+            info.cbSize.max(min_size)
+        }))
+    }
+
+    pub fn mft_provides(&self) -> bool {
+        self.size == 0
+    }
+
+    fn take(&mut self) -> Result<Option<IMFSample>> {
+        if self.size == 0 {
+            return Ok(None);
+        }
+        if let Some(s) = self.cached.take() {
+            // SAFETY: plain MF calls on a sample we own; resetting the
+            // length and attributes makes it look freshly allocated.
+            unsafe {
+                let _ = s.DeleteAllItems();
+                if let Ok(b) = s.GetBufferByIndex(0) {
+                    let _ = b.SetCurrentLength(0);
+                }
+            }
+            return Ok(Some(s));
+        }
+        let size = self.size;
         // SAFETY: plain MF allocations.
         unsafe {
             let sample = MFCreateSample().ctx("MFCreateSample")?;
-            let buf = MFCreateMemoryBuffer(alloc_size)
-                .with_ctx(|| format!("MFCreateMemoryBuffer({alloc_size})"))?;
+            let buf =
+                MFCreateMemoryBuffer(size).with_ctx(|| format!("MFCreateMemoryBuffer({size})"))?;
             sample.AddBuffer(&buf).ctx("IMFSample::AddBuffer")?;
-            Some(sample)
+            Ok(Some(sample))
         }
-    } else {
-        None
-    };
+    }
+}
+
+/// Call `ProcessOutput` on `stream`, supplying the output sample from
+/// `alloc` when the MFT does not provide its own.
+pub fn process_output(mft: &IMFTransform, stream: u32, alloc: &mut OutputAlloc) -> Result<Output> {
+    let provided = alloc.take()?;
+    let ours = provided.is_some();
     let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
         dwStreamID: stream,
         pSample: ManuallyDrop::new(provided),
@@ -269,6 +322,9 @@ pub fn process_output(mft: &IMFTransform, stream: u32, alloc_size: u32) -> Resul
     let sample = unsafe { ManuallyDrop::take(&mut b.pSample) };
     // SAFETY: as above.
     drop(unsafe { ManuallyDrop::take(&mut b.pEvents) });
+    if ours {
+        alloc.cached = sample.clone();
+    }
     match r {
         Ok(()) => sample
             .map(Output::Sample)
@@ -280,6 +336,16 @@ pub fn process_output(mft: &IMFTransform, stream: u32, alloc_size: u32) -> Resul
             &e,
         )),
     }
+}
+
+/// Release an MFT's internal resources and worker threads. Async MFTs
+/// implement `IMFShutdown`; dropping the last reference without it can leave
+/// their worker threads holding the D3D device. Errors are ignored: this is
+/// best-effort cleanup.
+pub fn shutdown_mft(mft: &IMFTransform) {
+    // SAFETY: plain COM call; MFShutdownObject fails harmlessly
+    // (E_NOINTERFACE) for objects that do not implement IMFShutdown.
+    let _ = unsafe { MFShutdownObject(mft) };
 }
 
 /// Copy the payload of a sample into a Vec.

@@ -2,9 +2,10 @@
 //! textures, zero copy) or the Microsoft software MFT (sync, system memory).
 //!
 //! Contract with the segmenter: Annex B output with SPS/PPS on the first
-//! keyframe, no B-frames (pts == dts), an IDR exactly every `fps` input
-//! frames (1 second GOP at constant frame rate), sample times equal to the
-//! session-clock times we put in.
+//! keyframe, no B-frames (pts == dts, verified on every output), an IDR at
+//! least once per second (the capture loop forces one whenever the frame
+//! slot crosses a whole second; the GOP size is also set to `fps`), sample
+//! times equal to the session-clock times we put in.
 
 use crate::config::EncoderPreference;
 use crate::convert::VideoFrame;
@@ -17,11 +18,8 @@ use segcap_core::model::Hns;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
@@ -56,8 +54,8 @@ pub struct VideoEncoder {
     gpu_input: bool,
     in_stream: u32,
     out_stream: u32,
-    /// Bytes to allocate per output sample when the MFT does not provide them.
-    out_alloc: u32,
+    /// Output samples, when the MFT does not provide its own.
+    out_alloc: mf::OutputAlloc,
     /// Async only: outstanding METransformNeedInput credits.
     need_input: u32,
     pending: VecDeque<PendingInput>,
@@ -239,42 +237,81 @@ impl VideoEncoder {
             }
             let (in_stream, out_stream) = mf::stream_ids(&mft);
             let codec = mft.cast::<ICodecAPI>().ok();
-            match &codec {
+
+            let applied = match &codec {
                 Some(api) => apply_codec_settings(api, s, &name),
                 None => {
-                    tracing::warn!(encoder = %name, "encoder exposes no ICodecAPI; GOP and rate control left at defaults, keyframes forced per frame")
+                    tracing::warn!(encoder = %name, "encoder exposes no ICodecAPI; GOP and rate control left at defaults");
+                    CodecApplied::default()
+                }
+            };
+            // B-frames break pts == dts. If the encoder accepted neither
+            // "zero B-frames" nor low-latency mode, only a Baseline profile
+            // (which has no B-slices) guarantees their absence.
+            let b_frames_ruled_out = applied.b_frames_zero || applied.low_latency;
+            let profiles: &[(eAVEncH264VProfile, &str)] = if b_frames_ruled_out {
+                &[
+                    (eAVEncH264VProfile_High, "High"),
+                    (eAVEncH264VProfile_Main, "Main"),
+                ]
+            } else {
+                tracing::warn!(encoder = %name, "encoder did not accept B-frame count 0 or low-latency mode; restricting to Baseline profiles");
+                if let Some(api) = &codec {
+                    // Baseline has no CABAC; undo the earlier request.
+                    let _ = codec_set(
+                        api,
+                        &CODECAPI_AVEncH264CABACEnable,
+                        "CODECAPI_AVEncH264CABACEnable",
+                        variant_bool(false),
+                        "false",
+                    );
+                }
+                &[
+                    (eAVEncH264VProfile_ConstrainedBase, "Constrained Baseline"),
+                    (eAVEncH264VProfile_Base, "Baseline"),
+                ]
+            };
+
+            // Output type first (encoders require it), then input. Each
+            // profile is tried with colour metadata, then as a minimal type
+            // without it (some encoders reject attributes they do not know).
+            let mut last_err = None;
+            let mut chosen = None;
+            'types: for colour in [true, false] {
+                for &(profile, label) in profiles {
+                    let out = h264_output_type(s, profile, colour)?;
+                    match mft.SetOutputType(out_stream, &out, 0) {
+                        Ok(()) => {
+                            chosen = Some((label, colour));
+                            break 'types;
+                        }
+                        Err(e) => {
+                            tracing::debug!(encoder = %name, profile = label, colour, error = %e, "SetOutputType rejected");
+                            last_err = Some(e);
+                        }
+                    }
                 }
             }
-
-            // Output type first (encoders require it), then input.
-            let out = MFCreateMediaType().ctx("MFCreateMediaType")?;
-            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .ctx("IMFMediaType::SetGUID(MF_MT_MAJOR_TYPE)")?;
-            out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
-                .ctx("IMFMediaType::SetGUID(MF_MT_SUBTYPE)")?;
-            out.SetUINT32(&MF_MT_AVG_BITRATE, s.bitrate)
-                .ctx("IMFMediaType::SetUINT32(MF_MT_AVG_BITRATE)")?;
-            out.SetUINT64(&MF_MT_FRAME_SIZE, pack(s.width, s.height))
-                .ctx("IMFMediaType::SetUINT64(MF_MT_FRAME_SIZE)")?;
-            out.SetUINT64(&MF_MT_FRAME_RATE, pack(s.fps, 1))
-                .ctx("IMFMediaType::SetUINT64(MF_MT_FRAME_RATE)")?;
-            out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))
-                .ctx("IMFMediaType::SetUINT64(MF_MT_PIXEL_ASPECT_RATIO)")?;
-            out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-                .ctx("IMFMediaType::SetUINT32(MF_MT_INTERLACE_MODE)")?;
-            out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
-                .ctx("IMFMediaType::SetUINT32(MF_MT_MPEG2_PROFILE)")?;
-            set_color_attrs(&out);
-            if let Err(e) = mft.SetOutputType(out_stream, &out, 0) {
-                // Some encoders (older software MFT builds) reject High at
-                // some sizes; retry with Main before giving up.
-                tracing::warn!(encoder = %name, error = %e, "SetOutputType(H264 High) failed; retrying with Main profile");
-                out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)
-                    .ctx("IMFMediaType::SetUINT32(MF_MT_MPEG2_PROFILE)")?;
-                mft.SetOutputType(out_stream, &out, 0).with_ctx(|| {
-                    format!("{name}: IMFTransform::SetOutputType(H264 {}x{} @ {} fps, {} bit/s, High/Main)", s.width, s.height, s.fps, s.bitrate)
-                })?;
+            let Some((profile_label, with_colour)) = chosen else {
+                let tried = profiles.iter().map(|p| p.1).collect::<Vec<_>>().join("/");
+                let err = last_err.unwrap_or_else(|| windows::core::Error::from(E_FAIL));
+                return Err(err).with_ctx(|| {
+                    if b_frames_ruled_out {
+                        format!(
+                            "{name}: IMFTransform::SetOutputType(H264 {}x{} @ {} fps, {} bit/s, {tried}, with and without colour attributes)",
+                            s.width, s.height, s.fps, s.bitrate
+                        )
+                    } else {
+                        format!(
+                            "{name}: B-frames could not be disabled and no Baseline profile was accepted ({tried}); refusing an encoder that may emit dts != pts"
+                        )
+                    }
+                });
+            };
+            if !with_colour {
+                tracing::warn!(encoder = %name, "encoder accepted only a minimal output type; BT.709 colour metadata not signalled through the media type");
             }
+            tracing::debug!(encoder = %name, profile = profile_label, "H.264 output type set");
 
             let inp = MFCreateMediaType().ctx("MFCreateMediaType")?;
             inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
@@ -319,18 +356,9 @@ impl VideoEncoder {
                 }
             }
 
-            let out_info = mft
-                .GetOutputStreamInfo(out_stream)
-                .ctx("IMFTransform::GetOutputStreamInfo")?;
-            let provides = out_info.dwFlags
-                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
-                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
-                != 0;
-            let out_alloc = if provides {
-                0
-            } else {
-                out_info.cbSize.max(s.width * s.height * 3 / 2)
-            };
+            let out_alloc =
+                mf::OutputAlloc::for_stream(&mft, out_stream, s.width * s.height * 3 / 2)?;
+            let provides = out_alloc.mft_provides();
 
             let events = if is_async {
                 Some(
@@ -420,7 +448,13 @@ impl VideoEncoder {
                 }
             }
             (VideoFrame::Gpu(tex), false) => {
-                let data = self.readback_nv12(tex)?;
+                let data = crate::convert::readback_nv12(
+                    &self.d3d,
+                    tex,
+                    s.width,
+                    s.height,
+                    &mut self.staging,
+                )?;
                 mf::sample_from_bytes(&data, pts, duration)
             }
             (VideoFrame::Cpu(data), false) => mf::sample_from_bytes(data, pts, duration),
@@ -431,63 +465,6 @@ impl VideoEncoder {
                 s.height
             ),
         }
-    }
-
-    /// Copy an NV12 texture into a tightly packed buffer (software encoder).
-    fn readback_nv12(&mut self, tex: &ID3D11Texture2D) -> Result<Vec<u8>> {
-        let (w, h) = (self.settings.width as usize, self.settings.height as usize);
-        if self.staging.is_none() {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w as u32,
-                Height: h as u32,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut t = None;
-            // SAFETY: valid descriptor and out pointer.
-            unsafe { self.d3d.device.CreateTexture2D(&desc, None, Some(&mut t)) }
-                .with_ctx(|| format!("ID3D11Device::CreateTexture2D(NV12 staging {w}x{h})"))?;
-            self.staging = t;
-        }
-        let staging = self.staging.clone().context("no staging texture")?;
-        let ctx = &self.d3d.context;
-        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: same format and size on the same device; staging is CPU readable.
-        unsafe {
-            ctx.CopyResource(&staging, tex);
-            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m))
-        }
-        .with_ctx(|| format!("ID3D11DeviceContext::Map(NV12 staging {w}x{h}, READ)"))?;
-        let pitch = m.RowPitch as usize;
-        let mut out = vec![0u8; w * h * 3 / 2];
-        // SAFETY: Map succeeded; an NV12 staging texture is laid out as
-        // `h` luma rows of `pitch` bytes followed by `h / 2` interleaved
-        // chroma rows of `pitch` bytes.
-        unsafe {
-            let base = m.pData as *const u8;
-            for y in 0..h {
-                std::ptr::copy_nonoverlapping(base.add(y * pitch), out.as_mut_ptr().add(y * w), w);
-            }
-            let uv = base.add(pitch * h);
-            for y in 0..h / 2 {
-                std::ptr::copy_nonoverlapping(
-                    uv.add(y * pitch),
-                    out.as_mut_ptr().add(w * h + y * w),
-                    w,
-                );
-            }
-            ctx.Unmap(&staging, 0);
-        }
-        Ok(out)
     }
 
     /// Submit one frame. Returns whatever output became available.
@@ -564,7 +541,7 @@ impl VideoEncoder {
 
     fn collect_sync(&mut self, out: &mut Vec<EncodedFrame>) -> Result<()> {
         loop {
-            match mf::process_output(&self.mft, self.out_stream, self.out_alloc)? {
+            match mf::process_output(&self.mft, self.out_stream, &mut self.out_alloc)? {
                 Output::Sample(s) => out.push(self.finish_output(&s)?),
                 Output::NeedMoreInput => return Ok(()),
                 Output::StreamChange => self.renegotiate_output()?,
@@ -583,21 +560,12 @@ impl VideoEncoder {
             self.mft
                 .SetOutputType(self.out_stream, &t, 0)
                 .ctx("IMFTransform::SetOutputType after MF_E_TRANSFORM_STREAM_CHANGE")?;
-            let info = self
-                .mft
-                .GetOutputStreamInfo(self.out_stream)
-                .ctx("GetOutputStreamInfo")?;
-            let provides = info.dwFlags
-                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
-                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
-                != 0;
-            self.out_alloc = if provides {
-                0
-            } else {
-                info.cbSize
-                    .max(self.settings.width * self.settings.height * 3 / 2)
-            };
         }
+        self.out_alloc = mf::OutputAlloc::for_stream(
+            &self.mft,
+            self.out_stream,
+            self.settings.width * self.settings.height * 3 / 2,
+        )?;
         Ok(())
     }
 
@@ -633,15 +601,15 @@ impl VideoEncoder {
             if ty == METransformNeedInput {
                 self.need_input += 1;
             } else if ty == METransformHaveOutput {
-                loop {
-                    match mf::process_output(&self.mft, self.out_stream, self.out_alloc)? {
-                        Output::Sample(s) => {
-                            out.push(self.finish_output(&s)?);
-                            break;
-                        }
-                        Output::NeedMoreInput => break,
-                        Output::StreamChange => self.renegotiate_output()?,
-                    }
+                // One METransformHaveOutput entitles exactly one
+                // ProcessOutput call. After a format change the MFT sends a
+                // fresh METransformHaveOutput for the first sample in the
+                // new type, so renegotiate and wait for that event instead
+                // of calling ProcessOutput again here.
+                match mf::process_output(&self.mft, self.out_stream, &mut self.out_alloc)? {
+                    Output::Sample(s) => out.push(self.finish_output(&s)?),
+                    Output::NeedMoreInput => {}
+                    Output::StreamChange => self.renegotiate_output()?,
                 }
             } else if ty == METransformDrainComplete {
                 self.drained = true;
@@ -670,12 +638,22 @@ impl VideoEncoder {
     fn finish_output(&mut self, sample: &IMFSample) -> Result<EncodedFrame> {
         let annexb = mf::sample_bytes(sample)?;
         // SAFETY: plain attribute queries.
-        let (time, clean) = unsafe {
+        let (time, clean, dts) = unsafe {
             (
                 sample.GetSampleTime().ok(),
                 sample.GetUINT32(&MFSampleExtension_CleanPoint).ok(),
+                sample.GetUINT64(&MFSampleExtension_DecodeTimestamp).ok(),
             )
         };
+        if let (Some(t), Some(d)) = (time, dts) {
+            if d as i64 != t {
+                bail!(
+                    "encoder {} emitted a frame with decode time {} != presentation time {t} (100 ns units): it is producing B-frames or reordering despite the configuration; this encoder cannot be used (try --encoder software)",
+                    self.info.name,
+                    d as i64
+                );
+            }
+        }
         // Map back to the submitted (pts, duration). Without B-frames output
         // order equals input order; the MFT's own time is authoritative when
         // present (it skips frames under rate control pressure).
@@ -716,25 +694,32 @@ impl VideoEncoder {
         })
     }
 
-    /// Flush the encoder at end of stream.
+    /// Flush the encoder at end of stream: feed what is still queued, then
+    /// NOTIFY_END_OF_STREAM, then COMMAND_DRAIN, then collect the rest.
     pub fn drain(&mut self) -> Result<Vec<EncodedFrame>> {
         let mut out = Vec::new();
-        // SAFETY: plain COM calls.
-        unsafe {
-            let _ = self
-                .mft
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, self.in_stream as usize);
-        }
+        let deadline = Instant::now() + Duration::from_secs(3);
         if self.events.is_some() {
-            // Feed what is queued first, then drain.
-            let deadline = Instant::now() + Duration::from_secs(3);
             while !self.pending.is_empty() && Instant::now() < deadline {
                 self.pump(&mut out)?;
                 std::thread::sleep(Duration::from_millis(1));
             }
-            // SAFETY: plain COM call.
-            unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
+            if !self.pending.is_empty() {
+                tracing::warn!(encoder = %self.info.name, frames = self.pending.len(), "encoder did not request the last queued frames within 3 s; dropping them");
+                self.dropped_inputs += self.pending.len() as u64;
+                self.pending.clear();
+            }
+        }
+        // SAFETY: plain COM calls.
+        unsafe {
+            self.mft
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, self.in_stream as usize)
+                .ctx("ProcessMessage(NOTIFY_END_OF_STREAM)")?;
+            self.mft
+                .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
                 .ctx("ProcessMessage(COMMAND_DRAIN)")?;
+        }
+        if self.events.is_some() {
             while !self.drained && Instant::now() < deadline {
                 self.pump(&mut out)?;
                 std::thread::sleep(Duration::from_millis(1));
@@ -743,14 +728,51 @@ impl VideoEncoder {
                 tracing::warn!(encoder = %self.info.name, "encoder did not signal METransformDrainComplete within 3 s");
             }
         } else {
-            // SAFETY: plain COM call.
-            unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
-                .ctx("ProcessMessage(COMMAND_DRAIN)")?;
             self.collect_sync(&mut out)?;
         }
         // SAFETY: plain COM call.
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for VideoEncoder {
+    fn drop(&mut self) {
+        // Async hardware MFTs own worker threads and a reference to the
+        // D3D device manager; shut them down explicitly so a rebuild after
+        // device loss or a converter fallback does not leak them.
+        mf::shutdown_mft(&self.mft);
+    }
+}
+
+fn h264_output_type(
+    s: &EncoderSettings,
+    profile: eAVEncH264VProfile,
+    colour: bool,
+) -> Result<IMFMediaType> {
+    // SAFETY: plain media type construction.
+    unsafe {
+        let out = MFCreateMediaType().ctx("MFCreateMediaType")?;
+        out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .ctx("IMFMediaType::SetGUID(MF_MT_MAJOR_TYPE)")?;
+        out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+            .ctx("IMFMediaType::SetGUID(MF_MT_SUBTYPE)")?;
+        out.SetUINT32(&MF_MT_AVG_BITRATE, s.bitrate)
+            .ctx("IMFMediaType::SetUINT32(MF_MT_AVG_BITRATE)")?;
+        out.SetUINT64(&MF_MT_FRAME_SIZE, pack(s.width, s.height))
+            .ctx("IMFMediaType::SetUINT64(MF_MT_FRAME_SIZE)")?;
+        out.SetUINT64(&MF_MT_FRAME_RATE, pack(s.fps, 1))
+            .ctx("IMFMediaType::SetUINT64(MF_MT_FRAME_RATE)")?;
+        out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))
+            .ctx("IMFMediaType::SetUINT64(MF_MT_PIXEL_ASPECT_RATIO)")?;
+        out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+            .ctx("IMFMediaType::SetUINT32(MF_MT_INTERLACE_MODE)")?;
+        out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)
+            .ctx("IMFMediaType::SetUINT32(MF_MT_MPEG2_PROFILE)")?;
+        if colour {
+            set_color_attrs(&out);
         }
         Ok(out)
     }
@@ -766,7 +788,14 @@ fn set_color_attrs(t: &IMFMediaType) {
     }
 }
 
-fn apply_codec_settings(api: &ICodecAPI, s: &EncoderSettings, name: &str) {
+/// Which B-frame related settings the encoder accepted.
+#[derive(Debug, Default, Clone, Copy)]
+struct CodecApplied {
+    b_frames_zero: bool,
+    low_latency: bool,
+}
+
+fn apply_codec_settings(api: &ICodecAPI, s: &EncoderSettings, name: &str) -> CodecApplied {
     let gop = s.fps;
     let settings: [(
         &windows::core::GUID,
@@ -811,11 +840,23 @@ fn apply_codec_settings(api: &ICodecAPI, s: &EncoderSettings, name: &str) {
             "true".into(),
         ),
     ];
+    let mut applied = CodecApplied::default();
     for (key, label, value, shown) in settings {
-        if let Err(e) = codec_set(api, key, label, value, &shown) {
-            // Not fatal: keyframes are also forced every `fps` frames by the
-            // capture loop, and B-frames are verified on output.
-            tracing::warn!(encoder = %name, error = %format!("{e:#}"), "encoder setting not applied");
+        match codec_set(api, key, label, value, &shown) {
+            Ok(()) => {
+                if *key == CODECAPI_AVEncMPVDefaultBPictureCount {
+                    applied.b_frames_zero = true;
+                } else if *key == CODECAPI_AVLowLatencyMode {
+                    applied.low_latency = true;
+                }
+            }
+            Err(e) => {
+                // Not fatal: keyframes are also forced once per second by
+                // the capture loop, and B-frames are handled by the caller
+                // (Baseline fallback) and verified on every output.
+                tracing::warn!(encoder = %name, error = %format!("{e:#}"), "encoder setting not applied");
+            }
         }
     }
+    applied
 }

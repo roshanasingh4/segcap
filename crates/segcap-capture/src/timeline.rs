@@ -8,6 +8,17 @@
 //! much of it overlaps already-written audio and must be skipped. Timestamps
 //! of the encoded audio are then derived purely from the written-frame count,
 //! so they can never drift.
+//!
+//! Clock drift between the audio device and QPC (typically tens of ppm, so
+//! a few milliseconds per minute) is corrected in steps rather than spread:
+//! nothing happens until the error exceeds the tolerance (30 ms by default),
+//! then the whole error is fixed at once by inserting silence or skipping
+//! samples. A 30 ms step is roughly one video frame at 30 fps, below the
+//! usual lip-sync detection threshold, and at realistic drift rates it
+//! occurs every several minutes at most. Resampling to spread the
+//! correction would hide even that, at the cost of a rate-adaptive
+//! resampler; the step approach was chosen for simplicity and is the
+//! documented behaviour.
 
 use segcap_core::model::{Hns, HNS_PER_MS, HNS_PER_SEC};
 

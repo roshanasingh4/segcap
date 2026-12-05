@@ -55,9 +55,38 @@ pub fn asc_from_mf_user_data(blob: &[u8], rate: u32, channels: u16) -> Option<Ve
     Some(asc.to_vec())
 }
 
+/// Encoder priming to drop, in whole AAC frames, derived from the sample
+/// time the MFT put on its first output. An encoder that reports priming
+/// does so with a negative first timestamp (output frame 0 then starts
+/// before the first input sample). A missing, zero or positive time means
+/// nothing was reported. More than one second is treated as nonsense.
+pub fn priming_frames(first_output_time_hns: Option<i64>, rate: u32) -> u64 {
+    let Some(t) = first_output_time_hns else {
+        return 0;
+    };
+    if !(-10_000_000..0).contains(&t) {
+        return 0;
+    }
+    let samples = (-t) as u128 * rate as u128 / 10_000_000;
+    // Round to the nearest whole frame.
+    ((samples + AAC_FRAME_SAMPLES as u128 / 2) / AAC_FRAME_SAMPLES as u128) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priming_from_first_output_time() {
+        assert_eq!(priming_frames(None, 48_000), 0);
+        assert_eq!(priming_frames(Some(0), 48_000), 0);
+        assert_eq!(priming_frames(Some(213_333), 48_000), 0);
+        // 1024 samples at 48 kHz = 213333 hns.
+        assert_eq!(priming_frames(Some(-213_333), 48_000), 1);
+        // 2112 samples (common AAC encoder delay) rounds to 2 frames.
+        assert_eq!(priming_frames(Some(-440_000), 48_000), 2);
+        assert_eq!(priming_frames(Some(-20_000_000), 48_000), 0);
+    }
 
     #[test]
     fn known_configs() {

@@ -9,10 +9,12 @@
 //! sample that would violate it instead of failing the whole session.
 
 use anyhow::{bail, Result};
+use crossbeam_channel::{SendTimeoutError, Sender};
 use segcap_core::media::{AudioTrackConfig, EncodedSample, TrackKind, VideoTrackConfig};
 use segcap_core::model::{Hns, InputEvent};
 use segcap_core::segmenter::{SealedSegment, Segmenter};
 use std::collections::VecDeque;
+use std::time::Duration;
 
 /// Messages the capture threads send to the segmenter thread.
 #[derive(Debug)]
@@ -27,6 +29,41 @@ pub enum SinkMsg {
         source: &'static str,
         error: String,
     },
+    /// Something noteworthy that is not an error (for example a fallback to
+    /// a slower path). Logged to the journal as a session event.
+    Notice {
+        kind: &'static str,
+        detail: serde_json::Value,
+    },
+}
+
+/// How long a producer waits for the segmenter to accept a message before
+/// declaring it stalled. The channel is bounded, so a hung disk would
+/// otherwise block producers (and therefore `stop()`) forever.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Send `msg` to the segmenter, failing with "segmenter stalled" if it does
+/// not accept the message within `timeout`.
+pub fn send_within(tx: &Sender<SinkMsg>, msg: SinkMsg, timeout: Duration) -> Result<()> {
+    match tx.send_timeout(msg, timeout) {
+        Ok(()) => Ok(()),
+        Err(SendTimeoutError::Timeout(_)) => bail!(
+            "segmenter stalled: it accepted nothing for {:.1} s (disk hung or far too slow?)",
+            timeout.as_secs_f64()
+        ),
+        Err(SendTimeoutError::Disconnected(_)) => bail!("segmenter thread is gone"),
+    }
+}
+
+/// `send_within` with the default `SEND_TIMEOUT`.
+pub fn send(tx: &Sender<SinkMsg>, msg: SinkMsg) -> Result<()> {
+    send_within(tx, msg, SEND_TIMEOUT)
+}
+
+/// Report a fatal error without waiting long: if the segmenter is the thing
+/// that is stuck, nobody will read it anyway.
+pub fn send_fatal(tx: &Sender<SinkMsg>, source: &'static str, error: String) {
+    let _ = tx.send_timeout(SinkMsg::Fatal { source, error }, Duration::from_millis(500));
 }
 
 /// What the gate needs from a segmenter (a trait so tests can use a fake).
@@ -125,7 +162,7 @@ where
         }
     }
 
-    /// Handle one message. `Fatal` must be handled by the caller.
+    /// Handle one message. `Fatal` and `Notice` must be handled by the caller.
     pub fn handle(&mut self, msg: SinkMsg) -> Result<Vec<SealedSegment>> {
         let mut sealed = Vec::new();
         match msg {
@@ -185,7 +222,9 @@ where
                     self.pending_events.push_back(e);
                 }
             },
-            SinkMsg::Fatal { .. } => bail!("Gate::handle does not handle Fatal messages"),
+            SinkMsg::Fatal { .. } | SinkMsg::Notice { .. } => {
+                bail!("Gate::handle does not handle Fatal or Notice messages")
+            }
         }
         Ok(sealed)
     }
@@ -242,6 +281,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_times_out_when_the_segmenter_stalls() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        send_within(&tx, SinkMsg::AudioConfig(None), Duration::from_millis(10)).unwrap();
+        let err = send_within(&tx, SinkMsg::AudioConfig(None), Duration::from_millis(20))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("segmenter stalled"), "{err}");
+        // send_fatal must not block either.
+        let t = std::time::Instant::now();
+        send_fatal(&tx, "video", "x".into());
+        assert!(t.elapsed() < Duration::from_secs(2));
+        drop(rx);
+        let err = send(&tx, SinkMsg::AudioConfig(None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("gone"), "{err}");
+    }
     use segcap_core::model::InputEventKind;
     use std::cell::RefCell;
     use std::path::PathBuf;

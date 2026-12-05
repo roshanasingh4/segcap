@@ -89,7 +89,7 @@ pub struct GpuConverter {
     processor: ID3D11VideoProcessor,
     outputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     next: usize,
-    /// Input views keyed by texture pointer; WGC recycles its 2 textures.
+    /// Input views keyed by texture pointer; WGC recycles its few pool textures.
     input_views: Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
 }
 
@@ -461,14 +461,89 @@ impl CpuConverter {
         }
         .with_ctx(|| format!("ID3D11DeviceContext::Map(BGRA staging {w}x{h}, READ)"))?;
         let pitch = mapped.RowPitch as usize;
-        // SAFETY: Map succeeded, so pData points at `pitch * h` readable bytes
-        // until Unmap.
-        let src =
-            unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, pitch * h as usize) };
+        // SAFETY: Map succeeded, so pData points at `h` rows of `pitch` bytes,
+        // of which the last is only guaranteed to hold `w * 4` bytes.
+        let src = unsafe {
+            std::slice::from_raw_parts(mapped.pData as *const u8, bgra_mapped_len(pitch, w, h))
+        };
         let mut out = vec![0u8; nv12_len(self.out_w, self.out_h)];
         bgra_to_nv12(src, w, h, pitch, self.out_w, self.out_h, &mut out);
         // SAFETY: balances the Map above.
         unsafe { self.context.Unmap(&staging, 0) };
         Ok(Arc::new(out))
     }
+}
+
+/// Bytes that may be read from a mapped BGRA surface: the last row is only
+/// guaranteed to be `w * 4` bytes long, not a full pitch.
+pub fn bgra_mapped_len(pitch: usize, w: u32, h: u32) -> usize {
+    if h == 0 {
+        0
+    } else {
+        pitch * (h as usize - 1) + w as usize * 4
+    }
+}
+
+/// Read an NV12 texture back into a tightly packed buffer. `staging` caches
+/// the CPU-readable copy target between calls.
+pub fn readback_nv12(
+    d3d: &D3D,
+    tex: &ID3D11Texture2D,
+    w: u32,
+    h: u32,
+    staging: &mut Option<ID3D11Texture2D>,
+) -> Result<Vec<u8>> {
+    let (wu, hu) = (w as usize, h as usize);
+    if staging.is_none() {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut t = None;
+        // SAFETY: valid descriptor and out pointer.
+        unsafe { d3d.device.CreateTexture2D(&desc, None, Some(&mut t)) }
+            .with_ctx(|| format!("ID3D11Device::CreateTexture2D(NV12 staging {w}x{h})"))?;
+        *staging = t;
+    }
+    let st = staging.clone().context("no NV12 staging texture")?;
+    let ctx = &d3d.context;
+    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+    // SAFETY: same format and size on the same device; staging is CPU readable.
+    unsafe {
+        ctx.CopyResource(&st, tex);
+        ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m))
+    }
+    .with_ctx(|| format!("ID3D11DeviceContext::Map(NV12 staging {w}x{h}, READ)"))?;
+    let pitch = m.RowPitch as usize;
+    let mut out = vec![0u8; wu * hu * 3 / 2];
+    // SAFETY: Map succeeded; an NV12 staging texture is laid out as `h` luma
+    // rows of `pitch` bytes followed by `h / 2` interleaved chroma rows of
+    // `pitch` bytes. Each copy reads `w` bytes from the start of a row.
+    unsafe {
+        let base = m.pData as *const u8;
+        for y in 0..hu {
+            std::ptr::copy_nonoverlapping(base.add(y * pitch), out.as_mut_ptr().add(y * wu), wu);
+        }
+        let uv = base.add(pitch * hu);
+        for y in 0..hu / 2 {
+            std::ptr::copy_nonoverlapping(
+                uv.add(y * pitch),
+                out.as_mut_ptr().add(wu * hu + y * wu),
+                wu,
+            );
+        }
+        ctx.Unmap(&st, 0);
+    }
+    Ok(out)
 }
