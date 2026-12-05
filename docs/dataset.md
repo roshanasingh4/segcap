@@ -3,7 +3,7 @@
 `segcap-sim export` turns one recorded session into a directory an AI lab
 can train from without knowing anything about segcap's journal, segments
 or upload protocol. This document specifies that directory (schema
-version 2) and explains why it has this shape. The implementation is
+version 3) and explains why it has this shape. The implementation is
 `crates/segcap-core/src/export.rs`; the app can call
 `segcap_core::export::export_session` directly.
 
@@ -120,9 +120,23 @@ because a decoder then sees one stream with one set of parameters: no
 per-segment open cost, no decoder restarts every 4 seconds, and frame
 indices that mean something inside a file.
 
-Clips have no `sidx` or `mfra` index. ffmpeg and ffprobe decode them and
-seek in them without one; the test suite checks that a time seek lands on
-the same picture as counting frames from the start of the clip.
+Clips have no `sidx` or `mfra` index. ffmpeg and ffprobe decode them
+without one.
+
+**Address frames by index, not by `ffmpeg -ss`.** A frame's timestamp in
+the file is its session time, but ffmpeg's `-ss` does not take a
+timestamp: it counts from the file's start time, which is the earliest
+timestamp of *any* stream. In a clip with audio that is normally an
+audio packet, and audio can begin tens of milliseconds before the first
+video frame of a clip. An
+offset computed from the video timeline alone is then off by that
+lead, and once the lead exceeds half a frame the seek lands on a
+neighbouring frame. Counting decoded frames has no such dependency:
+`clip_frame` is the index of the frame in the video stream of the clip
+file, and the command under "Reading an export" selects by it. The test
+suite checks that command, and the keyframes, against a front-to-back
+decode of clips whose audio starts 24 to 66 ms before the video, with
+and without a lost segment.
 
 ## The clock
 
@@ -240,6 +254,22 @@ know are passed through, so a newer recorder does not need a newer
 exporter. With a redaction flag only known types and fields are kept (see
 Redaction).
 
+**Event times are bounded.** `t_hns` must lie within 2^53 HNS of the
+session start on either side (about 28 years; also the integers a JSON
+reader that stores numbers as doubles keeps exact). A sidecar with a
+time outside that range is `malformed_events`, like one with a line that
+does not parse. The bounds relative to the segment are under "How events
+are merged".
+
+**An event is exported once.** The recorder writes each event to one
+sidecar. If the sidecar of a segment repeats an event that an earlier
+segment's sidecar already brought and that has not been written out yet
+(which covers the two segments around every boundary), with the same
+`t_hns`, the same `type` and the same fields, the copy is left out and
+counted in `totals.duplicate_events_dropped`. Left in, a repeated
+press and release would become a second click that never happened.
+Events repeated inside one sidecar are kept: that is what was recorded.
+
 `frame`, `frame_before`, `clip` and `clip_frame` are `null` when no frame
 is on screen at that time in the export. Events from a segment that is not exported are
 not exported either: their sidecar may be torn, and half a segment's
@@ -276,9 +306,9 @@ Fields of every action, in this order:
 | `events` | `[first, last]`: the `i` of those two events. Events of other actions, and pointer movement, may lie between them. |
 | `clip` | Clip of the first event, `null` if it has no frame. |
 | `frame_before` | The **pre-action frame**: `frame_before` of the first event, that is the last frame that starts strictly before the action begins. `null` if the clip has no earlier frame. |
-| `frame_after` | The **post-action frame**: the first frame that starts at least 500 ms (`post_action_settle_hns`) after the last event, in that event's clip. `null` if the clip ends first. |
+| `frame_after` | The **post-action frame**: the first frame that starts at least 500 ms (`post_action_settle_hns`) after the last event, in that event's clip. `null` if that clip ends first or the last event has no frame. The last event's clip is `clip` except for an action that runs across a clip change without a hole (`init_change`); `frame_after` is a session-wide index either way. |
 | `app` | Focused application when the action began, from the last `focus_change`. `null` when unknown: before the first one, and after a hole in the video until the next one. |
-| `modifiers` | Modifiers held when the action began, in the order `ctrl`, `shift`, `alt`, `win`. `null` if key events were removed (`--no-keys`). |
+| `modifiers` | Modifiers held when the action began, in the order `ctrl`, `shift`, `alt`, `win`; `[]` for none. `null` when not known: key events were removed (`--no-keys`), or the action began after a hole in the video or a pause of input logging and before the next key event. See "Interrupted actions". |
 | `interrupted` | Only present when the action has no proper end. See below. |
 
 Then the fields of its type:
@@ -291,7 +321,7 @@ Then the fields of its type:
 | `drag` | Button down, pointer further than 4 px from the press on either axis at any point, button up. | `x`, `y`, `button`, `x_end`, `y_end`, `path`, `path_points_recorded`, `path_truncated` |
 | `scroll` | Wheel events on one axis in one direction, each within 300 ms of the one before, under the same modifiers. | `x`, `y` (of the first), `delta` (sum), `direction`, `wheel_events` |
 | `hotkey` | A key pressed while `ctrl`, `alt` or `win` is held; a key that types nothing pressed while `shift` is held; or a modifier pressed and released alone. | `keys`, `vk`, `scan`, `key`, `repeats` |
-| `key_press` | One key with no modifier that is not part of a typing run. | `vk`, `scan`, `key`, `repeats` |
+| `key_press` | One key pressed on its own. Either a key that types nothing (`enter`, `delete`, `f5`, an arrow) with no modifier held, or a single character key that did not become part of a typing run; for a character key `shift` may be held (it selects the character, and is listed in `modifiers`), `ctrl`, `alt` and `win` may not (that is a `hotkey`). | `vk`, `scan`, `key`, `repeats` |
 | `typing` | Two or more character keys, each within 1.5 s of the one before. | `count` |
 | `type` | The same, only with `--reconstruct-text`. | `count`, `text` |
 
@@ -327,7 +357,15 @@ Details that matter:
   `win`, whatever order they were pressed or released in.
 - **A hotkey lasts from the key going down to the key coming up.** The
   modifiers may be released before or after it. Auto-repeat while the
-  key is held is counted in `repeats`, not emitted again.
+  key is held is counted in `repeats` (absent when there was none), not
+  emitted again. A key-down for a key that is already down counts as an
+  auto-repeat only within 2 s (`key_repeat_max_gap_hns`) of the previous
+  down of that key: keyboards repeat every few tens of milliseconds
+  after an initial delay of at most a second. After a longer silence the
+  release must have been lost, so the earlier press is closed where it
+  was last seen, marked `missing_release`, and the new down starts a new
+  action. Without that rule one lost release would stretch a key press
+  until the next use of the same key, minutes later.
 - **Typing has no characters by default.** A `typing` action says that
   `count` keys were typed between `t_hns` and `t_end_hns`, and nothing
   else. With `--reconstruct-text` the run becomes a `type` action whose
@@ -359,16 +397,27 @@ seen of it, and marked:
 | --- | --- |
 | `gap` | The video stopped (lost segment, or the recording was stopped) while the button or key was down. |
 | `input_paused` | Input logging was paused or resumed while it was down. |
-| `missing_release` | The same button went down again without a release in between. |
-| `timeout` | Still down after 10 minutes (`max_action_hold_hns`). |
+| `missing_release` | The same button went down again without a release in between, or the same key did more than 2 s after its last down (too late to be an auto-repeat). |
+| `timeout` | Cut by a limit of the reducer: still down after 10 minutes (`max_action_hold_hns`); a 17th non-modifier key went down while 16 were held (`max_keys_down`), which cuts the one held longest; or more finished actions were waiting behind this one than are kept (`max_held_actions`, `max_held_path_points`, see below). |
 | `end` | Still down at the end of the session. |
 
 A press that is interrupted is a `drag` if the pointer had already left
 the drag threshold and a click otherwise; its `t_end_hns` is the last
 sample seen. Releases that arrive after the interruption belong to
-nothing and are ignored. After a hole in the video, modifier state and
-focused application are reset to unknown, because both can change while
-nothing is recorded.
+nothing and are ignored.
+
+After a hole in the video, modifier state and focused application are
+reset to unknown, because both can change while nothing is recorded; a
+pause of input logging does the same to the modifier state. `app` is
+`null` until the next `focus_change`, and `modifiers` is `null` until
+the next key event of any kind, each of which reports all four
+modifiers. A click, drag or scroll in between is written with
+`modifiers: null`: the export does not claim to know that no modifier
+was held. The one place where the reducer assumes instead
+of knowing is the very start of a session: before the first key event,
+`modifiers` is `[]`. A session can start with a key held, but calling
+every action before the first key event unknown would cost far more
+than that rare case is worth.
 
 ### Thresholds
 
@@ -386,13 +435,27 @@ written to `derivation.action_thresholds` in the manifest:
 | `post_action_settle_hns` | 5,000,000 (500 ms) | From the action's last event to `frame_after`. |
 | `max_action_hold_hns` | 6,000,000,000 (10 min) | A button, key, scroll or typing run open longer is cut. |
 | `max_drag_path_points` | 50,000 | Points kept per drag. |
+| `key_repeat_max_gap_hns` | 20,000,000 (2 s) | Longest silence between two downs of a held key that still counts as auto-repeat. |
+| `max_keys_down` | 16 | Non-modifier keys tracked as held at once. |
+| `max_held_actions` | 4,096 | Finished actions that may wait behind one still open. |
+| `max_held_path_points` | 200,000 | Drag path points those waiting actions may hold between them. |
 
 Distances are in the pixels of the raw events (see the limitations on
 coordinates below) and are not scaled for display density.
 
 The reduction is deterministic and streaming: actions are written in the
-order of their first event, and the reducer holds only the actions that
-overlap one still open, which `max_action_hold_hns` bounds.
+order of their first event, so a finished action waits until every
+action that started before it is finished too. What waits is bounded
+three ways. In time: nothing stays open longer than
+`max_action_hold_hns`. In number: at most `max_held_actions` finished
+actions wait, with at most `max_held_path_points` drag path points
+between them; when either is exceeded, the oldest open action is cut
+where it was last seen and marked `timeout`, and what waited behind it
+is written. In size: a drag keeps at most `max_drag_path_points`
+points. A person holding one key while working does not come near the
+second limit (4,096 actions inside ten minutes is seven a second,
+sustained); it exists so that a sidecar written to exhaust memory
+cannot.
 
 ## Episodes
 
@@ -459,7 +522,10 @@ A new span starts at:
 A span can have no duration: a single click in the middle of idle time is
 an `active` span that starts and ends at the click. Events stamped
 before the first frame or after the last one are counted with the first
-and the last span.
+and the last span. An event stamped in a hole between two clips belongs
+to that hole, also when clips without a single event lie between it and
+the event before: an action that starts there is counted in that `gap`
+span, and a `focus_change` there is what the next clip starts with.
 
 ### Quality score
 
@@ -626,12 +692,20 @@ video:
 - `frames/index.jsonl` has one line per picture: `action`, `file`,
   `frame` (session-wide), `clip`, `clip_frame`, `bytes`, `sha256`.
 
-The pictures are decoded by an `ffmpeg` binary found on `PATH`, one run
-per picture, using the seek described under Clips (half a frame before
-the frame's time, taken from the same frame times the exporter wrote).
-ffmpeg is never needed otherwise. With `--keyframes` and no ffmpeg the
-export fails before it reads anything, with a message that says so;
-without the flag ffmpeg is not looked for.
+The pictures are decoded by an `ffmpeg` binary found on `PATH`. Frames
+are picked by their index in the clip's video stream (a `select` filter
+on the frame count), never by seeking to a time, for the reason given
+under Clips; each picture is therefore exactly frame `clip_frame` of its
+clip, whatever the audio track looks like and whichever ffmpeg version
+is installed. One ffmpeg run decodes up to 200 distinct frames of one
+clip, and actions that share a frame share the decode. A run decodes
+its clip from the start up to the last frame it wants, so the cost
+grows with how far into a long clip the keyframes reach. ffmpeg is
+started inside the export directory and only given relative paths the
+exporter made up, so no character in `--out` (a `%`, for instance) can
+be mistaken for a pattern. ffmpeg is never needed otherwise. With
+`--keyframes` and no ffmpeg the export fails before it reads anything,
+with a message that says so; without the flag ffmpeg is not looked for.
 
 Keyframes are a convenience copy, not part of the dataset proper. They
 are not in the manifest's `files`, do not count towards `totals.bytes`,
@@ -707,7 +781,7 @@ every export repeats them.
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "format": "segcap-dataset",
   "complete": true,
   "session": {
@@ -740,7 +814,9 @@ every export repeats them.
       "drag_min_distance_px": 4, "drag_path_tolerance_px": 0,
       "scroll_coalesce_gap_hns": 3000000, "typing_max_gap_hns": 15000000,
       "post_action_settle_hns": 5000000, "max_action_hold_hns": 6000000000,
-      "max_drag_path_points": 50000
+      "max_drag_path_points": 50000, "key_repeat_max_gap_hns": 20000000,
+      "max_keys_down": 16, "max_held_actions": 4096,
+      "max_held_path_points": 200000
     },
     "episode_thresholds": {
       "idle_gap_hns": 300000000, "quality_full_length_hns": 100000000,
@@ -778,7 +854,7 @@ every export repeats them.
     "frames": 420, "duration_hns": 140000000,
     "source_bytes": 137292, "bytes": 149207,
     "events": 140, "events_by_type": { "mouse_move": 140 },
-    "events_without_frame": 0,
+    "events_without_frame": 0, "duplicate_events_dropped": 0,
     "actions": 0, "actions_by_type": {},
     "episodes": 1, "episodes_by_kind": { "active": 1 },
     "steps": 0
@@ -829,18 +905,33 @@ should refuse versions they do not know.
   that the exporter holds the sample table of one segment, eight bytes
   per frame of the clip being written (until the clip is closed and
   found to be CFR), and the events that are waiting for a later segment:
-  in practice those of two segments, and never more than 400,000.
+  in practice those of two segments, and never more than 400,000. The
+  action reduction holds the actions that wait behind one still open:
+  never more than 4,096 of them or 200,000 drag path points, and never
+  for longer than ten minutes of session time (see Thresholds).
 - **Atomic output.** The export is built in a hidden temporary directory
-  next to `--out` and renamed into place after everything is written and
-  flushed. `--out` must not exist or must be an empty directory; anything
-  else is refused. A failed export leaves nothing behind.
+  next to `--out` (`.<name>.tmp-<process>-<n>-<clock>`, a name no other
+  export uses, in the same process or another) and renamed into place
+  after everything is written and flushed. `--out` must not exist or
+  must be an empty directory; anything else is refused. A failed export
+  leaves nothing behind: the temporary directory is removed, and so is
+  every parent directory of `--out` that had to be created for it, as
+  long as nothing else has been put there. That cleanup is tied to the
+  export's scope, not to its error path, so it also runs if the exporter
+  panics. Only a process that is killed outright can leave its temporary
+  directory, which is then safe to delete.
 - **Deterministic output.** No timestamps, paths, host names or
   iteration-order accidents reach the output.
 - **Hostile input.** Segment parsing goes through the same capped,
   bounds-checked parser the server runs on uploads
   (`fmp4::probe_detailed`); event sidecars are limited in file size
-  (16 MiB), line length (1 MiB) and distinct event types (256). Bad bytes
-  produce an error or a gap, never a panic.
+  (16 MiB), line length (1 MiB) and distinct event types (256), and
+  event times in range (2^53 HNS either side of zero). Every calculation
+  on a value read from a segment, a sidecar or the journal is checked or
+  saturating, in the exporter, the action reducer and the episode
+  segmenter alike (release builds keep overflow checks on, so an
+  unchecked one would be a crash, not a wrong number). Bad bytes produce
+  an error or a gap, never a panic.
 
 ### How events are merged
 
@@ -858,13 +949,23 @@ segment and nothing else (`malformed_events`: a gap with
   of its own segment. Otherwise it would wait in memory for video that
   may never come, and a sidecar full of such events in every segment
   would grow the waiting set without limit. The last segment of the
-  session is exempt: the recorder flushes whatever is queued into it when
-  it stops, and nothing can pile up behind it.
+  session gets more room, because the recorder flushes whatever is
+  queued into it when it stops and nothing can pile up behind it: one
+  hour after its end, or one segment length if that is longer. Input
+  from the moments after the last frame fits easily; a time-stamp from
+  another year does not.
+- An event may not be stamped outside the range of the session clock at
+  all (see Events). There is no further lower bound: an event from
+  before the first frame of the session is exported, without a frame.
 - An event may not be older than events already written from earlier
   segments. It could only be placed by rewriting the output.
 
 A sidecar that would bring the number of distinct event types above 256,
 or the number of waiting events above 400,000, is refused the same way.
+
+Exact duplicates are removed during the same merge: an event of the new
+sidecar that equals a waiting event of an earlier one in time, type and
+fields is dropped, one copy per waiting event, and counted (see Events).
 
 ## Reading an export
 
@@ -890,12 +991,15 @@ print(f"frame before it: frame {k} of {clip['file']}, on screen from {pts / scal
 print(f"that is {(pts - clip['start_ticks']) / scale:.4f} s into the clip file")
 ```
 
-To get the picture itself, seek half a frame before it in the clip file
-and decode one frame (`step` is the frame spacing in seconds):
+To get the picture itself, select the frame by its index `k` in the clip
+file (the number goes in place of `K`):
 
-    ffmpeg -ss <(k - 0.5) * step, not below 0> -i <clip file> -frames:v 1 frame.png
+    ffmpeg -i <clip file> -an -vf "select=eq(n\,K)" -frames:v 1 -update 1 frame.png
 
 or export with `--keyframes` and read `frames/action_NNNNNNNN.png`.
+This decodes from the start of the clip, which is what makes it exact;
+do not replace it by a time seek with `-ss` (see Clips for why that can
+miss by a frame).
 
 For training on actions, the usual loop is per episode of kind `active`:
 for each action, the model sees the frame `frame_before` (and whatever
