@@ -54,6 +54,7 @@ Three further properties follow from the data being used for training:
   events.jsonl
   actions.jsonl
   episodes.jsonl
+  steps.parquet
   README.md
   video/
     clip_0000.mp4
@@ -476,6 +477,42 @@ scales down in proportion. The constants are in
 `derivation.episode_thresholds`. Shares and scores are rounded to four
 decimals.
 
+## The steps table
+
+`steps.parquet` is the same actions again as a table: one row per
+action, in the order of `actions.jsonl`, with the episode each one
+belongs to. It exists so that a training pipeline can get to work in a
+few lines without parsing anything:
+
+```python
+import pandas as pd
+steps = pd.read_parquet("steps.parquet")
+clicks = steps[(steps.type == "click") & steps.frame_before.notna()]
+```
+
+| Column | Parquet type | Meaning |
+| --- | --- | --- |
+| `episode` | INT64 | Line of `episodes.jsonl` the action starts in. |
+| `action` | INT64 | Line of `actions.jsonl` (`a`). |
+| `type` | UTF8 string | The action type. |
+| `params` | UTF8 string | A JSON object with the action's own fields (`x`, `y`, `path`, `keys`, ...), plus `modifiers` and, if present, `interrupted`. Keys are sorted. |
+| `t_hns`, `t_end_hns` | INT64 | Start and end on the session clock. |
+| `clip` | INT32, nullable | Clip of `frame_before`. |
+| `frame_before` | INT64, nullable | The pre-action frame, session-wide index. |
+| `frame_after` | INT64, nullable | The post-action frame. |
+| `app` | UTF8 string, nullable | Focused application. |
+
+The schema in Parquet's own notation is in the manifest
+(`derivation.steps_schema`). `params` is JSON in a string column, not a
+nested type, because its shape differs per action type and every reader
+can parse a string. Everything in the table is also in `actions.jsonl`
+and `episodes.jsonl`; a consumer that cannot read Parquet loses nothing.
+
+The file is written without compression and without Arrow, by the
+`parquet` crate's column writers, in row groups of at most 50,000 rows.
+Its `created_by` is a fixed string, so like the rest of the export the
+bytes depend only on the input and on the version of the exporter.
+
 ## Gaps
 
 A gap is a run of consecutive segments that are not in the export:
@@ -607,7 +644,8 @@ the journal) and contains no file system paths.
       "quality_full_actions_per_minute": 6.0, "quality_weight_focus": 0.4,
       "quality_weight_activity": 0.3, "quality_weight_completeness": 0.3
     },
-    "primary_app": "Resolve.exe"
+    "primary_app": "Resolve.exe",
+    "steps_schema": "message steps { ... }"
   },
   "clips": [
     {
@@ -633,13 +671,15 @@ the journal) and contains no file system paths.
     "events": 140, "events_by_type": { "mouse_move": 140 },
     "events_without_frame": 0,
     "actions": 0, "actions_by_type": {},
-    "episodes": 1, "episodes_by_kind": { "active": 1 }
+    "episodes": 1, "episodes_by_kind": { "active": 1 },
+    "steps": 0
   },
   "files": [
     { "path": "README.md", "bytes": 4301, "sha256": "..." },
     { "path": "actions.jsonl", "bytes": 0, "sha256": "..." },
     { "path": "episodes.jsonl", "bytes": 356, "sha256": "..." },
     { "path": "events.jsonl", "bytes": 15281, "sha256": "..." },
+    { "path": "steps.parquet", "bytes": 1022, "sha256": "..." },
     { "path": "video/clip_0000.mp4", "bytes": 133914, "sha256": "..." }
   ]
 }

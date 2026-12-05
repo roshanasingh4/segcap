@@ -12,6 +12,7 @@ shared clock. This file describes export schema version 2.
 | `events.jsonl` | Every input event of the session, one JSON object per line, sorted by time. |
 | `actions.jsonl` | The events reduced to actions (click, drag, scroll, hotkey, ...), each with the frame to look at before it. Start here for training. |
 | `episodes.jsonl` | The session cut into spans of continuous work, with idle time, pauses and holes labelled. |
+| `steps.parquet` | The actions as a table, one row each, with the episode they belong to. |
 | `video/clip_NNNN.mp4` | The screen recording. Each clip is one unbroken stretch of video as a fragmented MP4 (H.264, plus AAC audio if the session recorded it). |
 | `video/clip_NNNN.frames.jsonl` | Only for a clip whose frames are not evenly spaced: the exact time of every frame. |
 
@@ -172,6 +173,16 @@ which types, `actions_per_minute`, the share of time per program in
 a pause of input logging (`touches_input_paused`), and a `quality` score
 from 0 to 1 that is higher for longer, busier, uninterrupted spans in the
 main program. The score is a sorting aid, nothing more.
+
+## The steps table
+
+`steps.parquet` has one row per action, in the same order as
+`actions.jsonl`, for tools that prefer a table
+(`pandas.read_parquet("steps.parquet")`). Columns: `episode` (line of
+`episodes.jsonl`), `action` (line of `actions.jsonl`), `type`, `params`
+(the action's own fields as a JSON string), `t_hns`, `t_end_hns`, `clip`,
+`frame_before`, `frame_after`, `app`. It holds nothing that is not also
+in the two JSON Lines files.
 
 ## Redaction
 

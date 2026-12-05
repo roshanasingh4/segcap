@@ -6,7 +6,7 @@ mod common;
 
 use segcap_core::export::{
     export_session, export_session_with_stats, ExportError, ExportOptions, GapReason, Manifest,
-    ACTIONS_FILE, EPISODES_FILE, EVENTS_FILE, MANIFEST_FILE, SCHEMA_VERSION,
+    ACTIONS_FILE, EPISODES_FILE, EVENTS_FILE, MANIFEST_FILE, SCHEMA_VERSION, STEPS_FILE,
 };
 use segcap_core::fmp4;
 use segcap_core::fsutil::sha256_file;
@@ -470,6 +470,7 @@ fn check_export(out: &Path, m: &Manifest) -> Vec<Value> {
     }
     check_actions(out, m, &events, &frame_tables);
     check_episodes(out, m);
+    check_steps(out, m);
     let mut by_type: BTreeMap<String, u64> = BTreeMap::new();
     let mut without_frame = 0u64;
     let mut prev_t = i64::MIN;
@@ -671,6 +672,81 @@ fn check_episodes(out: &Path, m: &Manifest) {
     );
 }
 
+/// The rows of the steps table, each as column name to value.
+fn read_steps(out: &Path) -> Vec<BTreeMap<String, Value>> {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    use parquet::record::Field;
+    let file = std::fs::File::open(out.join(STEPS_FILE)).unwrap();
+    let reader = SerializedFileReader::new(file).unwrap();
+    reader
+        .get_row_iter(None)
+        .unwrap()
+        .map(|row| {
+            row.unwrap()
+                .get_column_iter()
+                .map(|(name, field)| {
+                    let value = match field {
+                        Field::Null => Value::Null,
+                        Field::Int(v) => Value::from(*v),
+                        Field::Long(v) => Value::from(*v),
+                        Field::Str(v) => Value::from(v.as_str()),
+                        other => panic!("unexpected field {other:?} in {name}"),
+                    };
+                    (name.clone(), value)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The steps table has one row per action, saying the same as the action
+/// and naming the episode the action starts in.
+fn check_steps(out: &Path, m: &Manifest) {
+    let steps = read_steps(out);
+    let actions = read_jsonl(out, ACTIONS_FILE);
+    let episodes = read_jsonl(out, EPISODES_FILE);
+    assert_eq!(m.totals.steps, steps.len() as u64);
+    assert_eq!(steps.len(), actions.len());
+    let mut per_episode = vec![0u64; episodes.len()];
+    for (step, a) in steps.iter().zip(&actions) {
+        assert_eq!(step.len(), 10);
+        for (column, field) in [
+            ("action", "a"),
+            ("type", "type"),
+            ("t_hns", "t_hns"),
+            ("t_end_hns", "t_end_hns"),
+            ("clip", "clip"),
+            ("frame_before", "frame_before"),
+            ("frame_after", "frame_after"),
+            ("app", "app"),
+        ] {
+            assert_eq!(step[column], a[field], "{column} of {a}");
+        }
+        // params is the rest of the action, as JSON.
+        let params: Value = serde_json::from_str(step["params"].as_str().unwrap()).unwrap();
+        let params = params.as_object().unwrap();
+        assert!(params.contains_key("modifiers"), "{a}");
+        let own: Vec<&String> = a
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| step.get(k.as_str()).is_none() && !["a", "events"].contains(&k.as_str()))
+            .collect();
+        assert_eq!(params.keys().collect::<Vec<_>>(), own, "{a}");
+        for k in own {
+            assert_eq!(params[k], a[k], "{a}");
+        }
+        let e = &episodes[step["episode"].as_u64().unwrap() as usize];
+        per_episode[e["episode"].as_u64().unwrap() as usize] += 1;
+        if a["clip"].is_u64() {
+            assert_eq!(e["clip"], a["clip"], "{a} is not in {e}");
+        }
+    }
+    for (e, n) in episodes.iter().zip(per_episode) {
+        assert_eq!(e["actions"], n, "{e}");
+    }
+}
+
 /// (kind, start, end) of every episode, times in milliseconds.
 fn spans(episodes: &[Value]) -> Vec<(&str, i64, i64)> {
     episodes
@@ -734,6 +810,33 @@ fn episodes_split_at_idle_focus_pauses_and_gaps() {
     assert_eq!(m.derivation.primary_app.as_deref(), Some("editor.exe"));
     assert_eq!(m.derivation.episode_thresholds.idle_gap_hns, 3 * sec);
     assert_eq!(m.totals.episodes, 8);
+    // The table says which episode each action is in.
+    let steps = read_steps(&s.out("whole"));
+    let rows: Vec<_> = steps
+        .iter()
+        .map(|r| (r["episode"].as_u64().unwrap(), r["type"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (0, "click"),
+            (0, "click"),
+            (0, "click"),
+            (2, "click"),
+            (2, "click"),
+            (3, "hotkey"),
+            (4, "click"),
+            (6, "click"),
+        ]
+    );
+    assert_eq!(steps[5]["app"], "browser.exe");
+    assert_eq!(
+        steps[5]["params"],
+        r#"{"key":"t","keys":["ctrl","t"],"modifiers":["ctrl"],"scan":30,"vk":84}"#
+    );
+    assert_eq!(steps[0]["frame_before"], 29);
+    assert!(m.files.iter().any(|f| f.path == STEPS_FILE));
+    assert!(m.derivation.steps_schema.contains("REQUIRED INT64 episode"));
     assert_eq!(m.totals.episodes_by_kind["active"], 4);
     assert!(m.files.iter().any(|f| f.path == EPISODES_FILE));
     let first = &episodes[0];

@@ -18,6 +18,9 @@ hex.workspace = true
 tracing.workspace = true
 rusqlite.workspace = true
 clap = { workspace = true, optional = true }
+# The steps table of the dataset export. Without default features this is
+# the format and its column writers only: no Arrow, no compression codecs.
+parquet = { version = "60", default-features = false }
 
 [features]
 default = ["cli"]
@@ -30,6 +33,7 @@ required-features = ["cli"]
 
 [dev-dependencies]
 tempfile.workspace = true
+bytes = "1"
 
 [[test]]
 name = "crash"

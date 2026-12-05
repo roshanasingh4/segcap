@@ -8,6 +8,7 @@
 //!   events.jsonl                   every input event, time ordered, with its frame
 //!   actions.jsonl                  the events reduced to clicks, drags, hotkeys, ...
 //!   episodes.jsonl                 the session cut at idle time, focus changes and holes
+//!   steps.parquet                  one row per action with its episode, as a table
 //!   video/clip_0000.mp4            contiguous segments joined into one fMP4
 //!   video/clip_0000.frames.jsonl   only for a clip that is not constant frame rate
 //!   README.md                      the format in plain language
@@ -57,6 +58,7 @@ use crate::fmp4::{self, VIDEO_TIMESCALE};
 use crate::fsutil;
 use crate::journal::{Journal, SegmentRow};
 use crate::model::{SegmentIndex, SegmentState, SessionId, SessionMeta, VideoCodec, HNS_PER_SEC};
+use crate::steps::{Step, StepsWriter, STEPS_SCHEMA};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -73,6 +75,7 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 pub const EVENTS_FILE: &str = "events.jsonl";
 pub const ACTIONS_FILE: &str = "actions.jsonl";
 pub const EPISODES_FILE: &str = "episodes.jsonl";
+pub const STEPS_FILE: &str = "steps.parquet";
 pub const README_FILE: &str = "README.md";
 pub const VIDEO_DIR: &str = "video";
 
@@ -305,6 +308,8 @@ pub struct Derivation {
     /// The application with the most focused time: episodes with another
     /// one in front are `away`. `null` if focus was never reported.
     pub primary_app: Option<String>,
+    /// Schema of `steps.parquet`, in Parquet's message notation.
+    pub steps_schema: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,6 +384,8 @@ pub struct Totals {
     /// Lines of `episodes.jsonl`, of every kind.
     pub episodes: u64,
     pub episodes_by_kind: BTreeMap<String, u64>,
+    /// Rows of `steps.parquet`: one per action.
+    pub steps: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,6 +544,20 @@ impl HashingWriter {
             bytes: self.bytes,
             sha256: hex::encode(self.hasher.finalize()),
         })
+    }
+}
+
+/// For writers that want a `Write` (the Parquet writer): same accounting.
+impl Write for HashingWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.inner.write_all(data)?;
+        self.hasher.update(data);
+        self.bytes += data.len() as u64;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -1682,8 +1703,48 @@ fn derive_actions(
     Ok((out.finish()?, focus.primary()))
 }
 
+/// Fields every action has. What an action has beyond these (and its
+/// modifiers and interruption) is its `params` in the steps table.
+const STEP_COLUMNS_OF_ACTION: [&str; 9] = [
+    "a",
+    "type",
+    "t_hns",
+    "t_end_hns",
+    "events",
+    "clip",
+    "frame_before",
+    "frame_after",
+    "app",
+];
+
+/// The steps row of one line of `actions.jsonl`.
+fn step_of(action: &serde_json::Value, episode: u64) -> Option<Step> {
+    let map = action.as_object()?;
+    let mut params = serde_json::Map::new();
+    for (k, v) in map {
+        if !STEP_COLUMNS_OF_ACTION.contains(&k.as_str()) {
+            params.insert(k.clone(), v.clone());
+        }
+    }
+    let mut text = String::new();
+    write_canonical(&mut text, &serde_json::Value::Object(params));
+    let long = |k: &str| map.get(k).and_then(serde_json::Value::as_i64);
+    Some(Step {
+        episode: i64::try_from(episode).ok()?,
+        action: long("a")?,
+        kind: map.get("type")?.as_str()?.to_string(),
+        params: text,
+        t_hns: long("t_hns")?,
+        t_end_hns: long("t_end_hns")?,
+        clip: long("clip").and_then(|c| i32::try_from(c).ok()),
+        frame_before: long("frame_before"),
+        frame_after: long("frame_after"),
+        app: map.get("app").and_then(|a| a.as_str()).map(str::to_string),
+    })
+}
+
 /// Cut the session into `episodes.jsonl`, from the finished events and
-/// actions.
+/// actions, and write the steps table, which needs both.
 fn derive_episodes(
     root: &Path,
     clips: &[Clip],
@@ -1692,7 +1753,7 @@ fn derive_episodes(
     opts: &ExportOptions,
     primary: Option<&str>,
     totals: &mut Totals,
-) -> anyhow::Result<FileEntry> {
+) -> anyhow::Result<[FileEntry; 2]> {
     let episode_clips: Vec<EpisodeClip> = clips
         .iter()
         .enumerate()
@@ -1730,6 +1791,7 @@ fn derive_episodes(
         &frames,
     );
     let mut out = HashingWriter::create(root, EPISODES_FILE)?;
+    let mut steps = StepsWriter::new(HashingWriter::create(root, STEPS_FILE)?)?;
     let mut ready: Vec<Episode> = Vec::new();
     let mut write = |ready: &mut Vec<Episode>| -> anyhow::Result<()> {
         for e in ready.drain(..) {
@@ -1754,7 +1816,10 @@ fn derive_episodes(
             if first >= before {
                 break;
             }
-            segmenter.action(kind);
+            let episode = segmenter.action(kind);
+            let step = step_of(a, episode)
+                .with_context(|| format!("internal error: bad line in {ACTIONS_FILE}"))?;
+            steps.push(step)?;
             action = actions.next()?;
         }
         Ok(())
@@ -1771,7 +1836,9 @@ fn derive_episodes(
         totals.episodes += n;
         totals.episodes_by_kind.insert(kind.to_string(), n);
     }
-    out.finish()
+    let (steps, rows) = steps.finish()?;
+    totals.steps = rows;
+    Ok([out.finish()?, steps.finish()?])
 }
 
 fn build(
@@ -1849,7 +1916,7 @@ fn build(
     files.push(events_out.finish()?);
     let (actions, primary_app) = derive_actions(root, &clips, &timelines, opts, &mut totals)?;
     files.push(actions);
-    files.push(derive_episodes(
+    files.extend(derive_episodes(
         root,
         &clips,
         &timelines,
@@ -1918,6 +1985,7 @@ fn build(
             action_thresholds: ActionThresholds::current(opts.drag_path_tolerance_px),
             episode_thresholds: EpisodeThresholds::current(opts.idle_gap_hns),
             primary_app,
+            steps_schema: STEPS_SCHEMA.to_string(),
         },
         clips,
         gaps,

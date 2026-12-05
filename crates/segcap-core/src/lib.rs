@@ -10,6 +10,7 @@
 //! - [`export`]: package a session as a training dataset (`docs/dataset.md`)
 //! - [`actions`]: reduce an export's raw input events to actions
 //! - [`episodes`]: cut an export into episodes of continuous work
+//! - [`steps`]: the export's Parquet table of actions
 //! - [`fsutil`]: hashing and durability helpers
 //! - [`instance`]: single-instance lock for a data directory
 //! - [`sim`]: feeds elementary stream files through the segmenter (simulator, tests)
@@ -27,3 +28,4 @@ pub mod model;
 pub mod recovery;
 pub mod segmenter;
 pub mod sim;
+pub mod steps;
