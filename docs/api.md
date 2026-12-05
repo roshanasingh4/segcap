@@ -153,3 +153,124 @@ passes, fragment byte ranges and duration recorded) or `failed` (with
 `error`). `lost` is set by a `segment_lost` event. Probe times come from
 90 kHz ticks, so they are compared with `info` using a one-tick tolerance. Verification is a Postgres-backed job queue
 (`FOR UPDATE SKIP LOCKED`), so several workers can run safely.
+
+## Response shapes
+
+Shapes returned by the reference server (`server/`), in addition to the
+contract above. Fields may be added; clients must ignore unknown fields.
+`null` means "not known yet". Wall-clock times are RFC 3339 UTC.
+
+### Server behaviour details
+
+- `POST /v1/devices` is rate limited per client address (burst 10, then one
+  attempt per 6 s, counted before the key is checked). Over the limit:
+  `429 {"error": "rate_limited", ...}`. This is the only use of that code.
+- `POST .../uploads` on resume checks that storage still has the multipart
+  upload. If it was aborted (for example by a bucket lifecycle rule), the
+  server creates a new one: the response's `upload_id` then differs from
+  the one the client holds, and the client must discard its recorded parts.
+- `POST .../complete` requires the events file to have been `PUT` first
+  (`400 invalid` otherwise) and the part list to be exactly
+  `1..=n` for the stored layout (`400 invalid`). A `complete` for an upload
+  id that is not the active one is `404 upload_expired`. A `complete` after
+  verification `failed` is `409 conflict` (start a new upload instead).
+- `POST .../uploads` for a `lost` segment is `409 conflict`. A
+  `segment_lost` event never overrides a `verified` segment.
+- Device tokens get `403 forbidden` for another device's session and `401`
+  on viewer-only routes.
+
+### `POST /v1/devices` → `201`
+```json
+{"device_id": "0193f1c2-...", "token": "sct_<43 base64url chars>"}
+```
+
+### `GET /v1/sessions/{id}/segments/{index}` → `200`
+```json
+{"index": 3, "state": "failed", "error": "checksum_mismatch: video sha256 is ..., expected ..."}
+```
+
+### `GET /v1/devices` → `200`
+```json
+{"devices": [{
+  "device_id": "uuid", "name": "DESKTOP-ABC", "os_version": "Windows 11 26100",
+  "created_at": "2026-12-05T10:00:00Z", "last_seen_at": "2026-12-05T10:05:00Z",
+  "last_heartbeat": {"session_id": "uuid or null", "backlog_segments": 3,
+    "backlog_bytes": 51200000, "cpu_percent": 4.2, "gpu_percent": 7.0,
+    "encoder": "...", "app_version": "0.1.0", "received_at": "2026-12-05T10:05:00Z"}
+}]}
+```
+Ordered by `last_seen_at`, most recent first.
+
+### `GET /v1/sessions?limit=50&device_id=<uuid>` → `200`
+`limit` is 1 to 500 (default 50); `device_id` is optional. Newest first.
+```json
+{"sessions": [SessionSummary]}
+```
+`SessionSummary`:
+```json
+{
+  "session_id": "uuid", "device_id": "uuid", "device_name": "DESKTOP-ABC",
+  "state": "recording | stopped | interrupted",
+  "started_at": "...", "created_at": "...", "updated_at": "...",
+  "width": 1920, "height": 1080, "fps": 30, "video_codec": "h264",
+  "encoder_name": "NVIDIA H.264 Encoder MFT", "hardware_encoder": true,
+  "segment_counts": {"total": 12, "pending": 1, "uploaded": 0, "verified": 10, "failed": 0, "lost": 1},
+  "verified_duration_hns": 6000000000,
+  "verified_bytes": 734003200
+}
+```
+
+### `GET /v1/sessions/{id}` → `200` `SessionDetail`
+All `SessionSummary` fields, plus:
+```json
+{
+  "meta": SessionMeta,
+  "segments": [{
+    "index": 0, "state": "verified",
+    "start_hns": 0, "duration_hns": 600000000, "size_bytes": 73400320,
+    "sha256": "...", "recovered": false, "error": null,
+    "fragment_count": 30, "width": 1920, "height": 1080, "has_audio": true,
+    "uploaded_at": "...", "verified_at": "..."
+  }],
+  "events": [{"client_event_id": 42, "kind": "crash_recovered", "detail": {}, "created_at": "..."}],
+  "last_heartbeat": {"...": "as in GET /v1/devices"},
+  "playlist_url": "https://segcap.example.com/v1/sessions/<id>/playlist.m3u8"
+}
+```
+`duration_hns` is the probed duration once verified, the client's value
+before. `playlist_url` is relative when `SEGCAP_PUBLIC_URL` is unset.
+
+### `GET /v1/sessions/{id}/segments/{index}/events` → `200`
+A JSON array with one element per line of the events file (`InputEvent`
+objects, passed through as stored). Only for `uploaded`/`verified`
+segments (`404 not_found` otherwise). A line torn by a crash is skipped.
+
+### `GET /v1/sessions/{id}/playlist.m3u8` → `200`
+`Content-Type: application/vnd.apple.mpegurl`, `Cache-Control: no-store`.
+Example for a stopped session whose segment 1 was lost:
+```
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-PLAYLIST-TYPE:EVENT
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-MAP:URI="https://<presigned seg_000000.mp4>",BYTERANGE="700@0"
+#EXTINF:2.000000,
+#EXT-X-BYTERANGE:1000@700
+https://<presigned seg_000000.mp4>
+#EXT-X-DISCONTINUITY
+#EXT-X-GAP
+#EXTINF:2.000000,
+gap-000001-0.mp4
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI="https://<presigned seg_000002.mp4>",BYTERANGE="700@0"
+...
+#EXT-X-ENDLIST
+```
+Gap durations come from the neighbours (previous segment's end to the next
+segment's start); while recording, a trailing gap whose end is unknown is
+held back so it never changes length once published. Long gaps are split
+into pieces no longer than the longest fragment, which keeps
+`#EXT-X-TARGETDURATION` (the ceiling of the longest `#EXTINF`) stable. Gap
+URIs are placeholders that players never fetch.
