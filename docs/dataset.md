@@ -268,6 +268,16 @@ with equal times keep their recorded order):
 `i` is the line's position in the file, from 0. It is stable for a given
 export and is how `actions.jsonl` points back at the raw events.
 
+The export reads the events files of the segments and nothing else.
+Input events that the recorder kept as `trailing_input_events` session
+events are therefore not in it: those are the events still waiting when
+a session ended with no segment open (it ended between a hole in the
+video and the next keyframe; see docs/api.md). They lie at or after the
+end of the session's last segment, where the export has no frame for
+them, and are usually a handful, the `video_gap` declaration among them.
+A session that ends this way has no `video_gap` event for its final
+hole in `events.jsonl`.
+
 The first seven fields are added by the export and always come first, then
 `type`, then the event's own fields exactly as recorded (see
 `InputEventKind` in `crates/segcap-core/src/model.rs` and the table in
