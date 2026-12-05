@@ -87,12 +87,30 @@ pub struct AbsenceRecord {
     /// was given up as lost for that reason: such a segment is taken up
     /// again if the file comes back ([`Journal::recover_lost`]).
     pub video_gone_ms: Option<i64>,
-    /// The same for the events sidecar.
+    /// When the video was last looked for and found gone.
+    pub video_look_ms: Option<i64>,
+    /// How long the video has been watched to be gone, in milliseconds:
+    /// the time between looks that found it gone, without the stretches
+    /// in which nobody looked (see [`Journal::note_gone`]).
+    pub video_waited_ms: i64,
+    /// The same three for the events sidecar.
     pub events_gone_ms: Option<i64>,
+    pub events_look_ms: Option<i64>,
+    pub events_waited_ms: i64,
     /// The sidecar was given up: the segment is uploaded with an empty
     /// events file declared `missing`, and an `events_lost` event says
     /// what the journal had sealed.
     pub events_lost: bool,
+}
+
+/// What [`Journal::note_gone`] returns: the wait of one file so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GoneWait {
+    /// When the file was first seen gone in this run of looks (Unix ms).
+    pub since_ms: i64,
+    /// How much of the time since then counts as waited, in
+    /// milliseconds: only time in which the file was being looked for.
+    pub waited_ms: i64,
 }
 
 /// A segment whose events sidecar was given up, with what it held at seal.
@@ -185,6 +203,7 @@ const MIGRATIONS: &[Migration] = &[
     migrate_v2_relative_paths,
     migrate_v3_events_digest,
     migrate_v4_absence,
+    migrate_v5_observed_wait,
 ];
 
 const SCHEMA_V1: &str = r#"
@@ -299,6 +318,22 @@ fn migrate_v4_absence(tx: &Transaction<'_>, _base: &Path) -> anyhow::Result<()> 
         "ALTER TABLE segments ADD COLUMN video_gone_ms INTEGER;
          ALTER TABLE segments ADD COLUMN events_gone_ms INTEGER;
          ALTER TABLE segments ADD COLUMN events_lost INTEGER NOT NULL DEFAULT 0;",
+    )?;
+    Ok(())
+}
+
+/// v5: the wait for a file that is gone counts only time in which it
+/// was looked for: per file, when it was last looked for and how long
+/// it has been waited for so far (see [`Journal::note_gone`]). Additive.
+/// A wait that was running when the journal was written by an older
+/// build goes on with nothing counted yet: the older build timed it by
+/// the wall clock, which says nothing about how long anyone looked.
+fn migrate_v5_observed_wait(tx: &Transaction<'_>, _base: &Path) -> anyhow::Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE segments ADD COLUMN video_look_ms INTEGER;
+         ALTER TABLE segments ADD COLUMN video_waited_ms INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE segments ADD COLUMN events_look_ms INTEGER;
+         ALTER TABLE segments ADD COLUMN events_waited_ms INTEGER NOT NULL DEFAULT 0;",
     )?;
     Ok(())
 }
@@ -821,7 +856,8 @@ impl Journal {
     ) -> anyhow::Result<()> {
         self.transition(id, index, SegmentState::Lost, |tx, _| {
             tx.execute(
-                "UPDATE segments SET last_error = ?3, video_gone_ms = NULL
+                "UPDATE segments SET last_error = ?3, video_gone_ms = NULL,
+                        video_look_ms = NULL, video_waited_ms = 0
                  WHERE session_id = ?1 AND idx = ?2",
                 params![id.to_string(), index, reason],
             )?;
@@ -842,7 +878,8 @@ impl Journal {
         let mut event_id = 0;
         self.transition(id, index, SegmentState::Lost, |tx, _| {
             tx.execute(
-                "UPDATE segments SET last_error = ?3, video_gone_ms = NULL
+                "UPDATE segments SET last_error = ?3, video_gone_ms = NULL,
+                        video_look_ms = NULL, video_waited_ms = 0
                  WHERE session_id = ?1 AND idx = ?2",
                 params![id.to_string(), index, reason],
             )?;
@@ -886,14 +923,19 @@ impl Journal {
         let conn = self.lock();
         let row = conn
             .query_row(
-                "SELECT video_gone_ms, events_gone_ms, events_lost FROM segments
-                 WHERE session_id = ?1 AND idx = ?2",
+                "SELECT video_gone_ms, events_gone_ms, events_lost,
+                        video_look_ms, video_waited_ms, events_look_ms, events_waited_ms
+                 FROM segments WHERE session_id = ?1 AND idx = ?2",
                 params![id.to_string(), index],
                 |r| {
                     Ok(AbsenceRecord {
                         video_gone_ms: r.get(0)?,
                         events_gone_ms: r.get(1)?,
                         events_lost: r.get::<_, i64>(2)? != 0,
+                        video_look_ms: r.get(3)?,
+                        video_waited_ms: r.get(4)?,
+                        events_look_ms: r.get(5)?,
+                        events_waited_ms: r.get(6)?,
                     })
                 },
             )
@@ -902,57 +944,94 @@ impl Journal {
     }
 
     /// Record that `file` of a segment was looked for and is certainly
-    /// not there. Returns when that was first recorded (Unix ms): now, if
-    /// this is the first such look since the file was last seen (or since
-    /// its absence was last in doubt, see [`Journal::clear_gone`]), else
-    /// the time recorded then. A recorded time that lies in the future
-    /// (the clock was set back) is replaced by now, so a wait measured
-    /// from it is never longer than the wait asked for.
+    /// not there, and return how long it has been waited for.
+    ///
+    /// The first such look since the file was last seen (or since its
+    /// absence was last in doubt, see [`Journal::clear_gone`]) starts
+    /// the wait: nothing is waited yet. Every later look adds the time
+    /// since the look before it, but never more than `max_gap`: a look
+    /// vouches for the file being gone at that moment, and two looks
+    /// vouch for the time between them only if they are close together.
+    /// So the wait counts time in which the file was looked for, and
+    /// not (beyond one `max_gap`) a stretch in which nobody looked: the
+    /// process was not running, the machine was off or asleep, or the
+    /// clock was set forward. A clock that was set back adds nothing.
     pub fn note_gone(
         &self,
         id: SessionId,
         index: SegmentIndex,
         file: SegmentFile,
-    ) -> anyhow::Result<i64> {
-        let col = gone_column(file);
-        let now = now_ms();
+        max_gap: Duration,
+    ) -> anyhow::Result<GoneWait> {
+        self.note_gone_at(id, index, file, max_gap, now_ms())
+    }
+
+    fn note_gone_at(
+        &self,
+        id: SessionId,
+        index: SegmentIndex,
+        file: SegmentFile,
+        max_gap: Duration,
+        now: i64,
+    ) -> anyhow::Result<GoneWait> {
+        let (gone, look, waited) = gone_columns(file);
+        let max_gap = i64::try_from(max_gap.as_millis()).unwrap_or(i64::MAX);
         self.write(|tx| {
-            tx.execute(
-                &format!(
-                    "UPDATE segments SET {col} = ?3
-                     WHERE session_id = ?1 AND idx = ?2 AND ({col} IS NULL OR {col} > ?3)"
-                ),
-                params![id.to_string(), index, now],
-            )?;
-            let since: Option<Option<i64>> = tx
+            let row: Option<(Option<i64>, Option<i64>, i64)> = tx
                 .query_row(
-                    &format!("SELECT {col} FROM segments WHERE session_id = ?1 AND idx = ?2"),
+                    &format!(
+                        "SELECT {gone}, {look}, {waited} FROM segments
+                         WHERE session_id = ?1 AND idx = ?2"
+                    ),
                     params![id.to_string(), index],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            Ok(since
-                .flatten()
-                .ok_or(JournalError::SegmentNotFound { session: id, index })?)
+            let (since, last, so_far) =
+                row.ok_or(JournalError::SegmentNotFound { session: id, index })?;
+            let wait = match since {
+                None => GoneWait {
+                    since_ms: now,
+                    waited_ms: 0,
+                },
+                Some(since) => {
+                    // No look on record (a wait begun by an older
+                    // build), or one in the future: nothing to add.
+                    let gap = last.map_or(0, |l| now.saturating_sub(l)).clamp(0, max_gap);
+                    GoneWait {
+                        // A start in the future: the clock was set back.
+                        since_ms: since.min(now),
+                        waited_ms: so_far.max(0).saturating_add(gap),
+                    }
+                }
+            };
+            tx.execute(
+                &format!(
+                    "UPDATE segments SET {gone} = ?3, {look} = ?4, {waited} = ?5
+                     WHERE session_id = ?1 AND idx = ?2"
+                ),
+                params![id.to_string(), index, wait.since_ms, now, wait.waited_ms],
+            )?;
+            Ok(wait)
         })
     }
 
     /// Forget that `file` of a segment was seen gone: it is there again,
     /// or it cannot be told any more whether it is (its storage is away).
-    /// The next [`Journal::note_gone`] starts from that moment. Returns
-    /// whether anything was recorded.
+    /// The next [`Journal::note_gone`] starts a new wait. Returns whether
+    /// anything was recorded.
     pub fn clear_gone(
         &self,
         id: SessionId,
         index: SegmentIndex,
         file: SegmentFile,
     ) -> anyhow::Result<bool> {
-        let col = gone_column(file);
+        let (gone, look, waited) = gone_columns(file);
         self.write(|tx| {
             let n = tx.execute(
                 &format!(
-                    "UPDATE segments SET {col} = NULL
-                     WHERE session_id = ?1 AND idx = ?2 AND {col} IS NOT NULL"
+                    "UPDATE segments SET {gone} = NULL, {look} = NULL, {waited} = 0
+                     WHERE session_id = ?1 AND idx = ?2 AND {gone} IS NOT NULL"
                 ),
                 params![id.to_string(), index],
             )?;
@@ -966,10 +1045,13 @@ impl Journal {
     /// detail `{"index", "sealed_count", "sealed_size", "sealed_sha256"}`:
     /// what the journal recorded of the file when the segment was sealed.
     /// That record itself stays, so pruning still knows which events the
-    /// server would have to hold. A segment has at most one such event,
-    /// however often this is called. Returns whether the flag was set by
-    /// this call. Refused for a segment without a seal-time record of a
-    /// non-empty events file: nothing is known to be lost then.
+    /// server would have to hold. The event is logged by the call that
+    /// sets the flag and by no other, so a segment has one such event
+    /// per time its sidecar is given up: a second one only after the
+    /// first was taken back ([`Journal::mark_uploaded_events_found`]).
+    /// Returns whether the flag was set by this call. Refused for a
+    /// segment without a seal-time record of a non-empty events file:
+    /// nothing is known to be lost then.
     pub fn mark_events_lost(&self, id: SessionId, index: SegmentIndex) -> anyhow::Result<bool> {
         let sealed = self.events_digest(id, index)?;
         let Some(sealed) = sealed.filter(|d| d.size_bytes > 0) else {
@@ -987,7 +1069,7 @@ impl Journal {
                  WHERE session_id = ?1 AND idx = ?2 AND events_lost = 0",
                 params![id.to_string(), index, now_ms()],
             )?;
-            if events_about(tx, id, "events_lost", index, false)?.is_empty() {
+            if n == 1 {
                 let detail = serde_json::json!({
                     "index": index,
                     "sealed_count": sealed.count,
@@ -1002,12 +1084,15 @@ impl Journal {
     }
 
     /// `Uploading -> Uploaded` (or `Sealed -> Uploaded`) for a segment
-    /// whose events sidecar had been given up and then went up after
-    /// all, with the bytes that were sealed: like
-    /// [`Journal::mark_uploaded`], and in the same transaction the flag
-    /// is taken back and an `events_found` event with detail
+    /// whose events sidecar had been given up, and the server holds the
+    /// events that were sealed after all: the file came back and went
+    /// up, or the server turned out to have it from an earlier upload.
+    /// Like [`Journal::mark_uploaded`], and in the same transaction the
+    /// flag is taken back and an `events_found` event with detail
     /// `{"index"}` is logged, so the server's log says that the earlier
-    /// `events_lost` no longer holds.
+    /// `events_lost` no longer holds. The caller has checked that the
+    /// events in question are, by their SHA-256, the ones the journal
+    /// sealed: any other events file leaves the flag where it is.
     pub fn mark_uploaded_events_found(
         &self,
         id: SessionId,
@@ -1015,7 +1100,8 @@ impl Journal {
     ) -> anyhow::Result<()> {
         self.transition(id, index, SegmentState::Uploaded, |tx, _| {
             let n = tx.execute(
-                "UPDATE segments SET last_error = NULL, events_lost = 0, events_gone_ms = NULL
+                "UPDATE segments SET last_error = NULL, events_lost = 0, events_gone_ms = NULL,
+                        events_look_ms = NULL, events_waited_ms = 0
                  WHERE session_id = ?1 AND idx = ?2 AND events_lost = 1",
                 params![id.to_string(), index],
             )?;
@@ -1106,7 +1192,8 @@ impl Journal {
             let n = tx.execute(
                 "UPDATE segments
                     SET state = 'sealed', upload_id = NULL, last_error = NULL,
-                        video_gone_ms = NULL, updated_ms = ?3
+                        video_gone_ms = NULL, video_look_ms = NULL, video_waited_ms = 0,
+                        updated_ms = ?3
                   WHERE session_id = ?1 AND idx = ?2 AND state = 'lost'
                     AND video_gone_ms IS NOT NULL AND sha256 IS NOT NULL",
                 params![id.to_string(), index, now_ms()],
@@ -1228,6 +1315,44 @@ impl Journal {
                 params![id.to_string(), index, error],
             )?;
             delete_parts(tx, id, index)
+        })
+    }
+
+    /// A segment waits for something that is no failure of an upload (a
+    /// file that is gone, during its grace period): store why in
+    /// `last_error`, keep the state, count no attempt. Nothing is
+    /// written when the row already says so. Returns whether it changed.
+    pub fn note_waiting(
+        &self,
+        id: SessionId,
+        index: SegmentIndex,
+        why: &str,
+    ) -> anyhow::Result<bool> {
+        {
+            // Read first: the common case is that nothing changes, and
+            // that takes no write transaction.
+            let conn = self.lock();
+            let known: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT last_error FROM segments WHERE session_id = ?1 AND idx = ?2",
+                    params![id.to_string(), index],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match known {
+                None => return Err(JournalError::SegmentNotFound { session: id, index }.into()),
+                Some(Some(e)) if e == why => return Ok(false),
+                Some(_) => {}
+            }
+        }
+        self.write(|tx| {
+            let n = tx.execute(
+                "UPDATE segments SET last_error = ?3, updated_ms = ?4
+                 WHERE session_id = ?1 AND idx = ?2 AND state IN ('sealed', 'uploading')
+                   AND last_error IS NOT ?3",
+                params![id.to_string(), index, why, now_ms()],
+            )?;
+            Ok(n == 1)
         })
     }
 
@@ -1805,10 +1930,12 @@ fn events_about(
     Ok(out)
 }
 
-fn gone_column(file: SegmentFile) -> &'static str {
+/// The columns of one file's wait: first seen gone, last looked for,
+/// waited so far.
+fn gone_columns(file: SegmentFile) -> (&'static str, &'static str, &'static str) {
     match file {
-        SegmentFile::Video => "video_gone_ms",
-        SegmentFile::Events => "events_gone_ms",
+        SegmentFile::Video => ("video_gone_ms", "video_look_ms", "video_waited_ms"),
+        SegmentFile::Events => ("events_gone_ms", "events_look_ms", "events_waited_ms"),
     }
 }
 
@@ -2579,38 +2706,208 @@ mod tests {
     }
 
     #[test]
-    fn gone_files_are_timed_from_the_first_look() {
+    fn a_v4_journal_with_a_running_wait_gains_the_observed_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.db");
+        let base = absolute_normalized(dir.path()).unwrap();
+        let m = meta("2026-01-02T00:00:00Z");
+        let long_ago = now_ms() - 86_400_000;
+        {
+            let mut c = Connection::open(&old).unwrap();
+            let tx = c.transaction().unwrap();
+            migrate_v1_schema(&tx, &base).unwrap();
+            migrate_v2_relative_paths(&tx, &base).unwrap();
+            migrate_v3_events_digest(&tx, &base).unwrap();
+            migrate_v4_absence(&tx, &base).unwrap();
+            tx.execute_batch("PRAGMA user_version = 4").unwrap();
+            tx.execute(
+                "INSERT INTO sessions (id, started_at, meta, state, dir, registered, updated_ms)
+                 VALUES (?1, ?2, ?3, 'stopped', 's', 1, 0)",
+                params![
+                    m.session_id.to_string(),
+                    m.started_at,
+                    serde_json::to_string(&m).unwrap()
+                ],
+            )
+            .unwrap();
+            // 0: its video was seen gone a day ago. 1: its events file
+            // was given up. 2: lost for a missing video. 3: untouched.
+            for (idx, state, video_gone, events_gone, events_lost) in [
+                (0, "sealed", Some(long_ago), None, 0),
+                (1, "sealed", None, Some(long_ago), 1),
+                (2, "lost", Some(long_ago), None, 0),
+                (3, "sealed", None, None, 0),
+            ] {
+                tx.execute(
+                    "INSERT INTO segments (session_id, idx, state, path, events_path, start_hns,
+                                           duration_hns, size_bytes, sha256, recovered, updated_ms,
+                                           events_sha256, events_size, events_count,
+                                           video_gone_ms, events_gone_ms, events_lost,
+                                           attempts, last_error)
+                     VALUES (?1, ?2, ?3, 's/seg.mp4', 's/seg.jsonl', 0, 10, 1234, ?4, 0, 0,
+                             ?4, 20, 2, ?5, ?6, ?7, 7, 'kept')",
+                    params![
+                        m.session_id.to_string(),
+                        idx,
+                        state,
+                        "ab".repeat(32),
+                        video_gone,
+                        events_gone,
+                        events_lost
+                    ],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let j = Journal::open(&old).unwrap();
+        let id = m.session_id;
+        let version: i64 = j
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, MIGRATIONS.len() as i64);
+        // Everything that was there is still there.
+        let record = j.absence(id, 0).unwrap();
+        assert_eq!(
+            record,
+            AbsenceRecord {
+                video_gone_ms: Some(long_ago),
+                ..AbsenceRecord::default()
+            }
+        );
+        let record = j.absence(id, 1).unwrap();
+        assert!(record.events_lost);
+        assert_eq!(record.events_gone_ms, Some(long_ago));
+        assert_eq!(j.absence(id, 3).unwrap(), AbsenceRecord::default());
+        let row = j.segment(id, 0).unwrap().unwrap();
+        assert_eq!((row.attempts, row.last_error.as_deref()), (7, Some("kept")));
+        assert_eq!(j.events_digest(id, 0).unwrap().unwrap().count, 2);
+        assert_eq!(j.events_lost_segments().unwrap().len(), 1);
+        assert_eq!(j.waiting_for_files().unwrap(), 1);
+        let lost: Vec<u32> = j
+            .lost_for_absence()
+            .unwrap()
+            .iter()
+            .map(|r| r.index)
+            .collect();
+        assert_eq!(lost, [2]);
+        // The wait that was running goes on, and the day in which this
+        // build did not look does not count: the first look credits
+        // nothing, the next one the time since.
+        let gap = Duration::from_secs(120);
+        let now = now_ms();
+        let wait = j.note_gone_at(id, 0, SegmentFile::Video, gap, now).unwrap();
+        assert_eq!((wait.since_ms, wait.waited_ms), (long_ago, 0));
+        let wait = j
+            .note_gone_at(id, 0, SegmentFile::Video, gap, now + 60_000)
+            .unwrap();
+        assert_eq!((wait.since_ms, wait.waited_ms), (long_ago, 60_000));
+        // A tombstone for a missing file can still be taken back.
+        assert!(j.recover_lost(id, 2).unwrap());
+        assert_eq!(j.absence(id, 2).unwrap(), AbsenceRecord::default());
+    }
+
+    #[test]
+    fn a_wait_counts_only_the_time_between_looks_that_are_close() {
         let (_d, j, id) = setup();
         begin(&j, id, 0);
         j.seal_segment(&info(id, 0)).unwrap();
         assert_eq!(j.waiting_for_files().unwrap(), 0);
-        let first = j.note_gone(id, 0, SegmentFile::Events).unwrap();
-        std::thread::sleep(Duration::from_millis(5));
-        assert_eq!(j.note_gone(id, 0, SegmentFile::Events).unwrap(), first);
-        assert_eq!(j.absence(id, 0).unwrap().events_gone_ms, Some(first));
-        assert_eq!(j.absence(id, 0).unwrap().video_gone_ms, None);
+        let gap = Duration::from_secs(180);
+        let t0 = 1_000_000_000_000;
+        let look =
+            |j: &Journal, at: i64| j.note_gone_at(id, 0, SegmentFile::Events, gap, at).unwrap();
+        // The first look starts the wait.
+        assert_eq!(
+            look(&j, t0),
+            GoneWait {
+                since_ms: t0,
+                waited_ms: 0
+            }
+        );
         assert_eq!(j.waiting_for_files().unwrap(), 1);
-        // A second connection (a restarted uploader) reads the same time.
+        // Looks a minute apart count in full.
+        assert_eq!(look(&j, t0 + 60_000).waited_ms, 60_000);
+        assert_eq!(look(&j, t0 + 120_000).waited_ms, 120_000);
+        let record = j.absence(id, 0).unwrap();
+        assert_eq!(
+            (
+                record.events_gone_ms,
+                record.events_look_ms,
+                record.events_waited_ms
+            ),
+            (Some(t0), Some(t0 + 120_000), 120_000)
+        );
+        assert_eq!((record.video_gone_ms, record.video_waited_ms), (None, 0));
+        // The machine was off for a night (or the clock jumped ahead):
+        // the next look, by a second connection as after a restart,
+        // counts one gap and no more.
+        let night = 8 * 3_600_000;
         let again = j.open_additional().unwrap();
-        assert_eq!(again.note_gone(id, 0, SegmentFile::Events).unwrap(), first);
-        // Seen again, or in doubt: the next absence is timed afresh.
+        let wait = look(&again, t0 + 120_000 + night);
+        assert_eq!((wait.since_ms, wait.waited_ms), (t0, 300_000));
+        assert_eq!(look(&again, t0 + 180_000 + night).waited_ms, 360_000);
+        // The clock was set back: nothing is added, nothing is taken.
+        assert_eq!(look(&j, t0 + 60_000).waited_ms, 360_000);
+        assert_eq!(look(&j, t0 + 90_000).waited_ms, 390_000);
+        // Set back to before the wait began: it began now at the latest.
+        let wait = look(&j, t0 - 5_000);
+        assert_eq!((wait.since_ms, wait.waited_ms), (t0 - 5_000, 390_000));
+        // Seen again, or in doubt: the next absence is a new wait.
         assert!(j.clear_gone(id, 0, SegmentFile::Events).unwrap());
         assert!(!j.clear_gone(id, 0, SegmentFile::Events).unwrap());
+        assert_eq!(j.absence(id, 0).unwrap(), AbsenceRecord::default());
         assert_eq!(j.waiting_for_files().unwrap(), 0);
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(j.note_gone(id, 0, SegmentFile::Events).unwrap() > first);
-        // A time in the future (the clock was set back) does not make
-        // the wait longer than asked for.
-        {
-            let c = j.lock();
-            c.execute(
-                "UPDATE segments SET video_gone_ms = ?1",
-                params![now_ms() + 86_400_000],
-            )
-            .unwrap();
+        assert_eq!(
+            look(&j, t0 + 500_000),
+            GoneWait {
+                since_ms: t0 + 500_000,
+                waited_ms: 0
+            }
+        );
+        // The two files are timed apart, and by the real clock too.
+        let wait = j.note_gone(id, 0, SegmentFile::Video, gap).unwrap();
+        assert_eq!(wait.waited_ms, 0);
+        assert!(wait.since_ms <= now_ms());
+        assert!(j.note_gone(id, 9, SegmentFile::Video, gap).is_err());
+    }
+
+    #[test]
+    fn waiting_is_written_once_and_is_not_an_attempt() {
+        let (_d, j, id) = setup();
+        begin(&j, id, 0);
+        j.seal_segment(&info(id, 0)).unwrap();
+        assert!(j.note_waiting(id, 0, "the file is missing").unwrap());
+        let row = j.segment(id, 0).unwrap().unwrap();
+        assert_eq!(
+            (row.attempts, row.last_error.as_deref()),
+            (0, Some("the file is missing"))
+        );
+        // Said again: nothing is written.
+        let changes = || j.lock().total_changes();
+        let before = changes();
+        for _ in 0..5 {
+            assert!(!j.note_waiting(id, 0, "the file is missing").unwrap());
         }
-        assert!(j.note_gone(id, 0, SegmentFile::Video).unwrap() <= now_ms());
-        assert!(j.note_gone(id, 9, SegmentFile::Video).is_err());
+        assert_eq!(changes(), before);
+        // Another reason replaces it, still without an attempt.
+        assert!(j.note_waiting(id, 0, "the events file is missing").unwrap());
+        j.record_attempt_error(id, 0, "network").unwrap();
+        assert!(j.note_waiting(id, 0, "the events file is missing").unwrap());
+        let row = j.segment(id, 0).unwrap().unwrap();
+        assert_eq!(
+            (row.attempts, row.last_error.as_deref()),
+            (1, Some("the events file is missing"))
+        );
+        // Only a segment that waits to be uploaded waits for a file.
+        j.mark_lost(id, 0, "gone").unwrap();
+        assert!(!j.note_waiting(id, 0, "the file is missing").unwrap());
+        assert_eq!(
+            j.segment(id, 0).unwrap().unwrap().last_error.as_deref(),
+            Some("gone")
+        );
+        assert!(j.note_waiting(id, 9, "the file is missing").is_err());
     }
 
     #[test]
@@ -2662,10 +2959,19 @@ mod tests {
         assert_eq!(kinds, ["events_lost", "events_found"]);
         // Not while uploaded: the server has been given its events.
         assert!(j.mark_events_lost(id, 0).is_err());
+        // The upload is rejected and the file is gone again when it is
+        // retried: given up a second time, and said a second time.
+        j.reset_upload(id, 0, "rejected").unwrap();
+        assert!(j.mark_events_lost(id, 0).unwrap());
+        assert!(!j.mark_events_lost(id, 0).unwrap());
+        let kinds: Vec<String> = j.events(id).unwrap().into_iter().map(|e| e.1).collect();
+        assert_eq!(kinds, ["events_lost", "events_found", "events_lost"]);
+        j.start_upload(id, 0, "u2").unwrap();
+        j.mark_uploaded_events_found(id, 0).unwrap();
         // Without the flag it is a plain `mark_uploaded`.
         j.start_upload(id, 1, "u").unwrap();
         j.mark_uploaded_events_found(id, 1).unwrap();
-        assert_eq!(j.events(id).unwrap().len(), 2);
+        assert_eq!(j.events(id).unwrap().len(), 4);
     }
 
     #[test]
@@ -2676,7 +2982,11 @@ mod tests {
             j.seal_segment(&info(id, i)).unwrap();
         }
         // 0: given up for a missing file, tombstone not sent yet.
-        let since = j.note_gone(id, 0, SegmentFile::Video).unwrap();
+        let gap = Duration::from_secs(60);
+        let since = j
+            .note_gone(id, 0, SegmentFile::Video, gap)
+            .unwrap()
+            .since_ms;
         j.start_upload(id, 0, "u").unwrap();
         j.record_part(id, 0, &part(1)).unwrap();
         j.reset_upload(id, 0, "segment file went missing").unwrap();
@@ -2689,7 +2999,7 @@ mod tests {
             .unwrap();
         j.mark_event_sent(sent).unwrap();
         // 2: given up for another reason, though it was seen gone before.
-        j.note_gone(id, 2, SegmentFile::Video).unwrap();
+        j.note_gone(id, 2, SegmentFile::Video, gap).unwrap();
         j.mark_lost_with_event(id, 2, "rejected by the server")
             .unwrap();
         assert_eq!(j.absence(id, 2).unwrap().video_gone_ms, None);
