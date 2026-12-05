@@ -9,7 +9,8 @@ through a shell command line. docs/release.md describes the scheme.
 Subcommands:
   plan      decide channel, version and release tag for this run
   overlay   write the Tauri config overlay for the build
-  collect   pick the installer (and its signature) out of the bundle folder
+  collect   pick the installer out of the bundle folder
+  signed    check what a fresh updater signature says it was made for
   manifest  write a channel manifest (latest.json)
   guard     compare a new manifest with the one a channel serves now
   promote   turn a stable release's manifest into the channel manifest
@@ -18,6 +19,8 @@ Subcommands:
 """
 
 import argparse
+import base64
+import binascii
 import datetime
 import json
 import os
@@ -159,9 +162,14 @@ def plan(env, base):
             raise ReleaseError(
                 "a manual run builds canary or dev; stable releases are cut by pushing a vX.Y.Z tag"
             )
-        if channel == "canary" and not on_default:
+        # A build from another branch would be signed with the same key
+        # and offered to a whole channel. The signing environment is meant
+        # to accept only the default branch and version tags; refusing
+        # here says why, and before anything is built.
+        if not on_default:
             raise ReleaseError(
-                f"canary is built from {default_branch} only; run the workflow on that branch"
+                f"a manual run builds from {default_branch} only; run the workflow on that "
+                "branch, or push a vX.Y.Z-dev.N tag to build a dev release of another commit"
             )
     else:
         raise ReleaseError(f"nothing to release for event {event!r} on {ref!r}")
@@ -190,58 +198,28 @@ def plan(env, base):
 # --------------------------------------------------------------------------
 
 
-def trusted_signing_command(endpoint, account, profile):
-    """The command Tauri runs for each file when Azure Trusted Signing signs.
-
-    The three values come from repository variables and end up in a command
-    line, so only what such names can contain is let through.
-    """
-    if not re.fullmatch(r"https://[a-z0-9.-]+\.azure\.net/?", endpoint or ""):
-        raise ReleaseError("the Trusted Signing endpoint is not an https://...azure.net address")
-    for label, value in (("account", account), ("certificate profile", profile)):
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value or ""):
-            raise ReleaseError(f"the Trusted Signing {label} name is not a plain name")
-    return f"trusted-signing-cli -e {endpoint} -a {account} -c {profile} -d {PRODUCT} %1"
-
-
-def overlay(version, pubkey="", thumbprint="", timestamp_url="", sign_command=""):
+def overlay(version, pubkey=""):
     """The JSON merged over tauri.conf.json for a release build.
 
-    Updater artifacts (the `.sig`) are only requested when there is a public
-    key, because the Tauri CLI then insists on the private key as well.
-    Code signing is either a certificate in the Windows store, named by its
-    thumbprint, or a sign command.
+    The version, and the updater public key when the build is to update
+    itself. Nothing about signing: the build job holds no key, so the
+    bundler is never asked for updater artifacts or code signing. Both
+    signatures are made afterwards, in the sign job.
     """
     parse_version(version)
     conf = {"version": version}
     if pubkey:
-        conf["bundle"] = {"createUpdaterArtifacts": True}
         conf["plugins"] = {"updater": {"pubkey": pubkey}}
-    windows = {}
-    if thumbprint and sign_command:
-        raise ReleaseError("give a certificate thumbprint or a sign command, not both")
-    if thumbprint:
-        if not re.fullmatch(r"[0-9A-Fa-f]{40}", thumbprint):
-            raise ReleaseError("the certificate thumbprint is not 40 hex digits")
-        windows = {
-            "certificateThumbprint": thumbprint.upper(),
-            "digestAlgorithm": "sha256",
-            "timestampUrl": timestamp_url or "http://timestamp.digicert.com",
-        }
-    elif sign_command:
-        windows = {"signCommand": sign_command}
-    if windows:
-        conf.setdefault("bundle", {})["windows"] = windows
     return conf
 
 
 # --------------------------------------------------------------------------
-# collect
+# collect, signed
 # --------------------------------------------------------------------------
 
 
-def collect(bundle_dir, version, out_dir, want_signature):
-    """Copies the one installer (and its .sig) to `out_dir`; returns names."""
+def collect(bundle_dir, version, out_dir):
+    """Copies the one installer to `out_dir`; returns its name."""
     expected = installer_name(version)
     found = sorted(n for n in os.listdir(bundle_dir) if n.lower().endswith("-setup.exe"))
     if found != [expected]:
@@ -250,14 +228,54 @@ def collect(bundle_dir, version, out_dir, want_signature):
         )
     os.makedirs(out_dir, exist_ok=True)
     shutil.copy2(os.path.join(bundle_dir, expected), os.path.join(out_dir, expected))
-    names = [expected]
-    sig = expected + ".sig"
-    if want_signature:
-        if not os.path.isfile(os.path.join(bundle_dir, sig)):
-            raise ReleaseError(f"the build did not write {sig}; was the signing key set?")
-        shutil.copy2(os.path.join(bundle_dir, sig), os.path.join(out_dir, sig))
-        names.append(sig)
-    return names
+    return expected
+
+
+def signed_fields(signature):
+    """The `key:value` fields of a Tauri updater signature's trusted comment.
+
+    `signature` is the contents of a `.sig` file: the base64 of a minisign
+    signature, whose third line is
+    `trusted comment: timestamp:<t>\tfile:<name>\tversion:<version>`.
+    This reads what the signature says; it verifies nothing. The
+    cryptographic check is `segcap-verify-update`, in a later job.
+    """
+    try:
+        text = base64.b64decode(signature.strip(), validate=True).decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError):
+        raise ReleaseError("the signature file is not the base64 of a minisign signature")
+    prefix = "trusted comment: "
+    comments = [line[len(prefix):] for line in text.splitlines() if line.startswith(prefix)]
+    if len(comments) != 1:
+        raise ReleaseError("the signature has no trusted comment")
+    fields = {}
+    for field in comments[0].split("\t"):
+        key, sep, value = field.partition(":")
+        if sep:
+            fields[key] = value
+    return fields
+
+
+def check_signed(signature, installer, version):
+    """Refuses a signature that does not name `installer` and `version`.
+
+    The app requires the signed version (`requireSignedVersion`): a
+    signature made without `--app-version` could never be installed.
+    """
+    fields = signed_fields(signature)
+    if "version" not in fields:
+        raise ReleaseError(
+            "the signature names no version; sign with `tauri signer sign --app-version`"
+        )
+    if fields["version"] != version:
+        raise ReleaseError(
+            f"the signature was made for version {fields['version']}, not {version}"
+        )
+    if fields.get("file") != installer:
+        raise ReleaseError(
+            f"the signature was made for the file {fields.get('file')!r}, not {installer}"
+        )
+    return fields
 
 
 # --------------------------------------------------------------------------
@@ -541,7 +559,11 @@ def main(argv=None):
     p.add_argument("--bundle-dir", required=True)
     p.add_argument("--version", required=True)
     p.add_argument("--out-dir", required=True)
-    p.add_argument("--signed", choices=("true", "false"), required=True)
+
+    p = sub.add_parser("signed")
+    p.add_argument("--signature-file", required=True)
+    p.add_argument("--installer", required=True)
+    p.add_argument("--version", required=True)
 
     p = sub.add_parser("manifest")
     p.add_argument("--version", required=True)
@@ -585,27 +607,19 @@ def main(argv=None):
                 f"commit `{result['short_sha']}`."
             )
         elif args.command == "overlay":
-            sign_command = ""
-            if env.get("TRUSTED_SIGNING", "") == "true":
-                sign_command = trusted_signing_command(
-                    env.get("TRUSTED_SIGNING_ENDPOINT", "").strip(),
-                    env.get("TRUSTED_SIGNING_ACCOUNT", "").strip(),
-                    env.get("TRUSTED_SIGNING_PROFILE", "").strip(),
-                )
             _write_json(
                 args.out,
-                overlay(
-                    args.version,
-                    pubkey=env.get("SEGCAP_UPDATER_PUBKEY", "").strip(),
-                    thumbprint=env.get("CERTIFICATE_THUMBPRINT", "").strip(),
-                    timestamp_url=env.get("TIMESTAMP_URL", "").strip(),
-                    sign_command=sign_command,
-                ),
+                overlay(args.version, pubkey=env.get("SEGCAP_UPDATER_PUBKEY", "").strip()),
             )
             print(f"wrote {args.out}")
         elif args.command == "collect":
-            names = collect(args.bundle_dir, args.version, args.out_dir, args.signed == "true")
-            print("collected " + ", ".join(names))
+            print("collected " + collect(args.bundle_dir, args.version, args.out_dir))
+        elif args.command == "signed":
+            signature = _read_text(args.signature_file)
+            if signature is None:
+                raise ReleaseError(f"{args.signature_file} was not written")
+            fields = check_signed(signature, args.installer, args.version)
+            print(f"signature names {fields['file']}, version {fields['version']}")
         elif args.command == "manifest":
             manifest = build_manifest(
                 args.version,

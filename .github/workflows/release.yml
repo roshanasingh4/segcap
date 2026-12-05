@@ -6,13 +6,18 @@ name: release
 #   dev     tags vX.Y.Z-dev.N, or by hand vX.Y.Z-dev.N
 #   stable  tags vX.Y.Z                   X.Y.Z, as a draft release
 #
-# plan -> checks -> build -> smoke -> attest -> publish. Publishing a
-# stable draft (a person does that) runs `promote`, which starts the
-# staged rollout.
+# plan -> checks -> build -> smoke -> sign -> verify -> attest -> publish.
+# Publishing a stable draft (a person does that) runs `promote`, which
+# starts the staged rollout.
 #
 # The checks are ci.yml itself, called as a reusable workflow, so a build
 # is gated on the checks of exactly the commit it is made from, for pushes
-# and for tags alike, inside one run.
+# and for tags alike, inside one run. This is also the only workflow that
+# runs on a push to main: a failing check there is a failed run of this
+# workflow, in a job named "checks / <job>".
+#
+# Actions are pinned to commits; the comment names the version. Update
+# both together.
 on:
   push:
     branches: [main]
@@ -22,7 +27,7 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: Channel to build. Canary only from main. Stable is cut by pushing a vX.Y.Z tag.
+        description: Channel to build. Manual runs build from main only. Stable is cut by pushing a vX.Y.Z tag.
         type: choice
         options: [canary, dev]
         default: canary
@@ -54,7 +59,9 @@ jobs:
       short_sha: ${{ steps.plan.outputs.short_sha }}
       installer: ${{ steps.plan.outputs.installer }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Test the release helpers
         run: python3 scripts/release/test_release.py
       - name: Plan
@@ -69,11 +76,15 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
+    with:
+      concurrency_suffix: ${{ needs.plan.outputs.channel }}
 
-  # Compiles and bundles the NSIS installer. Third-party code (npm
-  # packages, cargo build scripts) runs in the compile step, which sees no
-  # secret; the signing keys only exist for the bundle step, which runs
-  # the installer compiler and the signers.
+  # Compiles the app and bundles the NSIS installer, unsigned. Third-party
+  # code runs here (npm packages, cargo build scripts, the bundler and the
+  # installer compiler it downloads), so this job is given no secret at
+  # all: no signing key, no certificate, and it does not reference the
+  # `release` environment that holds them. What it produces is handed on
+  # as an artifact.
   build:
     name: build (${{ needs.plan.outputs.channel }})
     needs: [plan, checks]
@@ -82,59 +93,46 @@ jobs:
     permissions:
       contents: read
     outputs:
-      signed: ${{ steps.signing.outputs.updater }}
+      updater: ${{ steps.updates.outputs.updater }}
+      sha256: ${{ steps.collect.outputs.sha256 }}
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       CHANNEL: ${{ needs.plan.outputs.channel }}
       INSTALLER: ${{ needs.plan.outputs.installer }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: app/package-lock.json
       # Keep in step with rust-toolchain.toml.
-      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
       # Canary builds reuse compiled dependencies. Dev and stable builds
       # start from nothing.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: needs.plan.outputs.channel == 'canary'
         with:
           workspaces: app/src-tauri
           key: release
 
-      # Secrets cannot be read in `if:`; this step turns "is it set" into
-      # outputs without the values ever reaching a process.
-      - name: What can be signed
-        id: signing
+      # The public key is a repository variable, not a secret: it is baked
+      # into every build that updates itself. Without it the app is built
+      # with updates off and the run ends after the smoke test.
+      - name: Will this build update itself
+        id: updates
         shell: bash
         env:
-          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
           HAS_UPDATER_PUBKEY: ${{ vars.SEGCAP_UPDATER_PUBKEY != '' }}
-          HAS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE != '' }}
-          HAS_TRUSTED_SIGNING: ${{ secrets.AZURE_CLIENT_SECRET != '' && vars.AZURE_TRUSTED_SIGNING_ACCOUNT != '' }}
         run: |
-          updater=false
-          if [ "$HAS_UPDATER_KEY" = true ] && [ "$HAS_UPDATER_PUBKEY" = true ]; then
-            updater=true
-          elif [ "$HAS_UPDATER_KEY" = true ]; then
-            echo "::warning title=Updater public key missing::The secret TAURI_SIGNING_PRIVATE_KEY is set but the repository variable SEGCAP_UPDATER_PUBKEY is not. Building an unsigned installer; nothing will be published. See docs/release.md."
+          if [ "$HAS_UPDATER_PUBKEY" = true ]; then
+            echo "updater=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice title=Unsigned build::No updater signing key in this repository (a fork, or the key has not been added yet). The installer is built without self-update and kept as a workflow artifact; no release and no update manifest are published. See docs/release.md."
+            echo "updater=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Unsigned build::The repository variable SEGCAP_UPDATER_PUBKEY is not set (a fork, or the key has not been added yet). The installer is built without self-update, smoke-tested and kept as a workflow artifact; nothing is signed and no release or update manifest is published. See docs/release.md."
           fi
-          authenticode=none
-          if [ "$HAS_CERTIFICATE" = true ]; then
-            authenticode=certificate
-          elif [ "$HAS_TRUSTED_SIGNING" = true ]; then
-            authenticode=trusted-signing
-          else
-            echo "::notice title=No code signing::No Authenticode certificate is configured. Windows SmartScreen will warn when this installer is started. See docs/release.md."
-          fi
-          {
-            echo "updater=$updater"
-            echo "authenticode=$authenticode"
-          } >> "$GITHUB_OUTPUT"
 
       - name: Install UI dependencies
         working-directory: app
@@ -147,31 +145,189 @@ jobs:
       - name: Write build configuration
         shell: bash
         env:
-          SEGCAP_UPDATER_PUBKEY: ${{ steps.signing.outputs.updater == 'true' && vars.SEGCAP_UPDATER_PUBKEY || '' }}
-        run: python scripts/release/release.py overlay --version "$VERSION" --out "$RUNNER_TEMP/tauri.compile.json"
+          SEGCAP_UPDATER_PUBKEY: ${{ vars.SEGCAP_UPDATER_PUBKEY }}
+        run: python scripts/release/release.py overlay --version "$VERSION" --out "$RUNNER_TEMP/tauri.build.json"
 
-      - name: Compile
+      - name: Compile and bundle
         working-directory: app
         shell: bash
         env:
           SEGCAP_CHANNEL: ${{ needs.plan.outputs.channel }}
           SEGCAP_BUILD_SHA: ${{ needs.plan.outputs.short_sha }}
           SEGCAP_UPDATE_ENDPOINT: https://github.com/${{ github.repository }}/releases/download/channel-${{ needs.plan.outputs.channel }}/latest.json
-          SEGCAP_UPDATER_PUBKEY: ${{ steps.signing.outputs.updater == 'true' && vars.SEGCAP_UPDATER_PUBKEY || '' }}
-        run: npx tauri build --no-bundle --ci --config "$RUNNER_TEMP/tauri.compile.json" -- --locked
+          SEGCAP_UPDATER_PUBKEY: ${{ vars.SEGCAP_UPDATER_PUBKEY }}
+        run: npx tauri build --ci --config "$RUNNER_TEMP/tauri.build.json" -- --locked
 
-      # Built now, while no secret is around: the tool that checks the
-      # update signature after bundling.
+      # The tool that checks the update signature the way the app will.
+      # It runs in the verify job, never in the job that holds the key.
       - name: Build the signature check
-        if: steps.signing.outputs.updater == 'true'
+        if: steps.updates.outputs.updater == 'true'
         working-directory: app/src-tauri
         run: cargo build --locked --release -p segcap-app-engine --bin segcap-verify-update
 
+      - name: Collect installer
+        id: collect
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/release/release.py collect --bundle-dir app/src-tauri/target/release/bundle/nsis --version "$VERSION" --out-dir dist
+          sha256="$(sha256sum "dist/$INSTALLER" | cut -d ' ' -f 1)"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "unsigned installer $INSTALLER sha256 $sha256"
+
+      # Always kept: this is how a fork, or this repository before its key
+      # exists, gets an installer to try. It carries no signature of any
+      # kind.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: segcap-installer-unsigned
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.updates.outputs.updater == 'true'
+        with:
+          name: segcap-verify-update
+          path: app/src-tauri/target/release/segcap-verify-update.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  # The installer on a clean Windows machine: silent install, version
+  # checks, a short run, silent uninstall. Nothing is signed, attested or
+  # published unless this passes, so no valid update signature ever exists
+  # for a build that failed it.
+  smoke:
+    name: smoke test
+    needs: [plan, build]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      INSTALLER: ${{ needs.plan.outputs.installer }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: segcap-installer-unsigned
+          path: dist
+      - name: Install, run, uninstall
+        shell: bash
+        run: python scripts/release/smoke.py --installer "dist/$INSTALLER" --version "$VERSION" --channel "$CHANNEL"
+
+  # The only job that holds signing keys. It runs on a fresh machine and
+  # runs nothing the build produced or installed: no `npm ci` of the app,
+  # no cargo build of this repository. It checks out only the release
+  # helpers (standard-library Python and a lockfile), installs the Tauri
+  # CLI alone at the exact version and checksums in that lockfile, without
+  # install scripts, and treats the installer as data: it is signed, never
+  # started.
+  #
+  # The keys live in the `release` environment, which the repository owner
+  # restricts to main and v* tags (docs/release.md). Without a public key
+  # variable the job is skipped; with one but without the private key it
+  # warns and signs nothing, and nothing after it runs.
+  #
+  # Order matters: Authenticode first, because it changes the file, then
+  # the updater signature over the final bytes.
+  sign:
+    name: sign (${{ needs.plan.outputs.channel }})
+    needs: [plan, build, smoke]
+    if: needs.build.outputs.updater == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+    outputs:
+      signed: ${{ steps.can.outputs.updater }}
+      authenticode: ${{ steps.can.outputs.authenticode }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      INSTALLER: ${{ needs.plan.outputs.installer }}
+    steps:
+      # Secrets cannot be read in `if:`; this step turns "is it set" into
+      # outputs without the values ever reaching a process.
+      - name: What can be signed
+        id: can
+        shell: bash
+        env:
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          HAS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE != '' }}
+          HAS_TRUSTED_SIGNING: ${{ secrets.AZURE_CLIENT_SECRET != '' && vars.AZURE_TRUSTED_SIGNING_ACCOUNT != '' }}
+        run: |
+          authenticode=none
+          if [ "$HAS_UPDATER_KEY" != true ]; then
+            echo "::warning title=Updater private key missing::The variable SEGCAP_UPDATER_PUBKEY is set but this job sees no secret TAURI_SIGNING_PRIVATE_KEY (add it to the release environment). Nothing is signed and nothing is published. The unsigned installer artifact of this run looks for updates but can only take ones signed with the matching key. See docs/release.md."
+          elif [ "$HAS_CERTIFICATE" = true ]; then
+            authenticode=certificate
+          elif [ "$HAS_TRUSTED_SIGNING" = true ]; then
+            authenticode=trusted-signing
+          else
+            echo "::notice title=No code signing::No Authenticode certificate is configured. Windows SmartScreen will warn when this installer is started. See docs/release.md."
+          fi
+          {
+            echo "updater=$HAS_UPDATER_KEY"
+            echo "authenticode=$authenticode"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.can.outputs.updater == 'true'
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.can.outputs.updater == 'true'
+        with:
+          node-version: 22
+
+      # scripts/release/signer holds one dependency, the Tauri CLI, with
+      # its exact version and checksums. Its packages are prebuilt
+      # programs; no install script runs.
+      - name: Install the Tauri CLI
+        if: steps.can.outputs.updater == 'true'
+        working-directory: scripts/release/signer
+        run: npm ci --ignore-scripts
+
+      # Azure Trusted Signing client, at an exact version with its own
+      # lockfile. Compiled here, before any secret is in reach of a step.
+      # Not yet exercised on a real account; see docs/release.md.
+      - name: Install Trusted Signing client
+        if: steps.can.outputs.authenticode == 'trusted-signing'
+        run: cargo install trusted-signing-cli --version 0.11.0 --locked
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.can.outputs.updater == 'true'
+        with:
+          name: segcap-installer-unsigned
+          path: dist
+
+      # Exactly the one file the build job made and the smoke test ran.
+      - name: Check what was handed over
+        if: steps.can.outputs.updater == 'true'
+        shell: bash
+        env:
+          BUILT_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          if [ "$(ls -A dist)" != "$INSTALLER" ]; then
+            echo "::error title=Unexpected files::The build artifact should hold $INSTALLER and nothing else."
+            ls -la dist
+            exit 1
+          fi
+          echo "$BUILT_SHA256 *dist/$INSTALLER" | sha256sum --check --strict
+
       # Option 1: a certificate file (PFX, base64) in a secret. It goes
-      # into the runner's certificate store and Tauri signs with signtool.
+      # into this runner's certificate store for the next step and is
+      # removed straight after.
       - name: Import code signing certificate
         id: certificate
-        if: steps.signing.outputs.authenticode == 'certificate'
+        if: steps.can.outputs.authenticode == 'certificate'
         shell: powershell
         env:
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
@@ -192,38 +348,22 @@ jobs:
           Write-Host "Imported certificate for $($cert.Subject), valid until $($cert.NotAfter.ToString('yyyy-MM-dd'))"
           "thumbprint=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      # Option 2: Azure Trusted Signing through a sign command. Not yet
-      # exercised on a real account; see docs/release.md.
-      - name: Install Trusted Signing client
-        if: steps.signing.outputs.authenticode == 'trusted-signing'
-        run: cargo install trusted-signing-cli --locked
-
-      - name: Write bundle configuration
-        shell: bash
+      - name: Authenticode signature (certificate)
+        if: steps.can.outputs.authenticode == 'certificate'
+        shell: powershell
         env:
-          SEGCAP_UPDATER_PUBKEY: ${{ steps.signing.outputs.updater == 'true' && vars.SEGCAP_UPDATER_PUBKEY || '' }}
-          CERTIFICATE_THUMBPRINT: ${{ steps.certificate.outputs.thumbprint }}
-          TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
-          TRUSTED_SIGNING: ${{ steps.signing.outputs.authenticode == 'trusted-signing' }}
-          TRUSTED_SIGNING_ENDPOINT: ${{ vars.AZURE_TRUSTED_SIGNING_ENDPOINT }}
-          TRUSTED_SIGNING_ACCOUNT: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT }}
-          TRUSTED_SIGNING_PROFILE: ${{ vars.AZURE_TRUSTED_SIGNING_PROFILE }}
-        run: python scripts/release/release.py overlay --version "$VERSION" --out "$RUNNER_TEMP/tauri.bundle.json"
-
-      # The only step that holds signing secrets. Tauri signs the program,
-      # the uninstaller and the installer (Authenticode, if configured)
-      # and then writes the updater signature over the finished installer,
-      # so the two signatures cannot invalidate each other.
-      - name: Bundle and sign
-        working-directory: app
-        shell: bash
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ steps.signing.outputs.updater == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.signing.outputs.updater == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
-          AZURE_TENANT_ID: ${{ steps.signing.outputs.authenticode == 'trusted-signing' && secrets.AZURE_TENANT_ID || '' }}
-          AZURE_CLIENT_ID: ${{ steps.signing.outputs.authenticode == 'trusted-signing' && secrets.AZURE_CLIENT_ID || '' }}
-          AZURE_CLIENT_SECRET: ${{ steps.signing.outputs.authenticode == 'trusted-signing' && secrets.AZURE_CLIENT_SECRET || '' }}
-        run: npx tauri bundle --ci --config "$RUNNER_TEMP/tauri.bundle.json"
+          THUMBPRINT: ${{ steps.certificate.outputs.thumbprint }}
+          TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # signtool from the newest Windows SDK on the runner image.
+          $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -match '\\10\.\d+\.\d+\.\d+\\x64\\signtool\.exe$' } |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+            Select-Object -First 1
+          if (-not $signtool) { throw 'signtool.exe was not found in the Windows SDK' }
+          & $signtool.FullName sign /sha1 $env:THUMBPRINT /fd sha256 /tr $env:TIMESTAMP_URL /td sha256 /d segcap (Join-Path 'dist' $env:INSTALLER)
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
 
       - name: Remove code signing certificate
         if: always() && steps.certificate.outputs.thumbprint != ''
@@ -232,71 +372,109 @@ jobs:
           THUMBPRINT: ${{ steps.certificate.outputs.thumbprint }}
         run: Remove-Item -LiteralPath "Cert:\CurrentUser\My\$env:THUMBPRINT" -DeleteKey -ErrorAction SilentlyContinue
 
-      - name: Collect installer
+      # Option 2: Azure Trusted Signing.
+      - name: Authenticode signature (Trusted Signing)
+        if: steps.can.outputs.authenticode == 'trusted-signing'
         shell: bash
         env:
-          SIGNED: ${{ steps.signing.outputs.updater }}
-        run: python scripts/release/release.py collect --bundle-dir app/src-tauri/target/release/bundle/nsis --version "$VERSION" --out-dir dist --signed "$SIGNED"
-
-      # The app will verify updates with the public key that was just
-      # baked into it. If that key and the private key are not a pair, or
-      # the signature does not name this version, this build could never
-      # be updated and no later build could update it: stop here.
-      - name: Verify update signature with the baked key
-        if: steps.signing.outputs.updater == 'true'
-        shell: bash
-        env:
-          SEGCAP_UPDATER_PUBKEY: ${{ vars.SEGCAP_UPDATER_PUBKEY }}
-        run: app/src-tauri/target/release/segcap-verify-update.exe "dist/$INSTALLER" "dist/$INSTALLER.sig" "$VERSION"
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          TRUSTED_SIGNING_ENDPOINT: ${{ vars.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          TRUSTED_SIGNING_ACCOUNT: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          TRUSTED_SIGNING_PROFILE: ${{ vars.AZURE_TRUSTED_SIGNING_PROFILE }}
+        run: trusted-signing-cli -e "$TRUSTED_SIGNING_ENDPOINT" -a "$TRUSTED_SIGNING_ACCOUNT" -c "$TRUSTED_SIGNING_PROFILE" -d segcap "dist/$INSTALLER"
 
       - name: Check Authenticode signature
-        if: steps.signing.outputs.authenticode != 'none'
+        if: steps.can.outputs.authenticode != 'none'
         shell: powershell
         run: |
           $sig = Get-AuthenticodeSignature -LiteralPath (Join-Path 'dist' $env:INSTALLER)
           Write-Host "Authenticode: $($sig.Status), $($sig.SignerCertificate.Subject)"
           if ($sig.Status -ne 'Valid') { throw "the installer's Authenticode signature is $($sig.Status)" }
 
-      # Always kept, also for an unsigned build: this is how a fork, or
-      # this repository before its key exists, gets an installer to try.
-      - uses: actions/upload-artifact@v4
+      # Last, over the bytes that will be published. `--app-version` puts
+      # the version into the signature's trusted comment, which the
+      # signature covers: the app refuses a bundle whose signature was
+      # made for another version (requireSignedVersion). This is what
+      # `tauri bundle` writes when it signs.
+      - name: Updater signature
+        if: steps.can.outputs.updater == 'true'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: scripts/release/signer/node_modules/.bin/tauri signer sign --app-version "$VERSION" "dist/$INSTALLER"
+
+      # Reads what the signature says it was made for. The cryptographic
+      # check, with the key the build baked in, is the verify job.
+      - name: Check what the signature names
+        if: steps.can.outputs.updater == 'true'
+        shell: bash
+        run: python scripts/release/release.py signed --signature-file "dist/$INSTALLER.sig" --installer "$INSTALLER" --version "$VERSION"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.can.outputs.updater == 'true'
         with:
           name: segcap-installer
           path: dist/
           if-no-files-found: error
           retention-days: 14
 
-  # The installer on a clean Windows machine: silent install, version
-  # checks, a short run, silent uninstall. Nothing is attested or
-  # published unless this passes.
-  smoke:
-    name: smoke test
-    needs: [plan, build]
+  # Checks the signed installer the way the app will, with the tool and
+  # the public key of this very build, on a machine that never saw a key.
+  # If the public key and the private key are not a pair, or the signature
+  # does not bind this version, this build could never be updated and no
+  # later build could update it: stop before anything is published.
+  verify:
+    name: verify signatures
+    needs: [plan, build, sign]
+    if: needs.sign.outputs.signed == 'true'
     runs-on: windows-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
+    timeout-minutes: 10
+    permissions: {}
     env:
       VERSION: ${{ needs.plan.outputs.version }}
-      CHANNEL: ${{ needs.plan.outputs.channel }}
       INSTALLER: ${{ needs.plan.outputs.installer }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: segcap-installer
           path: dist
-      - name: Install, run, uninstall
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: segcap-verify-update
+          path: tool
+      - name: Verify update signature with the baked key
         shell: bash
-        run: python scripts/release/smoke.py --installer "dist/$INSTALLER" --version "$VERSION" --channel "$CHANNEL"
+        env:
+          SEGCAP_UPDATER_PUBKEY: ${{ vars.SEGCAP_UPDATER_PUBKEY }}
+        run: tool/segcap-verify-update.exe "dist/$INSTALLER" "dist/$INSTALLER.sig" "$VERSION"
+      # Without code signing the sign job must not have changed a byte of
+      # what the smoke test ran.
+      - name: Same bytes as the smoke test ran
+        if: needs.sign.outputs.authenticode == 'none'
+        shell: bash
+        env:
+          BUILT_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: echo "$BUILT_SHA256 *dist/$INSTALLER" | sha256sum --check --strict
+      # With code signing the file differs from the tested one by the
+      # signature Windows itself validates here.
+      - name: Check Authenticode signature
+        if: needs.sign.outputs.authenticode != 'none'
+        shell: powershell
+        run: |
+          $sig = Get-AuthenticodeSignature -LiteralPath (Join-Path 'dist' $env:INSTALLER)
+          Write-Host "Authenticode: $($sig.Status), $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw "the installer's Authenticode signature is $($sig.Status)" }
 
   # Build provenance for the installer: a signed statement, kept by
   # GitHub, that this file was built by this workflow from this commit.
   # A job of its own so that the token that can mint attestations is not
   # in the job that can write releases, and neither is in the build.
   attest:
-    needs: [plan, build, smoke]
-    if: needs.build.outputs.signed == 'true'
+    needs: [plan, sign, verify]
+    if: needs.sign.outputs.signed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -304,11 +482,11 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: segcap-installer
           path: dist
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: dist/*-setup.exe
 
@@ -317,8 +495,8 @@ jobs:
   # moves to a newer version.
   publish:
     name: publish (${{ needs.plan.outputs.channel }})
-    needs: [plan, build, smoke, attest]
-    if: needs.build.outputs.signed == 'true'
+    needs: [plan, sign, verify, attest]
+    if: needs.sign.outputs.signed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -338,8 +516,10 @@ jobs:
       # published. Canary and dev builds go to everyone on the channel.
       STABLE_INITIAL_ROLLOUT: ${{ vars.STABLE_INITIAL_ROLLOUT || '10' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: segcap-installer
           path: dist
@@ -527,7 +707,9 @@ jobs:
       RELEASE_BODY: ${{ github.event.release.body }}
       STABLE_INITIAL_ROLLOUT: ${{ vars.STABLE_INITIAL_ROLLOUT || '10' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Move the stable channel to this release
         run: |
           set -euo pipefail

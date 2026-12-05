@@ -13,3 +13,4 @@
 *.sqlite3-wal
 *.sqlite3-shm
 segcap.lock
+__pycache__/

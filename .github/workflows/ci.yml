@@ -1,22 +1,33 @@
 name: ci
 
+# Pull requests and manual runs start here. Pushes to main do not: there
+# release.yml calls this workflow (the `checks` job of every release run)
+# and builds a canary only if it passes, so the commit is checked once. A
+# failing check on main shows up as a failed "release" run, in a job named
+# "checks / <job>".
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
-  # release.yml runs these same checks before it builds anything.
   workflow_call:
+    inputs:
+      concurrency_suffix:
+        description: Keeps the caller's runs in a concurrency group of their own (release.yml passes the channel).
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
-# When release.yml calls this workflow, github.workflow is "release": its
-# checks then do not share a group with, and cannot cancel, the plain ci
-# run of the same push.
+# Only a pull request cancels its own earlier run: a new push to the
+# branch makes the old result worthless. Every other run (a release, a
+# manual run) gets a group of its own through its run id and is never
+# cancelled or queued by another one: each push to main has its checks
+# run to the end. When release.yml calls this workflow, github.workflow
+# is "release" and the event is the caller's.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.concurrency_suffix }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,6 +43,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       # Keep in step with rust-toolchain.toml.
       - uses: dtolnay/rust-toolchain@1.97.0
         with:
@@ -97,6 +110,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.97.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -135,6 +150,8 @@ jobs:
         working-directory: dashboard
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -150,6 +167,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -187,6 +206,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22

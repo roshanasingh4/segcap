@@ -15,7 +15,9 @@ uninstaller and the uninstall entry.
 
 The app's own files are kept out of the way: while it runs, APPDATA and
 LOCALAPPDATA point at a temporary folder, so the test leaves no settings
-or recordings behind and never reads a real install's.
+or recordings behind and never reads a real install's. It also checks there
+that the app keeps its data out of the folder name the installer uses
+for the program.
 """
 
 import argparse
@@ -164,6 +166,14 @@ def run_briefly(exe, scratch):
             app.wait(timeout=30)
         except subprocess.TimeoutExpired:
             pass
+    # Under the real LOCALAPPDATA the folder `segcap` is where the installer
+    # puts the program. A fresh install must keep its recordings out of it
+    # (its default data folder is `segcap-data`).
+    misplaced = os.path.join(env["LOCALAPPDATA"], "segcap")
+    if os.path.exists(misplaced):
+        raise SmokeFailure(
+            f"the app created {misplaced}: a new install must not put data into the program folder's name"
+        )
 
 
 def uninstall(location, exe):

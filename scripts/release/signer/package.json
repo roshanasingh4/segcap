@@ -1,0 +1,8 @@
+{
+  "name": "segcap-release-signer",
+  "private": true,
+  "description": "The Tauri CLI alone, at one exact version, for the sign job of the release workflow. Installed there with `npm ci --ignore-scripts`; nothing else from the repository is installed or built in that job.",
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0"
+  }
+}

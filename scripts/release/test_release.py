@@ -6,6 +6,7 @@
 The release workflow runs them before it plans anything.
 """
 
+import base64
 import datetime
 import json
 import os
@@ -128,12 +129,17 @@ class Plan(unittest.TestCase):
             release.plan(env("pull_request", "refs/pull/1/merge"), "1.0.0")
 
     def test_manual_runs(self):
-        dev = release.plan(env("workflow_dispatch", "refs/heads/release-0.2", INPUT_CHANNEL="dev"), "0.2.0")
+        dev = release.plan(env("workflow_dispatch", "refs/heads/main", INPUT_CHANNEL="dev"), "0.2.0")
         self.assertEqual((dev["version"], dev["release_tag"], dev["tag_made_here"]), ("0.2.0-dev.57", "v0.2.0-dev.57", "true"))
         canary = release.plan(env("workflow_dispatch", "refs/heads/main", INPUT_CHANNEL="canary"), "0.2.0")
         self.assertEqual((canary["version"], canary["release_tag"]), ("0.2.0-canary.57", "canary"))
-        with self.assertRaisesRegex(ReleaseError, "main only"):
-            release.plan(env("workflow_dispatch", "refs/heads/feature", INPUT_CHANNEL="canary"), "0.2.0")
+        # Only from the default branch: another branch's code must not be
+        # signed and offered to a channel by a manual run.
+        for channel in ["canary", "dev"]:
+            with self.assertRaisesRegex(ReleaseError, "main only", msg=channel):
+                release.plan(env("workflow_dispatch", "refs/heads/feature", INPUT_CHANNEL=channel), "0.2.0")
+        other = release.plan(env("workflow_dispatch", "refs/heads/trunk", INPUT_CHANNEL="dev", DEFAULT_BRANCH="trunk"), "0.2.0")
+        self.assertEqual(other["channel"], "dev")
         for channel in ["stable", "", "nightly"]:
             with self.assertRaises(ReleaseError, msg=channel):
                 release.plan(env("workflow_dispatch", "refs/heads/main", INPUT_CHANNEL=channel), "0.2.0")
@@ -159,66 +165,58 @@ class Overlay(unittest.TestCase):
     def test_without_a_key_only_the_version_changes(self):
         self.assertEqual(release.overlay("0.1.0-canary.5"), {"version": "0.1.0-canary.5"})
 
-    def test_a_key_turns_updater_artifacts_on(self):
+    def test_a_key_is_baked_in_and_nothing_asks_the_bundler_to_sign(self):
         o = release.overlay("0.1.0", pubkey="cHVi")
-        self.assertEqual(o["bundle"], {"createUpdaterArtifacts": True})
-        self.assertEqual(o["plugins"], {"updater": {"pubkey": "cHVi"}})
-
-    def test_code_signing_settings(self):
-        o = release.overlay("0.1.0", pubkey="cHVi", thumbprint="ab" * 20)
-        self.assertEqual(
-            o["bundle"]["windows"],
-            {
-                "certificateThumbprint": "AB" * 20,
-                "digestAlgorithm": "sha256",
-                "timestampUrl": "http://timestamp.digicert.com",
-            },
-        )
-        self.assertTrue(o["bundle"]["createUpdaterArtifacts"])
-        o = release.overlay("0.1.0", sign_command="trusted-signing-cli -e https://x -a a -c c %1")
-        self.assertEqual(o["bundle"], {"windows": {"signCommand": "trusted-signing-cli -e https://x -a a -c c %1"}})
-        with self.assertRaises(ReleaseError):
-            release.overlay("0.1.0", thumbprint="xyz")
-        with self.assertRaises(ReleaseError):
-            release.overlay("0.1.0", thumbprint="ab" * 20, sign_command="x %1")
+        self.assertEqual(o, {"version": "0.1.0", "plugins": {"updater": {"pubkey": "cHVi"}}})
         with self.assertRaises(ReleaseError):
             release.overlay("not a version")
 
-    def test_the_trusted_signing_command_only_takes_plain_names(self):
-        self.assertEqual(
-            release.trusted_signing_command("https://weu.codesigning.azure.net", "acct", "profile-1"),
-            "trusted-signing-cli -e https://weu.codesigning.azure.net -a acct -c profile-1 -d segcap %1",
-        )
-        for endpoint, account, profile in [
-            ("http://weu.codesigning.azure.net", "a", "p"),
-            ("https://example.com", "a", "p"),
-            ("https://weu.codesigning.azure.net", "a b", "p"),
-            ("https://weu.codesigning.azure.net", "a", "p; calc"),
-            ("https://weu.codesigning.azure.net", "", "p"),
-            ("https://weu.codesigning.azure.net -x", "a", "p"),
-        ]:
-            with self.assertRaises(ReleaseError, msg=(endpoint, account, profile)):
-                release.trusted_signing_command(endpoint, account, profile)
-
 
 class Collect(unittest.TestCase):
-    def test_picks_the_installer_and_requires_the_signature_when_signed(self):
+    def test_picks_the_one_installer(self):
         with tempfile.TemporaryDirectory() as d:
             bundle, out = os.path.join(d, "nsis"), os.path.join(d, "dist")
             os.makedirs(bundle)
             name = "segcap_0.1.0-canary.5_x64-setup.exe"
             with open(os.path.join(bundle, name), "wb") as f:
                 f.write(b"MZ")
-            self.assertEqual(release.collect(bundle, "0.1.0-canary.5", out, False), [name])
-            with self.assertRaisesRegex(ReleaseError, "did not write"):
-                release.collect(bundle, "0.1.0-canary.5", out, True)
-            with open(os.path.join(bundle, name + ".sig"), "w", encoding="utf-8") as f:
-                f.write("c2ln")
-            self.assertEqual(release.collect(bundle, "0.1.0-canary.5", out, True), [name, name + ".sig"])
-            self.assertEqual(sorted(os.listdir(out)), [name, name + ".sig"])
+            self.assertEqual(release.collect(bundle, "0.1.0-canary.5", out), name)
+            self.assertEqual(os.listdir(out), [name])
             # Another version's installer in the folder is not guessed at.
             with self.assertRaisesRegex(ReleaseError, "expected exactly"):
-                release.collect(bundle, "0.1.0-canary.6", out, False)
+                release.collect(bundle, "0.1.0-canary.6", out)
+
+
+def signature(comment):
+    """A `.sig` file shaped like the Tauri CLI's (the bytes are not a real signature)."""
+    text = "untrusted comment: signature from tauri secret key\nUlVT\n"
+    if comment is not None:
+        text += f"trusted comment: {comment}\n"
+    return base64.b64encode((text + "c2ln\n").encode()).decode() + "\n"
+
+
+class Signed(unittest.TestCase):
+    NAME = "segcap_0.1.0-canary.5_x64-setup.exe"
+
+    def test_a_signature_for_this_file_and_version_passes(self):
+        sig = signature(f"timestamp:1800000000\tfile:{self.NAME}\tversion:0.1.0-canary.5")
+        fields = release.check_signed(sig, self.NAME, "0.1.0-canary.5")
+        self.assertEqual(fields["version"], "0.1.0-canary.5")
+
+    def test_a_missing_or_different_version_or_file_is_refused(self):
+        unbound = signature(f"timestamp:1800000000\tfile:{self.NAME}")
+        with self.assertRaisesRegex(ReleaseError, "names no version"):
+            release.check_signed(unbound, self.NAME, "0.1.0-canary.5")
+        sig = signature(f"timestamp:1800000000\tfile:{self.NAME}\tversion:0.1.0-canary.5")
+        with self.assertRaisesRegex(ReleaseError, "made for version 0.1.0-canary.5"):
+            release.check_signed(sig, self.NAME, "0.1.0-canary.6")
+        with self.assertRaisesRegex(ReleaseError, "made for the file"):
+            release.check_signed(sig, "other-setup.exe", "0.1.0-canary.5")
+
+    def test_garbage_is_an_error(self):
+        for bad in ["", "not base64 !", signature(None), base64.b64encode(b"\xff\xfe").decode()]:
+            with self.assertRaises(ReleaseError, msg=bad):
+                release.check_signed(bad, self.NAME, "0.1.0")
 
 
 class Manifest(unittest.TestCase):
@@ -437,6 +435,18 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(self.run_main(["overlay", "--version", "0.1.0-canary.5", "--out", out], SEGCAP_UPDATER_PUBKEY=" cHVi "), 0)
             with open(out, encoding="utf-8") as f:
                 self.assertEqual(json.load(f)["plugins"]["updater"]["pubkey"], "cHVi")
+
+
+    def test_signed_reads_the_signature_file(self):
+        name = "segcap_0.1.0-canary.5_x64-setup.exe"
+        with tempfile.TemporaryDirectory() as d:
+            sig = os.path.join(d, name + ".sig")
+            argv = ["signed", "--signature-file", sig, "--installer", name, "--version", "0.1.0-canary.5"]
+            self.assertEqual(self.run_main(argv), 1)
+            with open(sig, "w", encoding="utf-8") as f:
+                f.write(signature(f"timestamp:1\tfile:{name}\tversion:0.1.0-canary.5"))
+            self.assertEqual(self.run_main(argv), 0)
+            self.assertEqual(self.run_main(argv[:-1] + ["0.1.0-canary.6"]), 1)
 
 
 class Smoke(unittest.TestCase):
