@@ -869,25 +869,38 @@ enum Returned {
     Tombstoned,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ReturnedFile {
-    /// The file's size and modification time when it was hashed.
+    /// The file's size and modification time when it was judged.
     stamp: (u64, Option<SystemTime>),
     verdict: Returned,
-    /// Looks in a row, this one included, that found the file with
-    /// this size and modification time.
+    /// When it was last judged (looked at and, at the sealed size,
+    /// read). An undecided file is judged again no sooner than
+    /// [`UploaderConfig::absence_relook`] after that, however often
+    /// the look runs.
+    judged_at: Instant,
+    /// The SHA-256 of its bytes when it was last read at the sealed
+    /// size and they were not the sealed ones.
+    content: Option<String>,
+    /// How many times in a row it was judged with those same bytes.
+    /// Judgements are at least a relook apart, so this many looks say
+    /// the bytes held still for that many relooks, less one.
     looks: u32,
 }
 
-/// A file of the sealed size with other bytes is another file once
-/// this many looks in a row have found it unchanged. Before that it may
-/// be a copy in progress into a file that was given its full size first.
+/// A file of the sealed size with other bytes is another file once it
+/// was read this many times in a row, each at least
+/// [`UploaderConfig::absence_relook`] after the one before, and had the
+/// same bytes every time. Before that it may be a copy in progress into
+/// a file that was given its full size first. The bytes are compared,
+/// by their checksum, and not the modification time: a file system may
+/// not update that while the writer still has the file open.
 const RETURNED_STABLE_LOOKS: u32 = 3;
 
 /// What a file found in the place of a lost segment's video is, from
 /// its size and, only if the size is the sealed one, from reading it.
-/// `stable`: enough looks have found the file as it is now that nobody
-/// can be writing to it.
+/// `stable`: the bytes read now are the ones the last
+/// [`RETURNED_STABLE_LOOKS`] reads found, so nobody is writing to it.
 ///
 /// Only a file that is longer than the sealed one, or one of the sealed
 /// size whose bytes are different and have stopped changing, is another
@@ -1537,23 +1550,49 @@ impl Uploader {
                 returned.seen.remove(&key);
                 continue;
             };
-            let before = returned.seen.get(&key).filter(|seen| seen.stamp == stamp);
-            let verdict = match before {
-                Some(seen) if seen.verdict != Returned::Undecided => seen.verdict,
+            let prev = returned.seen.get(&key);
+            let verdict = match prev {
+                // Decided, and the file has not changed since.
+                Some(seen) if seen.stamp == stamp && seen.verdict != Returned::Undecided => {
+                    seen.verdict
+                }
+                // Not decided, and judged a moment ago: this look was
+                // brought forward (a held tombstone asks for one on
+                // every pass, and anything can wake the loop). It
+                // neither reads the file again nor counts as a look
+                // that found it unchanged.
+                Some(seen)
+                    if seen.verdict == Returned::Undecided
+                        && seen.judged_at.elapsed() < self.absence_relook =>
+                {
+                    Returned::Undecided
+                }
                 _ => {
-                    let looks = before.map_or(0, |seen| seen.looks) + 1;
-                    let stable = looks >= RETURNED_STABLE_LOOKS;
-                    let mut verdict = if stamp.0 == info.size_bytes {
+                    let read = if stamp.0 == info.size_bytes {
                         let path = row.path.clone();
-                        let read = tokio::task::spawn_blocking(move || digest_file(&path)).await?;
-                        judge_returned(stamp.0, info, stable, || read)
+                        tokio::task::spawn_blocking(move || digest_file(&path)).await?
                     } else {
                         // Not the sealed size: decided without reading.
-                        judge_returned(stamp.0, info, stable, || {
-                            Err(std::io::Error::other("not read"))
-                        })
+                        Err(std::io::Error::other("not read"))
                     };
-                    let known = returned.seen.get(&key).map(|seen| seen.verdict);
+                    // Other bytes at the sealed size: how often in a
+                    // row these very bytes were found.
+                    let content = match &read {
+                        Ok((size, sha)) if *size == info.size_bytes && *sha != info.sha256 => {
+                            Some(sha.clone())
+                        }
+                        _ => None,
+                    };
+                    let looks = match (&content, prev) {
+                        (Some(sha), Some(seen)) if seen.content.as_ref() == Some(sha) => {
+                            seen.looks + 1
+                        }
+                        (Some(_), _) => 1,
+                        (None, _) => 0,
+                    };
+                    let stable = looks >= RETURNED_STABLE_LOOKS;
+                    let mut verdict = judge_returned(stamp.0, info, stable, || read);
+                    let known = prev.map(|seen| seen.verdict);
                     if verdict == Returned::Undecided {
                         // The doubt is timed in the journal, so that
                         // neither a restart nor a file that keeps
@@ -1578,6 +1617,8 @@ impl Uploader {
                         ReturnedFile {
                             stamp,
                             verdict,
+                            judged_at: Instant::now(),
+                            content,
                             looks,
                         },
                     );
@@ -2617,6 +2658,55 @@ pub fn completed_parts(layout: &[PartUrl], done: &[PartRow]) -> HashMap<u32, Str
         .collect()
 }
 
+/// How a segment ends whose video the server already holds with
+/// another events file than the one offered: see
+/// [`Inner::settle_with_server_copy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// The server holds the events the journal sealed.
+    Sealed,
+    /// The server holds an empty events file, and the journal sealed
+    /// events: they are lost.
+    WithoutEvents,
+    /// The server holds exactly what was offered.
+    AsOffered,
+    /// The server holds some events file; there is none here and no
+    /// seal-time record, so nothing says it is the wrong one.
+    NothingKnown,
+    /// The server holds events that are known not to be the right ones.
+    Mismatch,
+}
+
+/// Decide [`Settled`] from the events file the server names (`held`),
+/// the one the journal sealed, the one that was offered (each as
+/// SHA-256 and size) and whether an events file is on disk. A server
+/// that does not say what it holds vouches for nothing: a mismatch,
+/// unless nothing is known here either.
+fn settle_events(
+    held: Option<(&str, u64)>,
+    sealed: Option<(&str, u64)>,
+    offered: (&str, u64),
+    sidecar_present: bool,
+) -> Settled {
+    let same = |a: (&str, u64), b: (&str, u64)| a.1 == b.1 && a.0.eq_ignore_ascii_case(b.0);
+    if let (Some(held), Some(sealed)) = (held, sealed) {
+        if same(held, sealed) {
+            return Settled::Sealed;
+        }
+    }
+    let sealed_had_events = sealed.is_some_and(|s| s.1 > 0);
+    if held.is_some_and(|h| h.1 == 0) && sealed_had_events {
+        return Settled::WithoutEvents;
+    }
+    if held.is_some_and(|h| same(h, offered)) {
+        return Settled::AsOffered;
+    }
+    if sealed.is_none() && !sidecar_present {
+        return Settled::NothingKnown;
+    }
+    Settled::Mismatch
+}
+
 /// What goes up as a segment's events file.
 enum Sidecar {
     /// The file, as it is on disk.
@@ -3171,6 +3261,10 @@ impl Inner {
     ///   given up. The segment is flagged and one `events_lost` event
     ///   logged, if that was not done already. An events file on disk
     ///   stays there: the pruner keeps it with the video.
+    /// - The file that was just offered: another start of this upload
+    ///   got there first. A plain `Uploaded`.
+    /// - Some events file, while none is here and the journal recorded
+    ///   none at seal: nothing is known to be wrong. A plain `Uploaded`.
     /// - Anything else, or the server does not say: the server holds
     ///   events that are neither. One `events_mismatch` event with
     ///   detail `{"index", "reason", "server_events_sha256",
@@ -3184,70 +3278,89 @@ impl Inner {
         record: &AbsenceRecord,
         sidecar: &Sidecar,
         remote: &RemoteSegment,
+        offered: (&str, u64),
+        found_again: bool,
     ) -> anyhow::Result<Outcome> {
         let (id, idx) = (row.session_id, row.index);
         let sealed = self.j(move |j| j.events_digest(id, idx)).await?;
         let held = match (&remote.events_sha256, remote.events_size) {
-            (Some(sha), Some(size)) => Some((sha.to_ascii_lowercase(), size)),
+            (Some(sha), Some(size)) => Some((sha.as_str(), size)),
             _ => None,
         };
-        let empty = segcap_core::events::digest_bytes(&[]).0.sha256;
-        let holds_sealed = matches!((&held, &sealed), (Some((sha, size)), Some(d))
-            if d.sha256.eq_ignore_ascii_case(sha) && d.size_bytes == *size);
-        let holds_empty = matches!(&held, Some((sha, 0)) if *sha == empty);
-        let sealed_had_events = sealed.as_ref().is_some_and(|d| d.size_bytes > 0);
+        let present = matches!(sidecar, Sidecar::Present(_));
+        let settled = settle_events(
+            held,
+            sealed.as_ref().map(|d| (d.sha256.as_str(), d.size_bytes)),
+            offered,
+            present,
+        );
         // The wait for the events file is over either way: there is
         // nothing left to wait for.
         if record.events_gone_ms.is_some() && !record.events_lost {
             self.j(move |j| j.clear_gone(id, idx, SegmentFile::Events))
                 .await?;
         }
-        if holds_sealed {
-            tracing::warn!(
-                session = %id, index = idx, server_state = %remote.state,
-                "the server already holds this segment with the events that were sealed; nothing to upload"
-            );
-            self.uploaded(id, idx, record.events_lost).await?;
-        } else if holds_empty && sealed_had_events {
-            tracing::warn!(
-                session = %id, index = idx, server_state = %remote.state,
-                "the server already holds this segment with an empty events file; nothing to upload"
-            );
-            if !record.events_lost {
-                self.give_up_events(id, idx).await?;
+        match settled {
+            Settled::Sealed => {
+                tracing::warn!(
+                    session = %id, index = idx, server_state = %remote.state,
+                    "the server already holds this segment with the events that were sealed; nothing to upload"
+                );
+                self.uploaded(id, idx, record.events_lost).await?;
             }
-            self.uploaded(id, idx, false).await?;
-        } else {
-            let local_events = match sidecar {
-                Sidecar::Present(_) => "present",
-                _ => "missing",
-            };
-            let reason = "the server already holds this video with an events file that is neither the one sealed here nor an empty one; it cannot be replaced";
-            tracing::error!(
-                session = %id, index = idx, server_state = %remote.state,
-                server_events_sha256 = ?remote.events_sha256, server_events_size = ?remote.events_size,
-                local_events, "{reason}"
-            );
-            self.note_error(format!("segment {id}/{idx}: {reason}"));
-            let detail = serde_json::json!({
-                "index": idx,
-                "reason": reason,
-                "server_events_sha256": remote.events_sha256,
-                "server_events_size": remote.events_size,
-                "sealed_events_sha256": sealed.as_ref().map(|d| d.sha256.clone()),
-                "local_events": local_events,
-            });
-            self.j(move |j| {
-                let known = j
-                    .events(id)?
-                    .iter()
-                    .any(|(_, kind, detail)| kind == "events_mismatch" && detail["index"] == idx);
-                if !known {
-                    j.log_event(id, "events_mismatch", &detail)?;
+            Settled::WithoutEvents => {
+                tracing::warn!(
+                    session = %id, index = idx, server_state = %remote.state,
+                    "the server already holds this segment with an empty events file; nothing to upload"
+                );
+                if !record.events_lost {
+                    self.give_up_events(id, idx).await?;
                 }
-                j.mark_uploaded(id, idx)
-            })
-            .await?;
+                self.uploaded(id, idx, false).await?;
+            }
+            Settled::AsOffered => {
+                // Another start of this very upload got there first.
+                tracing::info!(
+                    session = %id, index = idx, server_state = %remote.state,
+                    "the server already holds this segment as it was offered; nothing to upload"
+                );
+                self.uploaded(id, idx, found_again).await?;
+            }
+            Settled::NothingKnown => {
+                tracing::info!(
+                    session = %id, index = idx, server_state = %remote.state,
+                    "the server already holds this segment with an events file; none is here and none was recorded at seal; nothing to upload"
+                );
+                self.uploaded(id, idx, false).await?;
+            }
+            Settled::Mismatch => {
+                let local_events = if present { "present" } else { "missing" };
+                let reason = "the server already holds this video with an events file that is neither the one sealed here nor the one that is here; it cannot be replaced";
+                tracing::error!(
+                    session = %id, index = idx, server_state = %remote.state,
+                    server_events_sha256 = ?remote.events_sha256, server_events_size = ?remote.events_size,
+                    local_events, "{reason}"
+                );
+                self.note_error(format!("segment {id}/{idx}: {reason}"));
+                let detail = serde_json::json!({
+                    "index": idx,
+                    "reason": reason,
+                    "server_events_sha256": remote.events_sha256,
+                    "server_events_size": remote.events_size,
+                    "sealed_events_sha256": sealed.as_ref().map(|d| d.sha256.clone()),
+                    "local_events": local_events,
+                });
+                self.j(move |j| {
+                    let known = j.events(id)?.iter().any(|(_, kind, detail)| {
+                        kind == "events_mismatch" && detail["index"] == idx
+                    });
+                    if !known {
+                        j.log_event(id, "events_mismatch", &detail)?;
+                    }
+                    j.mark_uploaded(id, idx)
+                })
+                .await?;
+            }
         }
         Ok(Outcome::AwaitVerify)
     }
@@ -3411,7 +3524,14 @@ impl Inner {
                         return self.after_conflict(row, &e).await;
                     };
                     return self
-                        .settle_with_server_copy(row, &record, &sidecar, &remote)
+                        .settle_with_server_copy(
+                            row,
+                            &record,
+                            &sidecar,
+                            &remote,
+                            (&events_sha, events.len() as u64),
+                            found_again,
+                        )
                         .await;
                 }
                 Err(e) => return Err(e.into()),
@@ -3862,6 +3982,92 @@ mod tests {
         ];
         assert_eq!(live_session(&rows), Some(b));
         assert_eq!(live_session(&rows[2..]), None);
+    }
+
+    #[test]
+    fn a_segment_the_server_holds_ends_by_the_events_it_holds() {
+        let (a, b, c) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32));
+        let empty = segcap_core::events::digest_bytes(&[]).0.sha256;
+        let sealed = Some((a.as_str(), 100));
+        let none_offered = (empty.as_str(), 0);
+        // The sealed events, whatever was offered and whatever is here.
+        for present in [false, true] {
+            assert_eq!(
+                settle_events(
+                    Some((&a.to_uppercase(), 100)),
+                    sealed,
+                    none_offered,
+                    present
+                ),
+                Settled::Sealed
+            );
+        }
+        assert_eq!(
+            settle_events(Some((&a, 100)), sealed, (&b, 50), true),
+            Settled::Sealed
+        );
+        // The same checksum at another size is not the sealed file.
+        assert_eq!(
+            settle_events(Some((&a, 99)), sealed, none_offered, false),
+            Settled::Mismatch
+        );
+        // An empty file where events were sealed: they are lost, also
+        // when the empty file is what was offered.
+        assert_eq!(
+            settle_events(Some((&empty, 0)), sealed, (&a, 100), true),
+            Settled::WithoutEvents
+        );
+        assert_eq!(
+            settle_events(Some((&empty, 0)), sealed, none_offered, false),
+            Settled::WithoutEvents
+        );
+        // What was offered is what is there: a concurrent start, with
+        // or without a seal record.
+        assert_eq!(
+            settle_events(Some((&b, 50)), sealed, (&b, 50), true),
+            Settled::AsOffered
+        );
+        assert_eq!(
+            settle_events(Some((&empty, 0)), None, none_offered, false),
+            Settled::AsOffered
+        );
+        assert_eq!(
+            settle_events(Some((&empty, 0)), Some((&empty, 0)), none_offered, false),
+            Settled::Sealed
+        );
+        // No seal record and no file here: whatever events the server
+        // holds, nothing says they are wrong.
+        assert_eq!(
+            settle_events(Some((&c, 70)), None, none_offered, false),
+            Settled::NothingKnown
+        );
+        assert_eq!(
+            settle_events(None, None, none_offered, false),
+            Settled::NothingKnown
+        );
+        // Known to be wrong: other events than the sealed ones, other
+        // events than the file that is here, events where an empty file
+        // was sealed, or a server that does not say.
+        assert_eq!(
+            settle_events(Some((&c, 70)), sealed, none_offered, false),
+            Settled::Mismatch
+        );
+        assert_eq!(
+            settle_events(Some((&c, 70)), None, (&b, 50), true),
+            Settled::Mismatch
+        );
+        assert_eq!(
+            settle_events(Some((&empty, 0)), None, (&b, 50), true),
+            Settled::Mismatch
+        );
+        assert_eq!(
+            settle_events(Some((&c, 70)), Some((&empty, 0)), none_offered, false),
+            Settled::Mismatch
+        );
+        assert_eq!(
+            settle_events(None, sealed, none_offered, false),
+            Settled::Mismatch
+        );
     }
 
     #[test]
