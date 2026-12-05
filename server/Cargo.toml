@@ -43,11 +43,12 @@ base64 = "0.22"
 # Test harness (feature "testing"): in-process S3 fake and throwaway databases.
 s3s = { version = "0.17", optional = true }
 s3s-fs = { version = "0.17", optional = true }
+async-trait = { version = "0.1", optional = true }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"], optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"], optional = true }
 
 [features]
-testing = ["dep:s3s", "dep:s3s-fs", "dep:hyper-util", "dep:reqwest"]
+testing = ["dep:s3s", "dep:s3s-fs", "dep:async-trait", "dep:hyper-util", "dep:reqwest"]
 
 [dev-dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }

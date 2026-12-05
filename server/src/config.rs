@@ -31,7 +31,89 @@ pub struct Config {
     /// (`SEGCAP_METRICS_TOKEN`). The viewer token always works.
     pub metrics_token: Option<String>,
     pub limits: Limits,
+    pub storage: StorageConfig,
 }
+
+/// What the storage job may do (`SEGCAP_STORAGE_JOB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageJobMode {
+    /// The job never runs.
+    Off,
+    /// The job scans and reports what it would delete. Nothing is deleted
+    /// or aborted and no segment is expired. The default.
+    DryRun,
+    /// The job deletes garbage and, if retention is configured, expires
+    /// data.
+    Enforce,
+}
+
+impl StorageJobMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::DryRun => "dry_run",
+            Self::Enforce => "enforce",
+        }
+    }
+}
+
+/// The storage job and the cost estimate. See `docs/storage.md`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StorageConfig {
+    pub mode: StorageJobMode,
+    /// A run starts at most this often, across all server instances
+    /// (`SEGCAP_STORAGE_JOB_INTERVAL_SECS`).
+    pub interval: Duration,
+    /// Garbage younger than this is left alone: an object nothing refers
+    /// to, a superseded copy, the original of a verified segment, an
+    /// unreferenced multipart upload
+    /// (`SEGCAP_STORAGE_ORPHAN_MIN_AGE_SECS`). It covers every window in
+    /// which a request or a verifier has written to storage but not yet
+    /// to the database, and it is never shorter than the presigned URL
+    /// lifetime, so no URL that could still write the key is alive.
+    pub orphan_min_age: Duration,
+    /// A multipart upload that a `pending` segment still refers to is
+    /// aborted once both the upload and the segment's last upload start
+    /// are older than this (`SEGCAP_STORAGE_MULTIPART_MAX_AGE_SECS`). The
+    /// client then starts the upload over.
+    pub multipart_max_age: Duration,
+    /// How long the uploaded files of a segment that failed verification
+    /// are kept for inspection (`SEGCAP_STORAGE_FAILED_GRACE_SECS`).
+    pub failed_grace: Duration,
+    /// Verified segment files are deleted this long after verification
+    /// (`SEGCAP_RETENTION_VIDEO_DAYS`). `None`: kept forever, the default.
+    pub retention_video: Option<Duration>,
+    /// The same for verified events files (`SEGCAP_RETENTION_EVENTS_DAYS`).
+    pub retention_events: Option<Duration>,
+    /// Most deletes, aborts and expiries in one run
+    /// (`SEGCAP_STORAGE_MAX_DELETES_PER_RUN`): a mistake in a setting
+    /// cannot empty the bucket in one pass.
+    pub max_deletes_per_run: u64,
+    /// Price of storing one GB (10^9 bytes) for one month, in whatever
+    /// currency the operator thinks in (`SEGCAP_STORAGE_PRICE_PER_GB_MONTH`).
+    /// `None`: no cost estimate is reported. There is no built-in price.
+    pub price_per_gb_month: Option<f64>,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            mode: StorageJobMode::DryRun,
+            interval: Duration::from_secs(3600),
+            orphan_min_age: Duration::from_secs(24 * 3600),
+            multipart_max_age: Duration::from_secs(7 * 24 * 3600),
+            failed_grace: Duration::from_secs(7 * 24 * 3600),
+            retention_video: None,
+            retention_events: None,
+            max_deletes_per_run: 10_000,
+            price_per_gb_month: None,
+        }
+    }
+}
+
+/// Floor for the age thresholds of the storage job when they come from
+/// the environment.
+pub const MIN_STORAGE_AGE_SECS: u64 = 3600;
 
 /// Resource caps. Every one is enforced before any work proportional to
 /// the value is done.
@@ -110,6 +192,7 @@ impl std::fmt::Debug for Config {
             .field("tmp_dir", &self.tmp_dir)
             .field("stale_after", &self.stale_after)
             .field("limits", &self.limits)
+            .field("storage", &self.storage)
             .finish_non_exhaustive()
     }
 }
@@ -269,7 +352,83 @@ impl Config {
             }
         }
 
+        let ds = StorageConfig::default();
+        let mode = match opt("SEGCAP_STORAGE_JOB").as_deref() {
+            None => ds.mode,
+            Some("off") => StorageJobMode::Off,
+            Some("dry-run" | "dry_run") => StorageJobMode::DryRun,
+            Some("enforce") => StorageJobMode::Enforce,
+            Some(other) => {
+                bail!("SEGCAP_STORAGE_JOB must be off, dry-run or enforce, got {other:?}")
+            }
+        };
+        const YEAR_SECS: u64 = 31_536_000;
+        // Never below the presigned URL lifetime: while a URL lives, a
+        // client can still write the key it names.
+        let age_floor = MIN_STORAGE_AGE_SECS.max(presign_secs);
+        let orphan_min_age = num(
+            "SEGCAP_STORAGE_ORPHAN_MIN_AGE_SECS",
+            ds.orphan_min_age.as_secs().max(age_floor),
+            age_floor..=YEAR_SECS,
+        )?;
+        let multipart_max_age = num(
+            "SEGCAP_STORAGE_MULTIPART_MAX_AGE_SECS",
+            ds.multipart_max_age.as_secs().max(orphan_min_age),
+            orphan_min_age..=YEAR_SECS,
+        )?;
+        let failed_grace = num(
+            "SEGCAP_STORAGE_FAILED_GRACE_SECS",
+            ds.failed_grace.as_secs().max(age_floor),
+            age_floor..=YEAR_SECS,
+        )?;
+        let days = |k: &str| -> anyhow::Result<Option<Duration>> {
+            match opt(k) {
+                None => Ok(None),
+                Some(v) => {
+                    let n = v
+                        .parse::<u64>()
+                        .with_context(|| format!("{k} must be a whole number of days"))?;
+                    if !(1..=36_500).contains(&n) {
+                        bail!("{k} must be between 1 and 36500 days");
+                    }
+                    Ok(Some(Duration::from_secs(n * 86_400)))
+                }
+            }
+        };
+        let price_per_gb_month = match opt("SEGCAP_STORAGE_PRICE_PER_GB_MONTH") {
+            None => None,
+            Some(v) => {
+                let p = v
+                    .parse::<f64>()
+                    .context("SEGCAP_STORAGE_PRICE_PER_GB_MONTH must be a number")?;
+                if !p.is_finite() || !(0.0..=1_000_000.0).contains(&p) {
+                    bail!("SEGCAP_STORAGE_PRICE_PER_GB_MONTH must be between 0 and 1000000");
+                }
+                Some(p)
+            }
+        };
+        let storage = StorageConfig {
+            mode,
+            interval: Duration::from_secs(num(
+                "SEGCAP_STORAGE_JOB_INTERVAL_SECS",
+                ds.interval.as_secs(),
+                60..=YEAR_SECS,
+            )?),
+            orphan_min_age: Duration::from_secs(orphan_min_age),
+            multipart_max_age: Duration::from_secs(multipart_max_age),
+            failed_grace: Duration::from_secs(failed_grace),
+            retention_video: days("SEGCAP_RETENTION_VIDEO_DAYS")?,
+            retention_events: days("SEGCAP_RETENTION_EVENTS_DAYS")?,
+            max_deletes_per_run: num(
+                "SEGCAP_STORAGE_MAX_DELETES_PER_RUN",
+                ds.max_deletes_per_run,
+                1..=100_000_000,
+            )?,
+            price_per_gb_month,
+        };
+
         Ok(Self {
+            storage,
             database_url: req("DATABASE_URL")?,
             s3: S3Config {
                 endpoint: opt("S3_ENDPOINT"),
@@ -350,6 +509,77 @@ mod tests {
             m.insert(k, v);
             assert!(load(&m).is_err(), "{k}={v} should be rejected");
         }
+    }
+
+    #[test]
+    fn storage_job_defaults_delete_nothing() {
+        let c = load(&base()).unwrap();
+        assert_eq!(c.storage, StorageConfig::default());
+        assert_eq!(c.storage.mode, StorageJobMode::DryRun);
+        assert_eq!(c.storage.retention_video, None);
+        assert_eq!(c.storage.retention_events, None);
+        assert_eq!(c.storage.price_per_gb_month, None);
+    }
+
+    #[test]
+    fn storage_settings_parse_and_validate() {
+        let mut m = base();
+        m.insert("SEGCAP_STORAGE_JOB", "enforce");
+        m.insert("SEGCAP_STORAGE_JOB_INTERVAL_SECS", "600");
+        m.insert("SEGCAP_STORAGE_ORPHAN_MIN_AGE_SECS", "7200");
+        m.insert("SEGCAP_STORAGE_MULTIPART_MAX_AGE_SECS", "86400");
+        m.insert("SEGCAP_STORAGE_FAILED_GRACE_SECS", "3600");
+        m.insert("SEGCAP_RETENTION_VIDEO_DAYS", "30");
+        m.insert("SEGCAP_RETENTION_EVENTS_DAYS", "365");
+        m.insert("SEGCAP_STORAGE_MAX_DELETES_PER_RUN", "50");
+        m.insert("SEGCAP_STORAGE_PRICE_PER_GB_MONTH", "0.015");
+        let s = load(&m).unwrap().storage;
+        assert_eq!(s.mode, StorageJobMode::Enforce);
+        assert_eq!(s.interval, Duration::from_secs(600));
+        assert_eq!(s.orphan_min_age, Duration::from_secs(7200));
+        assert_eq!(s.multipart_max_age, Duration::from_secs(86_400));
+        assert_eq!(s.failed_grace, Duration::from_secs(3600));
+        assert_eq!(s.retention_video, Some(Duration::from_secs(30 * 86_400)));
+        assert_eq!(s.retention_events, Some(Duration::from_secs(365 * 86_400)));
+        assert_eq!(s.max_deletes_per_run, 50);
+        assert_eq!(s.price_per_gb_month, Some(0.015));
+
+        let mut m = base();
+        m.insert("SEGCAP_STORAGE_JOB", "off");
+        assert_eq!(load(&m).unwrap().storage.mode, StorageJobMode::Off);
+
+        for (k, v) in [
+            ("SEGCAP_STORAGE_JOB", "yes"),
+            ("SEGCAP_STORAGE_JOB_INTERVAL_SECS", "5"),
+            // Below the one hour floor.
+            ("SEGCAP_STORAGE_ORPHAN_MIN_AGE_SECS", "60"),
+            ("SEGCAP_STORAGE_FAILED_GRACE_SECS", "0"),
+            // Shorter than the (default) orphan age.
+            ("SEGCAP_STORAGE_MULTIPART_MAX_AGE_SECS", "3600"),
+            ("SEGCAP_RETENTION_VIDEO_DAYS", "0"),
+            ("SEGCAP_RETENTION_VIDEO_DAYS", "1.5"),
+            ("SEGCAP_RETENTION_EVENTS_DAYS", "forever"),
+            ("SEGCAP_STORAGE_MAX_DELETES_PER_RUN", "0"),
+            ("SEGCAP_STORAGE_PRICE_PER_GB_MONTH", "-1"),
+            ("SEGCAP_STORAGE_PRICE_PER_GB_MONTH", "NaN"),
+        ] {
+            let mut m = base();
+            m.insert(k, v);
+            assert!(load(&m).is_err(), "{k}={v} should be rejected");
+        }
+    }
+
+    #[test]
+    fn storage_ages_never_undercut_the_presigned_url_lifetime() {
+        // A URL that lives two days: the age thresholds may not be shorter.
+        let mut m = base();
+        m.insert("SEGCAP_PRESIGN_SECS", "172800");
+        let s = load(&m).unwrap().storage;
+        assert_eq!(s.orphan_min_age, Duration::from_secs(172_800));
+        assert!(s.multipart_max_age >= s.orphan_min_age);
+        assert!(s.failed_grace >= Duration::from_secs(172_800));
+        m.insert("SEGCAP_STORAGE_ORPHAN_MIN_AGE_SECS", "86400");
+        assert!(load(&m).is_err());
     }
 
     #[test]

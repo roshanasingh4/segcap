@@ -4,7 +4,9 @@
 //! - a fresh Postgres database (created from `TEST_DATABASE_URL`, migrated,
 //!   dropped again when the server is dropped);
 //! - an in-process S3-compatible server (`s3s-fs` over a temp dir) with real
-//!   SigV4 auth, so presigned URLs are exercised for real;
+//!   SigV4 auth, so presigned URLs are exercised for real. `s3s-fs` has no
+//!   `ListMultipartUploads`; [`LocalStore`] adds it by reading the files
+//!   `s3s-fs` keeps for an upload in progress;
 //! - the real segcap server on a random localhost port.
 //!
 //! The server, its database pool, its workers and the S3 fake run on a
@@ -23,7 +25,7 @@
 //! environment variable is set, a missing `TEST_DATABASE_URL` panics
 //! instead: CI must never skip the database tests silently.
 
-use crate::config::{Config, Limits, S3Config};
+use crate::config::{Config, Limits, S3Config, StorageConfig, StorageJobMode};
 use crate::verify::SegmentProber;
 use crate::AppState;
 use anyhow::Context;
@@ -51,6 +53,9 @@ pub struct TestOptions {
     pub limits: Limits,
     pub stale_after: Duration,
     pub metrics_token: Option<String>,
+    /// The storage job's settings. The default turns the periodic job
+    /// off; tests run it themselves (see [`crate::lifecycle`]).
+    pub storage: StorageConfig,
 }
 
 impl Default for TestOptions {
@@ -62,6 +67,10 @@ impl Default for TestOptions {
             limits: Limits::default(),
             stale_after: Duration::from_secs(600),
             metrics_token: None,
+            storage: StorageConfig {
+                mode: StorageJobMode::Off,
+                ..StorageConfig::default()
+            },
         }
     }
 }
@@ -100,10 +109,130 @@ pub fn database_url() -> Option<String> {
     }
 }
 
+/// `s3s-fs` plus `ListMultipartUploads`. Every other operation the server
+/// uses is passed through unchanged.
+struct LocalStore {
+    fs: s3s_fs::FileSystem,
+    root: std::path::PathBuf,
+}
+
+/// The multipart uploads in progress, read from the files `s3s-fs` keeps
+/// in its root for each: `.upload-{id}.json` (written at creation, removed
+/// when the upload is completed or aborted; its modification time is the
+/// upload's start) and
+/// `.bucket-{bucket}.object-{key}.upload-{id}.metadata.json` (bucket and
+/// key, base64url). Returns (bucket, key, upload id, initiated).
+fn uploads_in_progress(
+    root: &std::path::Path,
+) -> std::io::Result<Vec<(String, String, String, std::time::SystemTime)>> {
+    use base64::Engine;
+    let decode = |s: &str| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(s)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+    };
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name
+            .strip_prefix(".bucket-")
+            .and_then(|r| r.strip_suffix(".metadata.json"))
+        else {
+            continue;
+        };
+        let Some((bucket, rest)) = rest.split_once(".object-") else {
+            continue;
+        };
+        let Some((key, upload_id)) = rest.split_once(".upload-") else {
+            continue;
+        };
+        let (Some(bucket), Some(key)) = (decode(bucket), decode(key)) else {
+            continue;
+        };
+        // Gone once the upload is completed or aborted.
+        let Ok(meta) = std::fs::metadata(root.join(format!(".upload-{upload_id}.json"))) else {
+            continue;
+        };
+        found.push((bucket, key, upload_id.to_owned(), meta.modified()?));
+    }
+    found.sort();
+    Ok(found)
+}
+
+fn list_uploads(
+    root: &std::path::Path,
+    input: s3s::dto::ListMultipartUploadsInput,
+) -> s3s::S3Result<s3s::S3Response<s3s::dto::ListMultipartUploadsOutput>> {
+    let prefix = input.prefix.clone().unwrap_or_default();
+    let all = uploads_in_progress(root)
+        .map_err(|e| s3s::s3_error!(InternalError, "list uploads: {e}"))?;
+    let uploads = all
+        .into_iter()
+        .filter(|(bucket, key, _, _)| *bucket == input.bucket && key.starts_with(&prefix))
+        .map(|(_, key, upload_id, initiated)| s3s::dto::MultipartUpload {
+            key: Some(key),
+            upload_id: Some(upload_id),
+            initiated: Some(initiated.into()),
+            ..Default::default()
+        })
+        .collect();
+    Ok(s3s::S3Response::new(s3s::dto::ListMultipartUploadsOutput {
+        bucket: Some(input.bucket),
+        prefix: input.prefix,
+        is_truncated: Some(false),
+        uploads: Some(uploads),
+        ..Default::default()
+    }))
+}
+
+// The whole impl comes out of the macro, so that `async_trait` sees the
+// methods it has to rewrite.
+macro_rules! local_store {
+    ($($op:ident($input:ident) -> $output:ident;)*) => {
+        #[async_trait::async_trait]
+        impl s3s::S3 for LocalStore {
+            $(async fn $op(
+                &self,
+                req: s3s::S3Request<s3s::dto::$input>,
+            ) -> s3s::S3Result<s3s::S3Response<s3s::dto::$output>> {
+                s3s::S3::$op(&self.fs, req).await
+            })*
+
+            async fn list_multipart_uploads(
+                &self,
+                req: s3s::S3Request<s3s::dto::ListMultipartUploadsInput>,
+            ) -> s3s::S3Result<s3s::S3Response<s3s::dto::ListMultipartUploadsOutput>> {
+                list_uploads(&self.root, req.input)
+            }
+        }
+    };
+}
+
+local_store! {
+    create_bucket(CreateBucketInput) -> CreateBucketOutput;
+    head_bucket(HeadBucketInput) -> HeadBucketOutput;
+    put_object(PutObjectInput) -> PutObjectOutput;
+    get_object(GetObjectInput) -> GetObjectOutput;
+    head_object(HeadObjectInput) -> HeadObjectOutput;
+    copy_object(CopyObjectInput) -> CopyObjectOutput;
+    delete_object(DeleteObjectInput) -> DeleteObjectOutput;
+    list_objects_v2(ListObjectsV2Input) -> ListObjectsV2Output;
+    create_multipart_upload(CreateMultipartUploadInput) -> CreateMultipartUploadOutput;
+    upload_part(UploadPartInput) -> UploadPartOutput;
+    list_parts(ListPartsInput) -> ListPartsOutput;
+    complete_multipart_upload(CompleteMultipartUploadInput) -> CompleteMultipartUploadOutput;
+    abort_multipart_upload(AbortMultipartUploadInput) -> AbortMultipartUploadOutput;
+}
+
 async fn start_s3(dir: &std::path::Path) -> anyhow::Result<(String, JoinHandle<()>)> {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     let fs = s3s_fs::FileSystem::new(dir).map_err(|e| anyhow::anyhow!("s3s-fs: {e:?}"))?;
-    let mut b = s3s::service::S3ServiceBuilder::new(fs);
+    let mut b = s3s::service::S3ServiceBuilder::new(LocalStore {
+        fs,
+        root: dir.to_owned(),
+    });
     b.set_auth(s3s::auth::SimpleAuth::from_single(
         S3_ACCESS_KEY,
         S3_SECRET_KEY,
@@ -206,6 +335,7 @@ impl TestServer {
             stale_after: opts.stale_after,
             metrics_token: opts.metrics_token,
             limits: opts.limits,
+            storage: opts.storage,
         };
         let state = AppState::new(config, db, opts.prober);
         state
@@ -245,6 +375,24 @@ impl TestServer {
             .rows_affected()
     }
 
+    /// Make the stored object `key` look as if it was last written `by`
+    /// ago: the local store reports a file's modification time as the
+    /// object's. For tests of the storage job's age thresholds.
+    pub fn age_object(&self, key: &str, by: Duration) {
+        let path = self._s3_dir.path().join(BUCKET).join(key);
+        set_mtime(&path, by);
+    }
+
+    /// Make the multipart upload `upload_id` look as if it was started
+    /// `by` ago.
+    pub fn age_upload(&self, upload_id: &str, by: Duration) {
+        let path = self
+            ._s3_dir
+            .path()
+            .join(format!(".upload-{upload_id}.json"));
+        set_mtime(&path, by);
+    }
+
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url)
     }
@@ -275,6 +423,15 @@ impl TestServer {
             let _ = h.await;
         }
     }
+}
+
+fn set_mtime(path: &std::path::Path, by: Duration) {
+    let file = std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+    file.set_modified(std::time::SystemTime::now() - by)
+        .unwrap_or_else(|e| panic!("set mtime of {}: {e}", path.display()));
 }
 
 impl Drop for TestServer {
