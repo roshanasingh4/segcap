@@ -77,7 +77,7 @@
 //!   transaction); the audit rows go through the job's own connection.
 //! - A shutdown stops the run before its next object.
 
-use crate::config::{StorageConfig, StorageJobMode};
+use crate::config::{AdoptBucket, MarkerState, StorageConfig, StorageJobMode};
 use crate::storage::{
     parse_key, upload_tag, verified_events_key, verified_segment_key, FileKind, ListedObject,
     ParsedKey, UPLOADS_PREFIX, VERIFIED_PREFIX,
@@ -241,7 +241,9 @@ pub enum Refusal {
     /// The marker has seen more enforcing runs than this database has
     /// admitted: the database was restored from an older backup.
     DatabaseRewound,
-    /// `SEGCAP_STORAGE_ADOPT_BUCKET` names another database.
+    /// `SEGCAP_STORAGE_ADOPT_BUCKET` names another database, or a marker
+    /// state the bucket's marker is not in (the adoption it asked for
+    /// has already happened, or the bucket changed since).
     AdoptMismatch,
     /// Too many objects under `verified/` that no row explains.
     OrphanShare,
@@ -477,6 +479,15 @@ pub struct RunStats {
     /// writes the marker), `adoptable` (a dry run saw a valid
     /// `SEGCAP_STORAGE_ADOPT_BUCKET`), or a [`Refusal`] label.
     pub binding: String,
+    /// What the bucket's marker said when the run looked
+    /// ([`MarkerState`] as text): `none`, `unreadable`,
+    /// `<deployment id>:<enforce_seq>`, or empty if it could not be read.
+    /// It is the second half of `SEGCAP_STORAGE_ADOPT_BUCKET`.
+    pub marker: String,
+    /// `SEGCAP_STORAGE_ADOPT_BUCKET` was set although the bucket was
+    /// already bound to this database: the setting did nothing in this
+    /// run and should be removed.
+    pub adopt_setting_stale: bool,
 }
 
 impl RunStats {
@@ -639,38 +650,66 @@ impl Binding {
     }
 }
 
-/// Read the marker and compare. Writes nothing.
-async fn check_binding(state: &AppState, dep: &Deployment, adopt: Option<Uuid>) -> Binding {
+/// Read the marker and compare. Writes nothing. The second value is
+/// what the marker said, `None` if it could not be read at all.
+async fn check_binding(
+    state: &AppState,
+    dep: &Deployment,
+    adopt: Option<AdoptBucket>,
+) -> (Binding, Option<MarkerState>) {
     let storage = &state.storage;
     let marker = match storage.get_bytes(MARKER_KEY).await {
         Ok(m) => m,
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "the deployment marker could not be read");
-            return Binding::Refused(Refusal::MarkerUnreadable);
+            return (Binding::Refused(Refusal::MarkerUnreadable), None);
         }
     };
     let found = match marker.as_deref().map(serde_json::from_slice::<Marker>) {
-        None => None,
-        Some(Ok(m)) => Some(m),
-        Some(Err(_)) => return Binding::Refused(Refusal::MarkerUnreadable),
+        None => MarkerState::Absent,
+        Some(Ok(m)) => MarkerState::Marker {
+            deployment_id: m.deployment_id,
+            enforce_seq: m.enforce_seq,
+        },
+        Some(Err(_)) => MarkerState::Unreadable,
     };
-    if let Some(m) = &found {
-        if m.deployment_id == dep.id && m.enforce_seq <= dep.enforce_seq {
+    (binding_of(state, dep, adopt, found).await, Some(found))
+}
+
+async fn binding_of(
+    state: &AppState,
+    dep: &Deployment,
+    adopt: Option<AdoptBucket>,
+    found: MarkerState,
+) -> Binding {
+    let storage = &state.storage;
+    if let MarkerState::Marker {
+        deployment_id,
+        enforce_seq,
+    } = found
+    {
+        if deployment_id == dep.id && enforce_seq <= dep.enforce_seq {
             return Binding::Bound;
         }
     }
-    // Not bound. An explicit confirmation decides, in either direction.
+    // Not bound. An explicit confirmation decides, in either direction:
+    // it must name this database and the marker state it replaces. A
+    // setting left over from an earlier adoption names a state the
+    // marker is no longer in, and confirms nothing.
     if let Some(adopt) = adopt {
-        return if adopt == dep.id {
+        return if adopt.deployment_id == dep.id && adopt.replacing == found {
             Binding::Adoptable
         } else {
             Binding::Refused(Refusal::AdoptMismatch)
         };
     }
     match found {
-        Some(m) if m.deployment_id != dep.id => Binding::Refused(Refusal::MarkerMismatch),
-        Some(_) => Binding::Refused(Refusal::DatabaseRewound),
-        None => {
+        MarkerState::Unreadable => Binding::Refused(Refusal::MarkerUnreadable),
+        MarkerState::Marker { deployment_id, .. } if deployment_id != dep.id => {
+            Binding::Refused(Refusal::MarkerMismatch)
+        }
+        MarkerState::Marker { .. } => Binding::Refused(Refusal::DatabaseRewound),
+        MarkerState::Absent => {
             for prefix in [UPLOADS_PREFIX, VERIFIED_PREFIX] {
                 match storage.any_under(prefix).await {
                     Ok(false) => {}
@@ -690,11 +729,24 @@ async fn check_binding(state: &AppState, dep: &Deployment, adopt: Option<Uuid>) 
 /// marker with the new count. In this order a marker is never ahead of
 /// the database that wrote it, and a database restored from a backup
 /// taken before this run is behind the marker.
-async fn write_marker(state: &AppState, conn: &mut PgConnection) -> anyhow::Result<()> {
+///
+/// `replacing` is the marker an adoption overwrites. The new count is
+/// then above that marker's too, so the bucket's marker can never again
+/// read as the state the adoption named: an adoption setting works once.
+async fn write_marker(
+    state: &AppState,
+    conn: &mut PgConnection,
+    replacing: Option<MarkerState>,
+) -> anyhow::Result<()> {
+    let floor = match replacing {
+        Some(MarkerState::Marker { enforce_seq, .. }) => enforce_seq,
+        _ => 0,
+    };
     let (deployment_id, enforce_seq): (Uuid, i64) = sqlx::query_as(
-        "UPDATE storage_deployment SET enforce_seq = enforce_seq + 1
+        "UPDATE storage_deployment SET enforce_seq = GREATEST(enforce_seq, $1) + 1
          RETURNING deployment_id, enforce_seq",
     )
+    .bind(floor)
     .fetch_one(&mut *conn)
     .await?;
     let marker = Marker {
@@ -711,7 +763,8 @@ async fn write_marker(state: &AppState, conn: &mut PgConnection) -> anyhow::Resu
 /// marker whatever the bucket holds or its marker says. `deployment_id`
 /// must be this database's (`GET /v1/storage` shows it); that is the
 /// check that the operator is looking at the database they mean. The job
-/// does the same when `SEGCAP_STORAGE_ADOPT_BUCKET` is set.
+/// does the same, once, when `SEGCAP_STORAGE_ADOPT_BUCKET` names this
+/// database and the marker state the bucket is in.
 pub async fn adopt_bucket(state: &AppState, deployment_id: Uuid) -> anyhow::Result<()> {
     let mut conn = state.db.acquire().await?;
     let dep = deployment(&mut *conn).await?;
@@ -719,7 +772,17 @@ pub async fn adopt_bucket(state: &AppState, deployment_id: Uuid) -> anyhow::Resu
         dep.id == deployment_id,
         "{deployment_id} is not the deployment id of this database"
     );
-    write_marker(state, &mut conn).await
+    let replacing = match state.storage.get_bytes(MARKER_KEY).await? {
+        None => MarkerState::Absent,
+        Some(bytes) => match serde_json::from_slice::<Marker>(&bytes) {
+            Ok(m) => MarkerState::Marker {
+                deployment_id: m.deployment_id,
+                enforce_seq: m.enforce_seq,
+            },
+            Err(_) => MarkerState::Unreadable,
+        },
+    };
+    write_marker(state, &mut conn, Some(replacing)).await
 }
 
 /// Run the job if it is enabled and due. Called periodically by every
@@ -788,7 +851,7 @@ struct Ask<'a> {
     mode: Mode,
     policy: &'a Policy,
     interval: Option<Duration>,
-    adopt: Option<Uuid>,
+    adopt: Option<AdoptBucket>,
 }
 
 async fn started_within(db: impl sqlx::PgExecutor<'_>, interval: Duration) -> sqlx::Result<bool> {
@@ -837,20 +900,33 @@ async fn run(
     // this database: the run then only reports.
     let mut mode = asked;
     let mut refusal = None;
-    let binding = check_binding(state, &dep, adopt).await;
+    let (binding, marker) = check_binding(state, &dep, adopt).await;
     stats.binding = binding.as_str().to_owned();
+    stats.marker = marker.map(|m| m.to_string()).unwrap_or_default();
+    if binding == Binding::Bound && adopt.is_some() {
+        // Said on every run, in either mode, until the setting is gone:
+        // it has done its work, and what it names is in the past.
+        stats.adopt_setting_stale = true;
+        tracing::warn!(
+            deployment_id = %dep.id,
+            "SEGCAP_STORAGE_ADOPT_BUCKET is still set although the bucket is bound to this \
+             database; it adopts nothing any more: remove the setting"
+        );
+    }
     match (asked, binding) {
         (Mode::DryRun, _) => {}
         (Mode::Enforce, Binding::Refused(r)) => refusal = Some(r),
         (Mode::Enforce, b) => {
+            let replacing = (b == Binding::Adoptable).then_some(marker).flatten();
             if b == Binding::Adoptable {
                 tracing::warn!(
                     deployment_id = %dep.id,
+                    replacing = %stats.marker,
                     "binding the bucket to this database as SEGCAP_STORAGE_ADOPT_BUCKET says; \
                      remove the setting now"
                 );
             }
-            match write_marker(state, &mut lock.conn).await {
+            match write_marker(state, &mut lock.conn, replacing).await {
                 Ok(()) => stats.binding = Binding::Bound.as_str().to_owned(),
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "the deployment marker could not be written");
@@ -872,8 +948,14 @@ async fn run(
         stats.refusals.push(r.as_str().to_owned());
         let detail = format!(
             "asked to enforce, ran as a dry run: the bucket is not bound to this database \
-             (deployment {}, enforce_seq {})",
-            dep.id, dep.enforce_seq
+             (deployment {}, enforce_seq {}; the bucket's marker: {})",
+            dep.id,
+            dep.enforce_seq,
+            if stats.marker.is_empty() {
+                "could not be read"
+            } else {
+                &stats.marker
+            }
         );
         audit_refusal(&mut lock.conn, run_id, r, MARKER_KEY, &detail, false).await?;
         tracing::error!(

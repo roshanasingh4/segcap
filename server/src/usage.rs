@@ -363,6 +363,16 @@ pub async fn render_metrics(state: &AppState, out: &mut String) -> sqlx::Result<
     }
     head(
         out,
+        "segcap_storage_adopt_setting_stale",
+        "1 if the last run found SEGCAP_STORAGE_ADOPT_BUCKET set although the bucket is already bound: remove the setting.",
+    );
+    let _ = writeln!(
+        out,
+        "segcap_storage_adopt_setting_stale {}",
+        u8::from(stats.adopt_setting_stale)
+    );
+    head(
+        out,
         "segcap_storage_unexplained_copies",
         "Objects under verified/ that no row explains, as the last run listed them.",
     );

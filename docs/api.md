@@ -1313,7 +1313,10 @@ the maps `eligible`, `removed`, `young` and `refused` from reason to
 refusal cause) and `refusals` (a list of causes: `marker_absent`,
 `marker_unreadable`, `marker_mismatch`, `database_rewound`,
 `adopt_mismatch`, `orphan_share`; empty when the run declined
-nothing).
+nothing), `marker` (what the bucket's marker said: `none`,
+`unreadable` or `<deployment id>:<enforce_seq>`; empty if it could not
+be read) and `adopt_setting_stale` (`SEGCAP_STORAGE_ADOPT_BUCKET` is
+set although the bucket is already bound).
 
 `GET /v1/storage/devices?limit=<1..1000, default 100>&after=<device id>` → `200`
 `{"devices": [{"device_id", "name", "sessions", "segments", "video_bytes",

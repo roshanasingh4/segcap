@@ -160,10 +160,13 @@ to be adopted once:
 1. Run in `dry-run` (the default) and read `GET /v1/storage`:
    `deployment_id`, and in `last_run.stats` what a run would remove and
    `binding` (`marker_absent` for a bucket never bound).
-2. Set `SEGCAP_STORAGE_ADOPT_BUCKET=<deployment_id>` and
+2. Set `SEGCAP_STORAGE_ADOPT_BUCKET=<deployment_id>/none` (the second
+   half is `last_run.stats.marker`: what the adoption replaces) and
    `SEGCAP_STORAGE_JOB=enforce` on one instance. Its next run writes
    `segcap-deployment.json` to the bucket and enforces.
-3. Remove `SEGCAP_STORAGE_ADOPT_BUCKET` again.
+3. Remove `SEGCAP_STORAGE_ADOPT_BUCKET` again. Left in place it adopts
+   nothing further, and every run warns and sets
+   `segcap_storage_adopt_setting_stale` to 1 until it is removed.
 
 **After restoring the database from a backup**, set
 `SEGCAP_STORAGE_JOB=dry-run` before starting the server and follow

@@ -90,13 +90,16 @@ pub struct StorageConfig {
     /// percent (`SEGCAP_STORAGE_MAX_ORPHAN_COPY_PERCENT`). Either limit
     /// refuses.
     pub max_orphan_copy_percent: u64,
-    /// One-time confirmation that a bucket which already holds objects
-    /// but no deployment marker belongs to this database
-    /// (`SEGCAP_STORAGE_ADOPT_BUCKET`, the database's deployment id). The
-    /// job then writes the marker. Also re-binds a bucket after a
-    /// deliberate restore. `None`: an unmarked, non-empty bucket is never
-    /// deleted from.
-    pub adopt_bucket: Option<uuid::Uuid>,
+    /// One-time confirmation that a bucket which is not bound to this
+    /// database belongs to it (`SEGCAP_STORAGE_ADOPT_BUCKET`): the
+    /// database's deployment id and the marker state the adoption
+    /// replaces. The job then writes the marker. Because the value names
+    /// what it replaces, it works once: after the adoption the bucket's
+    /// marker is no longer in that state, so a setting left in place
+    /// cannot bind the bucket a second time (after a later restore, for
+    /// example). `None`: a bucket that is not bound is never deleted
+    /// from.
+    pub adopt_bucket: Option<AdoptBucket>,
     /// A multipart upload that a `pending` segment still refers to is
     /// aborted once both the upload and the segment's last upload start
     /// are older than this (`SEGCAP_STORAGE_MULTIPART_MAX_AGE_SECS`). The
@@ -118,6 +121,83 @@ pub struct StorageConfig {
     /// currency the operator thinks in (`SEGCAP_STORAGE_PRICE_PER_GB_MONTH`).
     /// `None`: no cost estimate is reported. There is no built-in price.
     pub price_per_gb_month: Option<f64>,
+}
+
+/// What the bucket's deployment marker (`segcap-deployment.json`) says,
+/// as the storage job reports it and as `SEGCAP_STORAGE_ADOPT_BUCKET`
+/// names it: `none`, `unreadable`, or `<deployment id>:<enforce_seq>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerState {
+    /// The bucket has no marker object.
+    Absent,
+    /// There is a marker object and it does not parse.
+    Unreadable,
+    /// The marker names this database and this count of enforcing runs.
+    Marker {
+        deployment_id: uuid::Uuid,
+        enforce_seq: i64,
+    },
+}
+
+impl std::fmt::Display for MarkerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent => f.write_str("none"),
+            Self::Unreadable => f.write_str("unreadable"),
+            Self::Marker {
+                deployment_id,
+                enforce_seq,
+            } => write!(f, "{deployment_id}:{enforce_seq}"),
+        }
+    }
+}
+
+impl std::str::FromStr for MarkerState {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        match s {
+            "none" => Ok(Self::Absent),
+            "unreadable" => Ok(Self::Unreadable),
+            other => {
+                let (id, seq) = other
+                    .split_once(':')
+                    .context("expected none, unreadable or <deployment id>:<enforce_seq>")?;
+                Ok(Self::Marker {
+                    deployment_id: id.parse().context("the marker's deployment id")?,
+                    enforce_seq: seq.parse().context("the marker's enforce_seq")?,
+                })
+            }
+        }
+    }
+}
+
+/// `SEGCAP_STORAGE_ADOPT_BUCKET`, parsed:
+/// `<deployment id of this database>/<marker state to replace>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdoptBucket {
+    /// Must be this database's deployment id.
+    pub deployment_id: uuid::Uuid,
+    /// Must be what the bucket's marker says when the adoption happens.
+    pub replacing: MarkerState,
+}
+
+impl std::str::FromStr for AdoptBucket {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        let (id, replacing) = s.split_once('/').context(
+            "expected <deployment id>/<marker state>: the marker state the adoption \
+             replaces is part of the value (none, unreadable, or \
+             <deployment id>:<enforce_seq> as the refused run reported it)",
+        )?;
+        Ok(Self {
+            deployment_id: id
+                .parse()
+                .context("the deployment id of this database (a UUID)")?,
+            replacing: replacing.parse()?,
+        })
+    }
 }
 
 impl Default for StorageConfig {
@@ -407,9 +487,10 @@ impl Config {
         )?;
         let adopt_bucket = match opt("SEGCAP_STORAGE_ADOPT_BUCKET") {
             None => None,
-            Some(v) => Some(v.parse::<uuid::Uuid>().context(
-                "SEGCAP_STORAGE_ADOPT_BUCKET must be the deployment id of this database (a UUID)",
-            )?),
+            Some(v) => Some(
+                v.parse::<AdoptBucket>()
+                    .context("SEGCAP_STORAGE_ADOPT_BUCKET")?,
+            ),
         };
         let multipart_max_age = num(
             "SEGCAP_STORAGE_MULTIPART_MAX_AGE_SECS",
@@ -590,7 +671,7 @@ mod tests {
         m.insert("SEGCAP_STORAGE_MAX_ORPHAN_COPY_PERCENT", "2");
         m.insert(
             "SEGCAP_STORAGE_ADOPT_BUCKET",
-            "6f2b1c1e-58a4-4a52-9d0e-0c8a3a3f7b11",
+            "6f2b1c1e-58a4-4a52-9d0e-0c8a3a3f7b11/none",
         );
         let s = load(&m).unwrap().storage;
         assert_eq!(s.orphan_copy_min_age, Duration::from_secs(604_800));
@@ -598,7 +679,10 @@ mod tests {
         assert_eq!(s.max_orphan_copy_percent, 2);
         assert_eq!(
             s.adopt_bucket,
-            Some("6f2b1c1e-58a4-4a52-9d0e-0c8a3a3f7b11".parse().unwrap())
+            Some(AdoptBucket {
+                deployment_id: "6f2b1c1e-58a4-4a52-9d0e-0c8a3a3f7b11".parse().unwrap(),
+                replacing: MarkerState::Absent,
+            })
         );
         assert_eq!(s.mode, StorageJobMode::Enforce);
         assert_eq!(s.interval, Duration::from_secs(600));
@@ -630,12 +714,53 @@ mod tests {
             ("SEGCAP_STORAGE_ORPHAN_COPY_MIN_AGE_SECS", "3600"),
             ("SEGCAP_STORAGE_MAX_ORPHAN_COPY_PERCENT", "101"),
             ("SEGCAP_STORAGE_ADOPT_BUCKET", "yes"),
+            // The deployment id alone names no marker state to replace.
+            (
+                "SEGCAP_STORAGE_ADOPT_BUCKET",
+                "6f2b1c1e-58a4-4a52-9d0e-0c8a3a3f7b11",
+            ),
+            (
+                "SEGCAP_STORAGE_ADOPT_BUCKET",
+                "6f2b1c1e-58a4-4a52-9d0e-0c8a3a3f7b11/gone",
+            ),
             ("SEGCAP_STORAGE_PRICE_PER_GB_MONTH", "-1"),
             ("SEGCAP_STORAGE_PRICE_PER_GB_MONTH", "NaN"),
         ] {
             let mut m = base();
             m.insert(k, v);
             assert!(load(&m).is_err(), "{k}={v} should be rejected");
+        }
+    }
+
+    #[test]
+    fn the_adopt_setting_names_the_marker_state_it_replaces() {
+        let id = "6f2b1c1e-58a4-4a52-9d0e-0c8a3a3f7b11";
+        let other = "0c8a3a3f-58a4-4a52-9d0e-6f2b1c1e7b11";
+        for (text, replacing) in [
+            ("none", MarkerState::Absent),
+            ("unreadable", MarkerState::Unreadable),
+            (
+                "0c8a3a3f-58a4-4a52-9d0e-6f2b1c1e7b11:41",
+                MarkerState::Marker {
+                    deployment_id: other.parse().unwrap(),
+                    enforce_seq: 41,
+                },
+            ),
+        ] {
+            let parsed: AdoptBucket = format!("{id}/{text}").parse().unwrap();
+            assert_eq!(parsed.deployment_id, id.parse::<uuid::Uuid>().unwrap());
+            assert_eq!(parsed.replacing, replacing);
+            // What a refused run reports is what the setting takes.
+            assert_eq!(replacing.to_string(), text);
+        }
+        for bad in [
+            id,
+            "none",
+            "/none",
+            &format!("{id}/{other}"),
+            &format!("{id}/{other}:x"),
+        ] {
+            assert!(bad.parse::<AdoptBucket>().is_err(), "{bad}");
         }
     }
 

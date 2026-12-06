@@ -260,7 +260,7 @@ Each run, in either mode, reads the marker and reports what it found as
 | `marker_mismatch` | the marker names another database | **refuses** |
 | `database_rewound` | the marker has counted more enforcing runs than this database: the database was restored from a backup older than the bucket's state | **refuses** |
 | `marker_unreadable` | the marker could not be read, parsed or written | **refuses** |
-| `adopt_mismatch` | `SEGCAP_STORAGE_ADOPT_BUCKET` is set to another database's id | **refuses** |
+| `adopt_mismatch` | `SEGCAP_STORAGE_ADOPT_BUCKET` names another database's id, or a marker state the bucket's marker is not in | **refuses** |
 
 A run that refuses is a dry run in every respect: nothing is deleted,
 aborted or expired, retention included. It writes one `storage_audit`
@@ -274,12 +274,34 @@ metric. (`a_bucket_with_objects_and_no_marker_is_never_deleted_from`,
 **Binding a bucket that already holds objects** (an existing deployment
 upgrading to this version, or a marker someone deleted): check that
 `DATABASE_URL` is the database this bucket's recordings are registered
-in, read `deployment_id` from `GET /v1/storage`, set
-`SEGCAP_STORAGE_ADOPT_BUCKET=<that id>` on one instance, and let one
-enforcing run pass (`binding` becomes `bound`). Then remove the setting.
-While it is set, the instance rebinds the bucket to its database
-whatever the marker says, which is exactly the check this section is
-about, switched off.
+in, read `deployment_id` from `GET /v1/storage` and the marker state
+from `last_run.stats.marker` (the refused run also writes it into its
+`refused` audit row and its log line), set
+`SEGCAP_STORAGE_ADOPT_BUCKET=<deployment id>/<marker state>` on one
+instance, and let one enforcing run pass (`binding` becomes `bound`).
+Then remove the setting.
+
+The marker state is one of `none` (the bucket has no marker),
+`unreadable` (it has one that does not parse) or
+`<deployment id>:<enforce_seq>` (the marker of another database, or of
+this one from before a restore). For a bucket never bound the value is
+`<deployment id>/none`. A value without the second half is refused when
+the server starts.
+
+The adoption works once. The run binds the bucket only if the marker is
+in the named state at that moment, and the marker it writes is never in
+that state again: it names this database, with a count above both the
+database's and the replaced marker's. A setting left in place therefore
+adopts nothing later. While it is set and the bucket is bound, every
+run (in either mode) logs a warning, sets `adopt_setting_stale` in its
+counters and `segcap_storage_adopt_setting_stale` to 1; alert on that
+metric and remove the setting. If the bucket stops being bound while
+the old setting is still there (the database was restored again), the
+run refuses with `adopt_mismatch`: the setting names a state that is
+gone, and somebody has to look again
+(`an_adoption_setting_left_in_place_adopts_only_once`,
+`an_unreadable_marker_is_replaced_only_when_the_setting_says_so`,
+`a_dry_run_reports_a_leftover_adoption_setting_too`).
 
 What the marker does not catch: a database restored from a backup taken
 after the bucket's last enforcing run (the counts agree), and rows
@@ -347,8 +369,10 @@ garbage. What happens, and what to do:
    recordings matter, copy the unexplained objects somewhere else
    before the next step, or restore a newer backup.
 4. When what is left unexplained is acceptable to lose, bind the bucket
-   again with `SEGCAP_STORAGE_ADOPT_BUCKET` as above and return to
-   `enforce`. The unexplained objects are then deleted once they are 30
+   again with `SEGCAP_STORAGE_ADOPT_BUCKET` as above (the marker state
+   to name is the one the refused run reports, for example
+   `<deployment id>:<enforce_seq>` after `database_rewound`) and return
+   to `enforce`. The unexplained objects are then deleted once they are 30
    days old, if they are few enough for the breaker, or stay until the
    limits are raised.
 
@@ -473,7 +497,7 @@ read what would go.
 | `SEGCAP_STORAGE_ORPHAN_COPY_MIN_AGE_SECS` | 2592000 | the orphan copy age: an object under `verified/` that no row explains is left alone until it is this old. At least the orphan age |
 | `SEGCAP_STORAGE_MAX_ORPHAN_COPIES` | 100 | circuit breaker: more unexplained objects under `verified/` than this, and the run deletes no object without a row (0 to 100000000) |
 | `SEGCAP_STORAGE_MAX_ORPHAN_COPY_PERCENT` | 10 | the same limit as a share of the objects under `verified/` (0 to 100; applies above 10 objects) |
-| `SEGCAP_STORAGE_ADOPT_BUCKET` | unset | this database's deployment id: bind the bucket to it whatever the marker says. For one run; see "One bucket, one database" |
+| `SEGCAP_STORAGE_ADOPT_BUCKET` | unset | `<this database's deployment id>/<marker state to replace>`: bind the bucket to this database if its marker is in that state. Works once; remove it afterwards. See "One bucket, one database" |
 | `SEGCAP_STORAGE_MULTIPART_MAX_AGE_SECS` | 604800 | the multipart age: an upload of a `pending` segment that nobody continued for this long is aborted. At least the orphan age |
 | `SEGCAP_STORAGE_FAILED_GRACE_SECS` | 604800 | how long the uploaded files of a `failed` segment are kept for inspection. At least 3600 and at least `SEGCAP_PRESIGN_SECS` |
 | `SEGCAP_STORAGE_MAX_DELETES_PER_RUN` | 10000 | deletes, aborts and expiries per run |
@@ -538,6 +562,7 @@ Shapes are in `docs/api.md`.
 | `segcap_storage_missing_objects` | objects of verified segments the last run did not find. Should be 0 |
 | `segcap_storage_last_run_errors` | deletes and aborts storage refused in the last run |
 | `segcap_storage_last_run_refused{cause}` | 1 if the last run declined to delete for this cause: `marker_absent`, `marker_unreadable`, `marker_mismatch`, `database_rewound`, `adopt_mismatch`, `orphan_share`. Alert on any 1 |
+| `segcap_storage_adopt_setting_stale` | 1 if the last run found `SEGCAP_STORAGE_ADOPT_BUCKET` set although the bucket is already bound. Alert on 1 and remove the setting |
 | `segcap_storage_unexplained_copies` | objects under `verified/` that no row explains, at the last run |
 | `segcap_storage_refused_objects` | removable objects the last run withheld because the circuit breaker was open |
 | `segcap_storage_removed_objects_total{reason}`, `segcap_storage_removed_bytes_total{reason}` | removed by this process since it started |

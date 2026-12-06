@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 use segcap_core::model::SessionId;
-use segcap_server::config::{StorageConfig, StorageJobMode};
+use segcap_server::config::{AdoptBucket, MarkerState, StorageConfig, StorageJobMode};
 use segcap_server::jobs;
 use segcap_server::lifecycle::{
     self, Marker, Mode, Policy, Reason, Refusal, RunOutcome, RunStats, MARKER_KEY,
@@ -1849,7 +1849,10 @@ async fn a_bucket_with_objects_and_no_marker_is_never_deleted_from() {
     let id = deployment_id(&srv).await;
     let enforce_cfg = |adopt| StorageConfig {
         mode: StorageJobMode::Enforce,
-        adopt_bucket: Some(adopt),
+        adopt_bucket: Some(AdoptBucket {
+            deployment_id: adopt,
+            replacing: MarkerState::Absent,
+        }),
         orphan_copy_min_age: DAY,
         max_orphan_copies: 1000,
         max_orphan_copy_percent: 100,
@@ -1926,6 +1929,183 @@ async fn a_bucket_marked_by_another_database_is_never_deleted_from() {
         r.stats
     );
     assert_eq!(bucket(&srv).await, before);
+}
+
+/// An enforcing instance with `SEGCAP_STORAGE_ADOPT_BUCKET` set.
+fn adopting(srv: &TestServer, deployment_id: Uuid, replacing: MarkerState) -> AppState {
+    with_storage(
+        srv,
+        StorageConfig {
+            mode: StorageJobMode::Enforce,
+            adopt_bucket: Some(AdoptBucket {
+                deployment_id,
+                replacing,
+            }),
+            orphan_copy_min_age: DAY,
+            max_orphan_copies: 1000,
+            max_orphan_copy_percent: 100,
+            ..StorageConfig::default()
+        },
+    )
+}
+
+/// One run of the periodic job of `state`, whatever the interval says.
+async fn due_run(srv: &TestServer, state: &AppState) -> lifecycle::RunReport {
+    sqlx::query("DELETE FROM storage_runs")
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    match lifecycle::run_due(state).await.unwrap() {
+        RunOutcome::Ran(report) => *report,
+        other => panic!("the job did not run: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_adoption_setting_left_in_place_adopts_only_once() {
+    let Some(srv) = unbound_server().await else {
+        return;
+    };
+    let (_, api) = device(&srv, "a").await;
+    let sid = session(&api).await;
+    let (upload_id, _, _) = upload_verified(&srv, &api, sid, 0).await;
+    let id = deployment_id(&srv).await;
+    let recording = vec![
+        verified_events_key(sid, 0, &upload_id),
+        verified_segment_key(sid, 0, &upload_id),
+    ];
+    assert_eq!(bucket(&srv).await, recording);
+
+    // A refused run says what the marker is, which is what the setting
+    // has to name.
+    let r = report(&srv, Mode::Enforce, &policy()).await;
+    assert!(r.stats.refused_by(Refusal::MarkerAbsent));
+    assert_eq!(r.stats.marker, "none");
+    let detail: String =
+        sqlx::query_scalar("SELECT detail FROM storage_audit WHERE action = 'refused'")
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    assert!(detail.contains("the bucket's marker: none"), "{detail}");
+
+    // Naming the right database but a marker the bucket does not carry
+    // adopts nothing.
+    let elsewhere = MarkerState::Marker {
+        deployment_id: Uuid::new_v4(),
+        enforce_seq: 7,
+    };
+    let r = due_run(&srv, &adopting(&srv, id, elsewhere)).await;
+    assert_eq!(r.mode, Mode::DryRun);
+    assert!(r.stats.refused_by(Refusal::AdoptMismatch), "{:?}", r.stats);
+    assert_eq!(marker(&srv).await, None);
+
+    // The adoption: this database, replacing "no marker".
+    let setting = adopting(&srv, id, MarkerState::Absent);
+    let r = due_run(&srv, &setting).await;
+    assert_eq!(r.mode, Mode::Enforce);
+    assert_eq!(r.stats.binding, "bound");
+    assert!(!r.stats.adopt_setting_stale);
+    let adopted = marker(&srv).await.unwrap();
+    assert_eq!(adopted.deployment_id, id);
+    let text = metrics(&srv).await;
+    assert_eq!(metric(&text, "segcap_storage_adopt_setting_stale"), 0.0);
+
+    // The setting is left in place. Every later run says so, in the
+    // run's counters and in a metric; the bucket stays bound the normal
+    // way.
+    for _ in 0..2 {
+        let r = due_run(&srv, &setting).await;
+        assert_eq!(r.mode, Mode::Enforce);
+        assert_eq!(r.stats.binding, "bound");
+        assert!(r.stats.adopt_setting_stale, "{:?}", r.stats);
+        let text = metrics(&srv).await;
+        assert_eq!(metric(&text, "segcap_storage_adopt_setting_stale"), 1.0);
+    }
+    // A run without the setting clears the metric.
+    let r = report(&srv, Mode::Enforce, &policy()).await;
+    assert!(!r.stats.adopt_setting_stale);
+    let text = metrics(&srv).await;
+    assert_eq!(metric(&text, "segcap_storage_adopt_setting_stale"), 0.0);
+
+    // Then the database is restored from a backup taken before the
+    // recording and before those runs. The leftover setting names a
+    // state ("no marker") the bucket is not in: it does not adopt again,
+    // the marker keeps protecting the recording.
+    let seq = marker(&srv).await.unwrap().enforce_seq;
+    assert_eq!(
+        srv.sql("DELETE FROM sessions WHERE id = $1", sid.0).await,
+        1
+    );
+    sqlx::query("UPDATE storage_deployment SET enforce_seq = 0")
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    age_bucket(&srv, ANCIENT).await;
+    for _ in 0..2 {
+        let r = due_run(&srv, &setting).await;
+        assert_eq!(r.mode, Mode::DryRun);
+        assert!(r.stats.refused_by(Refusal::AdoptMismatch), "{:?}", r.stats);
+        assert_eq!(r.stats.marker, format!("{id}:{seq}"));
+        assert_eq!(r.stats.removed_total(), 0);
+    }
+    assert_eq!(bucket(&srv).await, recording);
+    assert_eq!(marker(&srv).await.unwrap().enforce_seq, seq);
+
+    // An operator who has looked names the marker as it is now. That
+    // adopts, once: the new marker is past the named one for good.
+    let named = MarkerState::Marker {
+        deployment_id: id,
+        enforce_seq: seq,
+    };
+    let again = adopting(&srv, id, named);
+    let r = due_run(&srv, &again).await;
+    assert_eq!(r.mode, Mode::Enforce);
+    assert_eq!(r.stats.removed_objects(Reason::OrphanCopy), 2);
+    let after = marker(&srv).await.unwrap().enforce_seq;
+    assert!(after > seq, "{after} > {seq}");
+    put(&srv, &verified_segment_key(sid, 1, "u"), b"later").await;
+    age_bucket(&srv, ANCIENT).await;
+    sqlx::query("UPDATE storage_deployment SET enforce_seq = 0")
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    let r = due_run(&srv, &again).await;
+    assert_eq!(r.mode, Mode::DryRun);
+    assert!(r.stats.refused_by(Refusal::AdoptMismatch), "{:?}", r.stats);
+    assert_eq!(bucket(&srv).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_dry_run_reports_a_leftover_adoption_setting_too() {
+    let Some(srv) = server().await else { return };
+    let id = deployment_id(&srv).await;
+    let mut setting = (*adopting(&srv, id, MarkerState::Absent).config).clone();
+    setting.storage.mode = StorageJobMode::DryRun;
+    let state = AppState::new(setting, srv.state.db.clone(), srv.state.prober.clone());
+    let r = due_run(&srv, &state).await;
+    assert_eq!(r.mode, Mode::DryRun);
+    assert_eq!(r.stats.binding, "bound");
+    assert!(r.stats.adopt_setting_stale);
+}
+
+#[tokio::test]
+async fn an_unreadable_marker_is_replaced_only_when_the_setting_says_so() {
+    let Some(srv) = unbound_server().await else {
+        return;
+    };
+    let id = deployment_id(&srv).await;
+    put(&srv, MARKER_KEY, b"not json").await;
+    put(&srv, &segment_key(SessionId(Uuid::new_v4()), 0), b"orphan").await;
+    age_bucket(&srv, ANCIENT).await;
+    // "No marker" is not what the bucket has.
+    let r = due_run(&srv, &adopting(&srv, id, MarkerState::Absent)).await;
+    assert!(r.stats.refused_by(Refusal::AdoptMismatch), "{:?}", r.stats);
+    assert_eq!(r.stats.marker, "unreadable");
+    assert_eq!(bucket(&srv).await.len(), 1);
+    let r = due_run(&srv, &adopting(&srv, id, MarkerState::Unreadable)).await;
+    assert_eq!(r.mode, Mode::Enforce);
+    assert_eq!(marker(&srv).await.unwrap().deployment_id, id);
+    assert!(bucket(&srv).await.is_empty());
 }
 
 #[tokio::test]
