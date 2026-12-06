@@ -291,7 +291,15 @@ Recorder overhead (`segcap-bench`):
 | --- | --- | --- | --- | --- | --- |
 | 4K60, hardware encoder (NVENC), during real editing | pending (Windows run) | pending (Windows run) | pending (Windows run) | pending (Windows run) | pending (Windows run) |
 | 4K60, hardware encoder, synthetic UI load | pending (Windows run) | pending (Windows run) | pending (Windows run) | pending (Windows run) | pending (Windows run) |
-| 1024x768 at 30 fps, software encoder (CI runner, no GPU) | pending (Windows run) | pending (Windows run) | not available | pending (Windows run) | pending (Windows run) |
+| 1024x768 at 30 fps, software encoder (CI runner, no GPU) | 13.8 % mean (+13.8 % over baseline), 18.7 % p95, of 4 logical processors | +75 MB working set (95 MB recording, 20 MB baseline) | not available | 29.95 of 30 fps | 5.8 ms |
+
+The CI runner row is from the `capture-windows` job's overhead
+benchmark at commit `bf250b7` (`segcap-bench --seconds 20 --fps 30
+--encoder sw --load ui`, on a hosted runner with an AMD EPYC 9V74, 4
+logical processors, 16 GB, no GPU, display 1024x768 at 64 Hz). Shared runners
+vary from run to run, so it shows the order of magnitude of a software
+run, not what the hardware encoder costs; every CI run's numbers are in
+its summary.
 
 Server ingest (`scripts/e2e/segcap_e2e.py load`, measured at commit
 `a8a43dc`, release build, two server instances on one Postgres, the
