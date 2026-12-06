@@ -61,44 +61,48 @@ impl AppRule {
     /// for only the windows whose title contains `text`. (A file name
     /// cannot contain a colon, so the first one separates the two.)
     ///
-    /// A full path, as copied from a file manager, is reduced to its file
-    /// name: `"C:\Program Files\App\app.exe"` is the rule `app.exe`. The
-    /// colon after a drive letter is part of the path, not the separator.
+    /// The program may be given as a full path, the way it is copied
+    /// from somewhere else, and is reduced to its file name:
+    /// `"C:\Program Files\App\app.exe"` (Explorer's "Copy as path", in
+    /// double quotes), `'C:\Program Files\App\app.exe'` (a shell, in
+    /// single quotes) and `file:///C:/Program%20Files/App/app.exe` (a
+    /// browser) are all the rule `app.exe`. The colon after a drive
+    /// letter or after `file` is part of the path, not the separator.
     pub fn parse(line: &str) -> Self {
         let line = line.trim();
-        // "Copy as path" puts the path in double quotes.
-        let (quoted, rest) = match line.strip_prefix('"') {
-            Some(inner) => match inner.split_once('"') {
-                Some((path, rest)) => (Some(path), rest),
-                None => (Some(inner), ""),
-            },
-            None => (None, line),
-        };
-        let (program, title) = match quoted {
-            Some(path) => (path, rest.trim_start().strip_prefix(':').unwrap_or(rest)),
+        let quote = line.chars().next().filter(|c| is_quote(*c));
+        let (program, title) = match quote {
+            Some(q) => {
+                let inner = &line[1..];
+                let (path, rest) = inner.split_once(q).unwrap_or((inner, ""));
+                (path, rest.trim_start().strip_prefix(':').unwrap_or(rest))
+            }
             None => {
-                let from = drive_prefix(rest);
-                match rest[from..].find(':') {
-                    Some(at) => (&rest[..from + at], &rest[from + at + 1..]),
-                    None => (rest, ""),
+                let from = path_prefix(line);
+                match line[from..].find(':') {
+                    Some(at) => (&line[..from + at], &line[from + at + 1..]),
+                    None => (line, ""),
                 }
             }
         };
-        Self::window(file_name(program.trim()), title.trim())
+        Self::window(&program_name(program), title.trim())
     }
 
     /// The rule as it is stored and shown: trimmed, and with a path
-    /// reduced to its file name. A rule that was split at the colon of a
-    /// drive letter (`exe: "C"`, `title: "\Program Files\..."`) is put
-    /// back together first.
+    /// reduced to its file name. A rule that was split at a colon that
+    /// belongs to a path (`exe: "C"`, `title: "\Program Files\..."`, or
+    /// `exe: "file"`, `title: "///C:/..."`) is put back together first.
     pub fn normalized(&self) -> Self {
         let (exe, title) = (self.exe.trim(), self.title.trim());
-        let split_path =
-            exe.len() == 1 && drive_prefix(&format!("{exe}:{title}")) == 2 && !title.is_empty();
+        let bare = exe.trim_start_matches(is_quote);
+        let line = format!("{bare}:{title}");
+        let split_path = !title.is_empty()
+            && ((bare.len() == 1 && drive_prefix(&line) == 2)
+                || (bare.eq_ignore_ascii_case("file") && title.starts_with('/')));
         if split_path {
             Self::parse(&format!("{exe}:{title}"))
         } else {
-            Self::window(file_name(exe), title)
+            Self::window(&program_name(exe), title)
         }
     }
 
@@ -132,20 +136,25 @@ impl AppRule {
         }
         let pattern = format!("*{pattern}*");
         // The window's own title and that of the window that owns it: a
-        // dialog belongs to the window it was opened from. A title that
-        // is empty says nothing (it may also have failed to be read).
-        let mut known = [Some(window.title), window.owner_title]
-            .into_iter()
-            .flatten()
-            .filter(|t| !t.trim().is_empty())
-            .peekable();
-        if known.peek().is_none() {
-            return RuleMatch::Unsure;
-        }
-        if known.any(|t| glob(&pattern, &t.to_lowercase())) {
+        // dialog belongs to the window it was opened from.
+        let known = |t: &&str| !t.trim().is_empty();
+        let own = Some(window.title).filter(known);
+        let owner = window.owner_title.filter(known);
+        let found = |t: &str| glob(&pattern, &t.to_lowercase());
+        if own.is_some_and(found) || owner.is_some_and(found) {
             // Text that is in the part that was read is in the whole.
-            RuleMatch::Yes
-        } else if window.title_cut {
+            return RuleMatch::Yes;
+        }
+        // Not found in what could be read. That only settles it when
+        // everything could be read. A title that is empty may be one
+        // that failed to be read, so:
+        // - an owner that exists and has no title leaves it open (the
+        //   text may be in the title that is missing);
+        // - a window without a title of its own goes by its owner, if
+        //   that has one (a menu or a popup), and is open otherwise.
+        let owner_unknown = window.owner_title.is_some() && owner.is_none();
+        let nothing_known = own.is_none() && owner.is_none();
+        if window.title_cut || owner_unknown || nothing_known {
             RuleMatch::Unsure
         } else {
             RuleMatch::No
@@ -182,6 +191,13 @@ impl AppRule {
                 "Enter only the file name of the program, not a path: {exe}"
             ));
         }
+        // No file is called that, so the rule could never apply. (`*` is
+        // the wildcard; `?` is not one here.)
+        if let Some(c) = exe.chars().find(|c| NOT_IN_FILE_NAMES.contains(c)) {
+            return Err(format!(
+                "A program's file name cannot contain {c} (use * for any run of characters): {exe}"
+            ));
+        }
         if exe.chars().all(|c| c == '*' || c == '.') {
             return Err("A program name cannot be only a wildcard.".into());
         }
@@ -203,6 +219,69 @@ enum RuleMatch {
     Yes,
     /// The program matches; whether the title does cannot be told.
     Unsure,
+}
+
+/// Characters no file name on Windows contains, besides the separators
+/// and the colon.
+const NOT_IN_FILE_NAMES: [char; 5] = ['"', '<', '>', '|', '?'];
+
+fn is_quote(c: char) -> bool {
+    c == '"' || c == '\''
+}
+
+/// What follows `file:` and its slashes when `text` is a file URL,
+/// `C:/x/app.exe` for `file:///C:/x/app.exe`.
+fn file_url(text: &str) -> Option<&str> {
+    let scheme = text.get(..5)?;
+    let rest = &text[5..];
+    (scheme.eq_ignore_ascii_case("file:") && rest.starts_with('/'))
+        .then(|| rest.trim_start_matches('/'))
+}
+
+/// How much of the start of `text` belongs to a path whatever colons it
+/// has: `file:///` and a drive letter with its colon.
+fn path_prefix(text: &str) -> usize {
+    let url = file_url(text).map_or(0, |rest| text.len() - rest.len());
+    url + drive_prefix(&text[url..])
+}
+
+/// The file name a rule is about, from what was written for the program:
+/// a file name, a path or a file URL, possibly still in quotes.
+fn program_name(program: &str) -> String {
+    let program = program.trim();
+    let program = match program.chars().next().filter(|c| is_quote(*c)) {
+        Some(q) => program[1..].strip_suffix(q).unwrap_or(&program[1..]).trim(),
+        None => program,
+    };
+    match file_url(program) {
+        Some(path) => percent_decoded(file_name(path)).trim().to_string(),
+        None => file_name(program).to_string(),
+    }
+}
+
+/// `%20` and the like put back, as in a URL. Left as it is when that
+/// does not give text.
+fn percent_decoded(text: &str) -> String {
+    let b = text.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let pair = (b[i] == b'%' && i + 2 < b.len())
+            .then(|| hex(b[i + 1]).zip(hex(b[i + 2])))
+            .flatten();
+        match pair {
+            Some((hi, lo)) => {
+                out.push(hi * 16 + lo);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 /// Length of a leading `C:` that is followed by a path separator.
@@ -539,6 +618,42 @@ mod tests {
             };
             assert!(rules.validate().is_ok(), "{line}");
         }
+        // In single quotes, as a shell writes a path, and as a file URL,
+        // as a browser does.
+        for line in [
+            r"'C:\Program Files\1Password\app\8\1Password.exe'",
+            "'1Password.exe'",
+            "file:///C:/Program%20Files/1Password/app/8/1Password.exe",
+            "FILE:///C:/Program Files/1Password/app/8/1Password.exe",
+            "file://server/share/tools/1Password.exe",
+            "file:/C:/1Password.exe",
+            r#""file:///C:/Program%20Files/1Password/app/8/1Password.exe""#,
+        ] {
+            assert_eq!(AppRule::parse(line), one, "{line}");
+            assert_eq!(AppRule::parse(line).normalized(), one, "{line}");
+        }
+        assert_eq!(
+            AppRule::parse("file:///C:/Apps/My%20App/my%20app%C3%A9.exe: Private"),
+            AppRule::window("my app\u{e9}.exe", "Private")
+        );
+        assert_eq!(
+            AppRule::parse(r"'C:\Apps\msedge.exe': [InPrivate]"),
+            AppRule::window("msedge.exe", "[InPrivate]")
+        );
+        // A percent sign that is not an escape stays.
+        assert_eq!(
+            AppRule::parse("file:///C:/x/100%.exe"),
+            AppRule::app("100%.exe")
+        );
+        assert_eq!(
+            AppRule::parse("file:///C:/x/a%FFb.exe"),
+            AppRule::app("a%FFb.exe")
+        );
+        // A program that is called "file" is still a program.
+        assert_eq!(
+            AppRule::parse("file: notes"),
+            AppRule::window("file", "notes")
+        );
         // The title part still follows the first colon after the path.
         assert_eq!(
             AppRule::parse(r"C:\Apps\msedge.exe: [InPrivate]"),
@@ -581,8 +696,28 @@ mod tests {
             vec![AppRule::app("1Password.exe"), AppRule::app("KeePass.exe")]
         );
         assert!(rules.validate().is_ok());
+        // The same for a file URL and for quotes that were stored.
+        for (broken, whole) in [
+            (
+                AppRule::window("file", "///C:/Program%20Files/KeePass/KeePass.exe"),
+                AppRule::app("KeePass.exe"),
+            ),
+            (
+                AppRule::window("\"C", "\\Tools\\KeePass.exe\""),
+                AppRule::app("KeePass.exe"),
+            ),
+            (AppRule::app("'KeePass.exe'"), AppRule::app("KeePass.exe")),
+            (
+                AppRule::window("\"msedge.exe\"", "[InPrivate]"),
+                AppRule::window("msedge.exe", "[InPrivate]"),
+            ),
+        ] {
+            assert_eq!(broken.normalized(), whole, "{broken:?}");
+            assert_eq!(whole.normalized(), whole);
+        }
         // Ordinary rules are left alone, whatever their title says.
         for rule in [
+            AppRule::window("file", "notes"),
             AppRule::app("c.exe"),
             AppRule::window("c", "notes"),
             AppRule::window("cmd.exe", r"\\server"),
@@ -671,9 +806,17 @@ mod tests {
         // A popup without a title of its own goes by its owner.
         assert!(rule.blocks(&owned("", "Bank - [InPrivate] - Microsoft Edge")));
         assert!(!rule.blocks(&owned("", "News - Microsoft Edge")));
-        // An owner without a title says nothing.
-        assert!(!rule.blocks(&owned("Save As", "")));
+        // An owner without a title: it may be one that could not be
+        // read, and the text may have been in it. Not shown.
+        assert!(rule.blocks(&owned("Save As", "")));
+        assert!(rule.blocks(&owned("Save As", "  ")));
+        assert!(!rule.matches(&owned("Save As", "")));
         assert!(rule.blocks(&owned("", "")));
+        // Unless the dialog's own title already says so.
+        assert!(rule.matches(&owned("Save As - [InPrivate]", "")));
+        // A rule without title text does not care.
+        assert!(AppRule::app("msedge.exe").matches(&owned("Save As", "")));
+        assert!(!AppRule::window("chrome.exe", "Incognito").blocks(&owned("Save As", "")));
         let rules = RedactionRules::default();
         assert_eq!(
             rules.verdict(Some(&owned("Save As", "x - [InPrivate] - Microsoft Edge"))),
@@ -952,6 +1095,20 @@ mod tests {
                 .validate()
                 .is_err()
         );
+        // What no file name contains, so the rule could never apply.
+        for exe in [
+            "a?.exe",
+            "a\"b.exe",
+            "<app>.exe",
+            "a|b.exe",
+            "\"app.exe",
+            "app.exe\"",
+            "?",
+        ] {
+            let err = bad(AppRule::app(exe)).validate().unwrap_err();
+            assert!(err.contains("cannot contain"), "{exe}: {err}");
+        }
+        assert!(bad(AppRule::app("it's.exe")).validate().is_ok());
         assert!(bad(AppRule::app("*.exe")).validate().is_ok());
         let empty_allow = RedactionRules {
             allow_only: true,
