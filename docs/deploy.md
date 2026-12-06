@@ -397,3 +397,7 @@ env:
 The role needs `CREATEDB` (the image's `POSTGRES_USER` is a superuser).
 Storage is an in-process S3 server, so no bucket is needed. The end to end
 playlist test decodes the result with `ffmpeg` when it is installed.
+
+Every other test layer (the end-to-end and chaos scenarios with the real
+binaries, schema upgrades, accessibility, supply chain, soak, coverage)
+and how to run each one: [testing.md](testing.md).
