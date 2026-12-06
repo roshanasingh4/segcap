@@ -204,6 +204,9 @@ Migration `0012_device_installation` adds two nullable columns and a
 partial unique index on `devices` (empty at that point): milliseconds.
 Migration `0013_deletion_give_ups` adds a column with a constant
 default to `deletions`: no rewrite, milliseconds.
+Migration `0014_deletion_give_ups_frozen` replaces the trigger
+function that keeps a completed deletion unchanged, so that it covers
+that column too: milliseconds.
 
 ## 3. Secrets
 

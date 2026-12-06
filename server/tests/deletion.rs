@@ -1122,6 +1122,7 @@ async fn the_record_of_a_deletion_and_its_tombstones_cannot_be_rewritten() {
         "UPDATE deletions SET completed_at = now() WHERE state = 'completed'",
         "UPDATE deletions SET rows_deleted_at = NULL WHERE state = 'completed'",
         "UPDATE deletions SET attempts = 0 WHERE state = 'completed'",
+        "UPDATE deletions SET assessment_give_ups = 1 WHERE state = 'completed'",
     ] {
         refused(sql, "completed deletion cannot be changed").await;
     }
