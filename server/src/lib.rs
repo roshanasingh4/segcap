@@ -9,7 +9,9 @@
 /// by a `match`), for sqlx, which takes only literal strings without a
 /// wrapper. Every value from a request or the database is a bind
 /// parameter (`$1`, ...), never part of the text: keep it that way at
-/// every use.
+/// every use. The one other kind of piece is in [`testing`]: the names of
+/// the test databases it creates (generated from a UUID) and drops
+/// (quoted as identifiers), which Postgres takes in no bind parameter.
 macro_rules! sql {
     ($($arg:tt)*) => {
         sqlx::AssertSqlSafe(format!($($arg)*))

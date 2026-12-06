@@ -307,7 +307,7 @@ impl From<SummaryRow> for SessionSummary {
 
 /// Summary query without its `WHERE`. `stale_param` is the placeholder of
 /// the stale window in seconds.
-fn summary_sql(stale_param: &str) -> String {
+fn summary_sql(stale_param: &'static str) -> String {
     format!(
         "SELECT s.id, s.device_id, d.name AS device_name, s.state, s.started_at, s.created_at,
        s.updated_at, s.width, s.height, s.fps, s.video_codec, s.encoder_name,

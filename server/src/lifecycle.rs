@@ -1951,7 +1951,7 @@ impl<'a> Cx<'a> {
         &mut self,
         s: &Subject<'_>,
         upload_id: &str,
-        column: &str,
+        column: &'static str,
         window: Duration,
         reason: Reason,
     ) -> anyhow::Result<()> {

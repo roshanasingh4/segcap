@@ -75,7 +75,7 @@ fn jitter(spread: Duration) -> Duration {
 
 /// SQL condition (over `sessions s`) for a recording session nobody has
 /// heard from: no heartbeat and no segment activity for `$param` seconds.
-pub fn stale_sql(param: &str) -> String {
+pub fn stale_sql(param: &'static str) -> String {
     format!(
         "(s.state = 'recording'
           AND GREATEST(s.updated_at, COALESCE(s.last_heartbeat_at, s.updated_at))
@@ -273,7 +273,7 @@ pub(crate) struct WatermarkRow {
 
 /// `SELECT` list and joins for a [`WatermarkRow`]; `$stale` is the
 /// placeholder of the stale threshold in seconds. Add a `WHERE`.
-pub(crate) fn select_sql(stale_param: &str) -> String {
+pub(crate) fn select_sql(stale_param: &'static str) -> String {
     format!(
         "SELECT s.id, s.device_id, s.state, s.segment_count, s.final_through,
                 s.lost_in_prefix, s.watermark_hns, s.watermark_at,

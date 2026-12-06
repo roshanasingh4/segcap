@@ -531,6 +531,12 @@ impl TestServer {
     }
 }
 
+/// A database name as a quoted SQL identifier: the name of a database
+/// handed to [`TestServer::start_on_database`] is the caller's.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 fn set_mtime(path: &std::path::Path, by: Duration) {
     let file = std::fs::File::options()
         .write(true)
@@ -570,10 +576,16 @@ impl Drop for TestServer {
                 if let Ok(mut c) = admin.connect().await {
                     // No new connection can get in between the two.
                     let _ = c
-                        .execute(sql!("ALTER DATABASE {name} WITH ALLOW_CONNECTIONS false"))
+                        .execute(sql!(
+                            "ALTER DATABASE {} WITH ALLOW_CONNECTIONS false",
+                            quoted(&name)
+                        ))
                         .await;
                     let _ = c
-                        .execute(sql!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+                        .execute(sql!(
+                            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                            quoted(&name)
+                        ))
                         .await;
                 }
             });
