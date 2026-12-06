@@ -224,6 +224,21 @@ Each property has a test in `server/tests/storage.rs`.
   the locked recheck confirmed, of garbage past its age threshold, so
   it removes nothing that a request could have made needed in the
   meantime; its audit row stays without `completed_at`.
+
+  Holding the locks across storage calls is deliberate. The recheck
+  and the delete are one decision only if nothing can change the rows
+  or write the key in between; released before the storage call, a
+  request could make the object needed again (an upload completing, a
+  verifier copying) and the delete would remove it anyway. What waits
+  is narrow: only requests that write this one session's row or this
+  segment's row (an upload completing for that session, its heartbeat,
+  a state change, its verification), for one `HeadObject` and one
+  `DeleteObject` (or one abort), typically milliseconds and never more
+  than the 20 s above. Requests for every other session go on, and the
+  objects concerned are past their age thresholds, so the sessions
+  that own them are seldom still recording. A storage outage long
+  enough to reach the bound stalls that session's uploads no more than
+  it already does, since those uploads go to the same storage.
 - **One connection while a row is locked.** While a guarded delete
   holds row locks it uses one connection of the pool (its transaction).
   Its audit rows go through the job's own lock connection, so a run

@@ -1357,6 +1357,13 @@ impl<'a> Cx<'a> {
     /// segment row is not changed: if a `complete` wins the race in
     /// storage, the abort fails and the upload stands; if the abort wins,
     /// `complete` answers `upload_expired` and the client starts over.
+    ///
+    /// The storage call is made while the row locks are held, on purpose
+    /// (see "Held locks are bounded" in `docs/storage.md`): the recheck
+    /// and the abort are one decision, and a request that would make the
+    /// upload needed again waits until it is made. Only requests that
+    /// write this one session's row wait, for one storage call, and never
+    /// longer than [`GUARD_TIMEOUT`].
     async fn abort_guarded(
         &mut self,
         s: &Subject<'_>,
@@ -1637,6 +1644,11 @@ impl<'a> Cx<'a> {
 
     /// Delete one object, after deciding again under the row locks with
     /// the object's current modification time.
+    ///
+    /// The `HeadObject` calls and the `DeleteObject` are made while the
+    /// row locks are held, on purpose, as in [`Self::abort_guarded`]: the
+    /// modification time is read under the locks so that no request can
+    /// write the key between the read and the delete.
     async fn delete_guarded(
         &mut self,
         s: &Subject<'_>,
