@@ -168,6 +168,11 @@ recorder discarded `n` events). Anything else is `400 invalid`. See
   one-part multipart upload, so there is a single code path.
 - If the server's verification of an earlier upload `failed`, calling this
   again starts a fresh upload for the same index.
+- Starting or resuming asks object storage for the multipart upload. If
+  storage cannot be reached, does not answer in time or says it is
+  unavailable, the answer is `503 unavailable` with a `Retry-After` header
+  (in seconds), never `500`: the request changed nothing, and the client tries
+  again later with the same body.
 
 ### `POST /v1/sessions/{session_id}/segments/{index}/complete`
 Body `{"upload_id": "...", "parts": [{"part_number": 1, "etag": "\"abc\""}]}`
@@ -1293,9 +1298,10 @@ contract above. Fields may be added; clients must ignore unknown fields.
   - `limit_exceeded`: a size cap (413) or a count quota (429), see
     "Limits". Retrying the same request is pointless.
   - `unavailable` (503): the server is at its concurrent request cap, the
-    request missed its deadline, or no database connection came free in
-    time (then with a `Retry-After` header, in seconds). Retry with
-    backoff.
+    request missed its deadline, no database connection came free in time,
+    or object storage could not be reached or said it is unavailable (in
+    the last two cases with a `Retry-After` header, in seconds). Retry
+    with backoff.
 - `POST /v1/devices` is rate limited per client address (burst 10, then one
   attempt per 6 s, counted before the key is checked). IPv6 clients are
   grouped by /64. Over the limit: `429 {"error": "rate_limited", ...}`.

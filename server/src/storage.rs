@@ -18,10 +18,11 @@
 
 use crate::config::S3Config;
 use anyhow::Context;
+use aws_sdk_s3::config::http::HttpResponse;
 use aws_sdk_s3::config::{
     BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation,
 };
-use aws_sdk_s3::error::ProvideErrorMetadata;
+use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
@@ -187,6 +188,49 @@ pub enum CompleteError {
     Other(#[from] anyhow::Error),
 }
 
+/// Marks an error of a storage call that failed because the service could
+/// not be reached or said it is unavailable, as opposed to one that
+/// refused the request. Found with `anyhow::Error::downcast_ref`, it turns
+/// the answer of a request into `503 unavailable` with `Retry-After`
+/// instead of `500 internal`.
+#[derive(Debug, thiserror::Error)]
+#[error("object storage is unavailable")]
+pub struct StorageUnavailable;
+
+/// Whether a failed storage call may well succeed if repeated later: no
+/// connection, no answer in time, a broken answer, or a `5xx`/`SlowDown`
+/// from the service.
+fn transient<E: ProvideErrorMetadata>(e: &SdkError<E, HttpResponse>) -> bool {
+    match e {
+        SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) | SdkError::ResponseError(_) => {
+            true
+        }
+        SdkError::ServiceError(s) => {
+            s.raw().status().is_server_error()
+                || matches!(
+                    s.err().code(),
+                    Some("SlowDown" | "ServiceUnavailable" | "InternalError")
+                )
+        }
+        _ => false,
+    }
+}
+
+/// An error of a storage call, with `what` as context, marked with
+/// [`StorageUnavailable`] when [`transient`].
+fn sdk_error<E>(e: SdkError<E, HttpResponse>, what: String) -> anyhow::Error
+where
+    E: std::error::Error + ProvideErrorMetadata + Send + Sync + 'static,
+{
+    let unavailable = transient(&e);
+    let err = anyhow::Error::new(e).context(what);
+    if unavailable {
+        err.context(StorageUnavailable)
+    } else {
+        err
+    }
+}
+
 #[derive(Clone)]
 pub struct Storage {
     client: aws_sdk_s3::Client,
@@ -245,7 +289,7 @@ impl Storage {
             .content_type(content_type)
             .send()
             .await
-            .with_context(|| format!("CreateMultipartUpload {key}"))?;
+            .map_err(|e| sdk_error(e, format!("CreateMultipartUpload {key}")))?;
         out.upload_id
             .context("CreateMultipartUpload returned no upload id")
     }
@@ -264,7 +308,7 @@ impl Storage {
         {
             Ok(_) => Ok(true),
             Err(e) if e.code() == Some("NoSuchUpload") => Ok(false),
-            Err(e) => Err(anyhow::Error::new(e).context(format!("ListParts {key}"))),
+            Err(e) => Err(sdk_error(e, format!("ListParts {key}"))),
         }
     }
 
@@ -340,7 +384,7 @@ impl Storage {
             .upload_id(upload_id)
             .send()
             .await
-            .with_context(|| format!("AbortMultipartUpload {key}"))?;
+            .map_err(|e| sdk_error(e, format!("AbortMultipartUpload {key}")))?;
         Ok(())
     }
 
@@ -364,7 +408,7 @@ impl Storage {
                     .sum(),
             )),
             Err(e) if e.code() == Some("NoSuchUpload") => Ok(None),
-            Err(e) => Err(anyhow::Error::new(e).context(format!("ListParts {key}"))),
+            Err(e) => Err(sdk_error(e, format!("ListParts {key}"))),
         }
     }
 
@@ -384,7 +428,7 @@ impl Storage {
             .set_continuation_token(token)
             .send()
             .await
-            .with_context(|| format!("ListObjectsV2 {prefix}"))?;
+            .map_err(|e| sdk_error(e, format!("ListObjectsV2 {prefix}")))?;
         let objects = out
             .contents()
             .iter()
@@ -425,7 +469,7 @@ impl Storage {
             .set_upload_id_marker(id_marker)
             .send()
             .await
-            .with_context(|| format!("ListMultipartUploads {prefix}"))?;
+            .map_err(|e| sdk_error(e, format!("ListMultipartUploads {prefix}")))?;
         let uploads = out
             .uploads()
             .iter()
@@ -476,7 +520,7 @@ impl Storage {
                 if not_found {
                     Ok(None)
                 } else {
-                    Err(anyhow::Error::new(e).context(format!("HeadObject {key}")))
+                    Err(sdk_error(e, format!("HeadObject {key}")))
                 }
             }
         }
@@ -513,9 +557,10 @@ impl Storage {
                 Some(code @ ("InvalidPart" | "InvalidPartOrder" | "EntityTooSmall")) => Err(
                     CompleteError::InvalidParts(format!("{code}: {}", e.message().unwrap_or(""))),
                 ),
-                _ => Err(CompleteError::Other(
-                    anyhow::Error::new(e).context(format!("CompleteMultipartUpload {key}")),
-                )),
+                _ => Err(CompleteError::Other(sdk_error(
+                    e,
+                    format!("CompleteMultipartUpload {key}"),
+                ))),
             },
         }
     }
@@ -540,7 +585,7 @@ impl Storage {
                 if not_found {
                     Ok(None)
                 } else {
-                    Err(anyhow::Error::new(e).context(format!("HeadObject {key}")))
+                    Err(sdk_error(e, format!("HeadObject {key}")))
                 }
             }
         }
@@ -556,7 +601,7 @@ impl Storage {
             .copy_source(format!("{}/{src}", self.bucket))
             .send()
             .await
-            .with_context(|| format!("CopyObject {src} -> {dst}"))?;
+            .map_err(|e| sdk_error(e, format!("CopyObject {src} -> {dst}")))?;
         Ok(())
     }
 
@@ -582,7 +627,7 @@ impl Storage {
             .key(key)
             .send()
             .await
-            .with_context(|| format!("DeleteObject {key}"))?;
+            .map_err(|e| sdk_error(e, format!("DeleteObject {key}")))?;
         Ok(())
     }
 
@@ -593,7 +638,7 @@ impl Storage {
             .bucket(&self.bucket)
             .send()
             .await
-            .context("HeadBucket")?;
+            .map_err(|e| sdk_error(e, "HeadBucket".to_owned()))?;
         Ok(())
     }
 
@@ -607,7 +652,7 @@ impl Storage {
             .max_keys(1)
             .send()
             .await
-            .with_context(|| format!("ListObjectsV2 {prefix}"))?;
+            .map_err(|e| sdk_error(e, format!("ListObjectsV2 {prefix}")))?;
         Ok(!out.contents().is_empty())
     }
 
@@ -638,7 +683,7 @@ impl Storage {
             .body(ByteStream::from(bytes))
             .send()
             .await
-            .with_context(|| format!("PutObject {key}"))?;
+            .map_err(|e| sdk_error(e, format!("PutObject {key}")))?;
         Ok(())
     }
 
@@ -654,7 +699,7 @@ impl Storage {
         {
             Ok(out) => Ok(Some(out.body)),
             Err(e) if e.code() == Some("NoSuchKey") => Ok(None),
-            Err(e) => Err(anyhow::Error::new(e).context(format!("GetObject {key}"))),
+            Err(e) => Err(sdk_error(e, format!("GetObject {key}"))),
         }
     }
 }

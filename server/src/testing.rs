@@ -109,6 +109,7 @@ pub struct TestServer {
     shutdown: CancellationToken,
     server: Option<JoinHandle<anyhow::Result<()>>>,
     s3_task: JoinHandle<()>,
+    s3_cut: CancellationToken,
     _s3_dir: tempfile::TempDir,
     admin: PgConnectOptions,
     db_name: String,
@@ -267,7 +268,12 @@ local_store! {
     abort_multipart_upload(AbortMultipartUploadInput) -> AbortMultipartUploadOutput;
 }
 
-async fn start_s3(dir: &std::path::Path) -> anyhow::Result<(String, JoinHandle<()>)> {
+/// Serves the bucket until `cut` is cancelled: then the listener closes
+/// (new connections are refused) and open connections are dropped.
+async fn start_s3(
+    dir: &std::path::Path,
+    cut: CancellationToken,
+) -> anyhow::Result<(String, JoinHandle<()>)> {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     let mut b = s3s::service::S3ServiceBuilder::new(LocalStore::new(dir)?);
     b.set_auth(s3s::auth::SimpleAuth::from_single(
@@ -279,13 +285,21 @@ async fn start_s3(dir: &std::path::Path) -> anyhow::Result<(String, JoinHandle<(
     let url = format!("http://{}", listener.local_addr()?);
     let task = tokio::spawn(async move {
         loop {
-            let Ok((sock, _)) = listener.accept().await else {
+            let accepted = tokio::select! {
+                a = listener.accept() => a,
+                () = cut.cancelled() => break,
+            };
+            let Ok((sock, _)) = accepted else {
                 continue;
             };
             let svc = service.clone();
+            let cut = cut.clone();
             tokio::spawn(async move {
                 let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-                let _ = builder.serve_connection(TokioIo::new(sock), svc).await;
+                tokio::select! {
+                    _ = builder.serve_connection(TokioIo::new(sock), svc) => {}
+                    () = cut.cancelled() => {}
+                }
             });
         }
     });
@@ -376,7 +390,8 @@ impl TestServer {
         crate::MIGRATOR.run(&db).await?;
 
         let s3_dir = tempfile::tempdir()?;
-        let (s3_url, s3_task) = start_s3(s3_dir.path()).await?;
+        let s3_cut = CancellationToken::new();
+        let (s3_url, s3_task) = start_s3(s3_dir.path(), s3_cut.clone()).await?;
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let base_url = format!("http://{}", listener.local_addr()?);
@@ -431,6 +446,7 @@ impl TestServer {
             shutdown,
             server: Some(server),
             s3_task,
+            s3_cut,
             _s3_dir: s3_dir,
             admin,
             db_name,
@@ -490,6 +506,12 @@ impl TestServer {
         assert_eq!(resp.status(), 201, "enroll failed");
         let r: R = resp.json().await.expect("enroll response");
         (r.device_id, r.token)
+    }
+
+    /// Take object storage away: from now on every connection to it is
+    /// refused, as when the storage service is down or out of reach.
+    pub fn cut_storage(&self) {
+        self.s3_cut.cancel();
     }
 
     /// Graceful shutdown like [`TestServer::stop`], but the database and

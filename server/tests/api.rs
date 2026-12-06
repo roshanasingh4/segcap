@@ -1234,3 +1234,45 @@ async fn cors_preflight_allows_range() {
     assert!(allowed.contains("range"), "{allowed}");
     assert!(allowed.contains("authorization"), "{allowed}");
 }
+
+#[tokio::test]
+async fn starting_an_upload_while_storage_is_unreachable_is_503_with_retry_after() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let (_, token) = srv.enroll("A").await;
+    let dev = Api::new(&srv, &token);
+    let sid = SessionId::new();
+    dev.register(sid).await;
+    let events = events_jsonl();
+    // Segment 0 gets a multipart upload while storage is up, so that its
+    // second start is a resume (which asks storage whether the upload is
+    // still alive); segment 1 is new (which asks storage for an upload).
+    let (_, info0) = segment(sid, 0, 1, 1_000);
+    let (_, info1) = segment(sid, 1, 1, 1_000);
+    let up0 = format!("/v1/sessions/{sid}/segments/0/uploads");
+    let up1 = format!("/v1/sessions/{sid}/segments/1/uploads");
+    let (st, v) = dev.post(&up0, start_body(&info0, &events, 5 * MIB)).await;
+    assert_eq!(st, 200, "{v}");
+
+    srv.cut_storage();
+    for (up, info) in [(&up0, &info0), (&up1, &info1)] {
+        let resp = dev
+            .http
+            .post(format!("{}{up}", dev.base))
+            .bearer_auth(&dev.token)
+            .json(&start_body(info, &events, 5 * MIB))
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{up}");
+        let retry_after: u32 = resp.headers()[reqwest::header::RETRY_AFTER]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(retry_after > 0);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], "unavailable", "{body}");
+    }
+}

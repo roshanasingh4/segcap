@@ -99,6 +99,10 @@ pub struct ApiError {
 /// connection in time.
 pub const POOL_RETRY_AFTER_SECS: u32 = 2;
 
+/// `Retry-After` of the answer to a request that could not reach object
+/// storage, or that storage answered with "unavailable".
+pub const STORAGE_RETRY_AFTER_SECS: u32 = 5;
+
 pub type ApiResult<T> = Result<T, ApiError>;
 
 impl ApiError {
@@ -220,6 +224,17 @@ impl From<sqlx::Error> for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
+        // Storage could not be reached or said it is unavailable: like a
+        // busy database, that is trouble to wait out, not a bug.
+        if e.downcast_ref::<crate::storage::StorageUnavailable>()
+            .is_some()
+        {
+            tracing::warn!(error = %format_args!("{e:#}"), "storage unavailable; answering 503");
+            return Self {
+                retry_after: Some(STORAGE_RETRY_AFTER_SECS),
+                ..Self::unavailable("object storage is unavailable; retry later")
+            };
+        }
         Self::internal(format_args!("{e:#}"))
     }
 }
