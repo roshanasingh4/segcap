@@ -26,13 +26,73 @@ pub enum ApiError {
     Storage { status: u16, code: String },
     /// Network trouble. Never carries the URL: presigned URLs are bearer
     /// credentials and must not reach logs.
-    #[error("network error: {0}")]
+    #[error("{}", transport_text(.0))]
     Transport(reqwest::Error),
     /// An upload made no progress for the stall timeout and was abandoned.
     #[error("upload stalled: no progress for {0:?}")]
     Stalled(Duration),
     #[error("unexpected response: {0}")]
     Protocol(String),
+}
+
+/// A network failure whose cause the user can do something about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkProblem {
+    /// The server's certificate was not accepted. On a network that
+    /// inspects HTTPS this is the inspecting proxy's certificate.
+    UntrustedCertificate,
+    /// The proxy wants a sign-in this client cannot do (NTLM, Kerberos),
+    /// or the credentials in the proxy URL are wrong.
+    ProxySignIn,
+    /// The proxy would not connect to the server.
+    ProxyRefused,
+}
+
+impl NetworkProblem {
+    /// What is the matter and what to do about it.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::UntrustedCertificate => "The secure connection was refused: the certificate presented for the server is not trusted on this PC. If this network inspects HTTPS traffic, its root certificate has to be installed in the Windows certificate store (Trusted Root Certification Authorities); ask your IT department.",
+            Self::ProxySignIn => "The proxy asks for a sign-in. Only a user name and password in the proxy address are supported (HTTPS_PROXY=http://user:password@host:port); Windows sign-in to the proxy (NTLM, Kerberos) is not.",
+            Self::ProxyRefused => "The proxy refused to connect to the server. Ask for the server and its storage to be allowed through the proxy.",
+        }
+    }
+}
+
+/// Reads the cause of a network failure from the text of its error
+/// chain. The TLS and proxy layers only say it in words.
+pub fn diagnose(chain: &str) -> Option<NetworkProblem> {
+    let text = chain.to_ascii_lowercase();
+    if text.contains("proxy authorization required")
+        || text.contains("proxy authentication required")
+        || text.contains("407")
+    {
+        Some(NetworkProblem::ProxySignIn)
+    } else if text.contains("unsuccessful tunnel") {
+        Some(NetworkProblem::ProxyRefused)
+    } else if text.contains("certificate") || text.contains("unknownissuer") {
+        Some(NetworkProblem::UntrustedCertificate)
+    } else {
+        None
+    }
+}
+
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+fn transport_text(e: &reqwest::Error) -> String {
+    match diagnose(&error_chain(e)) {
+        Some(problem) => format!("{} (network error: {e})", problem.message()),
+        None => format!("network error: {e}"),
+    }
 }
 
 impl From<reqwest::Error> for ApiError {
@@ -54,6 +114,16 @@ impl ApiError {
             Self::Server { status, .. } | Self::Storage { status, .. } => Some(*status),
             Self::Transport(e) => e.status().map(|s| s.as_u16()),
             Self::Stalled(_) | Self::Protocol(_) => None,
+        }
+    }
+
+    /// The cause of a network failure, when it is one the user can do
+    /// something about (see [`NetworkProblem`]). Such a failure is still
+    /// transient: it is retried, and goes away when the cause does.
+    pub fn problem(&self) -> Option<NetworkProblem> {
+        match self {
+            Self::Transport(e) => diagnose(&error_chain(e)),
+            _ => None,
         }
     }
 
@@ -400,6 +470,14 @@ pub fn http_client() -> reqwest::Client {
     // uploads use progress-based stall detection instead (see
     // `ApiClient::put_presigned`).
     reqwest::Client::builder()
+        // The proxy is chosen per request from the plan in force (see
+        // `crate::proxy`), so a change of the system's settings reaches
+        // clients that exist already. reqwest's own reading of the
+        // environment is off: the plan reads it.
+        .no_proxy()
+        .proxy(reqwest::Proxy::custom(|url| {
+            crate::proxy::current().proxy_for(url)
+        }))
         .connect_timeout(Duration::from_secs(15))
         .user_agent(concat!("segcap-uploader/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -907,6 +985,38 @@ impl Stream for Watched {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_failures_with_a_known_cause_are_named() {
+        // As rustls reports a certificate signed by an inspecting proxy
+        // whose root is not installed.
+        assert_eq!(
+            diagnose("error sending request: client error (Connect): invalid peer certificate: UnknownIssuer"),
+            Some(NetworkProblem::UntrustedCertificate)
+        );
+        // As the Windows verifier words it.
+        assert_eq!(
+            diagnose("invalid peer certificate: Other(OtherError(\"A certificate chain processed, but terminated in a root certificate which is not trusted by the trust provider.\"))"),
+            Some(NetworkProblem::UntrustedCertificate)
+        );
+        assert_eq!(
+            diagnose("error sending request: client error (Connect): proxy authorization required"),
+            Some(NetworkProblem::ProxySignIn)
+        );
+        assert_eq!(
+            diagnose("client error (Connect): unsuccessful tunnel"),
+            Some(NetworkProblem::ProxyRefused)
+        );
+        assert_eq!(diagnose("error sending request: connection refused"), None);
+        assert_eq!(diagnose("operation timed out"), None);
+        for p in [
+            NetworkProblem::UntrustedCertificate,
+            NetworkProblem::ProxySignIn,
+            NetworkProblem::ProxyRefused,
+        ] {
+            assert!(p.message().ends_with('.'));
+        }
+    }
 
     #[test]
     fn classification() {

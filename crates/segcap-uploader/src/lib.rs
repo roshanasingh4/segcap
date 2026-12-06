@@ -23,6 +23,7 @@
 
 pub mod auth;
 pub mod client;
+pub mod proxy;
 pub mod throttle;
 mod uploader;
 

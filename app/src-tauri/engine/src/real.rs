@@ -73,6 +73,8 @@ const LOCAL_BACKLOG_EVERY: u32 = 20;
 /// Ticks between looks at the disk (free space and backlog): 2 seconds.
 /// At 4K60 that is a few tens of megabytes of recording.
 const DISK_EVERY: u32 = 4;
+/// Every this many ticks the system's proxy settings are read again.
+const PROXY_EVERY: u32 = 120;
 
 /* ------------------------------------------------------------------ */
 /* Recorder boundary                                                   */
@@ -801,9 +803,14 @@ fn enroll_failure(server_url: &str, e: ApiError) -> EngineFailure {
         } => EngineFailure::Network(format!(
             "The server at {server_url} refused the enrollment ({status}): {message}"
         )),
-        ApiError::Transport(e) => EngineFailure::Network(format!(
-            "Could not reach {server_url} ({e}). Check the address and the network connection."
-        )),
+        e @ ApiError::Transport(_) => EngineFailure::Network(match e.problem() {
+            // A cause the user can act on: say that, not "check the
+            // address".
+            Some(problem) => format!("Could not reach {server_url}. {}", problem.message()),
+            None => format!(
+                "Could not reach {server_url} ({e}). Check the address and the network connection."
+            ),
+        }),
         _ => EngineFailure::Network(format!(
             "{server_url} did not answer like a segcap server."
         )),
@@ -1013,6 +1020,8 @@ impl RealEngine {
                 notices.push(format!("Uploads could not start: {err:#}."));
             }
         }
+        // Before the first request: which proxy requests go through.
+        notices.extend(inner.refresh_proxy(true));
         // The Run value follows the setting: an app that was moved or
         // reinstalled elsewhere is found again at the next sign-in.
         if let Err(why) = inner.host.set_autostart(autostart) {
@@ -1777,6 +1786,19 @@ impl Inner {
     }
 
     /// Whether an uploader runs: the backlog is on its way somewhere.
+    /// Reads the system's proxy settings and puts them in force for
+    /// every request (see `segcap_uploader::proxy`), at launch and when
+    /// they changed since. Returns what in them is not supported, as
+    /// sentences.
+    fn refresh_proxy(&self, first: bool) -> Vec<String> {
+        let (system, auto) = self.host.proxy();
+        if !first && *segcap_uploader::proxy::current().system() == system {
+            return Vec::new();
+        }
+        let plan = segcap_uploader::proxy::configure(system, auto);
+        plan.unsupported().iter().map(|u| u.message()).collect()
+    }
+
     fn uploading(&self) -> bool {
         lock(&self.uploader).is_some()
     }
@@ -1980,6 +2002,13 @@ impl Inner {
     /// read) ends this pass, not the monitor: the next pass runs as usual.
     fn tick(self: &Arc<Self>, n: u32) {
         let _ = catch_unwind(AssertUnwindSafe(|| self.tick_pass(n)));
+        // A laptop changes networks: the proxy settings are read again
+        // once a minute.
+        if n.is_multiple_of(PROXY_EVERY) {
+            for note in self.refresh_proxy(false) {
+                self.add_notice(note);
+            }
+        }
         // A recording that ended for good on its own takes the intent to
         // record with it (see `intent`). One that waits to restart is
         // `resuming`, not idle, and one sealed because the app is on its
