@@ -1687,7 +1687,7 @@ event (`kind` plus a `detail` object):
 | `display_geometry` | the same object as the `display_geometry` input event |
 | `video_gap` | `start_hns`, `duration_hns`, `dropped_frames`, `cause` (`capture_stalled`, `encoder_dropped` or `writer_backpressure`) |
 | `trailing_input_events` | `after_segment` (index of the session's last segment, or `null`), `part`, `parts`, `events` (input events, each as a line of an events file), `omitted` (on the last part: how many events are in no part, because they did not fit or the journal refused a part; if the last part itself was refused, an event with the same `part`, empty `events` and `omitted` stands in for it). Input events that were still waiting when the session ended with no open segment: it ended between a video gap and the next keyframe. See below. |
-| `session_continues` | `previous_session_id`, `reason`, `at`. Written by the tray app on a session it started on its own after the previous one was interrupted; `reason` is that session's stop reason. |
+| `session_continues` | `previous_session_id`, `reason`, `at`. Written by the tray app on a session it started on its own after the previous one was interrupted, and on a session it resumed at launch; `reason` is the previous session's stop reason (`session_end` after a restart or shutdown of Windows, `app_update` after an update), or `interrupted` when the app ended without stopping it (a crash, a power loss). |
 | `gpu_converter_fallback` | `error`, `encoder`, `encoder_rebuilt` |
 | `input_hooks_failed` | `error` |
 
@@ -1705,9 +1705,12 @@ so the first of these is at or after it, not necessarily later. They
 are not part of any segment's events and a dataset export, which reads
 the events files, does not contain them.
 
-`reason` is one of `requested`, `suspend`, `clock_jump`, `display_lost`,
-`device_lost`, `encoder_changed`, `segmenter_stall`, `write_error`,
-`error`. `restartable` is true for `suspend`, `clock_jump`,
+`reason` is one of `requested`, `session_end`, `app_update`, `suspend`,
+`clock_jump`, `display_lost`, `device_lost`, `encoder_changed`,
+`segmenter_stall`, `write_error`, `error`. `session_end` and `app_update`
+are ends made by the system on the user's behalf (Windows signing out,
+restarting or shutting down; an update of the tray app), not stops by
+the user. `restartable` is true for `suspend`, `clock_jump`,
 `display_lost`, `device_lost` and `encoder_changed`: the recording was
 interrupted by something a new session recovers from, and the client is
 expected to start one. See [capture.md](capture.md).

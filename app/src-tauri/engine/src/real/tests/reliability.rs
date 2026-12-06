@@ -1001,6 +1001,125 @@ fn a_recording_is_sealed_when_windows_asks_and_resumes_after_the_restart() {
     assert!(e.status().recovery.is_none(), "nothing had to be repaired");
 }
 
+/// The `session_continues` event of `id`: the one session it continues,
+/// and why that one ended.
+fn continues(e: &RealEngine, id: SessionId) -> (String, String) {
+    let core = e.inner.core.as_ref().unwrap();
+    let events = session_events(&core.reads, id, "session_continues");
+    assert_eq!(events.len(), 1, "{events:?}");
+    (
+        events[0]["previous_session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        events[0]["reason"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[test]
+fn a_restart_of_windows_ends_the_recording_for_the_system_not_the_user() {
+    let h = Harness::new();
+    let e = Arc::new(h.engine());
+    e.start_recording().unwrap();
+    let first = h.session();
+    let (mut end, _reported) = session_end(&h, &e, SessionEndLimits::default());
+    let block = FakeBlock::default();
+    end.query(&block);
+    end.end(true, false, &block);
+    assert_eq!(e.status().state, RecorderState::Idle);
+    // The recorder was told why, so the session records the end of the
+    // Windows session as its stop reason, not a stop by the user.
+    assert_eq!(*first.asked.lock().unwrap(), Some(StopReason::SessionEnd));
+    assert!(
+        e.status().last_error.is_none(),
+        "not an error of the recording"
+    );
+}
+
+#[test]
+fn a_stop_by_the_user_is_still_recorded_as_requested() {
+    let h = Harness::new();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    let first = h.session();
+    e.stop_recording().unwrap();
+    assert_eq!(*first.asked.lock().unwrap(), Some(StopReason::Requested));
+}
+
+#[test]
+fn the_session_after_a_restart_of_windows_continues_the_one_before_it() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = Arc::new(h.engine());
+    e.start_recording().unwrap();
+    let first = h.session().id;
+    let (mut end, _reported) = session_end(&h, &e, SessionEndLimits::default());
+    let block = FakeBlock::default();
+    end.query(&block);
+    end.end(true, false, &block);
+    drop(end);
+
+    let e = h.relaunch(Arc::into_inner(e).unwrap());
+    assert!(matches!(e.resume_on_launch(), Ok(true)));
+    let second = h.session().id;
+    assert_ne!(second, first);
+    assert_eq!(
+        continues(&e, second),
+        (first.to_string(), "session_end".to_owned())
+    );
+}
+
+#[test]
+fn the_session_after_an_update_continues_the_one_before_it() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = Arc::new(h.engine());
+    e.start_recording().unwrap();
+    let first = h.session();
+    h.gate.begin_install().unwrap();
+    assert!(seal_before_install(&e, Duration::from_secs(20)).ended_recording);
+    assert_eq!(*first.asked.lock().unwrap(), Some(StopReason::AppUpdate));
+
+    let e = h.relaunch(Arc::into_inner(e).unwrap());
+    assert!(matches!(e.resume_on_launch(), Ok(true)));
+    assert_eq!(
+        continues(&e, h.session().id),
+        (first.id.to_string(), "app_update".to_owned())
+    );
+}
+
+#[test]
+fn the_session_after_a_crash_continues_the_one_it_cut_off() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    let first = h.session().id;
+    // The power fails: nothing is told why the recording ended.
+    let e = h.relaunch(e);
+    assert!(matches!(e.resume_on_launch(), Ok(true)));
+    assert_eq!(
+        continues(&e, h.session().id),
+        (first.to_string(), "interrupted".to_owned())
+    );
+}
+
+#[test]
+fn a_launch_after_a_stop_by_the_user_continues_nothing() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    e.stop_recording().unwrap();
+    let e = h.relaunch(e);
+    assert!(matches!(e.resume_on_launch(), Ok(false)));
+    // Started by hand, the next session is a new recording, not a
+    // continuation.
+    e.start_recording().unwrap();
+    let core = e.inner.core.as_ref().unwrap();
+    assert!(session_events(&core.reads, h.session().id, "session_continues").is_empty());
+}
+
 #[test]
 fn a_slow_seal_holds_a_reason_only_until_it_is_done() {
     let h = Harness::new();

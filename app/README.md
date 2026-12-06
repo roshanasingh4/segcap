@@ -244,7 +244,8 @@ the config folder, written when it changes:
 
 The record also says when the recording was last known to be meant to
 run (`confirmed_at`: written when it starts and about once an hour while
-it runs). An intent older than seven days is not resumed, and a record
+it runs), and which session was recording (`last_session`: its id when
+it goes live, and its stop reason once the app sealed it). An intent older than seven days is not resumed, and a record
 without that time counts as old.
 
 At launch (`Engine::resume_on_launch`, once): no intent, nothing starts,
@@ -252,7 +253,11 @@ and that includes the first run. An intent without consent starts nothing
 and is dropped, so switching the option on later does not bring back a
 recording from last week. With consent a new session starts, says
 "Recording resumed when segcap started", and logs a `resumed_on_launch`
-event. If three launches within ten minutes each resumed, the fourth
+event. It also logs a `session_continues` event naming the session that
+was recording, with that session's stop reason (`session_end` after a
+restart or shutdown of Windows, `app_update` after an update) or
+`interrupted` when the app ended without sealing it, the same link a
+restart after sleep writes. If three launches within ten minutes each resumed, the fourth
 does not and says why: a resume that ends the app is not repeated without
 end. A resume onto a full disk is held like any recording the disk holds
 back. A resume that fails is shown as an error; the intent stands (the
@@ -280,6 +285,11 @@ A hidden top-level window receives `WM_QUERYENDSESSION` and
    runs.
 5. Anything not sealed by then is repaired at the next launch by crash
    recovery, exactly as after a power loss.
+
+A recording sealed this way ends with stop reason `session_end` and the
+log line says `by=system`: Windows ended it, the user did not. A seal
+before an update ends with `app_update`, `by=update`. Only Stop and
+Quit record `requested`, `by=user`.
 
 If the shutdown is called off, recording starts again in a new session.
 If the seal is still running at that moment, the hidden window's thread

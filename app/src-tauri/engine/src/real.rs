@@ -97,6 +97,17 @@ pub trait ActiveRecorder: Send {
     fn set_redaction_rules(&self, _rules: &RedactionRules) {}
     /// Seal the last segment and mark the session stopped.
     fn stop(self: Box<Self>) -> anyhow::Result<StopOutcome>;
+    /// [`Self::stop`], saying why: `Requested` for the user's own stop,
+    /// `SessionEnd` or `AppUpdate` for a stop made on their behalf. The
+    /// recorder records it as the session's stop reason, unless it had
+    /// stopped on its own first.
+    fn stop_because(self: Box<Self>, reason: StopReason) -> anyhow::Result<StopOutcome> {
+        let mut outcome = self.stop()?;
+        if outcome.reason == StopReason::Requested {
+            outcome.reason = reason;
+        }
+        Ok(outcome)
+    }
 }
 
 /// How a recording ended.
@@ -154,7 +165,10 @@ impl ActiveRecorder for RecorderHandle {
         let _ = RecorderHandle::set_redaction_rules(self, rules.clone());
     }
     fn stop(self: Box<Self>) -> anyhow::Result<StopOutcome> {
-        let summary = RecorderHandle::stop(*self)?;
+        self.stop_because(StopReason::Requested)
+    }
+    fn stop_because(self: Box<Self>, reason: StopReason) -> anyhow::Result<StopOutcome> {
+        let summary = RecorderHandle::stop_because(*self, reason)?;
         Ok(StopOutcome {
             reason: summary.stop_reason,
             error: summary.error,
@@ -271,6 +285,9 @@ struct Rec {
     /// the session ended the recording: nothing comes back when the app
     /// stays after all.
     stopped_after_seal: bool,
+    /// Who cancelled the restart that is being attempted right now: the
+    /// attempt seals what it started as stopped by them.
+    cancelled_by: Option<StoppedBy>,
 }
 
 /// A recording the disk stopped or would not let start again.
@@ -449,16 +466,61 @@ struct Finished {
     message: Option<String>,
 }
 
+impl StoppedBy {
+    /// Who stopped a seal made for `leaving` ([`Engine::stop_for`]), or
+    /// the user when nothing is leaving.
+    fn of(leaving: Option<Leaving>) -> Self {
+        match leaving {
+            Some(Leaving::SessionEnding) => Self::System(StopReason::SessionEnd),
+            Some(Leaving::Installing) => Self::System(StopReason::AppUpdate),
+            Some(Leaving::Quitting) | None => Self::User,
+        }
+    }
+
+    /// The reason the recorder is asked to record for the stop.
+    fn asked_reason(self) -> StopReason {
+        match self {
+            Self::System(reason) => reason,
+            Self::User | Self::Monitor | Self::Disk(_) => StopReason::Requested,
+        }
+    }
+
+    /// For the log line.
+    fn name(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::System(StopReason::AppUpdate) => "update",
+            Self::System(_) => "system",
+            Self::Monitor => "recorder",
+            Self::Disk(_) => "disk",
+        }
+    }
+}
+
 /// Who ended a recording.
 #[derive(Clone, Copy)]
 enum StoppedBy {
     /// `stop_recording`.
     User,
+    /// A seal on the user's behalf ([`Engine::stop_for`]): Windows ends
+    /// the session (`SessionEnd`), or an update is installed
+    /// (`AppUpdate`). Treated like the user's stop, except in what the
+    /// recording says about its end.
+    System(StopReason),
     /// The monitor, because the pipeline failed on its own.
     Monitor,
     /// The monitor, because the disk is under its floor or the backlog
     /// over its quota. The pipeline was healthy.
     Disk(DiskBlock),
+}
+
+/// A start made by the launch ([`Engine::resume_on_launch`]).
+struct Resumed {
+    /// What the session says about it.
+    notice: &'static str,
+    /// The session the app was recording when it last ended, and the
+    /// reason that one ended, when the intent names it.
+    continues: Option<(SessionId, String)>,
 }
 
 /// Said by a session that the launch started.
@@ -1053,6 +1115,7 @@ impl RealEngine {
                 disk_hold: None,
                 set_aside: None,
                 stopped_after_seal: false,
+                cancelled_by: None,
             }),
             recovery: Mutex::new(recovery.clone()),
             runtime,
@@ -1402,7 +1465,8 @@ impl Inner {
         // the display is not back by then, the attempt fails and is
         // repeated like any other.
         let now = self.backend.clocks();
-        let outcome = match catch_unwind(AssertUnwindSafe(|| active.stop())) {
+        let asked = by.asked_reason();
+        let outcome = match catch_unwind(AssertUnwindSafe(|| active.stop_because(asked))) {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(e)) => StopOutcome {
                 reason: StopReason::Error,
@@ -1419,14 +1483,12 @@ impl Inner {
             },
         };
         let reason = outcome.reason;
+        // What a launch that resumes would say this session ended for.
+        self.intent.session_ended(previous, reason.as_str());
         tracing::info!(
             session = %previous,
             reason = %reason,
-            by = match by {
-                StoppedBy::User => "user",
-                StoppedBy::Monitor => "recorder",
-                StoppedBy::Disk(_) => "disk",
-            },
+            by = by.name(),
             error = outcome.error.as_deref().unwrap_or(""),
             slept_ms = outcome.slept.as_millis() as u64,
             "recording stopped"
@@ -1455,9 +1517,9 @@ impl Inner {
                 // The user stopped it. That the machine was about to sleep
                 // (or the display had just gone) is nothing to report, and
                 // nothing restarts against the user's stop.
-                (StoppedBy::User, _) if interrupted => None,
-                (StoppedBy::User, None) => None,
-                (StoppedBy::User, Some(error)) => Some(format!(
+                (StoppedBy::User | StoppedBy::System(_), _) if interrupted => None,
+                (StoppedBy::User | StoppedBy::System(_), None) => None,
+                (StoppedBy::User | StoppedBy::System(_), Some(error)) => Some(format!(
                     "The recording ended with an error: {error}. Everything recorded before it was kept."
                 )),
                 // The user's stop arrived while this was sealing, or the
@@ -1664,6 +1726,8 @@ impl Inner {
         };
         active.set_redaction_rules(&rules);
         active.set_input_logging(logging);
+        // The session a launch would continue if this process ended now.
+        self.intent.session_live(view.id);
         rec.view = Some(view);
         rec.active = Some(active);
         rec.state = RecorderState::Recording;
@@ -1676,8 +1740,8 @@ impl Inner {
 
     /// Starts a recording from idle. `resumed` is set when it is the
     /// launch that starts it ([`Engine::resume_on_launch`]): the sentence
-    /// the session shows about it.
-    fn start_idle(self: &Arc<Self>, resumed: Option<&'static str>) -> EngineResult<()> {
+    /// the session shows about it, and the session it continues.
+    fn start_idle(self: &Arc<Self>, resumed: Option<Resumed>) -> EngineResult<()> {
         let core = self.core()?;
         let settings;
         {
@@ -1717,12 +1781,26 @@ impl Inner {
         self.emit(EngineEvent::StateChanged);
         match self.launch(core, &settings) {
             Ok((active, mut view)) => {
-                if let Some(notice) = resumed {
-                    view.continued = Some(notice.into());
+                if let Some(resumed) = resumed {
+                    view.continued = Some(resumed.notice.into());
+                    let at = now_rfc3339();
+                    // The link to the session the app was recording when
+                    // it last ended, as an automatic restart writes it.
+                    if let Some((previous, reason)) = resumed.continues {
+                        let _ = core.journal.log_event(
+                            view.id,
+                            "session_continues",
+                            &serde_json::json!({
+                                "previous_session_id": previous.to_string(),
+                                "reason": reason,
+                                "at": at,
+                            }),
+                        );
+                    }
                     let _ = core.journal.log_event(
                         view.id,
                         "resumed_on_launch",
-                        &serde_json::json!({ "at": now_rfc3339() }),
+                        &serde_json::json!({ "at": at }),
                     );
                 }
                 self.go_live(&mut lock(&self.rec), active, view);
@@ -1834,10 +1912,12 @@ impl Inner {
                 );
                 let mut rec = lock(&self.rec);
                 if rec.pending.take().is_none() {
-                    // Stopped by the user while this was starting.
+                    // Stopped by the user (or a seal for them) while this
+                    // was starting.
                     rec.view = Some(view);
+                    let by = rec.cancelled_by.take().unwrap_or(StoppedBy::User);
                     drop(rec);
-                    self.finish_stop(active, guard, StoppedBy::User);
+                    self.finish_stop(active, guard, by);
                     return;
                 }
                 view.continued = Some(restart::resumed_notice(reason));
@@ -2148,10 +2228,12 @@ impl Inner {
                 }
                 let mut rec = lock(&self.rec);
                 if rec.disk_hold.take().is_none() {
-                    // Stopped by the user while this was starting.
+                    // Stopped by the user (or a seal for them) while this
+                    // was starting.
                     rec.view = Some(view);
+                    let by = rec.cancelled_by.take().unwrap_or(StoppedBy::User);
                     drop(rec);
-                    self.finish_stop(active, guard, StoppedBy::User);
+                    self.finish_stop(active, guard, by);
                     return;
                 }
                 view.continued = Some(block.resumed_notice().into());
@@ -3045,7 +3127,7 @@ impl Engine for RealEngine {
         // whenever it comes, it ends the wish to record: nothing resumes
         // at the next launch, and nothing that a seal put aside comes
         // back. The seals have their own entry point, `stop_for`.
-        let stopped = self.stop_now(false);
+        let stopped = self.stop_now(None);
         {
             let mut rec = lock(&self.inner.rec);
             rec.set_aside = None;
@@ -3055,12 +3137,12 @@ impl Engine for RealEngine {
         stopped
     }
 
-    fn stop_for(&self, _leaving: Leaving) -> EngineResult<()> {
+    fn stop_for(&self, leaving: Leaving) -> EngineResult<()> {
         // Before the recorder goes idle, so the monitor does not take an
         // idle recorder for a recording that ended on its own.
         let running = lock(&self.inner.rec).state != RecorderState::Idle;
         self.inner.intent.hold(unix_now(), running);
-        self.stop_now(true)
+        self.stop_now(Some(leaving))
     }
 
     fn resume_after_seal(&self) -> EngineResult<bool> {
@@ -3161,7 +3243,10 @@ impl Engine for RealEngine {
                 intent::MAX_RESUMES
             )),
             LaunchDecision::Stay(_) => Ok(false),
-            LaunchDecision::Resume => match inner.start_idle(Some(RESUMED_ON_LAUNCH)) {
+            LaunchDecision::Resume => match inner.start_idle(Some(Resumed {
+                notice: RESUMED_ON_LAUNCH,
+                continues: inner.intent.continues(),
+            })) {
                 Ok(()) => Ok(true),
                 // The user got there first.
                 Err(EngineFailure::Busy(_))
@@ -3395,9 +3480,12 @@ impl Engine for RealEngine {
 
 impl RealEngine {
     /// `for_seal`: the stop is made for the user by a seal
-    /// ([`Engine::stop_for`]). A restart that was waiting is then put
-    /// aside instead of given up.
-    fn stop_now(&self, for_seal: bool) -> EngineResult<()> {
+    /// ([`Engine::stop_for`]), for that reason of leaving. A restart that
+    /// was waiting is then put aside instead of given up, and the
+    /// recording says that it ended for the system, not by the user.
+    fn stop_now(&self, leaving: Option<Leaving>) -> EngineResult<()> {
+        let for_seal = leaving.is_some();
+        let by = StoppedBy::of(leaving);
         let inner = &self.inner;
         let active = {
             let mut rec = lock(&inner.rec);
@@ -3416,6 +3504,9 @@ impl RealEngine {
                     // the app stays. An attempt under way ends on its
                     // own and is then simply a recording that was sealed.
                     rec.set_aside = disk_hold.filter(|_| for_seal && !in_flight);
+                    if in_flight {
+                        rec.cancelled_by = Some(by);
+                    }
                     if for_seal {
                         rec.stopped_after_seal = false;
                     }
@@ -3462,7 +3553,7 @@ impl RealEngine {
         // Armed before anything else can fail: `stopping` never sticks.
         let guard = TransitionGuard::arm(inner, STOP_INTERNAL_ERROR);
         inner.emit(EngineEvent::StateChanged);
-        match inner.finish_stop(active, guard, StoppedBy::User).message {
+        match inner.finish_stop(active, guard, by).message {
             None => Ok(()),
             Some(message) => Err(EngineFailure::Internal(message)),
         }

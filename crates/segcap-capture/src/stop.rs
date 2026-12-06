@@ -25,6 +25,15 @@ pub const DISCONTINUITY_THRESHOLD: Hns = 5 * HNS_PER_SEC;
 pub enum StopReason {
     /// `RecorderHandle::stop` was called while the pipeline was healthy.
     Requested,
+    /// Windows ended the user's session (sign-out, restart, shutdown), or
+    /// an installer asked the app to close through the Restart Manager,
+    /// and the caller stopped the recording for that
+    /// (`RecorderHandle::stop_because`). A stop like `Requested`, by the
+    /// system instead of the user.
+    SessionEnd,
+    /// The caller stopped the recording to install an update of itself
+    /// (`RecorderHandle::stop_because`). A stop like `Requested`.
+    AppUpdate,
     /// The system is suspending (or resumed from a suspend we did not see
     /// coming). Start a new session after resume.
     Suspend,
@@ -53,6 +62,8 @@ impl StopReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Requested => "requested",
+            Self::SessionEnd => "session_end",
+            Self::AppUpdate => "app_update",
             Self::Suspend => "suspend",
             Self::ClockJump => "clock_jump",
             Self::DisplayLost => "display_lost",
@@ -78,9 +89,16 @@ impl StopReason {
         )
     }
 
-    /// True unless the stop was requested.
+    /// True for a stop the caller asked for while the pipeline was
+    /// healthy: by the user (`Requested`) or on their behalf
+    /// (`SessionEnd`, `AppUpdate`).
+    pub fn is_asked_for(self) -> bool {
+        matches!(self, Self::Requested | Self::SessionEnd | Self::AppUpdate)
+    }
+
+    /// True unless the stop was asked for (see [`StopReason::is_asked_for`]).
     pub fn is_abnormal(self) -> bool {
-        self != Self::Requested
+        !self.is_asked_for()
     }
 }
 
@@ -248,6 +266,16 @@ mod tests {
         }
         assert!(!Requested.restartable());
         assert!(!Requested.is_abnormal());
+        // Asked for on the user's behalf: not an interruption the
+        // recorder's caller answers itself, and not an error.
+        for (r, s) in [(SessionEnd, "session_end"), (AppUpdate, "app_update")] {
+            assert!(
+                r.is_asked_for() && !r.is_abnormal() && !r.restartable(),
+                "{r}"
+            );
+            assert_eq!(r.as_str(), s);
+            assert_eq!(serde_json::to_value(r).unwrap(), s);
+        }
         assert_eq!(serde_json::to_value(ClockJump).unwrap(), "clock_jump");
         assert_eq!(Requested.to_string(), "requested");
     }

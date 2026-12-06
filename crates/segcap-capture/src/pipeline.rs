@@ -36,9 +36,9 @@ pub struct RecorderSummary {
     pub input_events: bool,
     pub duration_secs: f64,
     pub stats: RecorderStats,
-    /// Why the session ended: `requested` for a normal `stop()`, otherwise
-    /// what ended it (also written to the journal as a `recorder_stopped`
-    /// session event).
+    /// Why the session ended: `requested` for a normal `stop()`, the reason
+    /// given to `stop_because()`, otherwise what ended it (also written to
+    /// the journal as a `recorder_stopped` session event).
     pub stop_reason: StopReason,
     /// True when `stop_reason` is an interruption (suspend, clock jump,
     /// display or device lost, encoder changed) that the caller should
@@ -263,13 +263,27 @@ impl RecorderHandle {
 
     /// Stop all threads, seal the last segment and mark the session stopped.
     pub fn stop(self) -> Result<RecorderSummary> {
+        self.stop_because(StopReason::Requested)
+    }
+
+    /// [`RecorderHandle::stop`], saying why the caller stops: `Requested`
+    /// for the user's own stop, `SessionEnd` when Windows ends the
+    /// session, `AppUpdate` before the caller installs an update of
+    /// itself. The reason is what the summary and the journal's
+    /// `recorder_stopped` event say, unless the pipeline had already
+    /// stopped on its own: then its own reason stands.
+    pub fn stop_because(self, reason: StopReason) -> Result<RecorderSummary> {
         #[cfg(windows)]
         {
             let mut inner = self.inner;
+            inner.counters.ask_stop(reason);
             inner.shutdown()
         }
         #[cfg(not(windows))]
-        match self.never {}
+        {
+            let _ = reason;
+            match self.never {}
+        }
     }
 }
 
@@ -738,7 +752,7 @@ mod win {
             );
         }
         // The one place every session records how it ended.
-        let reason = counters.stop_reason().unwrap_or(StopReason::Requested);
+        let reason = counters.final_reason();
         let message = if reason.is_abnormal() {
             counters
                 .error
@@ -872,7 +886,7 @@ mod win {
                 None => Vec::new(),
             };
             let stats = self.stats();
-            let stop_reason = stats.stop_reason.unwrap_or(StopReason::Requested);
+            let stop_reason = self.counters.final_reason();
             Ok(RecorderSummary {
                 session_id: self.session_id,
                 session_dir: self.session_dir.clone(),

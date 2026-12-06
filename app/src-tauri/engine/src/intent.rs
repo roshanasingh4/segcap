@@ -53,6 +53,7 @@
 //! on. A record without that time is treated as old.
 
 use crate::store::write_atomic;
+use segcap_core::model::SessionId;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -111,7 +112,28 @@ pub struct IntentRecord {
     /// When launches resumed a recording, as Unix seconds, newest last.
     /// Only the last few are kept.
     pub resumes: Vec<i64>,
+    /// The session that recorded last, and how it ended: what a session
+    /// that a launch resumes continues (its `session_continues` event).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_session: Option<LastSession>,
 }
+
+/// The session that recorded last.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastSession {
+    pub id: SessionId,
+    /// Its stop reason once it was sealed (`session_end` when Windows
+    /// ended the session, `app_update` before an update was installed).
+    /// `None` while it records, so also when the app ended without
+    /// sealing it (a crash, a power loss): see [`INTERRUPTED`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
+}
+
+/// The `reason` of the link to a session that was never sealed: the app
+/// ended while it recorded (a crash, a power loss), and crash recovery
+/// marked it `interrupted`.
+pub const INTERRUPTED: &str = "interrupted";
 
 /// Why a launch does not start recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +202,7 @@ pub fn after_launch(record: &IntentRecord, decision: LaunchDecision, now: i64) -
                 recording: true,
                 confirmed_at: record.confirmed_at,
                 resumes,
+                last_session: record.last_session.clone(),
             }
         }
         // The resumes are kept while the intent is dropped for too many
@@ -188,6 +211,7 @@ pub fn after_launch(record: &IntentRecord, decision: LaunchDecision, now: i64) -
             recording: false,
             confirmed_at: 0,
             resumes: record.resumes.clone(),
+            last_session: None,
         },
         LaunchDecision::Stay(_) => IntentRecord::default(),
     }
@@ -298,6 +322,7 @@ impl Intent {
             recording: true,
             confirmed_at: now,
             resumes: state.record.resumes.clone(),
+            last_session: state.record.last_session.clone(),
         };
         self.set(&mut state, next);
     }
@@ -376,6 +401,7 @@ impl Intent {
             recording: false,
             confirmed_at: 0,
             resumes: state.record.resumes.clone(),
+            last_session: None,
         };
         self.set(&mut state, next);
     }
@@ -389,6 +415,7 @@ impl Intent {
             recording: false,
             confirmed_at: 0,
             resumes: state.record.resumes.clone(),
+            last_session: None,
         };
         self.set(&mut state, next);
     }
@@ -405,8 +432,56 @@ impl Intent {
             recording: false,
             confirmed_at: 0,
             resumes: state.record.resumes.clone(),
+            last_session: None,
         };
         self.set(&mut state, next);
+    }
+
+    /// Session `id` records now: a launch that resumes after this process
+    /// ends continues it.
+    pub fn session_live(&self, id: SessionId) {
+        let mut state = self.state();
+        let next = IntentRecord {
+            last_session: Some(LastSession { id, ended: None }),
+            ..state.record.clone()
+        };
+        self.set(&mut state, next);
+    }
+
+    /// Session `id` was sealed and ended for `reason` (its stop reason).
+    pub fn session_ended(&self, id: SessionId, reason: &str) {
+        let mut state = self.state();
+        let Some(last) = state.record.last_session.as_ref() else {
+            return;
+        };
+        if last.id != id || last.ended.as_deref() == Some(reason) {
+            return;
+        }
+        let next = IntentRecord {
+            last_session: Some(LastSession {
+                id,
+                ended: Some(reason.into()),
+            }),
+            ..state.record.clone()
+        };
+        self.set(&mut state, next);
+    }
+
+    /// What a session that resumes the intent continues: the session that
+    /// recorded last and the reason it ended ([`INTERRUPTED`] when the app
+    /// ended without sealing it). `None` without an intent, or when the
+    /// record does not name one (written by a version that did not).
+    pub fn continues(&self) -> Option<(SessionId, String)> {
+        let state = self.state();
+        if !state.record.recording {
+            return None;
+        }
+        state.record.last_session.as_ref().map(|last| {
+            (
+                last.id,
+                last.ended.clone().unwrap_or_else(|| INTERRUPTED.into()),
+            )
+        })
     }
 
     /// A resume did not get a recording going: the one at launch, or
@@ -435,6 +510,7 @@ mod tests {
             recording: true,
             confirmed_at: NOW,
             resumes: resumes.to_vec(),
+            last_session: None,
         }
     }
 
@@ -527,6 +603,46 @@ mod tests {
             after_launch(&future, LaunchDecision::Resume, NOW).resumes,
             vec![NOW]
         );
+    }
+
+    #[test]
+    fn a_resumed_launch_knows_the_session_it_continues_and_why_it_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = SessionId::new();
+        let intent = Intent::load(dir.path());
+        intent.session_live(first);
+        intent.started(NOW);
+        // Windows restarts: the seal records why the session ended.
+        intent.hold(NOW + 10, true);
+        intent.session_ended(first, "session_end");
+        // An unrelated session's end changes nothing.
+        intent.session_ended(SessionId::new(), "requested");
+        let launch = Intent::load(dir.path());
+        assert_eq!(launch.at_launch(true, NOW + 60), LaunchDecision::Resume);
+        assert_eq!(launch.continues(), Some((first, "session_end".into())));
+
+        // That session records and the power fails: never sealed.
+        let second = SessionId::new();
+        launch.session_live(second);
+        launch.started(NOW + 61);
+        let launch = Intent::load(dir.path());
+        assert_eq!(launch.at_launch(true, NOW + 120), LaunchDecision::Resume);
+        assert_eq!(launch.continues(), Some((second, INTERRUPTED.into())));
+
+        // Without an intent there is nothing to continue, and a stop by
+        // the user forgets the session.
+        launch.cleared();
+        assert_eq!(launch.continues(), None);
+        assert_eq!(Intent::load(dir.path()).continues(), None);
+        // A record from before the field existed resumes without a link.
+        std::fs::write(
+            dir.path().join(INTENT_FILE),
+            format!(r#"{{"recording":true,"confirmed_at":{NOW},"resumes":[]}}"#),
+        )
+        .unwrap();
+        let old = Intent::load(dir.path());
+        assert_eq!(old.at_launch(true, NOW + 5), LaunchDecision::Resume);
+        assert_eq!(old.continues(), None);
     }
 
     #[test]

@@ -84,12 +84,17 @@ recorded monitor.
 
 `RecorderHandle::stop()` returns a summary with a `stop_reason`; the same
 reason is written to the journal as a `recorder_stopped` session event.
+`RecorderHandle::stop_because(reason)` is the same stop made on someone
+else's behalf: the session records `reason` instead of `requested`, unless
+the pipeline had already stopped on its own, whose reason then stands.
 While recording, `RecorderHandle::is_failed()` turns true once the pipeline
 stopped on its own, and `RecorderHandle::stop_reason()` says why.
 
 | Reason | Restartable | Meaning |
 |---|---|---|
 | `requested` | no | `stop()` was called. |
+| `session_end` | no | `stop_because(StopReason::SessionEnd)` was called: the tray app sealed the recording because Windows is signing out, restarting or shutting down (or the Restart Manager closes the app). A system end, not a stop by the user. |
+| `app_update` | no | `stop_because(StopReason::AppUpdate)` was called: the tray app sealed the recording before an update of itself is installed. |
 | `suspend` | yes | The system suspended. The session is sealed before the machine sleeps where the notification allows it. |
 | `clock_jump` | yes | The process was frozen while the machine was awake (a debugger, a paused virtual machine): the capture loop asked to sleep for a frame and woke more than 5 seconds late, or one pass of its own work took more than 90 seconds. Up to 90 seconds inside the recorder's own calls is a blocked call, not a jump; see "A blocked capture loop" below. |
 | `display_lost` | yes | The recorded monitor went away. |
@@ -272,6 +277,14 @@ The new session's journal gets a `session_continues` session event naming
 the session it continues and the reason, so a reader can put the two
 recordings one after the other. Each session keeps its own clock; the
 time between them (the sleep) is in neither.
+
+A session the app resumes at launch is linked the same way: its
+`session_continues` event names the session that was recording when the
+app last ended, with that session's stop reason (`session_end` after a
+restart or shutdown of Windows, `app_update` after an update) or
+`interrupted` when it ended without a stop (a crash, a power loss). A
+launch after the user stopped the recording resumes nothing and links
+nothing.
 
 `segcap-rec` records one session and exits; a script that wants the same
 behaviour restarts it when the JSON summary says `"restartable": true`.

@@ -60,6 +60,8 @@ struct FakeSession {
     redaction_rules: Mutex<Vec<RedactionRules>>,
     /// What the recorder reports as being redacted right now.
     redacting: Mutex<Option<RedactionReason>>,
+    /// The reason the engine gave when it stopped the recorder.
+    asked: Mutex<Option<StopReason>>,
 }
 
 impl FakeSession {
@@ -179,6 +181,16 @@ impl ActiveRecorder for FakeRecorder {
             slept: *s.slept.lock().unwrap(),
         })
     }
+    fn stop_because(self: Box<Self>, reason: StopReason) -> anyhow::Result<StopOutcome> {
+        *self.0.asked.lock().unwrap() = Some(reason);
+        let mut outcome = self.stop()?;
+        // As the pipeline does: a recorder that stopped on its own keeps
+        // its own reason.
+        if outcome.reason == StopReason::Requested {
+            outcome.reason = reason;
+        }
+        Ok(outcome)
+    }
 }
 
 /// What the engine asked the recorder for.
@@ -281,6 +293,7 @@ impl RecorderBackend for FakeBackend {
             input_logging: Mutex::new(Vec::new()),
             redaction_rules: Mutex::new(Vec::new()),
             redacting: Mutex::new(None),
+            asked: Mutex::new(None),
         });
         session.begin(0);
         *self.0.session.lock().unwrap() = Some(session.clone());
@@ -530,6 +543,7 @@ fn recovery_does_not_count_a_missing_file_as_kept() {
             input_logging: Mutex::new(Vec::new()),
             redaction_rules: Mutex::new(Vec::new()),
             redacting: Mutex::new(None),
+            asked: Mutex::new(None),
         };
         for i in 0..3 {
             crashed.begin(i);
@@ -585,6 +599,7 @@ fn recovery_tells_storage_that_is_away_from_a_missing_file() {
             input_logging: Mutex::new(Vec::new()),
             redaction_rules: Mutex::new(Vec::new()),
             redacting: Mutex::new(None),
+            asked: Mutex::new(None),
         };
         for i in 0..2 {
             crashed.begin(i);
@@ -686,6 +701,7 @@ fn recovery_is_surfaced_at_startup() {
             input_logging: Mutex::new(Vec::new()),
             redaction_rules: Mutex::new(Vec::new()),
             redacting: Mutex::new(None),
+            asked: Mutex::new(None),
         };
         crashed.begin(0);
         crashed.write_and_seal(0);

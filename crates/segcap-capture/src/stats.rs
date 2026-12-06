@@ -55,6 +55,10 @@ pub struct Counters {
     /// The segmenter thread sealed (or gave up on) the last segment.
     pub segmenter_done: AtomicBool,
     pub stop_reason: Mutex<Option<StopReason>>,
+    /// Why the caller stopped a healthy pipeline, when it said
+    /// (`RecorderHandle::stop_because`). The pipeline's own reason, if it
+    /// stopped on its own first, wins.
+    pub asked_reason: Mutex<Option<StopReason>>,
     /// Things the user should know that are not errors (fallbacks, limits).
     pub notices: Mutex<Vec<String>>,
     pub encoder: Mutex<Option<crate::EncoderInfo>>,
@@ -127,6 +131,19 @@ impl Counters {
 
     pub fn stop_reason(&self) -> Option<StopReason> {
         *self.stop_reason.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The caller is stopping the pipeline for `reason`.
+    pub fn ask_stop(&self, reason: StopReason) {
+        *self.asked_reason.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason);
+    }
+
+    /// Why the session ended: what ended it on its own, else why the
+    /// caller stopped it, else `Requested`.
+    pub fn final_reason(&self) -> StopReason {
+        self.stop_reason()
+            .or(*self.asked_reason.lock().unwrap_or_else(|p| p.into_inner()))
+            .unwrap_or(StopReason::Requested)
     }
 
     /// A capture loop found on its clocks that the machine slept for about
