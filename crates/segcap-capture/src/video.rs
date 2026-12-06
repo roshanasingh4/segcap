@@ -642,7 +642,7 @@ impl VideoThread {
             .finish(|m| gate::send_within(&self.tx, m, Duration::from_millis(250)).is_ok());
         if given_up > 0 {
             tracing::warn!(
-                given_up,
+                dropped = given_up,
                 "the segment writer took no more declarations of video holes at the end of the session"
             );
             self.counters
