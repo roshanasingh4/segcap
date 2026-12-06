@@ -391,10 +391,10 @@ async fn claiming_probes_an_index_whatever_the_queue_length() {
     sqlx::query("ANALYZE devices").execute(db).await.unwrap();
 
     for priority in [jobs::PRIORITY_LIVE, jobs::PRIORITY_BACKFILL] {
-        let plan: serde_json::Value = sqlx::query_scalar(&format!(
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN (ANALYZE, FORMAT JSON) {}",
             jobs::CLAIM_SQL
-        ))
+        )))
         .bind(uuid::Uuid::new_v4())
         .bind(300.0f64)
         .bind(priority)

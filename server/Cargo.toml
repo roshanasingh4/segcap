@@ -36,7 +36,7 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "cors", "fs", "request-id", "util"] }
 tokio-util = "0.7"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "migrate", "macros", "uuid", "chrono", "json"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "migrate", "macros", "uuid", "chrono", "json"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 subtle = "2"

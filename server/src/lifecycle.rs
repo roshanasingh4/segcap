@@ -1237,7 +1237,7 @@ impl<'a> Cx<'a> {
         .await?;
         let rows: Vec<SegDbRow> = match indexes {
             Some(indexes) => {
-                sqlx::query_as(&format!(
+                sqlx::query_as(sql!(
                     "SELECT {SEG_FACTS} FROM segments WHERE session_id = $1 AND idx = ANY($2)"
                 ))
                 .bind(session)
@@ -1246,7 +1246,7 @@ impl<'a> Cx<'a> {
                 .await?
             }
             None => {
-                sqlx::query_as(&format!(
+                sqlx::query_as(sql!(
                     "SELECT {SEG_FACTS} FROM segments WHERE session_id = $1"
                 ))
                 .bind(session)
@@ -1889,7 +1889,7 @@ impl<'a> Cx<'a> {
         let mut cursor: Option<(DateTime<Utc>, Uuid, i32)> = None;
         loop {
             self.checkpoint().await?;
-            let rows: Vec<Row> = sqlx::query_as(&select)
+            let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(select.as_str()))
                 .bind(window.as_secs_f64())
                 .bind(cursor.map(|c| c.0))
                 .bind(cursor.map(|c| c.1).unwrap_or_default())
@@ -1958,7 +1958,7 @@ impl<'a> Cx<'a> {
         let mut tx = self.state.db.begin().await?;
         crate::watermark::lock_session(&mut tx, s.session).await?;
         // Every condition again, on the locked row.
-        let marked = sqlx::query(&format!(
+        let marked = sqlx::query(sql!(
             "UPDATE segments SET {column} = now()
               WHERE session_id = $1 AND idx = $2 AND state = 'verified'
                 AND {column} IS NULL AND upload_id = $3
@@ -2087,7 +2087,7 @@ async fn locked_segment(
     session: Uuid,
     index: u32,
 ) -> sqlx::Result<(Option<SegFacts>, DateTime<Utc>)> {
-    let row: Option<SegDbRow> = sqlx::query_as(&format!(
+    let row: Option<SegDbRow> = sqlx::query_as(sql!(
         "SELECT {SEG_FACTS} FROM segments WHERE session_id = $1 AND idx = $2 FOR UPDATE"
     ))
     .bind(session)

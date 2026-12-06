@@ -245,7 +245,7 @@ async fn try_start(
 ) -> ApiResult<Option<StartResponse>> {
     let sid = SessionId(session);
     let key = segment_key(sid, index);
-    let existing: Option<SegRow> = sqlx::query_as(&format!(
+    let existing: Option<SegRow> = sqlx::query_as(sql!(
         "SELECT {SEG_COLUMNS} FROM segments WHERE session_id = $1 AND idx = $2"
     ))
     .bind(session)
@@ -393,7 +393,7 @@ async fn try_start(
                     updated_at = now()
                   WHERE segments.state IN ('pending', 'failed')"
             };
-            let written = sqlx::query(&format!(
+            let written = sqlx::query(sql!(
                 "INSERT INTO segments (session_id, idx, state, info, sha256, size_bytes,
                                        start_hns, duration_hns, recovered, upload_id,
                                        part_size, events_size, events_sha256,
@@ -471,7 +471,7 @@ pub async fn complete(
     let key = segment_key(sid, index);
 
     check_owner(&state.db, session, auth.device_id).await?;
-    let row: Option<SegRow> = sqlx::query_as(&format!(
+    let row: Option<SegRow> = sqlx::query_as(sql!(
         "SELECT {SEG_COLUMNS} FROM segments WHERE session_id = $1 AND idx = $2"
     ))
     .bind(session)

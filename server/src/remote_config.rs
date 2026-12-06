@@ -349,7 +349,7 @@ pub async fn load_stored<'e>(
     db: impl PgExecutor<'e>,
     device: Uuid,
 ) -> sqlx::Result<(Option<Stored>, Option<Stored>)> {
-    let rows: Vec<StoredRow> = sqlx::query_as(&format!(
+    let rows: Vec<StoredRow> = sqlx::query_as(sql!(
         "SELECT {STORED_COLUMNS} FROM remote_config WHERE scope = $1 OR device_id = $2"
     ))
     .bind(DEFAULT_SCOPE)
@@ -517,7 +517,7 @@ pub async fn set(db: &sqlx::PgPool, device: Option<Uuid>, change: Change) -> Api
         .bind(&scope)
         .execute(&mut *tx)
         .await?;
-    let before: Option<StoredRow> = sqlx::query_as(&format!(
+    let before: Option<StoredRow> = sqlx::query_as(sql!(
         "SELECT {STORED_COLUMNS} FROM remote_config WHERE scope = $1"
     ))
     .bind(&scope)
@@ -530,7 +530,7 @@ pub async fn set(db: &sqlx::PgPool, device: Option<Uuid>, change: Change) -> Api
             "the stored configuration is version {had}; read it again"
         )));
     }
-    let row: StoredRow = sqlx::query_as(&format!(
+    let row: StoredRow = sqlx::query_as(sql!(
         "INSERT INTO remote_config (scope, device_id, version, config)
          VALUES ($1, $2, 1, $3)
          ON CONFLICT (scope) DO UPDATE

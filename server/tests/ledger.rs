@@ -1212,9 +1212,9 @@ async fn turning_a_period_into_entry_ids_reads_one_entry_per_bound() {
     // with EXPLAIN EXECUTE, under each plan_cache_mode.
     let (from, to) = (at(1), at(50));
     let mut conn = db.acquire().await.unwrap().detach();
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "PREPARE period_ids(timestamptz, timestamptz) AS {PERIOD_IDS_SQL}"
-    ))
+    )))
     .execute(&mut conn)
     .await
     .unwrap();
@@ -1224,15 +1224,16 @@ async fn turning_a_period_into_entry_ids_reads_one_entry_per_bound() {
         ("force_generic_plan", at(1), at(50)),
         ("force_generic_plan", at(50), at(99)),
     ] {
-        sqlx::raw_sql(&format!("SET plan_cache_mode = {mode}"))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET plan_cache_mode = {mode}")))
             .execute(&mut conn)
             .await
             .unwrap();
-        let plan: serde_json::Value = sqlx::query_scalar(&format!(
+        // The bounds are RFC 3339 times this test computed.
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE period_ids('{}', '{}')",
             from.to_rfc3339(),
             to.to_rfc3339()
-        ))
+        )))
         .fetch_one(&mut conn)
         .await
         .unwrap();

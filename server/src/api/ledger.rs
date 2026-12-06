@@ -182,7 +182,7 @@ pub async fn sessions(
             return Err(ApiError::invalid("signal is not a kind this server knows"));
         }
     }
-    let rows: Vec<HeadRow> = sqlx::query_as(&format!(
+    let rows: Vec<HeadRow> = sqlx::query_as(sql!(
         "SELECT {HEAD_COLUMNS} FROM ledger_sessions
           WHERE ($1::UUID IS NULL OR device_id = $1)
             AND ($2::TIMESTAMPTZ IS NULL OR started_at >= $2)
@@ -321,7 +321,7 @@ pub async fn session(
     Query(q): Query<EntriesQuery>,
 ) -> ApiResult<Json<SessionLedgerDetail>> {
     let limit = page_limit(q.limit)?;
-    let row: Option<HeadRow> = sqlx::query_as(&format!(
+    let row: Option<HeadRow> = sqlx::query_as(sql!(
         "SELECT {HEAD_COLUMNS} FROM ledger_sessions WHERE session_id = $1"
     ))
     .bind(id)
@@ -332,7 +332,7 @@ pub async fn session(
             "no ledger for this session (not assessed yet, or no such session)",
         ));
     };
-    let mut rows: Vec<EntryRow> = sqlx::query_as(&format!(
+    let mut rows: Vec<EntryRow> = sqlx::query_as(sql!(
         "SELECT {ENTRY_COLUMNS} FROM ledger_entries
           WHERE session_id = $1 AND ($2::INT IS NULL OR seq < $2)
           ORDER BY seq DESC LIMIT $3"
@@ -420,7 +420,7 @@ pub async fn devices(
     Query(q): Query<DevicesQuery>,
 ) -> ApiResult<Json<DevicesPage>> {
     let limit = page_limit(q.limit)?;
-    let rows: Vec<DeviceRow> = sqlx::query_as(&format!(
+    let rows: Vec<DeviceRow> = sqlx::query_as(sql!(
         "SELECT {DEVICE_SUMS}
            FROM ledger_sessions l LEFT JOIN devices d ON d.id = l.device_id
           WHERE ($1::UUID IS NULL OR l.device_id > $1)
@@ -479,7 +479,7 @@ pub async fn device_detail(
     const RANGE: &str = "l.device_id = $1
         AND ($2::TIMESTAMPTZ IS NULL OR l.started_at >= $2)
         AND ($3::TIMESTAMPTZ IS NULL OR l.started_at < $3)";
-    let row: Option<DeviceRow> = sqlx::query_as(&format!(
+    let row: Option<DeviceRow> = sqlx::query_as(sql!(
         "SELECT {DEVICE_SUMS}
            FROM ledger_sessions l LEFT JOIN devices d ON d.id = l.device_id
           WHERE {RANGE} GROUP BY l.device_id"
@@ -492,7 +492,7 @@ pub async fn device_detail(
     let Some(row) = row else {
         return Err(ApiError::not_found("no ledger for this device"));
     };
-    let by_reason: Vec<(String, i64)> = sqlx::query_as(&format!(
+    let by_reason: Vec<(String, i64)> = sqlx::query_as(sql!(
         "SELECT r.key, sum(r.value::bigint)::bigint
            FROM ledger_sessions l, jsonb_each_text(l.rejected) r
           WHERE {RANGE} GROUP BY r.key ORDER BY r.key"
@@ -502,7 +502,7 @@ pub async fn device_detail(
     .bind(q.to)
     .fetch_all(&state.db)
     .await?;
-    let signals: Vec<(String, bool, i64, i64)> = sqlx::query_as(&format!(
+    let signals: Vec<(String, bool, i64, i64)> = sqlx::query_as(sql!(
         "SELECT g->>'kind', bool_or((g->>'rejects')::boolean), count(*),
                 COALESCE(sum((g->>'hns')::bigint), 0)::bigint
            FROM ledger_sessions l, jsonb_array_elements(l.signals) g
@@ -513,7 +513,7 @@ pub async fn device_detail(
     .bind(q.to)
     .fetch_all(&state.db)
     .await?;
-    let early: Option<i64> = sqlx::query_scalar(&format!(
+    let early: Option<i64> = sqlx::query_scalar(sql!(
         "SELECT count(*) FILTER (WHERE l.started_at < d.created_at - interval '5 minutes')
            FROM devices d LEFT JOIN ledger_sessions l ON {RANGE}
           WHERE d.id = $1 GROUP BY d.id"
@@ -771,7 +771,7 @@ async fn sum_range(
     range: &str,
 ) -> sqlx::Result<Sums> {
     let (assessed, adjusted, entries, sessions, devices): (i64, i64, i64, i64, i64) =
-        sqlx::query_as(&format!(
+        sqlx::query_as(sql!(
             "SELECT COALESCE(sum(accepted_delta_hns) FILTER (WHERE kind = 'assessment'), 0)::bigint,
                     COALESCE(sum(accepted_delta_hns) FILTER (WHERE kind <> 'assessment'), 0)::bigint,
                     count(*), count(DISTINCT session_id), count(DISTINCT device_id)
@@ -782,7 +782,7 @@ async fn sum_range(
         .bind(device)
         .fetch_one(&mut *tx)
         .await?;
-    let by_reason: Vec<(String, i64)> = sqlx::query_as(&format!(
+    let by_reason: Vec<(String, i64)> = sqlx::query_as(sql!(
         "SELECT r.key, sum(r.value::bigint)::bigint
            FROM ledger_entries e, jsonb_each_text(e.rejected_delta) r
           WHERE {range} GROUP BY r.key ORDER BY r.key"
@@ -827,7 +827,7 @@ pub async fn entries(
         Some(_) => return Err(ApiError::invalid("limit must be between 1 and 1000")),
     };
     let after = q.after.unwrap_or(0);
-    let rows: Vec<EntryRow> = sqlx::query_as(&format!(
+    let rows: Vec<EntryRow> = sqlx::query_as(sql!(
         "SELECT {ENTRY_COLUMNS} FROM ledger_entries
           WHERE id > $1 AND ($2::UUID IS NULL OR device_id = $2)
           ORDER BY id LIMIT $3"
@@ -918,7 +918,7 @@ pub async fn adjust(
             }
             Err(AdjustError::Db(e)) => return Err(e.into()),
         };
-    let row: HeadRow = sqlx::query_as(&format!(
+    let row: HeadRow = sqlx::query_as(sql!(
         "SELECT {HEAD_COLUMNS} FROM ledger_sessions WHERE session_id = $1"
     ))
     .bind(id)

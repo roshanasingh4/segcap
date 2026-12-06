@@ -131,7 +131,7 @@ async fn a_device_page_behind_a_cursor_starts_at_the_cursor() {
     // Five rows fit in one heap page, where any plan is as good as any
     // other. Ask for the plan the planner picks for a table of size.
     for off in ["enable_seqscan", "enable_sort", "enable_bitmapscan"] {
-        sqlx::query(&format!("SET LOCAL {off} = off"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("SET LOCAL {off} = off")))
             .execute(&mut *tx)
             .await
             .unwrap();
@@ -142,7 +142,7 @@ async fn a_device_page_behind_a_cursor_starts_at_the_cursor() {
             segcap_server::api::read::devices_page_sql(with_cursor)
         )
     };
-    let behind: Vec<(String,)> = sqlx::query_as(&explain(true))
+    let behind: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(explain(true)))
         .bind(chrono::Utc::now())
         .bind(uuid::Uuid::now_v7())
         .bind(3i64)
@@ -162,7 +162,7 @@ async fn a_device_page_behind_a_cursor_starts_at_the_cursor() {
     assert!(cond.contains("ROW(created_at, id) <"), "{plan}");
     assert!(!plan.contains("Filter:"), "{plan}");
 
-    let first: Vec<(String,)> = sqlx::query_as(&explain(false))
+    let first: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(explain(false)))
         .bind(3i64)
         .fetch_all(&mut *tx)
         .await

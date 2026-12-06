@@ -16,7 +16,7 @@ use segcap_server::{ledger, MIGRATOR};
 use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{ConnectOptions, Connection, Executor};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, Executor};
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -31,7 +31,7 @@ impl TempDatabase {
     async fn create(admin: &PgConnectOptions) -> Self {
         let name = format!("segcap_test_mig_{}", Uuid::new_v4().simple());
         let mut conn = admin.connect().await.expect("connect TEST_DATABASE_URL");
-        conn.execute(format!("CREATE DATABASE {name}").as_str())
+        conn.execute(AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .await
             .expect("create database");
         conn.close().await.ok();
@@ -59,7 +59,9 @@ impl Drop for TempDatabase {
             runtime.block_on(async move {
                 if let Ok(mut conn) = admin.connect().await {
                     let _ = conn
-                        .execute(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)").as_str())
+                        .execute(AssertSqlSafe(format!(
+                            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+                        )))
                         .await;
                 }
             });
@@ -75,7 +77,7 @@ async fn migrate_first(admin: &PgConnectOptions, db: &str, n: usize) {
     let dir = tempfile::tempdir().unwrap();
     for m in &MIGRATOR.migrations[..n] {
         let file = format!("{:04}_{}.sql", m.version, m.description.replace(' ', "_"));
-        std::fs::write(dir.path().join(file), m.sql.as_bytes()).unwrap();
+        std::fs::write(dir.path().join(file), m.sql.as_str().as_bytes()).unwrap();
     }
     let older = Migrator::new(dir.path()).await.expect("read migrations");
     assert_eq!(older.iter().count(), n);

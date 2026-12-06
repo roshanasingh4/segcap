@@ -92,11 +92,10 @@ fn view(r: Row) -> Deletion {
 }
 
 async fn load(state: &AppState, id: i64) -> ApiResult<Deletion> {
-    let row: Option<Row> =
-        sqlx::query_as(&format!("SELECT {COLUMNS} FROM deletions WHERE id = $1"))
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await?;
+    let row: Option<Row> = sqlx::query_as(sql!("SELECT {COLUMNS} FROM deletions WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?;
     row.map(view)
         .ok_or_else(|| ApiError::not_found("deletion not found"))
 }
@@ -269,7 +268,7 @@ pub async fn list(
         Some(n) if (1..=200).contains(&n) => n,
         Some(_) => return Err(ApiError::invalid("limit must be between 1 and 200")),
     };
-    let mut rows: Vec<Row> = sqlx::query_as(&format!(
+    let mut rows: Vec<Row> = sqlx::query_as(sql!(
         "SELECT {COLUMNS} FROM deletions
           WHERE ($1::BIGINT IS NULL OR id < $1) AND ($2::UUID IS NULL OR device_id = $2)
           ORDER BY id DESC LIMIT $3"

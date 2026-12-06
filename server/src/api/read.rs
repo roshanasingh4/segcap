@@ -162,7 +162,7 @@ pub async fn list_devices(
           ORDER BY {DEVICES_ORDER}",
         device_watermark_sql(&format!("({}) d", devices_page_sql(cursor.is_some())))
     );
-    let mut query = sqlx::query_as(&sql);
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
     if let Some(c) = &cursor {
         query = query.bind(c.created_at).bind(c.id);
     }
@@ -357,7 +357,7 @@ pub async fn list_sessions(
     if !(1..=500).contains(&limit) {
         return Err(ApiError::invalid("limit must be between 1 and 500"));
     }
-    let rows: Vec<SummaryRow> = sqlx::query_as(&format!(
+    let rows: Vec<SummaryRow> = sqlx::query_as(sql!(
         "{}
           WHERE ($1::UUID IS NULL OR s.device_id = $1)
           ORDER BY s.started_at DESC, s.id DESC
@@ -564,7 +564,7 @@ pub async fn session_detail(
     Path(raw_id): Path<String>,
 ) -> ApiResult<Json<SessionDetail>> {
     let id = parse_session_id(&raw_id)?;
-    let row: Option<SummaryRow> = sqlx::query_as(&format!("{} WHERE s.id = $1", summary_sql("$2")))
+    let row: Option<SummaryRow> = sqlx::query_as(sql!("{} WHERE s.id = $1", summary_sql("$2")))
         .bind(id)
         .bind(state.config.stale_after.as_secs_f64())
         .fetch_optional(&state.db)

@@ -114,13 +114,13 @@ pub async fn list(
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<ConfigList>> {
     let limit = page_limit(q.limit)?;
-    let default: Option<StoredRow> = sqlx::query_as(&format!(
+    let default: Option<StoredRow> = sqlx::query_as(sql!(
         "SELECT {STORED_COLUMNS} FROM remote_config WHERE scope = 'default'"
     ))
     .fetch_optional(&state.db)
     .await?;
     let default = default.map(stored);
-    let rows: Vec<StoredRow> = sqlx::query_as(&format!(
+    let rows: Vec<StoredRow> = sqlx::query_as(sql!(
         "SELECT {STORED_COLUMNS} FROM remote_config
           WHERE device_id IS NOT NULL AND ($1::UUID IS NULL OR device_id > $1)
           ORDER BY device_id LIMIT $2"

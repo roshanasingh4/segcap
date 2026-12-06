@@ -315,12 +315,11 @@ impl From<WatermarkRow> for Watermark {
 }
 
 pub async fn load(state: &AppState, session: Uuid) -> sqlx::Result<Option<Watermark>> {
-    let row: Option<WatermarkRow> =
-        sqlx::query_as(&format!("{} WHERE s.id = $1", select_sql("$2")))
-            .bind(session)
-            .bind(state.config.stale_after.as_secs_f64())
-            .fetch_optional(&state.db)
-            .await?;
+    let row: Option<WatermarkRow> = sqlx::query_as(sql!("{} WHERE s.id = $1", select_sql("$2")))
+        .bind(session)
+        .bind(state.config.stale_after.as_secs_f64())
+        .fetch_optional(&state.db)
+        .await?;
     Ok(row.map(Into::into))
 }
 

@@ -56,8 +56,9 @@ async fn multipart_uploads(srv: &TestServer) -> usize {
         .len()
 }
 
+/// `sql` is a test's own text (some name a table of a fixed list).
 async fn count(srv: &TestServer, sql: &str, id: Uuid) -> i64 {
-    sqlx::query_scalar(sql)
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .fetch_one(&srv.state.db)
         .await

@@ -378,8 +378,7 @@ impl TestServer {
             None => {
                 let name = format!("segcap_test_{}", Uuid::new_v4().simple());
                 let mut conn = admin.connect().await.context("connect TEST_DATABASE_URL")?;
-                conn.execute(format!("CREATE DATABASE {name}").as_str())
-                    .await?;
+                conn.execute(sql!("CREATE DATABASE {name}")).await?;
                 name
             }
         };
@@ -458,7 +457,7 @@ impl TestServer {
     /// `$1`: for tests in other crates that need to rearrange server
     /// state (forget a session, change its owner) without depending on
     /// the database driver.
-    pub async fn sql(&self, statement: &str, id: Uuid) -> u64 {
+    pub async fn sql(&self, statement: &'static str, id: Uuid) -> u64 {
         sqlx::query(statement)
             .bind(id)
             .execute(&self.state.db)
@@ -571,12 +570,10 @@ impl Drop for TestServer {
                 if let Ok(mut c) = admin.connect().await {
                     // No new connection can get in between the two.
                     let _ = c
-                        .execute(
-                            format!("ALTER DATABASE {name} WITH ALLOW_CONNECTIONS false").as_str(),
-                        )
+                        .execute(sql!("ALTER DATABASE {name} WITH ALLOW_CONNECTIONS false"))
                         .await;
                     let _ = c
-                        .execute(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)").as_str())
+                        .execute(sql!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
                         .await;
                 }
             });

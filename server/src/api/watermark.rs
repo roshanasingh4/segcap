@@ -176,7 +176,7 @@ pub async fn feed(
                 ApiError::invalid("advanced_after is not a cursor from this feed")
             })?),
         };
-    let rows: Vec<WatermarkRow> = sqlx::query_as(&format!(
+    let rows: Vec<WatermarkRow> = sqlx::query_as(sql!(
         "{} WHERE s.watermark_at IS NOT NULL
             AND ($1::TIMESTAMPTZ IS NULL
                  OR (s.watermark_at, s.id) > ($1::TIMESTAMPTZ, $2::UUID))
@@ -364,7 +364,7 @@ pub async fn device_watermark(
         #[sqlx(flatten)]
         wm: DeviceWatermarkRow,
     }
-    let row: Option<Row> = sqlx::query_as(&format!(
+    let row: Option<Row> = sqlx::query_as(sql!(
         "SELECT d.last_heartbeat, {} WHERE d.id = $1",
         device_watermark_sql("devices d")
     ))

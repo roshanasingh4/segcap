@@ -4,6 +4,18 @@
 //! is exposed as a library so integration tests can start the real server
 //! in-process against a throwaway database and an in-process S3 fake.
 
+/// A query text put together with `format!` from pieces of SQL that are
+/// constants of this crate (column lists, shared clauses, a column chosen
+/// by a `match`), for sqlx, which takes only literal strings without a
+/// wrapper. Every value from a request or the database is a bind
+/// parameter (`$1`, ...), never part of the text: keep it that way at
+/// every use.
+macro_rules! sql {
+    ($($arg:tt)*) => {
+        sqlx::AssertSqlSafe(format!($($arg)*))
+    };
+}
+
 pub mod api;
 pub mod auth;
 pub mod config;
