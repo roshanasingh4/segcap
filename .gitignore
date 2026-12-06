@@ -14,3 +14,4 @@
 *.sqlite3-shm
 segcap.lock
 __pycache__/
+/tests/a11y/results/

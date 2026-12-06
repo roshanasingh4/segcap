@@ -1,0 +1,14 @@
+{
+  "name": "segcap-a11y",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Accessibility checks (axe-core in Chromium through Playwright) of the dashboard and the recorder UI, on their built output.",
+  "scripts": {
+    "test": "node a11y.mjs"
+  },
+  "devDependencies": {
+    "axe-core": "4.14.1",
+    "playwright": "1.63.0"
+  }
+}
