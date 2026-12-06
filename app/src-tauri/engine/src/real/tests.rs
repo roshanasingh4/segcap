@@ -466,6 +466,7 @@ fn recovery_does_not_count_a_missing_file_as_kept() {
             failed: AtomicBool::new(false),
             error: Mutex::new(None),
             reason: Mutex::new(StopReason::Requested),
+            slept: Mutex::new(Duration::ZERO),
             notices: Mutex::new(Vec::new()),
             input_logging: Mutex::new(Vec::new()),
         };
@@ -518,6 +519,7 @@ fn recovery_tells_storage_that_is_away_from_a_missing_file() {
             failed: AtomicBool::new(false),
             error: Mutex::new(None),
             reason: Mutex::new(StopReason::Requested),
+            slept: Mutex::new(Duration::ZERO),
             notices: Mutex::new(Vec::new()),
             input_logging: Mutex::new(Vec::new()),
         };
