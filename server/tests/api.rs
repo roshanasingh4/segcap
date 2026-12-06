@@ -127,6 +127,108 @@ async fn auth_and_enrollment() {
     srv.stop().await;
 }
 
+/// An installation that enrols with a secret of its own and enrols
+/// again with it (its token was lost, the app was reinstalled over its
+/// data) keeps its device id: its sessions, its configuration and its
+/// ledger stay with it. The old token stops working. Another secret, or
+/// none, is another device; a device whose data is being deleted is not
+/// handed a working token again.
+#[tokio::test]
+async fn enrolling_again_with_the_installation_secret_keeps_the_device() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let enroll = Api::new(&srv, ENROLL_KEY);
+    let secret = "s3cr3t-of-this-installation-0123456789abcdef";
+    let (st, first) = enroll
+        .post(
+            "/v1/devices",
+            json!({"name": "DESK", "os_version": "11", "installation_secret": secret}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{first}");
+    assert_eq!(first["reenrolled"], false);
+    let id = first["device_id"].as_str().unwrap().to_owned();
+    let old = Api::new(&srv, first["token"].as_str().unwrap());
+    assert_eq!(old.post("/v1/heartbeat", json!({})).await.0, 204);
+
+    let (st, again) = enroll
+        .post(
+            "/v1/devices",
+            json!({"name": "DESK-2", "os_version": "11 b", "installation_secret": secret}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{again}");
+    assert_eq!(again["reenrolled"], true);
+    assert_eq!(again["device_id"], id.as_str());
+    assert_ne!(again["token"], first["token"]);
+    assert_eq!(old.post("/v1/heartbeat", json!({})).await.0, 401);
+    let new = Api::new(&srv, again["token"].as_str().unwrap());
+    assert_eq!(new.post("/v1/heartbeat", json!({})).await.0, 204);
+    let viewer = Api::viewer(&srv);
+    let (_, v) = viewer.get("/v1/devices").await;
+    let devices = v["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 1, "{v}");
+    assert_eq!(devices[0]["name"], "DESK-2");
+
+    // Another secret, or none: another device.
+    let (st, other) = enroll
+        .post(
+            "/v1/devices",
+            json!({"name": "LAP", "os_version": "11",
+                   "installation_secret": "another-installation-secret-0123456789"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{other}");
+    assert_ne!(other["device_id"], id.as_str());
+    let (st, none) = enroll
+        .post("/v1/devices", json!({"name": "LAP", "os_version": "11"}))
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{none}");
+    assert_eq!(none["reenrolled"], false);
+
+    // A secret too short to be one, or with spaces, is refused.
+    for bad in [
+        "short",
+        "has spaces in it but is long enough to pass the length",
+    ] {
+        let (st, v) = enroll
+            .post(
+                "/v1/devices",
+                json!({"name": "x", "os_version": "y", "installation_secret": bad}),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+
+    // The device's data is being deleted: no new token for it.
+    let admin = Api::new(&srv, segcap_server::testing::ADMIN_TOKEN);
+    let (st, d) = admin
+        .post(
+            "/v1/admin/deletions",
+            json!({"scope": "device", "device_id": id, "actor": "maria",
+                   "reason": "left", "dry_run": false}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    // As the deletion's first step does, before the device row goes.
+    sqlx::query("INSERT INTO deleted_devices (device_id, deletion_id) VALUES ($1::uuid, $2)")
+        .bind(&id)
+        .bind(d["id"].as_i64().unwrap())
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    let (st, v) = enroll
+        .post(
+            "/v1/devices",
+            json!({"name": "DESK", "os_version": "11", "installation_secret": secret}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(new.post("/v1/heartbeat", json!({})).await.0, 204);
+    srv.stop().await;
+}
+
 #[tokio::test]
 async fn enrollment_is_rate_limited() {
     let Some(srv) = TestServer::start().await else {

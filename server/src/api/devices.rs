@@ -15,12 +15,38 @@ use uuid::Uuid;
 pub struct EnrollRequest {
     pub name: String,
     pub os_version: String,
+    /// A secret the installation made for itself and keeps (32 to 256
+    /// printable ASCII characters). Enrolling again with the same secret
+    /// keeps the device id and replaces the token. Optional.
+    #[serde(default)]
+    pub installation_secret: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct EnrollResponse {
     pub device_id: Uuid,
     pub token: String,
+    /// `true`: the installation was enrolled before; this is its device
+    /// with a new token, and the old token no longer works.
+    #[serde(default)]
+    pub reenrolled: bool,
+}
+
+/// Shortest and longest installation secret.
+pub const MIN_INSTALLATION_SECRET: usize = 32;
+pub const MAX_INSTALLATION_SECRET: usize = 256;
+
+fn installation_secret(v: &str) -> ApiResult<&str> {
+    let ok = (MIN_INSTALLATION_SECRET..=MAX_INSTALLATION_SECRET).contains(&v.len())
+        && v.bytes().all(|b| b.is_ascii_graphic());
+    if ok {
+        Ok(v)
+    } else {
+        Err(ApiError::invalid(format!(
+            "installation_secret must be {MIN_INSTALLATION_SECRET} to \
+             {MAX_INSTALLATION_SECRET} printable ASCII characters without spaces"
+        )))
+    }
 }
 
 /// Rate limit by client address before the enrollment key is even looked
@@ -67,19 +93,74 @@ pub async fn enroll(
 ) -> ApiResult<(StatusCode, Json<EnrollResponse>)> {
     let name = clean("name", &req.name)?;
     let os_version = clean("os_version", &req.os_version)?;
-    let device_id = Uuid::now_v7();
+    let secret = req
+        .installation_secret
+        .as_deref()
+        .map(installation_secret)
+        .transpose()?;
     let token = generate_token();
-    sqlx::query("INSERT INTO devices (id, name, os_version, token_hash) VALUES ($1, $2, $3, $4)")
+    let Some(secret) = secret else {
+        let device_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO devices (id, name, os_version, token_hash) VALUES ($1, $2, $3, $4)",
+        )
         .bind(device_id)
         .bind(&name)
         .bind(&os_version)
         .bind(hash_token(&token).as_slice())
         .execute(&state.db)
         .await?;
-    tracing::info!(%device_id, %name, "device enrolled");
+        tracing::info!(%device_id, %name, "device enrolled");
+        return Ok((
+            StatusCode::CREATED,
+            Json(EnrollResponse {
+                device_id,
+                token,
+                reenrolled: false,
+            }),
+        ));
+    };
+    // One statement, so two enrolments with one secret at once end up
+    // with one row. A device whose data is being deleted is not given a
+    // working token again: its deletion locked it out on purpose.
+    let row: Option<(Uuid, bool)> = sqlx::query_as(
+        "INSERT INTO devices (id, name, os_version, token_hash, installation_hash)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (installation_hash) WHERE installation_hash IS NOT NULL DO UPDATE
+            SET name = EXCLUDED.name, os_version = EXCLUDED.os_version,
+                token_hash = EXCLUDED.token_hash, reenrolled_at = now()
+          WHERE NOT EXISTS (SELECT 1 FROM deleted_devices dd WHERE dd.device_id = devices.id)
+         RETURNING id, reenrolled_at IS NOT NULL",
+    )
+    .bind(Uuid::now_v7())
+    .bind(&name)
+    .bind(&os_version)
+    .bind(hash_token(&token).as_slice())
+    .bind(hash_token(secret).as_slice())
+    .fetch_optional(&state.db)
+    .await?;
+    let Some((device_id, reenrolled)) = row else {
+        return Err(ApiError::conflict(
+            "this installation's device is being deleted; enrol again once the deletion is done",
+        ));
+    };
+    if reenrolled {
+        tracing::info!(%device_id, %name, "device enrolled again; its old token no longer works");
+    } else {
+        tracing::info!(%device_id, %name, "device enrolled");
+    }
+    let status = if reenrolled {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
     Ok((
-        StatusCode::CREATED,
-        Json(EnrollResponse { device_id, token }),
+        status,
+        Json(EnrollResponse {
+            device_id,
+            token,
+            reenrolled,
+        }),
     ))
 }
 

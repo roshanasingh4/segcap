@@ -62,7 +62,46 @@ See "Remote configuration and the kill switch" and "Deletion".
 ### `POST /v1/devices`
 Header `Authorization: Bearer <enroll key>`.
 Body `{"name": "DESKTOP-ABC", "os_version": "Windows 11 26100"}`
-→ `201 {"device_id": "<uuid>", "token": "<opaque>"}`
+→ `201 {"device_id": "<uuid>", "token": "<opaque>", "reenrolled": false}`
+
+#### Enrolling again
+
+A body may also carry `"installation_secret"`: a secret the
+installation made for itself and keeps beside its token (32 to 256
+printable ASCII characters without spaces; `400` otherwise). The
+server stores only its SHA-256 hash. An enrolment with a secret the
+server has seen before is the same installation enrolling again (its
+token was lost, the app was reinstalled over its data): it gets the
+**same `device_id`** with a new token, `200` and `"reenrolled": true`,
+and the device's name and OS version are updated. The old token stops
+working at once. The device keeps its sessions, its remote
+configuration (a kill switch included), its ledger and its enrolment
+time. Without a secret, or with another one, an enrolment is a new
+device, as before. While the device's data is being deleted the
+answer is `409 conflict`; once the deletion is done the device is
+gone, and the same secret enrols a new device.
+
+Whoever holds the enrolment key and an installation's secret can take
+over that device id (the old token stops working), so the secret is
+kept like the token: in the client's own configuration, readable only
+by the account it runs as.
+
+**Client side: not yet wired.** The server side above is in place. The
+uploader (`crates/segcap-uploader/src/client.rs`, `enroll`) does not
+make or send a secret yet, and accepts only `201`. The contract for
+the client, when it is done:
+
+1. On first start, make a secret of at least 32 characters from a
+   cryptographic random source and store it with the client
+   configuration before the first enrolment. Keep it when the token is
+   cleared or replaced; make a new one only for a deliberately new
+   device.
+2. Send it as `installation_secret` with every enrolment.
+3. Accept `201` (new device) and `200` with `"reenrolled": true` (the
+   same device, new token) as success, and replace the stored device id
+   and token with the answer.
+4. On `409 conflict`, do not retry until an administrator says the
+   deletion is done.
 
 ### `PUT /v1/sessions/{session_id}`
 Idempotent register. Body: `SessionMeta` (see `crates/segcap-core/src/model.rs`).
