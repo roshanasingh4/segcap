@@ -666,8 +666,13 @@ session is removed
 (`a_final_assessment_that_keeps_giving_up_lets_the_deletion_go_ahead`).
 Once the deletion is completed the count no longer changes, like the
 rest of its record (migration 0014). A lock that the row deletion
-itself needs still holds the deletion up until it is let go. A step's
-connections show as `segcap deletion step` in `pg_stat_activity`.
+itself needs still holds the deletion up until it is let go. When the
+120 are all steps stopped at the limit, the step after them does not
+start the assessment again
+(`assessments_stopped_at_the_step_limit_as_often_as_allowed_let_the_deletion_go_ahead`).
+A step's connections show in `pg_stat_activity` as `segcap deletion
+step`, or as the `application_name` of `DATABASE_URL` followed by
+`deletion step` when it sets one.
 One
 step runs for at most an hour: a step that does not end for any other
 reason (a storage call that never answers) is stopped there and tried

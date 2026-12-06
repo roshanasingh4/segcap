@@ -1628,6 +1628,51 @@ async fn an_assessment_that_finishes_starts_the_give_ups_again() {
     srv.stop().await;
 }
 
+/// An assessment that always outlasts the step limit does not hold the
+/// deletion up for ever either: once steps have been stopped in it as
+/// often as allowed, the next step does not start it again and deletes
+/// the session as after a failed assessment.
+#[tokio::test(flavor = "multi_thread")]
+async fn assessments_stopped_at_the_step_limit_as_often_as_allowed_let_the_deletion_go_ahead() {
+    let limit = Duration::from_secs(1);
+    let Some(srv) = TestServer::start_with(TestOptions {
+        deletion_lease: Duration::from_millis(600),
+        deletion_step_limit: limit,
+        // Past the limit: the limit stops each step, in the assessment.
+        deletion_lock_wait: Duration::from_secs(30),
+        deletion_assessment_give_ups: 2,
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (id, holder) = deletion_held_up(&srv).await;
+    for n in 1..=2 {
+        assert!(deletion::run_one(&srv.state).await.unwrap());
+        let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
+        assert_eq!(d["state"], "pending", "{d}");
+        assert!(
+            d["last_error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ran out of time"),
+            "{d}"
+        );
+        assert_eq!(give_ups(&srv, id).await, n);
+        due_now(&srv, id).await;
+    }
+    // The row deletion needs the row too; with it free, the assessment
+    // would now finish, but it is not started again.
+    holder.commit().await.unwrap();
+    assert!(deletion::run_one(&srv.state).await.unwrap());
+    let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
+    assert_eq!(d["state"], "sweeping", "{d}");
+    assert_eq!(final_assessment(&srv).await, "failed");
+    assert_eq!(give_ups(&srv, id).await, 0);
+    srv.stop().await;
+}
+
 /// A requested deletion always completes: once the final assessment has
 /// given up as often as allowed, the session is deleted without it and
 /// the deletion entry records `failed`.

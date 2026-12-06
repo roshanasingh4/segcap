@@ -74,8 +74,18 @@ pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(600);
 /// before the deletion finished.
 pub const ASSESSMENT_GIVE_UPS: u32 = 120;
 /// The `application_name` of a step's connections, as
-/// `pg_stat_activity` shows it.
+/// `pg_stat_activity` shows it, when `DATABASE_URL` sets none (see
+/// [`step_application_name`]).
 pub const STEP_APPLICATION_NAME: &str = "segcap deletion step";
+
+/// The `application_name` of a step's connections: the server's own
+/// followed by "deletion step", or [`STEP_APPLICATION_NAME`].
+pub fn step_application_name(server: Option<&str>) -> String {
+    match server.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => format!("{name} deletion step"),
+        None => STEP_APPLICATION_NAME.to_owned(),
+    }
+}
 
 tokio::task_local! {
     /// The session whose final assessment the running step is in, if
@@ -575,16 +585,25 @@ impl std::fmt::Display for AssessmentGaveUp {
 async fn delete_session(
     state: &AppState,
     deletion: i64,
+    held: Option<&Held>,
     session: Uuid,
     actor: &str,
     reason: &str,
 ) -> anyhow::Result<()> {
-    let gave_up_before: i32 =
+    let mut gave_up_before: i32 =
         sqlx::query_scalar("SELECT assessment_give_ups FROM deletions WHERE id = $1")
             .bind(deletion)
             .fetch_one(&state.db)
             .await?;
+    let cap = state.config.deletion_assessment_give_ups;
     let mut assessed = Final::Done;
+    if i64::from(gave_up_before) >= i64::from(cap) {
+        // Earlier steps were stopped in the assessment (at the step
+        // limit) as often as allowed: do not start it again.
+        tracing::warn!(%session, deletion, gave_up_before,
+            "the last assessment before a deletion gave up too often; deleting without it");
+        assessed = Final::Failed;
+    }
     for attempt in 0.. {
         if assessed == Final::Done {
             let set = |s| {
@@ -595,18 +614,23 @@ async fn delete_session(
             set(None);
             if assessment.is_ok() && gave_up_before > 0 {
                 // An assessment finished: the give-ups are no longer in a
-                // row.
-                sqlx::query("UPDATE deletions SET assessment_give_ups = 0 WHERE id = $1")
-                    .bind(deletion)
-                    .execute(&state.db)
-                    .await?;
+                // row. Only while the lease is this worker's, like every
+                // other write of the step.
+                sqlx::query(
+                    "UPDATE deletions SET assessment_give_ups = 0
+                      WHERE id = $1 AND ($2::uuid IS NULL OR lease_token = $2)",
+                )
+                .bind(deletion)
+                .bind(held.map(|h| h.token))
+                .execute(&state.db)
+                .await?;
+                gave_up_before = 0;
             }
             if let Err(e) = assessment {
                 // The assessment did not fail, it did not get its turn:
                 // the step fails and is tried again. But a requested
                 // deletion always completes: past the limit it goes
                 // ahead as after a failed assessment.
-                let cap = state.config.deletion_assessment_give_ups;
                 if gave_up_waiting(&e) && i64::from(gave_up_before) + 1 < i64::from(cap) {
                     return Err(e.context(AssessmentGaveUp { session }));
                 }
@@ -651,7 +675,7 @@ async fn rows(state: &AppState, id: i64, held: Option<&Held>) -> anyhow::Result<
         .await?;
     if scope == "session" {
         let session = session.expect("checked by the table");
-        delete_session(state, id, session, &actor, &reason).await?;
+        delete_session(state, id, held, session, &actor, &reason).await?;
     } else {
         // The device's token stops working first: no new session and no
         // new upload starts while its sessions go.
@@ -685,7 +709,7 @@ async fn rows(state: &AppState, id: i64, held: Option<&Held>) -> anyhow::Result<
                 .fetch_optional(db)
                 .await?;
                 let Some(session) = next else { break };
-                delete_session(state, id, session, &actor, &reason).await?;
+                delete_session(state, id, held, session, &actor, &reason).await?;
             }
             let mut tx = db.begin().await?;
             let gone = sqlx::query(
@@ -929,6 +953,8 @@ async fn work(state: &AppState, job: &Job) -> anyhow::Result<()> {
 fn step_pool(state: &AppState) -> sqlx::PgPool {
     let ms = |d: Duration| d.as_millis().clamp(1, i32::MAX as u128).to_string();
     let lock = ms(state.config.deletion_lock_wait);
+    let options = (*state.db.connect_options()).clone();
+    let name = step_application_name(options.get_application_name());
     let statement = ms(state.config.deletion_statement_timeout);
     PgPoolOptions::new()
         .max_connections(STEP_CONNECTIONS)
@@ -937,7 +963,7 @@ fn step_pool(state: &AppState) -> sqlx::PgPool {
         // Set on the session rather than as startup options, which some
         // poolers refuse.
         .after_connect(move |conn, _| {
-            let (lock, statement) = (lock.clone(), statement.clone());
+            let (lock, statement, name) = (lock.clone(), statement.clone(), name.clone());
             Box::pin(async move {
                 sqlx::query(
                     "SELECT set_config('lock_timeout', $1, false),
@@ -946,13 +972,13 @@ fn step_pool(state: &AppState) -> sqlx::PgPool {
                 )
                 .bind(lock)
                 .bind(statement)
-                .bind(STEP_APPLICATION_NAME)
+                .bind(name)
                 .execute(conn)
                 .await?;
                 Ok(())
             })
         })
-        .connect_lazy_with((*state.db.connect_options()).clone())
+        .connect_lazy_with(options)
 }
 
 /// Do the job's next step while renewing its lease on a timer, a third of
@@ -1115,6 +1141,16 @@ mod tests {
         assert!(!gave_up_waiting(&e));
         let e = anyhow::anyhow!("a configuration document it cannot read");
         assert!(!gave_up_waiting(&e));
+    }
+
+    #[test]
+    fn a_step_names_its_connections_after_the_server() {
+        assert_eq!(step_application_name(None), STEP_APPLICATION_NAME);
+        assert_eq!(step_application_name(Some(" ")), STEP_APPLICATION_NAME);
+        assert_eq!(
+            step_application_name(Some("segcap-eu")),
+            "segcap-eu deletion step"
+        );
     }
 
     #[test]
