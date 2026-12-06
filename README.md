@@ -239,6 +239,42 @@ with `CI=true` a missing database fails them instead. Every test layer,
 the CI job that runs it and how to run it locally:
 [`docs/testing.md`](docs/testing.md).
 
+## Repository layout
+
+| Path | What it is |
+| --- | --- |
+| `crates/segcap-capture` | The Windows recording pipeline (screen, audio, input, redaction) and the `segcap-rec` and `segcap-bench` binaries |
+| `crates/segcap-core` | Platform-neutral core: segmenter, fMP4 writer and parser, SQLite journal, crash recovery, dataset export, and the `segcap-sim` binary |
+| `crates/segcap-uploader` | The resumable uploader and the API client the recorder uses |
+| `server/` | `segcap-server` (Axum, Postgres, S3): ingest API, verification, watermark, playlists, storage job, ledger, deletion; migrations in `server/migrations` |
+| `dashboard/` | The web dashboard (TypeScript, Vite, hls.js), served by the server at `/` |
+| `app/` | The Tauri v2 tray app: window UI in `app/ui`, Rust shell in `app/src-tauri` (`segcap-app`), engine in `app/src-tauri/engine` (`segcap-app-engine`) |
+| `tools/segcap-e2e` | Test helpers, never shipped: a local S3-compatible store with faults, an uploader process and a load generator |
+| `scripts/` | The end-to-end harness (`e2e/`), CI checks (`ci/`), release helpers (`release/`), the Windows capture checks (`ci-*.ps1`) and the ledger's fraud run |
+| `tests/a11y` | Accessibility checks of the built dashboard and recorder UI (axe-core in Chromium) |
+| `design/` | `tokens.css`, the design tokens the dashboard and the recorder UI share |
+| `docs/` | Reference documents, listed below |
+| `.github/workflows` | `ci.yml` (every pull request, and every push to main through `release.yml`), `nightly.yml`, `release.yml`, `rollout.yml` (rollout percentage, halt and supported floor), `runner-probe.yml` (what a hosted Windows runner can capture) |
+
+## Documentation
+
+| Document | What it covers |
+| --- | --- |
+| [`docs/api.md`](docs/api.md) | The HTTP API between recorder, server and dashboard: auth, endpoints, segment states, limits, response shapes |
+| [`docs/capture.md`](docs/capture.md) | What a session contains, how it ends, gaps in the video, automatic restart and encoder selection |
+| [`docs/privacy.md`](docs/privacy.md) | What the recorder leaves out (password fields, blocked programs, the lock screen) and the limits of that |
+| [`docs/storage.md`](docs/storage.md) | What is kept in object storage, the storage job, retention, deletion and cost |
+| [`docs/ledger.md`](docs/ledger.md) | Which recorded time is accepted, the signals behind it and their limits |
+| [`docs/dataset.md`](docs/dataset.md) | The dataset export format (`segcap-sim export`) |
+| [`docs/deploy.md`](docs/deploy.md) | Deploying the server: storage, Postgres, secrets, limits, upgrades, scaling |
+| [`docs/testing.md`](docs/testing.md) | Every test layer, its CI job and how to run it |
+| [`docs/benchmark.md`](docs/benchmark.md) | How recording overhead is measured with `segcap-bench` |
+| [`docs/release.md`](docs/release.md) | Release channels, signing, self-update, staged rollout and rollback |
+| [`docs/design.md`](docs/design.md) | Interface design of the dashboard and the recorder window |
+
+Component guides: [`app/README.md`](app/README.md) (the recorder app)
+and [`dashboard/README.md`](dashboard/README.md).
+
 ## Measurements
 
 Only numbers that were measured are here. Recording overhead can only be
