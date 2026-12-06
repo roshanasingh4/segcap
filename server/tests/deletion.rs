@@ -1482,6 +1482,66 @@ async fn steps_stopped_at_their_limit_do_not_pile_up_connections() {
     srv.stop().await;
 }
 
+/// A final assessment that gives up waiting for a lock has not failed:
+/// the step fails and is tried again, and the deletion entry does not
+/// record a failed assessment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_final_assessment_that_gives_up_waiting_is_tried_again_not_recorded_as_failed() {
+    let Some(srv) = TestServer::start_with(TestOptions {
+        deletion_lock_wait: Duration::from_millis(500),
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (id, holder) = deletion_held_up(&srv).await;
+    // Let go of the row once the assessment has given up on it, before
+    // the row deletion that follows it waits as long: on the old code
+    // the deletion then went ahead and recorded a failed assessment.
+    let db = srv.state.db.clone();
+    let release = tokio::spawn(async move {
+        let assessing = "SELECT count(*) FROM pg_stat_activity
+                          WHERE datname = current_database() AND wait_event_type = 'Lock'
+                            AND query ILIKE '%segment_facts%'";
+        let mut seen = false;
+        for _ in 0..400 {
+            let n: i64 = sqlx::query_scalar(assessing).fetch_one(&db).await.unwrap();
+            if n > 0 {
+                seen = true;
+            } else if seen {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        holder.commit().await.unwrap();
+        seen
+    });
+    assert!(deletion::run_one(&srv.state).await.unwrap());
+    assert!(release.await.unwrap(), "the assessment never waited");
+    let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
+    assert_eq!(d["state"], "pending", "{d}");
+    assert!(
+        d["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("gave up waiting"),
+        "{d}"
+    );
+    due_now(&srv, id).await;
+    assert!(deletion::run_one(&srv.state).await.unwrap());
+    let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
+    assert_eq!(d["state"], "sweeping", "{d}");
+    let assessed: String = sqlx::query_scalar(
+        "SELECT detail->>'final_assessment' FROM ledger_entries WHERE kind = 'deletion'",
+    )
+    .fetch_one(&srv.state.db)
+    .await
+    .unwrap();
+    assert_eq!(assessed, "done");
+    srv.stop().await;
+}
+
 /// A worker keeps its lease for as long as it works and renews it; a
 /// worker whose lease ran out stops before it deletes anything more;
 /// and two workers at the same objects count each one once.

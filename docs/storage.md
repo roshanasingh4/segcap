@@ -636,14 +636,21 @@ deletion of any size therefore stay with the worker that is doing them
 (`a_step_that_takes_longer_than_the_lease_keeps_its_deletion`).
 
 A step runs on connections of its own (at most four), on which Postgres
-ends a statement that waits for a lock longer than a minute or runs
-longer than ten minutes. A lock that is never let go (a forgotten
-session idle in a transaction that holds the session's row) therefore
-fails the step after a minute: the deletion is let go with the reason
+ends a statement that waits longer than a minute for a lock or runs
+longer than ten minutes, lock waits included. A lock that is never let
+go (a forgotten session idle in a transaction that holds the session's
+row) therefore fails the step: the deletion is let go with the reason
 in `last_error`, the connection is free again, and the step is tried
 again after 30 seconds, from where it got to. However often that
 repeats, at most one connection waits for the lock at a time
-(`a_step_held_up_by_a_lock_gives_up_and_leaves_nothing_waiting`). One
+(`a_step_held_up_by_a_lock_gives_up_and_leaves_nothing_waiting`). The
+ten minutes also cap a single legitimate statement: a step whose
+statement needs longer fails and is tried again in the same way. When
+it is the final assessment before a deletion that gives up waiting or
+runs out of time, that is not recorded as a `failed` assessment: the
+step fails, and the assessment runs again with it
+(`a_final_assessment_that_gives_up_waiting_is_tried_again_not_recorded_as_failed`).
+One
 step runs for at most an hour: a step that does not end for any other
 reason (a storage call that never answers) is stopped there and tried
 again in the same way

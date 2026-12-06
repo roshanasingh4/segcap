@@ -514,6 +514,18 @@ async fn delete_rows(
     Ok(Rows::Deleted)
 }
 
+/// Whether Postgres ended a statement of `e` at a lock wait
+/// (`lock_timeout`, 55P03) or a statement timeout (57014): the limits
+/// [`step_pool`] sets.
+fn gave_up_waiting(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<sqlx::Error>()
+            .and_then(|e| e.as_database_error())
+            .and_then(|d| d.code())
+            .is_some_and(|code| code == "55P03" || code == "57014")
+    })
+}
+
 /// Assess what is final of `session`, then remove its rows.
 async fn delete_session(
     state: &AppState,
@@ -526,6 +538,15 @@ async fn delete_session(
     for attempt in 0.. {
         if assessed == Final::Done {
             if let Err(e) = crate::ledger::assess_finally(state, session).await {
+                // Postgres ended a statement at the step's lock wait or
+                // statement timeout: the assessment did not fail, it did
+                // not get its turn. The step fails and is tried again.
+                if gave_up_waiting(&e) {
+                    return Err(e.context(format!(
+                        "the last assessment of session {session} before its deletion \
+                         gave up waiting; it is tried again"
+                    )));
+                }
                 // A deletion someone asked for is not held up by the
                 // ledger: it goes ahead, and the entry says so.
                 tracing::warn!(%session, deletion, error = %format!("{e:#}"),
