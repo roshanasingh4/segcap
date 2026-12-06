@@ -821,9 +821,9 @@ fn messages_in_the_sources_are_fixed_text() {
             }
             let src = std::fs::read_to_string(&p).unwrap();
             let file = p.display().to_string();
-            for line in src.lines() {
-                if let Some(why) = import_problem(line) {
-                    problems.push(format!("{file}: {why}"));
+            for (line, item) in use_items(&src) {
+                if let Some(why) = import_problem(&item) {
+                    problems.push(format!("{file}:{line}: {why}"));
                 }
             }
             for (line, body) in log_calls(&src) {
@@ -874,31 +874,92 @@ fn messages_in_the_sources_are_fixed_text() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// An import that would let a log call escape the scan: a log macro
-/// imported by name or with a glob, or `tracing` under another name.
-fn import_problem(line: &str) -> Option<String> {
-    let t = line.trim();
-    let t = t.strip_prefix("pub ").unwrap_or(t);
-    let t = t
-        .strip_prefix("pub(crate) ")
-        .unwrap_or(t)
-        .replace("::tracing", "tracing");
-    let tracing_import = t.starts_with("use tracing") || t.starts_with("extern crate tracing");
+/// `pub `, `pub(crate) ` and the like at the start of an item, dropped.
+fn without_visibility(t: &str) -> &str {
+    let t = t.trim_start();
+    if let Some(rest) = t.strip_prefix("pub") {
+        if rest.starts_with(char::is_whitespace) {
+            return rest.trim_start();
+        }
+        if rest.starts_with('(') {
+            if let Some(i) = rest.find(')') {
+                return rest[i + 1..].trim_start();
+            }
+        }
+    }
+    t
+}
+
+/// Every `use` and `extern crate` item in a source file, with the line it
+/// starts on. An item spread over several lines (rustfmt's layout for a
+/// long `use tracing::{...}` list) is joined onto one; comments are left
+/// out.
+fn use_items(src: &str) -> Vec<(usize, String)> {
+    let mut items = Vec::new();
+    let mut open: Option<(usize, String)> = None;
+    for (n, line) in src.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or("").trim();
+        if open.is_none() {
+            let item = without_visibility(code);
+            if item.starts_with("use ") || item.starts_with("extern crate ") {
+                open = Some((n + 1, String::new()));
+            }
+        }
+        let Some((start, text)) = open.as_mut() else {
+            continue;
+        };
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(code);
+        if code.contains(';') {
+            let start = *start;
+            let text = std::mem::take(text);
+            open = None;
+            for part in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+                items.push((start, format!("{part};")));
+            }
+        }
+    }
+    if let Some(item) = open {
+        items.push(item);
+    }
+    items
+}
+
+/// An import (one item from [`use_items`]) that would let a log call
+/// escape the scan: a log macro imported by name or with a glob, or
+/// `tracing` under another name. Only the `tracing` crate itself counts,
+/// not crates whose names start with it (`tracing_subscriber`).
+fn import_problem(item: &str) -> Option<String> {
+    let t = without_visibility(item.trim());
+    let path = t
+        .strip_prefix("use ")
+        .or_else(|| t.strip_prefix("extern crate "))?
+        .trim_start();
+    let path = path.strip_prefix("::").unwrap_or(path).trim_start();
+    let words: Vec<&str> = t
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let first = path
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    // `use {tracing::info, std::fmt};` names the crate inside a group.
+    let tracing_import =
+        first == "tracing" || (path.starts_with('{') && words.contains(&"tracing"));
     if !tracing_import {
         return None;
     }
-    let words: Vec<&str> = t
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .collect();
     if t.contains('*') {
         return Some(format!(
             "imports tracing with a glob ({t}); write tracing::...!"
         ));
     }
-    if words.contains(&"as")
-        && (t.starts_with("use tracing as")
-            || t.contains("self as")
-            || t.starts_with("extern crate"))
+    if words
+        .windows(2)
+        .any(|w| (w[0] == "tracing" || w[0] == "self") && w[1] == "as")
     {
         return Some(format!(
             "imports tracing under another name ({t}); write tracing::...!"
@@ -913,6 +974,14 @@ fn import_problem(line: &str) -> Option<String> {
     None
 }
 
+/// The problems [`import_problem`] finds in a whole source file.
+fn import_problems(src: &str) -> Vec<String> {
+    use_items(src)
+        .into_iter()
+        .filter_map(|(line, item)| import_problem(&item).map(|why| format!("{line}: {why}")))
+        .collect()
+}
+
 #[test]
 fn imports_that_would_hide_log_calls_are_refused() {
     for bad in [
@@ -923,21 +992,43 @@ fn imports_that_would_hide_log_calls_are_refused() {
         "use tracing as t;",
         "use ::tracing as t;",
         "pub use tracing as log;",
+        "pub(crate) use tracing::debug;",
+        "pub(super) use tracing::trace;",
         "use tracing::{self as t, Level};",
         "extern crate tracing as t;",
         "use tracing::{event, Level};",
+        "use {tracing::info, std::fmt};",
+        // rustfmt's layout for a list too long for one line.
+        "use tracing::{\n    debug, error, field, info, instrument, span, trace, warn, Instrument,\n    Level,\n};",
+        "use tracing::{\n    // the macros, by name\n    Level,\n    warn,\n};",
+        "pub(crate) use tracing::{\n    self as log,\n};",
+        "use tracing::{\n    field::*,\n    Level,\n};",
     ] {
-        assert!(import_problem(bad).is_some(), "{bad}");
+        assert!(!import_problems(bad).is_empty(), "{bad}");
     }
     for fine in [
         "use tracing::{Event, Level, Subscriber};",
         "use tracing::field::{Field, Visit};",
         "use tracing_subscriber::layer::SubscriberExt;",
         "use tracing_subscriber::fmt::format::Writer;",
+        "use tracing_subscriber::prelude::*;",
+        "use tracing_subscriber::{fmt, prelude::*, EnvFilter};",
+        "use tracing_appender::{\n    non_blocking::*,\n    rolling,\n};",
+        "use tracing::{\n    field::{Field, Visit},\n    Event, Level, Subscriber,\n};",
         "let x = 1; // use tracing::info elsewhere",
+        "// use tracing::info;",
     ] {
-        assert!(import_problem(fine).is_none(), "{fine}");
+        assert!(
+            import_problems(fine).is_empty(),
+            "{fine}: {:?}",
+            import_problems(fine)
+        );
     }
+    // A multi-line item is reported at the line it starts on.
+    let src = "use std::fmt;\n\nuse tracing::{\n    info,\n    Level,\n};\n";
+    let found = import_problems(src);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("3: imports a log macro"), "{found:?}");
 }
 
 #[test]
