@@ -260,6 +260,17 @@ struct Rec {
     /// with no restart pending): it starts again when there is room. A
     /// user stop takes it away, like a pending restart.
     disk_hold: Option<DiskHold>,
+    /// A hold by the disk that a seal for an install or the end of the
+    /// session took away: put back if the app stays after all
+    /// ([`Engine::resume_after_seal`]), since a plain start would be
+    /// refused for lack of room. The user's stop drops it. (A restart
+    /// that was pending for another reason is not kept: a start in its
+    /// place is what it was waiting to do.)
+    set_aside: Option<DiskHold>,
+    /// The user pressed Stop after a seal for an install or the end of
+    /// the session ended the recording: nothing comes back when the app
+    /// stays after all.
+    stopped_after_seal: bool,
 }
 
 /// A recording the disk stopped or would not let start again.
@@ -1013,6 +1024,8 @@ impl RealEngine {
                 monitor_sealing: false,
                 stop_requested: false,
                 disk_hold: None,
+                set_aside: None,
+                stopped_after_seal: false,
             }),
             recovery: Mutex::new(recovery.clone()),
             runtime,
@@ -1641,6 +1654,8 @@ impl Inner {
             }
             rec.state = RecorderState::Starting;
             rec.last_error = None;
+            // A start replaces whatever was waiting to start.
+            rec.set_aside = None;
             // The strip belongs to the session that is about to exist.
             rec.view = None;
         }
@@ -1660,7 +1675,7 @@ impl Inner {
                 guard.disarm();
                 // From here on the recording is meant to run until the
                 // user stops it.
-                self.intent.started();
+                self.intent.started(unix_now());
                 self.refresh_tiles();
                 // A new session to register with the server.
                 self.notify_uploader();
@@ -1879,6 +1894,36 @@ impl Inner {
         facts
     }
 
+    /// A start that was meant to happen on its own (at launch, after a
+    /// shutdown that was called off) was refused for lack of room, with
+    /// `message`. The recording is held like one the disk interrupted
+    /// and starts when there is room; the user is told once. Returns
+    /// whether a recording now waits or runs; `None` when the disk is
+    /// not what refuses any more.
+    fn wait_for_disk(&self, message: &str) -> Option<bool> {
+        let block = self.disk_block()?;
+        {
+            let mut rec = lock(&self.rec);
+            if rec.state != RecorderState::Idle {
+                return Some(true);
+            }
+            rec.disk_hold = Some(DiskHold {
+                block,
+                previous: None,
+                in_flight: false,
+            });
+            rec.state = RecorderState::Resuming;
+            rec.last_error = None;
+        }
+        self.intent.started(unix_now());
+        self.emit(EngineEvent::Error(EngineError {
+            code: block.code().into(),
+            message: message.into(),
+        }));
+        self.emit(EngineEvent::StateChanged);
+        Some(true)
+    }
+
     /// Which line the last look at the disk found crossed, if any.
     fn disk_block(&self) -> Option<DiskBlock> {
         let limits = lock(&self.settings).storage.limits();
@@ -2074,8 +2119,15 @@ impl Inner {
         // record with it (see `intent`). One that waits to restart is
         // `resuming`, not idle, and one sealed because the app is on its
         // way out is held.
-        if self.gate.leaving().is_none() && lock(&self.rec).state == RecorderState::Idle {
-            self.intent.idle();
+        let idle = lock(&self.rec).state == RecorderState::Idle;
+        if idle {
+            if self.gate.leaving().is_none() {
+                self.intent.idle();
+            }
+        } else {
+            // Still meant to run: said on disk about once an hour, so an
+            // intent can be told from one that is weeks old.
+            self.intent.confirm(unix_now());
         }
     }
 
@@ -2911,16 +2963,78 @@ impl Engine for RealEngine {
     }
 
     fn stop_recording(&self) -> EngineResult<()> {
-        // A stop made for the user (before an install, at the end of the
-        // Windows session) keeps the intent to record; their own stop
-        // ends it, and so does a stop while they quit.
-        let keep = self.inner.intent.before_stop(self.inner.gate.leaving());
-        let stopped = self.stop_now();
-        // An internal error is still a stop: the recording has ended.
-        if !keep && !matches!(stopped, Err(EngineFailure::Busy(_))) {
-            self.inner.intent.cleared();
+        // The user's stop. Whatever it is answered (the recorder may be
+        // busy sealing for an install or a shutdown, or already idle) and
+        // whenever it comes, it ends the wish to record: nothing resumes
+        // at the next launch, and nothing that a seal put aside comes
+        // back. The seals have their own entry point, `stop_for`.
+        let stopped = self.stop_now(false);
+        {
+            let mut rec = lock(&self.inner.rec);
+            rec.set_aside = None;
+            rec.stopped_after_seal = true;
         }
+        self.inner.intent.cleared();
         stopped
+    }
+
+    fn stop_for(&self, _leaving: Leaving) -> EngineResult<()> {
+        // Before the recorder goes idle, so the monitor does not take an
+        // idle recorder for a recording that ended on its own.
+        self.inner.intent.hold(unix_now());
+        self.stop_now(true)
+    }
+
+    fn resume_after_seal(&self) -> EngineResult<bool> {
+        let inner = &self.inner;
+        {
+            let mut rec = lock(&inner.rec);
+            let held = rec.set_aside.take();
+            // The user said stop while the app was sealing or sealed:
+            // that stands.
+            if rec.stopped_after_seal {
+                return Ok(false);
+            }
+            // A hold by the disk that the seal interrupted is taken up
+            // where it was: the monitor starts when there is room.
+            if let Some(hold) = held {
+                if rec.state == RecorderState::Idle {
+                    rec.disk_hold = Some(hold);
+                    rec.state = RecorderState::Resuming;
+                    rec.last_error = None;
+                    drop(rec);
+                    inner.emit(EngineEvent::StateChanged);
+                    return Ok(true);
+                }
+            }
+        }
+        match inner.start_by_user() {
+            Ok(()) => Ok(true),
+            // No room on the disk by now: held like a recording the disk
+            // stopped, and started when there is room.
+            Err(EngineFailure::Storage(message)) => match inner.wait_for_disk(&message) {
+                Some(waiting) => Ok(waiting),
+                None => Err(EngineFailure::Storage(message)),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    fn leaving_called_off(&self) {
+        let inner = &self.inner;
+        let idle = {
+            let mut rec = lock(&inner.rec);
+            rec.set_aside = None;
+            rec.stopped_after_seal = false;
+            rec.state == RecorderState::Idle
+        };
+        if idle {
+            // Nothing records and nothing waits to: the user was told,
+            // and is the one to start again. The next launch does not.
+            inner.intent.cleared();
+        } else {
+            inner.intent.released();
+        }
     }
 
     fn set_uploads_paused(&self, paused: bool) -> EngineResult<()> {
@@ -2974,31 +3088,10 @@ impl Engine for RealEngine {
                 }
                 // No room on the disk: held like a recording the disk
                 // stopped, and started when there is room.
-                Err(EngineFailure::Storage(message)) => {
-                    let Some(block) = inner.disk_block() else {
-                        return failed(format!("Recording was not resumed. {message}"));
-                    };
-                    {
-                        let mut rec = lock(&inner.rec);
-                        if rec.state != RecorderState::Idle {
-                            return Ok(true);
-                        }
-                        rec.disk_hold = Some(DiskHold {
-                            block,
-                            previous: None,
-                            in_flight: false,
-                        });
-                        rec.state = RecorderState::Resuming;
-                        rec.last_error = None;
-                    }
-                    inner.intent.started();
-                    inner.emit(EngineEvent::Error(EngineError {
-                        code: block.code().into(),
-                        message,
-                    }));
-                    inner.emit(EngineEvent::StateChanged);
-                    Ok(true)
-                }
+                Err(EngineFailure::Storage(message)) => match inner.wait_for_disk(&message) {
+                    Some(waiting) => Ok(waiting),
+                    None => failed(format!("Recording was not resumed. {message}")),
+                },
                 Err(e) => failed(format!("Recording was not resumed. {e}")),
             },
         }
@@ -3209,7 +3302,10 @@ impl Engine for RealEngine {
 }
 
 impl RealEngine {
-    fn stop_now(&self) -> EngineResult<()> {
+    /// `for_seal`: the stop is made for the user by a seal
+    /// ([`Engine::stop_for`]). A restart that was waiting is then put
+    /// aside instead of given up.
+    fn stop_now(&self, for_seal: bool) -> EngineResult<()> {
         let inner = &self.inner;
         let active = {
             let mut rec = lock(&inner.rec);
@@ -3220,8 +3316,17 @@ impl RealEngine {
                     // that is being attempted right now cannot be
                     // interrupted: it finds its restart gone, seals
                     // whatever it started and goes idle.
-                    let in_flight = rec.pending.take().is_some_and(|p| p.in_flight)
-                        | rec.disk_hold.take().is_some_and(|hold| hold.in_flight);
+                    let pending = rec.pending.take();
+                    let disk_hold = rec.disk_hold.take();
+                    let in_flight = pending.as_ref().is_some_and(|p| p.in_flight)
+                        | disk_hold.is_some_and(|hold| hold.in_flight);
+                    // A seal keeps a hold by the disk for the case that
+                    // the app stays. An attempt under way ends on its
+                    // own and is then simply a recording that was sealed.
+                    rec.set_aside = disk_hold.filter(|_| for_seal && !in_flight);
+                    if for_seal {
+                        rec.stopped_after_seal = false;
+                    }
                     rec.last_error = None;
                     rec.state = if in_flight {
                         RecorderState::Stopping
@@ -3256,6 +3361,10 @@ impl RealEngine {
                 return Err(EngineFailure::Busy("Not recording.".into()));
             };
             rec.state = RecorderState::Stopping;
+            if for_seal {
+                rec.set_aside = None;
+                rec.stopped_after_seal = false;
+            }
             active
         };
         // Armed before anything else can fail: `stopping` never sticks.

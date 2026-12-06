@@ -688,23 +688,49 @@ fn watch_session_end(
     gate: Arc<ExitGate>,
 ) -> Option<session_end::SessionEndWatch> {
     let app = app.clone();
-    let driver = SessionEnd::new(engine, gate, SessionEndLimits::default(), move |event| {
-        if let SessionEndEvent::ResumeFailed(message) = event {
-            report_error(
+    let report = move |event: SessionEndEvent| {
+        match event {
+            SessionEndEvent::ResumeFailed(message) => report_error(
                 &app,
                 engine::EngineError {
                     code: "resume".into(),
                     message,
                 },
-            );
+            ),
+            // An installer asked the app to close and the recording is
+            // sealed: nobody ends this process, so it ends itself. Not a
+            // quit by the user: the intent to record stands, and the
+            // installer starts the new version.
+            SessionEndEvent::CloseApp => {
+                let app = app.clone();
+                let _ = std::thread::Builder::new()
+                    .name("segcap-close-app".into())
+                    .spawn(move || {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            state.engine.shutdown();
+                        }
+                        app.exit(0);
+                    });
+                return;
+            }
+            _ => {}
         }
         // The state is managed a moment after this is set up; a session
         // does not end before that.
         if app.try_state::<AppState>().is_some() {
             push_status(&app);
         }
+    };
+    let watching = session_end::watch(move |waker| {
+        Box::new(SessionEnd::new(
+            engine,
+            gate,
+            SessionEndLimits::default(),
+            waker,
+            report,
+        ))
     });
-    match session_end::watch(Box::new(driver)) {
+    match watching {
         Ok(watch) => Some(watch),
         Err(e) => {
             // Without it a shutdown ends the app like a crash would, and

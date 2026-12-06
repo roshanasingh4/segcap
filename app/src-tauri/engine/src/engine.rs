@@ -458,6 +458,30 @@ pub trait Engine: Send + Sync + 'static {
     /// Seal the current segment, mark the session stopped. Uploads continue.
     /// While the state is `resuming` this cancels the pending restart.
     fn stop_recording(&self) -> EngineResult<()>;
+    /// Stops the recording *for* the user, not by them: the seal before
+    /// an install or before Windows ends the session. Seals like
+    /// [`Self::stop_recording`], but the user's wish to record stands
+    /// (see [`crate::intent`]), and a restart that was waiting is put
+    /// aside, not given up. Only the seals in [`crate::shell`] call this;
+    /// everything the user can reach calls `stop_recording`.
+    fn stop_for(&self, leaving: crate::shell::Leaving) -> EngineResult<()> {
+        let _ = leaving;
+        self.stop_recording()
+    }
+    /// The app is not leaving after all (the install was given up, the
+    /// shutdown called off): goes on with what [`Self::stop_for`] ended.
+    /// A recording starts again in a new session; a restart that was
+    /// waiting (for room on the disk, for its next attempt) waits again.
+    /// Returns whether a recording is now running or waiting to run.
+    /// `Ok(false)` when the user has said stop in the meantime.
+    fn resume_after_seal(&self) -> EngineResult<bool> {
+        self.start_recording().map(|()| true)
+    }
+    /// Called when the app is not leaving after all, after
+    /// [`Self::resume_after_seal`] was tried or was not due. Whatever was
+    /// kept for the way out is settled: if nothing records now, the wish
+    /// to record is over, and the next launch does not resume.
+    fn leaving_called_off(&self) {}
     /// Pause or resume input logging; video keeps recording. Writes an
     /// `InputLogging` event into the stream and persists the choice.
     fn set_input_logging(&self, enabled: bool) -> EngineResult<()>;

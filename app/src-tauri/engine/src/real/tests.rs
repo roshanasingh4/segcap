@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::shell::{
-    resume_after_install, seal_before_install, seal_before_quit, tray_click, ExitGate, Sealed,
-    TrayMenu,
+    resume_after_install, seal_before_install, seal_before_quit, seal_before_session_end,
+    tray_click, ExitGate, Sealed, TrayMenu,
 };
 use crate::store::{FileTokenStore, SETTINGS_FILE};
 use segcap_core::fsutil::sha256_file;

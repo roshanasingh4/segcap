@@ -14,11 +14,19 @@
 //! What sets and clears it:
 //!
 //! - a recording the user starts sets it, once the recorder runs;
-//! - Stop clears it, from the window, the tray or the shortcut, and so
-//!   does quitting the app: both are the user saying "no more";
-//! - a stop made *for* the user keeps it: sealing before an update is
-//!   installed ([`Leaving::Installing`]) or before Windows ends the
-//!   session ([`Leaving::SessionEnding`]). The app is expected back;
+//! - Stop clears it, from the window or the tray, and so does quitting
+//!   the app: both are the user saying "no more". Their Stop clears it
+//!   whenever it is pressed and whatever it is answered: also while the
+//!   app seals for an install or a shutdown, also when the recorder is
+//!   busy or already idle;
+//! - a stop made *for* the user keeps it: the seal before an update is
+//!   installed or before Windows ends the session
+//!   ([`crate::engine::Engine::stop_for`]). The app is expected back.
+//!   That seal has its own entry point; nothing the user can reach goes
+//!   through it;
+//! - if the app then does not leave after all (the install is given up,
+//!   the shutdown called off) and no recording is running again, the
+//!   intent is over: the user was told, and is the one to start again;
 //! - a recording that is waiting to restart on its own (after sleep,
 //!   after the disk filled) keeps it: the state is `resuming`, not idle;
 //! - a recording that ended for good on its own clears it: the restart
@@ -32,8 +40,14 @@
 //! the app is not repeated without end: after [`MAX_RESUMES`] resumes
 //! within [`RESUME_WINDOW_SECS`] the intent is dropped and the user is
 //! told.
+//!
+//! An intent also grows old. The record says when the app last knew the
+//! recording was meant to run (`confirmed_at`, written when it starts
+//! and about once an hour while it runs). A launch more than
+//! [`MAX_INTENT_AGE_SECS`] after that does not resume: a PC that was put
+//! away for two weeks does not start recording when it is next switched
+//! on. A record without that time is treated as old.
 
-use crate::shell::Leaving;
 use crate::store::write_atomic;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -48,6 +62,13 @@ pub const MAX_RESUMES: usize = 3;
 
 /// The window [`MAX_RESUMES`] is counted in: ten minutes.
 pub const RESUME_WINDOW_SECS: i64 = 600;
+
+/// An intent older than this is not resumed: seven days since the app
+/// last knew the recording was meant to run.
+pub const MAX_INTENT_AGE_SECS: i64 = 7 * 86_400;
+
+/// How often a running recording confirms the intent on disk.
+pub const CONFIRM_EVERY_SECS: i64 = 3600;
 
 /// What the user chose about launches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +87,8 @@ pub struct StartupSettings {
 pub struct IntentRecord {
     /// A recording was started by the user and not stopped by them.
     pub recording: bool,
+    /// When the app last knew that, as Unix seconds.
+    pub confirmed_at: i64,
     /// When launches resumed a recording, as Unix seconds, newest last.
     /// Only the last few are kept.
     pub resumes: Vec<i64>,
@@ -82,6 +105,8 @@ pub enum NoResume {
     /// Too many launches in a row resumed: resuming seems to be what
     /// ends the app.
     TooManyResumes,
+    /// The recording was cut off more than [`MAX_INTENT_AGE_SECS`] ago.
+    TooOld,
 }
 
 /// What a launch does about the recording.
@@ -98,6 +123,11 @@ pub fn launch_decision(record: &IntentRecord, consent: bool, now: i64) -> Launch
     }
     if !consent {
         return LaunchDecision::Stay(NoResume::NoConsent);
+    }
+    // A clock that was set back makes the record look young, not old:
+    // only a positive age counts.
+    if now - record.confirmed_at > MAX_INTENT_AGE_SECS {
+        return LaunchDecision::Stay(NoResume::TooOld);
     }
     let recent = record
         .resumes
@@ -126,6 +156,7 @@ pub fn after_launch(record: &IntentRecord, decision: LaunchDecision, now: i64) -
             resumes.push(now);
             IntentRecord {
                 recording: true,
+                confirmed_at: now,
                 resumes,
             }
         }
@@ -133,16 +164,11 @@ pub fn after_launch(record: &IntentRecord, decision: LaunchDecision, now: i64) -
         // of them, so the count is not forgotten by the refusal itself.
         LaunchDecision::Stay(NoResume::TooManyResumes) => IntentRecord {
             recording: false,
+            confirmed_at: 0,
             resumes: record.resumes.clone(),
         },
         LaunchDecision::Stay(_) => IntentRecord::default(),
     }
-}
-
-/// Whether a stop made while the app is `leaving` keeps the intent: it
-/// does when the stop is made for the user, not by them.
-pub fn stop_keeps_intent(leaving: Option<Leaving>) -> bool {
-    matches!(leaving, Some(Leaving::Installing | Leaving::SessionEnding))
 }
 
 #[derive(Debug)]
@@ -225,34 +251,68 @@ impl Intent {
         decision
     }
 
-    /// A recording the user asked for is running.
-    pub fn started(&self) {
+    /// A recording the user asked for is running. `now` in Unix seconds.
+    pub fn started(&self, now: i64) {
         let mut state = self.state();
         state.held = false;
         let next = IntentRecord {
             recording: true,
+            confirmed_at: now,
             resumes: state.record.resumes.clone(),
         };
         self.set(&mut state, next);
     }
 
-    /// A stop is about to be made while the app is `leaving`. Returns
-    /// whether the intent is kept; if so it is protected from
-    /// [`Self::idle`] at once, before the recorder goes idle.
-    pub fn before_stop(&self, leaving: Option<Leaving>) -> bool {
-        let keep = stop_keeps_intent(leaving);
-        if keep {
-            self.state().held = true;
+    /// The recording is still meant to run. Written at most every
+    /// [`CONFIRM_EVERY_SECS`], so the monitor can call it on every pass.
+    pub fn confirm(&self, now: i64) {
+        let mut state = self.state();
+        if !state.record.recording {
+            return;
         }
-        keep
+        let age = now - state.record.confirmed_at;
+        if (0..CONFIRM_EVERY_SECS).contains(&age) {
+            return;
+        }
+        let next = IntentRecord {
+            confirmed_at: now,
+            ..state.record.clone()
+        };
+        self.set(&mut state, next);
     }
 
-    /// The user's own stop, or their quit: the intent is over.
+    /// The recording is about to be sealed for the user because the app
+    /// is on its way out (an install, the end of the Windows session).
+    /// The intent stands, and is protected from [`Self::idle`] from now
+    /// on, before the recorder goes idle. Nothing is held when there is
+    /// no intent: the user's stop may have come first.
+    pub fn hold(&self, now: i64) {
+        let mut state = self.state();
+        if !state.record.recording {
+            return;
+        }
+        state.held = true;
+        let next = IntentRecord {
+            confirmed_at: now,
+            ..state.record.clone()
+        };
+        self.set(&mut state, next);
+    }
+
+    /// The app is not on its way out any more: an intent that stands is
+    /// again one that a recorder at rest ends ([`Self::idle`]).
+    pub fn released(&self) {
+        self.state().held = false;
+    }
+
+    /// The user's own stop, or their quit: the intent is over, held or
+    /// not.
     pub fn cleared(&self) {
         let mut state = self.state();
         state.held = false;
         let next = IntentRecord {
             recording: false,
+            confirmed_at: 0,
             resumes: state.record.resumes.clone(),
         };
         self.set(&mut state, next);
@@ -268,6 +328,7 @@ impl Intent {
         }
         let next = IntentRecord {
             recording: false,
+            confirmed_at: 0,
             resumes: state.record.resumes.clone(),
         };
         self.set(&mut state, next);
@@ -288,6 +349,7 @@ mod tests {
     fn recording(resumes: &[i64]) -> IntentRecord {
         IntentRecord {
             recording: true,
+            confirmed_at: NOW,
             resumes: resumes.to_vec(),
         }
     }
@@ -327,7 +389,7 @@ mod tests {
     fn a_launch_without_consent_drops_the_intent() {
         // Consent given later must not revive a recording from long ago.
         let dir = tempfile::tempdir().unwrap();
-        Intent::load(dir.path()).started();
+        Intent::load(dir.path()).started(NOW);
         let second = Intent::load(dir.path());
         assert!(second.recording());
         assert_eq!(
@@ -345,7 +407,7 @@ mod tests {
     #[test]
     fn resumes_that_keep_ending_the_app_stop_after_three() {
         let dir = tempfile::tempdir().unwrap();
-        Intent::load(dir.path()).started();
+        Intent::load(dir.path()).started(NOW);
         // Three launches a minute apart resume; none ends with a stop
         // (the app dies each time).
         for i in 0..MAX_RESUMES as i64 {
@@ -386,7 +448,7 @@ mod tests {
     #[test]
     fn the_launch_decides_once() {
         let dir = tempfile::tempdir().unwrap();
-        Intent::load(dir.path()).started();
+        Intent::load(dir.path()).started(NOW);
         let intent = Intent::load(dir.path());
         assert_eq!(intent.at_launch(true, NOW), LaunchDecision::Resume);
         assert_eq!(
@@ -397,34 +459,107 @@ mod tests {
 
     #[test]
     fn a_stop_by_the_user_clears_and_a_stop_for_the_user_keeps() {
-        assert!(!stop_keeps_intent(None));
-        assert!(!stop_keeps_intent(Some(Leaving::Quitting)));
-        assert!(stop_keeps_intent(Some(Leaving::Installing)));
-        assert!(stop_keeps_intent(Some(Leaving::SessionEnding)));
-
         let dir = tempfile::tempdir().unwrap();
         let intent = Intent::load(dir.path());
-        intent.started();
+        intent.started(NOW);
         // Sealed for an install: idle, but the intent stands, also when
         // the monitor looks.
-        assert!(intent.before_stop(Some(Leaving::Installing)));
+        intent.hold(NOW + 10);
         intent.idle();
         assert!(intent.recording());
         assert!(Intent::load(dir.path()).recording(), "and it is on disk");
         // The install was given up and the recording started again; now
         // the user stops it.
-        intent.started();
-        assert!(!intent.before_stop(None));
+        intent.started(NOW + 20);
         intent.cleared();
         assert!(!intent.recording());
         assert!(!Intent::load(dir.path()).recording());
     }
 
     #[test]
+    fn the_users_stop_ends_an_intent_that_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let intent = Intent::load(dir.path());
+        intent.started(NOW);
+        intent.hold(NOW);
+        // Stop, pressed while the app seals for an install or a shutdown.
+        intent.cleared();
+        assert!(!intent.recording());
+        assert!(!Intent::load(dir.path()).recording());
+        // A hold that comes after it holds nothing: there is no intent.
+        intent.hold(NOW);
+        assert!(!intent.recording());
+        assert!(!Intent::load(dir.path()).recording());
+    }
+
+    #[test]
+    fn an_intent_that_was_held_can_end_again_once_it_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let intent = Intent::load(dir.path());
+        intent.started(NOW);
+        intent.hold(NOW);
+        intent.idle();
+        assert!(intent.recording(), "held: the app is on its way out");
+        // The app stays after all and nothing records.
+        intent.released();
+        assert!(intent.recording(), "releasing alone decides nothing");
+        intent.idle();
+        assert!(!intent.recording());
+        assert!(!Intent::load(dir.path()).recording());
+    }
+
+    #[test]
+    fn an_old_intent_is_not_resumed() {
+        let mut record = recording(&[]);
+        record.confirmed_at = NOW - MAX_INTENT_AGE_SECS;
+        assert_eq!(launch_decision(&record, true, NOW), LaunchDecision::Resume);
+        record.confirmed_at = NOW - MAX_INTENT_AGE_SECS - 1;
+        assert_eq!(
+            launch_decision(&record, true, NOW),
+            LaunchDecision::Stay(NoResume::TooOld)
+        );
+        // It is dropped, not kept for a later launch.
+        assert_eq!(
+            after_launch(&record, LaunchDecision::Stay(NoResume::TooOld), NOW),
+            IntentRecord::default()
+        );
+        // A clock that was set back does not make a record old.
+        record.confirmed_at = NOW + 86_400;
+        assert_eq!(launch_decision(&record, true, NOW), LaunchDecision::Resume);
+        // A record that does not say when is old.
+        record.confirmed_at = 0;
+        assert_eq!(
+            launch_decision(&record, true, NOW),
+            LaunchDecision::Stay(NoResume::TooOld)
+        );
+    }
+
+    #[test]
+    fn a_running_recording_confirms_the_intent_about_once_an_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let intent = Intent::load(dir.path());
+        let on_disk = || Intent::load(dir.path()).state().record.confirmed_at;
+        // Nothing to confirm without an intent.
+        intent.confirm(NOW);
+        assert_eq!(on_disk(), 0);
+        intent.started(NOW);
+        intent.confirm(NOW + CONFIRM_EVERY_SECS - 1);
+        assert_eq!(on_disk(), NOW, "not written on every pass");
+        intent.confirm(NOW + CONFIRM_EVERY_SECS);
+        assert_eq!(on_disk(), NOW + CONFIRM_EVERY_SECS);
+        // A recording that ran for a month and was cut off a moment ago
+        // is not old.
+        let month = NOW + 30 * 86_400;
+        intent.confirm(month);
+        let next = Intent::load(dir.path());
+        assert_eq!(next.at_launch(true, month + 60), LaunchDecision::Resume);
+    }
+
+    #[test]
     fn a_recording_that_ended_on_its_own_takes_the_intent_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let intent = Intent::load(dir.path());
-        intent.started();
+        intent.started(NOW);
         intent.idle();
         assert!(!intent.recording());
         assert!(!Intent::load(dir.path()).recording());
@@ -439,11 +574,20 @@ mod tests {
         // default.
         std::fs::write(
             dir.path().join(INTENT_FILE),
-            br#"{"recording": true, "later": 1}"#,
+            format!(r#"{{"recording": true, "confirmed_at": {NOW}, "later": 1}}"#),
         )
         .unwrap();
         let intent = Intent::load(dir.path());
         assert!(intent.recording());
         assert_eq!(intent.at_launch(true, NOW), LaunchDecision::Resume);
+        // Without the time it was last confirmed the record is too old
+        // to act on.
+        std::fs::write(dir.path().join(INTENT_FILE), br#"{"recording": true}"#).unwrap();
+        let intent = Intent::load(dir.path());
+        assert_eq!(
+            intent.at_launch(true, NOW),
+            LaunchDecision::Stay(NoResume::TooOld)
+        );
+        assert!(!intent.recording());
     }
 }

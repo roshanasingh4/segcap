@@ -498,12 +498,16 @@ fn install_now(app: &AppHandle) -> CmdResult<()> {
             // also when the start was refused as busy (the data folder
             // or the server was changed and waits for a restart).
             Err(e) => {
-                let _ = app.emit(
-                    "error",
+                // Shown now or when a window next opens. The intent to
+                // record ended with it (`resume_after_install`): the
+                // next launch does not resume what the user is told
+                // here has stopped.
+                super::report_error(
+                    app,
                     segcap_app_engine::engine::EngineError {
                         code: "install".into(),
                         message: format!(
-                            "The recording that was stopped for the update could not be started again: {e}"
+                            "The recording that was stopped for the update could not be started again: {e} Press Record to start."
                         ),
                     },
                 );

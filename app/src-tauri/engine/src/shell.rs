@@ -510,7 +510,8 @@ pub fn tray_tooltip(status: &Status) -> String {
 /// time allowed here. A helper that is still running at the deadline is
 /// left behind; the process is about to exit.
 pub fn seal_before_quit<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duration) -> bool {
-    seal_before_install(engine, timeout).idle
+    // A quit is the user's own stop.
+    seal(engine, timeout, None).idle
 }
 
 /// How [`seal_before_install`] left the recorder.
@@ -531,7 +532,26 @@ pub struct Sealed {
 /// [`seal_before_quit`] for an install, which unlike a quit can be given
 /// up: also says whether the seal ended a recording, so that it can be
 /// started again then ([`resume_after_install`]).
+///
+/// The stop it makes is made for the user ([`Engine::stop_for`]): their
+/// wish to record stands.
 pub fn seal_before_install<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duration) -> Sealed {
+    seal(engine, timeout, Some(Leaving::Installing))
+}
+
+/// [`seal_before_install`] for the end of the Windows session, which can
+/// be called off like an install can be given up.
+pub fn seal_before_session_end<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duration) -> Sealed {
+    seal(engine, timeout, Some(Leaving::SessionEnding))
+}
+
+/// The seal. `stop_for`: why the app is leaving when the stop is made
+/// for the user; `None` when it is the user's own (a quit).
+fn seal<E: Engine + ?Sized>(
+    engine: &Arc<E>,
+    timeout: Duration,
+    stop_for: Option<Leaving>,
+) -> Sealed {
     let deadline = Instant::now() + timeout;
     let left = || deadline.saturating_duration_since(Instant::now());
     // The stop under way, if any: answers whether it was this seal's stop
@@ -564,10 +584,17 @@ pub fn seal_before_install<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duratio
                         // user stopped it first, for one); the loop sees
                         // where to. Only a stop that was accepted is
                         // this seal's doing.
-                        let stopped = engine.stop_recording();
+                        let stopped = match stop_for {
+                            Some(leaving) => engine.stop_for(leaving),
+                            None => engine.stop_recording(),
+                        };
                         if let Err(e @ EngineFailure::Internal(_)) = &stopped {
                             eprintln!("stop on quit failed: {e}");
                         }
+                        // Let go of the engine before answering: once
+                        // the seal has its answer, this thread holds
+                        // nothing of the engine any more.
+                        drop(engine);
                         let _ = done_tx.send(stopped.is_ok());
                     });
                 match spawned {
@@ -617,7 +644,27 @@ pub fn seal_before_install<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duratio
 /// An error means the recording did not start and nothing is recording:
 /// tell the user. A start that is refused because a recording is already
 /// running or starting is not one.
+///
+/// Either way the engine is told that the app stays
+/// ([`Engine::leaving_called_off`]): if nothing records after this, the
+/// wish to record that the seal had kept is over, and the next launch
+/// does not resume a recording the user was just told had ended.
 pub fn resume_after_install<E: Engine + ?Sized>(
+    engine: &E,
+    gate: &Arc<ExitGate>,
+    sealed: Sealed,
+) -> EngineResult<bool> {
+    // Quitting, or the next install or shutdown has begun: whoever closed
+    // the gate seals for itself, and what was kept stays kept for it.
+    if gate.leaving().is_some() {
+        return Ok(false);
+    }
+    let resumed = resume_what_was_sealed(engine, gate, sealed);
+    engine.leaving_called_off();
+    resumed
+}
+
+fn resume_what_was_sealed<E: Engine + ?Sized>(
     engine: &E,
     gate: &Arc<ExitGate>,
     sealed: Sealed,
@@ -626,8 +673,8 @@ pub fn resume_after_install<E: Engine + ?Sized>(
         return Ok(false);
     }
     match gate.enter_start() {
-        Ok(_permit) => match engine.start_recording() {
-            Ok(()) => Ok(true),
+        Ok(_permit) => match engine.resume_after_seal() {
+            Ok(resumed) => Ok(resumed),
             // Busy has two meanings. Someone else started a recording in
             // the meantime (the user, from the window): it is recording,
             // which is what was wanted. Or the start was refused although
