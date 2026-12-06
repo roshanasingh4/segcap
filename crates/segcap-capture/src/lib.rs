@@ -29,7 +29,7 @@
 //! - [`host`]: facts about the machine the tray app acts on (free disk
 //!   space, network cost and battery, autostart, sign-out, proxies,
 //!   priority, the recorder's own window).
-//! - [`bench`]: the overhead benchmark (`docs/benchmark.md`).
+//! - [`bench`](mod@bench): the overhead benchmark (`docs/benchmark.md`).
 //! - Binaries: `segcap-rec` (record from the command line, one JSON line
 //!   per sealed segment) and `segcap-bench`.
 
