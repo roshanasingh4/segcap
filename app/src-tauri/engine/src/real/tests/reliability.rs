@@ -1956,7 +1956,23 @@ fn uploads_wait_on_a_metered_connection_and_on_battery_and_say_why() {
     h.host.on_battery.store(false, Ordering::SeqCst);
     e.tick_now();
     assert_eq!(limits(&e), UploadLimits::default());
-    assert_eq!(e.status().uploads, crate::uploads::UploadsStatus::default());
+    // The fake server answers enrollment only, so the session recorded
+    // above is refused when the uploader registers it, which it does
+    // whether segment uploads wait or not. When that shows in the status
+    // depends on the uploader's thread: wait for it, then the status is
+    // exactly that refusal, with nothing waiting.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while e.status().uploads.refused_sessions == 0 {
+        assert!(Instant::now() < deadline, "the session was never refused");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        e.status().uploads,
+        crate::uploads::UploadsStatus {
+            refused_sessions: 1,
+            ..crate::uploads::UploadsStatus::default()
+        }
+    );
 }
 
 #[test]
