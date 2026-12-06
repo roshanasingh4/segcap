@@ -104,8 +104,17 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: e2e-windows
+      # The Chocolatey community feed fails now and then: three tries.
       - name: Install ffmpeg
-        run: choco install ffmpeg -y --no-progress
+        shell: pwsh
+        run: |
+          for ($i = 1; $i -le 3; $i++) {
+            choco install ffmpeg -y --no-progress
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Write-Output "choco install ffmpeg failed (attempt $i), retrying"
+            Start-Sleep -Seconds (20 * $i)
+          }
+          throw 'choco install ffmpeg failed three times'
       - name: Start Postgres
         shell: pwsh
         env:
