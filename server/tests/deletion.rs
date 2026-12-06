@@ -1289,8 +1289,8 @@ async fn a_step_that_hangs_is_stopped_at_the_step_limit_and_tried_again() {
     let Some(srv) = TestServer::start_with(TestOptions {
         deletion_lease: lease,
         deletion_step_limit: limit,
-        // A lock wait past the limit, so that the limit is what stops
-        // the step (the lock wait has its own test below).
+        // A lock wait past the limit pins the order: the limit stops the
+        // step, never the lock wait (which has its own test below).
         deletion_lock_wait: Duration::from_secs(30),
         ..Default::default()
     })
@@ -1424,14 +1424,22 @@ async fn a_step_held_up_by_a_lock_gives_up_and_leaves_nothing_waiting() {
 }
 
 /// A step stopped at its limit while a statement waits for a lock gives
-/// its connection back once the lock wait is over: repeated attempts do
-/// not pile up connections that wait for the same lock.
+/// its connection back once that statement reaches its statement
+/// timeout: repeated attempts do not pile up connections that wait for
+/// the same lock.
 #[tokio::test(flavor = "multi_thread")]
 async fn steps_stopped_at_their_limit_do_not_pile_up_connections() {
-    let lock_wait = Duration::from_millis(1500);
+    let limit = Duration::from_secs(1);
+    let statement_timeout = Duration::from_secs(2);
     let Some(srv) = TestServer::start_with(TestOptions {
-        deletion_step_limit: Duration::from_secs(1),
-        deletion_lock_wait: lock_wait,
+        deletion_step_limit: limit,
+        // Past the limit, so that the limit stops each step.
+        deletion_lock_wait: Duration::from_millis(1500),
+        // The bound on a lingering statement. The lock wait is not: it
+        // applies to each lock a statement waits for, and a statement
+        // can wait for the previous attempt's transaction first and then
+        // for the held row.
+        deletion_statement_timeout: statement_timeout,
         ..Default::default()
     })
     .await
@@ -1453,13 +1461,23 @@ async fn steps_stopped_at_their_limit_do_not_pile_up_connections() {
         most = most.max(waiting_for_a_lock(&srv).await);
         due_now(&srv, id).await;
     }
-    // A stopped step's statement still waits, for the rest of its lock
-    // wait at most, so with a wait of one and a half steps it can
-    // overlap the next attempt's: two at once, never more, however many
-    // attempts there are.
-    assert!(most <= 2, "{most} connections waited for the lock at once");
-    tokio::time::sleep(lock_wait + Duration::from_millis(500)).await;
-    assert_eq!(waiting_for_a_lock(&srv).await, 0);
+    // A waiting statement is at most 2 s old, and attempts start at least
+    // the 1 s limit apart: statements of at most three attempts can be
+    // waiting at once, however many attempts there are.
+    assert!(most <= 3, "{most} connections waited for the lock at once");
+    // And once the last one's statement timeout is over, none.
+    let deadline = std::time::Instant::now() + statement_timeout + Duration::from_secs(3);
+    loop {
+        let waiting = waiting_for_a_lock(&srv).await;
+        if waiting == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{waiting} still waiting"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     holder.commit().await.unwrap();
     srv.stop().await;
 }
