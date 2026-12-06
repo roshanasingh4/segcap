@@ -270,10 +270,7 @@ impl State {
         let foreground = match (seen, exe) {
             (Seen::None, _) => Foreground::None,
             (Seen::Secure, _) => Foreground::SecureDesktop,
-            (Seen::Window, Some(exe)) => Foreground::Window(WindowInfo {
-                exe,
-                title: &self.title,
-            }),
+            (Seen::Window, Some(exe)) => Foreground::Window(WindowInfo::new(exe, &self.title)),
             (Seen::Unknown, _) | (Seen::Window, None) => Foreground::Unknown,
         };
         self.redactor

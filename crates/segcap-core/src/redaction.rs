@@ -12,8 +12,12 @@
 //! - the blocklist always applies;
 //! - with `allow_only` set, an application that is not on the allow list
 //!   is treated like a blocked one;
-//! - a window whose application cannot be named is treated as blocked.
-//!   Nothing is recorded in the clear on a guess.
+//! - a window whose application cannot be named is treated as blocked;
+//! - a rule that depends on the window title counts as matching a
+//!   blocklist entry, and as not matching an allow list entry, while the
+//!   title cannot be read in full.
+//!
+//! Nothing is recorded in the clear on a guess.
 
 use serde::{Deserialize, Serialize};
 
@@ -56,30 +60,111 @@ impl AppRule {
     /// A rule written on one line: `program.exe`, or `program.exe:text`
     /// for only the windows whose title contains `text`. (A file name
     /// cannot contain a colon, so the first one separates the two.)
+    ///
+    /// A full path, as copied from a file manager, is reduced to its file
+    /// name: `"C:\Program Files\App\app.exe"` is the rule `app.exe`. The
+    /// colon after a drive letter is part of the path, not the separator.
     pub fn parse(line: &str) -> Self {
-        match line.split_once(':') {
-            Some((exe, title)) => Self::window(exe.trim(), title.trim()),
-            None => Self::app(line.trim()),
+        let line = line.trim();
+        // "Copy as path" puts the path in double quotes.
+        let (quoted, rest) = match line.strip_prefix('"') {
+            Some(inner) => match inner.split_once('"') {
+                Some((path, rest)) => (Some(path), rest),
+                None => (Some(inner), ""),
+            },
+            None => (None, line),
+        };
+        let (program, title) = match quoted {
+            Some(path) => (path, rest.trim_start().strip_prefix(':').unwrap_or(rest)),
+            None => {
+                let from = drive_prefix(rest);
+                match rest[from..].find(':') {
+                    Some(at) => (&rest[..from + at], &rest[from + at + 1..]),
+                    None => (rest, ""),
+                }
+            }
+        };
+        Self::window(file_name(program.trim()), title.trim())
+    }
+
+    /// The rule as it is stored and shown: trimmed, and with a path
+    /// reduced to its file name. A rule that was split at the colon of a
+    /// drive letter (`exe: "C"`, `title: "\Program Files\..."`) is put
+    /// back together first.
+    pub fn normalized(&self) -> Self {
+        let (exe, title) = (self.exe.trim(), self.title.trim());
+        let split_path =
+            exe.len() == 1 && drive_prefix(&format!("{exe}:{title}")) == 2 && !title.is_empty();
+        if split_path {
+            Self::parse(&format!("{exe}:{title}"))
+        } else {
+            Self::window(file_name(exe), title)
         }
     }
 
-    /// Does the rule name this window?
-    pub fn matches(&self, window: &WindowInfo<'_>) -> bool {
+    /// The rule on one line; [`AppRule::parse`] reads it back.
+    pub fn line(&self) -> String {
+        if self.title.is_empty() {
+            self.exe.clone()
+        } else {
+            format!("{}:{}", self.exe, self.title)
+        }
+    }
+
+    fn exe_matches(&self, window: &WindowInfo<'_>) -> bool {
         let exe = window.exe.trim().to_lowercase();
-        if exe.is_empty() {
-            return false;
-        }
         let pattern = self.exe.trim().to_lowercase();
+        if exe.is_empty() || pattern.is_empty() {
+            return false;
+        }
+        glob(&pattern, &exe)
+            || (!pattern.ends_with(".exe") && glob(&format!("{pattern}.exe"), &exe))
+    }
+
+    /// Whether the rule names this window, as far as that can be known.
+    fn judge(&self, window: &WindowInfo<'_>) -> RuleMatch {
+        if !self.exe_matches(window) {
+            return RuleMatch::No;
+        }
+        let pattern = self.title.trim().to_lowercase();
         if pattern.is_empty() {
-            return false;
+            return RuleMatch::Yes;
         }
-        let exe_matches = glob(&pattern, &exe)
-            || (!pattern.ends_with(".exe") && glob(&format!("{pattern}.exe"), &exe));
-        if !exe_matches {
-            return false;
+        let pattern = format!("*{pattern}*");
+        // The window's own title and that of the window that owns it: a
+        // dialog belongs to the window it was opened from. A title that
+        // is empty says nothing (it may also have failed to be read).
+        let mut known = [Some(window.title), window.owner_title]
+            .into_iter()
+            .flatten()
+            .filter(|t| !t.trim().is_empty())
+            .peekable();
+        if known.peek().is_none() {
+            return RuleMatch::Unsure;
         }
-        let title = self.title.trim().to_lowercase();
-        title.is_empty() || glob(&format!("*{title}*"), &window.title.to_lowercase())
+        if known.any(|t| glob(&pattern, &t.to_lowercase())) {
+            // Text that is in the part that was read is in the whole.
+            RuleMatch::Yes
+        } else if window.title_cut {
+            RuleMatch::Unsure
+        } else {
+            RuleMatch::No
+        }
+    }
+
+    /// Does the rule name this window? Only true when that is known: a
+    /// rule with a title pattern does not match a window whose title
+    /// could not be read. This is what an allow list asks.
+    pub fn matches(&self, window: &WindowInfo<'_>) -> bool {
+        self.judge(window) == RuleMatch::Yes
+    }
+
+    /// Does the rule keep this window from being recorded? True as well
+    /// when the rule depends on the title and the title is not known in
+    /// full (it is empty, could not be read or was cut short): a window
+    /// is not shown on the guess that its title would not have matched.
+    pub fn blocks(&self, window: &WindowInfo<'_>) -> bool {
+        self.judge(window) != RuleMatch::No
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -110,6 +195,44 @@ impl AppRule {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleMatch {
+    No,
+    Yes,
+    /// The program matches; whether the title does cannot be told.
+    Unsure,
+}
+
+/// Length of a leading `C:` that is followed by a path separator.
+fn drive_prefix(text: &str) -> usize {
+    let b = text.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && is_separator(b[2]);
+    if drive {
+        2
+    } else {
+        0
+    }
+}
+
+fn is_separator(b: u8) -> bool {
+    b == b'\\' || b == b'/'
+}
+
+/// What follows the last path separator; the text itself when it has none.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path).trim()
+}
+
+/// The process that shows the windows of packaged ("Store") applications
+/// on their behalf. Its name says nothing about which application is in
+/// the window; see [`RedactionRules::verdict`].
+pub const APP_FRAME_HOST: &str = "ApplicationFrameHost.exe";
+
+/// Whether `exe` is [`APP_FRAME_HOST`].
+pub fn is_app_frame_host(exe: &str) -> bool {
+    exe.trim().eq_ignore_ascii_case(APP_FRAME_HOST)
 }
 
 /// `pattern` against the whole of `text`; `*` matches any run of
@@ -192,9 +315,30 @@ pub fn default_blocklist() -> Vec<AppRule> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowInfo<'a> {
     /// File name of the owning process's executable; empty when it could
-    /// not be read.
+    /// not be read. For a window of a packaged application, the
+    /// application's own executable when it could be found, otherwise
+    /// [`APP_FRAME_HOST`].
     pub exe: &'a str,
+    /// Empty when the window has no title or it could not be read.
     pub title: &'a str,
+    /// A title given here is only the beginning of the real one.
+    pub title_cut: bool,
+    /// Title of the window that owns this one (the root of the owner
+    /// chain), when it has an owner in the same process: a dialog is
+    /// judged by the window it belongs to as well.
+    pub owner_title: Option<&'a str>,
+}
+
+impl<'a> WindowInfo<'a> {
+    /// A window without an owner whose whole title is known.
+    pub fn new(exe: &'a str, title: &'a str) -> Self {
+        Self {
+            exe,
+            title,
+            title_cut: false,
+            owner_title: None,
+        }
+    }
 }
 
 /// Why something is redacted. Written into `redaction_started` and
@@ -275,29 +419,58 @@ impl RedactionRules {
         let Some(window) = window.filter(|w| !w.exe.trim().is_empty()) else {
             return Some(RedactionReason::UnknownApp);
         };
-        if self.blocklist.iter().any(|r| r.matches(window)) {
+        if self.blocklist.iter().any(|r| r.blocks(window)) {
             return Some(RedactionReason::BlockedApp);
         }
-        if self.allow_only && !self.allowlist.iter().any(|r| r.matches(window)) {
-            return Some(RedactionReason::NotAllowedApp);
+        if self.allow_only {
+            // The frame host shows every packaged application. Allowing
+            // it by name would allow all of them, so it is never enough:
+            // the application behind it has to be found and listed.
+            if is_app_frame_host(window.exe) || !self.allowlist.iter().any(|r| r.matches(window)) {
+                return Some(RedactionReason::NotAllowedApp);
+            }
         }
         None
     }
 
-    /// Trim every rule and drop exact repeats (ignoring letter case),
-    /// keeping the first.
+    /// Bring every rule into its stored form (see
+    /// [`AppRule::normalized`]) and drop exact repeats (ignoring letter
+    /// case), keeping the first.
     pub fn normalized(mut self) -> Self {
         fn tidy(list: &mut Vec<AppRule>) {
             let mut seen = std::collections::BTreeSet::new();
             list.retain_mut(|r| {
-                r.exe = r.exe.trim().to_string();
-                r.title = r.title.trim().to_string();
+                *r = r.normalized();
                 seen.insert((r.exe.to_lowercase(), r.title.to_lowercase()))
             });
         }
         tidy(&mut self.blocklist);
         tidy(&mut self.allowlist);
         self
+    }
+
+    /// Rules that can be used, made from ones that may not be: every
+    /// rule that is not valid is dropped and returned (as the line a user
+    /// would have written), lists that are too long are cut, and
+    /// everything else is kept. In particular `allow_only` stays on, even
+    /// when its list ends up empty and nothing is recorded: a damaged
+    /// rule never makes the recorder show more than it was told to.
+    pub fn repaired(self) -> (Self, Vec<String>) {
+        let mut rules = self.normalized();
+        let mut dropped = Vec::new();
+        for list in [&mut rules.blocklist, &mut rules.allowlist] {
+            list.retain(|r| {
+                let ok = r.validate().is_ok();
+                if !ok {
+                    dropped.push(r.line());
+                }
+                ok
+            });
+            for r in list.drain(MAX_RULES.min(list.len())..) {
+                dropped.push(r.line());
+            }
+        }
+        (rules, dropped)
     }
 
     /// One sentence for the user when the rules cannot be used.
@@ -328,7 +501,7 @@ mod tests {
     use super::*;
 
     fn win<'a>(exe: &'a str, title: &'a str) -> WindowInfo<'a> {
-        WindowInfo { exe, title }
+        WindowInfo::new(exe, title)
     }
 
     #[test]
@@ -343,6 +516,278 @@ mod tests {
             AppRule::parse("app.exe:a: b"),
             AppRule::window("app.exe", "a: b")
         );
+    }
+
+    #[test]
+    fn a_pasted_path_becomes_a_rule_for_its_file_name() {
+        let one = AppRule::app("1Password.exe");
+        for line in [
+            r"C:\Program Files\1Password\app\8\1Password.exe",
+            r#""C:\Program Files\1Password\app\8\1Password.exe""#,
+            r#"  "C:\Program Files\1Password\app\8\1Password.exe"  "#,
+            "C:/Program Files/1Password/app/8/1Password.exe",
+            r"\\server\share\tools\1Password.exe",
+            r"..\app\1Password.exe",
+            r"d:\1Password.exe",
+        ] {
+            let rule = AppRule::parse(line);
+            assert_eq!(rule, one, "{line}");
+            assert!(rule.matches(&win("1password.exe", "")), "{line}");
+            let rules = RedactionRules {
+                blocklist: vec![rule],
+                ..RedactionRules::default()
+            };
+            assert!(rules.validate().is_ok(), "{line}");
+        }
+        // The title part still follows the first colon after the path.
+        assert_eq!(
+            AppRule::parse(r"C:\Apps\msedge.exe: [InPrivate]"),
+            AppRule::window("msedge.exe", "[InPrivate]")
+        );
+        assert_eq!(
+            AppRule::parse(r#""C:\Apps\msedge.exe":a: b"#),
+            AppRule::window("msedge.exe", "a: b")
+        );
+        // A title may contain what looks like a path.
+        assert_eq!(
+            AppRule::parse(r"notepad.exe:C:\notes\todo.txt"),
+            AppRule::window("notepad.exe", r"C:\notes\todo.txt")
+        );
+        // A path that names no file is refused, not stored.
+        for line in [r"C:\Program Files\App\", "C:/", r#""""#] {
+            let rules = RedactionRules {
+                blocklist: vec![AppRule::parse(line)],
+                ..RedactionRules::default()
+            };
+            assert!(rules.validate().is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_rule_that_was_split_at_a_drive_letter_is_put_back_together() {
+        // What an earlier parser made of a pasted path.
+        let broken = AppRule::window("C", r"\Program Files\1Password\app\8\1Password.exe");
+        assert_eq!(broken.normalized(), AppRule::app("1Password.exe"));
+        let stored = AppRule::app(r"C:\Tools\KeePass.exe");
+        assert_eq!(stored.normalized(), AppRule::app("KeePass.exe"));
+        let rules = RedactionRules {
+            blocklist: vec![broken, stored],
+            allow_only: false,
+            allowlist: Vec::new(),
+        }
+        .normalized();
+        assert_eq!(
+            rules.blocklist,
+            vec![AppRule::app("1Password.exe"), AppRule::app("KeePass.exe")]
+        );
+        assert!(rules.validate().is_ok());
+        // Ordinary rules are left alone, whatever their title says.
+        for rule in [
+            AppRule::app("c.exe"),
+            AppRule::window("c", "notes"),
+            AppRule::window("cmd.exe", r"\\server"),
+            AppRule::window("app.exe", "a: b"),
+        ] {
+            assert_eq!(rule.normalized(), rule);
+            assert_eq!(AppRule::parse(&rule.line()), rule);
+        }
+    }
+
+    #[test]
+    fn a_title_that_is_not_known_in_full_blocks_and_does_not_allow() {
+        let rule = AppRule::window("msedge.exe", "[InPrivate]");
+        let long = "x".repeat(600);
+        let cut = WindowInfo {
+            title_cut: true,
+            ..win("msedge.exe", &long)
+        };
+        assert!(rule.blocks(&cut));
+        assert!(!rule.matches(&cut));
+        // Empty: no title, or it could not be read.
+        let empty = win("msedge.exe", "");
+        assert!(rule.blocks(&empty));
+        assert!(!rule.matches(&empty));
+        // A whole title that does not match is known not to.
+        let whole = win("msedge.exe", &long);
+        assert!(!rule.blocks(&whole));
+        // What was read already matches: the rest cannot change that.
+        let seen = WindowInfo {
+            title_cut: true,
+            ..win("msedge.exe", "Mail - [InPrivate] - Micro")
+        };
+        assert!(rule.blocks(&seen));
+        assert!(rule.matches(&seen));
+        // Another program is not touched, and neither is a rule without
+        // a title pattern.
+        assert!(!rule.blocks(&win("chrome.exe", "")));
+        assert!(AppRule::app("msedge.exe").matches(&empty));
+
+        // The built-in rules for private windows hold for a long title.
+        let rules = RedactionRules::default();
+        assert_eq!(rules.verdict(Some(&cut)), Some(RedactionReason::BlockedApp));
+        assert_eq!(
+            rules.verdict(Some(&WindowInfo {
+                title_cut: true,
+                ..win("firefox.exe", &long)
+            })),
+            Some(RedactionReason::BlockedApp)
+        );
+        assert_eq!(rules.verdict(Some(&whole)), None);
+        assert_eq!(
+            rules.verdict(Some(&WindowInfo {
+                title_cut: true,
+                ..win("notepad.exe", &long)
+            })),
+            None
+        );
+        // In allow-list mode the same doubt keeps the window out.
+        let allow = RedactionRules {
+            blocklist: Vec::new(),
+            allow_only: true,
+            allowlist: vec![AppRule::window("chrome.exe", "Tutorial")],
+        };
+        assert_eq!(
+            allow.verdict(Some(&WindowInfo {
+                title_cut: true,
+                ..win("chrome.exe", &long)
+            })),
+            Some(RedactionReason::NotAllowedApp)
+        );
+        assert_eq!(
+            allow.verdict(Some(&win("chrome.exe", ""))),
+            Some(RedactionReason::NotAllowedApp)
+        );
+    }
+
+    #[test]
+    fn a_dialog_is_judged_by_the_window_that_owns_it_as_well() {
+        let rule = AppRule::window("msedge.exe", "[InPrivate]");
+        let owned = |title, owner| WindowInfo {
+            owner_title: Some(owner),
+            ..win("msedge.exe", title)
+        };
+        assert!(rule.blocks(&owned("Save As", "Bank - [InPrivate] - Microsoft Edge")));
+        assert!(!rule.blocks(&owned("Save As", "News - Microsoft Edge")));
+        // A popup without a title of its own goes by its owner.
+        assert!(rule.blocks(&owned("", "Bank - [InPrivate] - Microsoft Edge")));
+        assert!(!rule.blocks(&owned("", "News - Microsoft Edge")));
+        // An owner without a title says nothing.
+        assert!(!rule.blocks(&owned("Save As", "")));
+        assert!(rule.blocks(&owned("", "")));
+        let rules = RedactionRules::default();
+        assert_eq!(
+            rules.verdict(Some(&owned("Save As", "x - [InPrivate] - Microsoft Edge"))),
+            Some(RedactionReason::BlockedApp)
+        );
+        // An allow list entry for a window covers its dialogs.
+        let allow = RedactionRules {
+            blocklist: Vec::new(),
+            allow_only: true,
+            allowlist: vec![AppRule::window("msedge.exe", "Tutorial")],
+        };
+        assert_eq!(
+            allow.verdict(Some(&owned("Save As", "Tutorial - Microsoft Edge"))),
+            None
+        );
+        assert_eq!(
+            allow.verdict(Some(&owned("Save As", "Mail - Microsoft Edge"))),
+            Some(RedactionReason::NotAllowedApp)
+        );
+    }
+
+    #[test]
+    fn the_frame_host_of_packaged_apps_never_allows_them_by_itself() {
+        let host = win("ApplicationFrameHost.exe", "Calculator");
+        let allow = RedactionRules {
+            blocklist: Vec::new(),
+            allow_only: true,
+            allowlist: vec![
+                AppRule::app("ApplicationFrameHost.exe"),
+                AppRule::app("*"),
+                AppRule::app("CalculatorApp.exe"),
+            ],
+        };
+        assert_eq!(
+            allow.verdict(Some(&host)),
+            Some(RedactionReason::NotAllowedApp)
+        );
+        assert_eq!(
+            allow.verdict(Some(&win("APPLICATIONFRAMEHOST.EXE", "Mail"))),
+            Some(RedactionReason::NotAllowedApp)
+        );
+        // Once the application behind the frame is known it is judged
+        // like any other.
+        assert_eq!(
+            allow.verdict(Some(&win("CalculatorApp.exe", "Calculator"))),
+            None
+        );
+        // Without the mode the host is an ordinary program, and can be
+        // blocked by name or by title.
+        let open = RedactionRules {
+            blocklist: vec![AppRule::window("ApplicationFrameHost.exe", "Mail")],
+            allow_only: false,
+            allowlist: Vec::new(),
+        };
+        assert_eq!(open.verdict(Some(&host)), None);
+        assert_eq!(
+            open.verdict(Some(&win("ApplicationFrameHost.exe", "Inbox - Mail"))),
+            Some(RedactionReason::BlockedApp)
+        );
+        assert!(is_app_frame_host(" applicationframehost.exe "));
+        assert!(!is_app_frame_host("explorer.exe"));
+    }
+
+    #[test]
+    fn repair_drops_only_what_is_invalid_and_never_opens_up() {
+        let rules = RedactionRules {
+            blocklist: vec![
+                AppRule::app("KeePass.exe"),
+                AppRule::app("*"),
+                AppRule::app(r"C:\Tools\Vault.exe"),
+                AppRule::app(""),
+            ],
+            allow_only: true,
+            allowlist: vec![AppRule::app("a\u{7}.exe"), AppRule::app("Resolve.exe")],
+        };
+        let (fixed, dropped) = rules.repaired();
+        assert_eq!(
+            fixed.blocklist,
+            vec![AppRule::app("KeePass.exe"), AppRule::app("Vault.exe")]
+        );
+        assert!(fixed.allow_only);
+        assert_eq!(fixed.allowlist, vec![AppRule::app("Resolve.exe")]);
+        assert_eq!(dropped, vec!["*", "", "a\u{7}.exe"]);
+        assert!(fixed.validate().is_ok());
+
+        // The only allowed program was the invalid one: the mode stays
+        // on, and with an empty list nothing is recorded.
+        let (fixed, dropped) = RedactionRules {
+            blocklist: Vec::new(),
+            allow_only: true,
+            allowlist: vec![AppRule::app("*")],
+        }
+        .repaired();
+        assert!(fixed.allow_only);
+        assert!(fixed.allowlist.is_empty());
+        assert_eq!(dropped, vec!["*"]);
+        assert_eq!(
+            fixed.verdict(Some(&win("notepad.exe", "x"))),
+            Some(RedactionReason::NotAllowedApp)
+        );
+
+        // Valid rules come back as they were.
+        let (same, dropped) = RedactionRules::default().repaired();
+        assert_eq!(same, RedactionRules::default());
+        assert!(dropped.is_empty());
+        let (cut, dropped) = RedactionRules {
+            blocklist: (0..MAX_RULES + 3)
+                .map(|i| AppRule::app(&format!("a{i}.exe")))
+                .collect(),
+            ..RedactionRules::default()
+        }
+        .repaired();
+        assert_eq!(cut.blocklist.len(), MAX_RULES);
+        assert_eq!(dropped.len(), 3);
     }
 
     #[test]

@@ -628,17 +628,11 @@ mod tests {
     const SECRET_TITLE: &str = "Vault of Anna - 1Password";
 
     fn editor() -> Foreground<'static> {
-        Foreground::Window(WindowInfo {
-            exe: "Resolve.exe",
-            title: "Project 7",
-        })
+        Foreground::Window(WindowInfo::new("Resolve.exe", "Project 7"))
     }
 
     fn vault() -> Foreground<'static> {
-        Foreground::Window(WindowInfo {
-            exe: "1Password.exe",
-            title: SECRET_TITLE,
-        })
+        Foreground::Window(WindowInfo::new("1Password.exe", SECRET_TITLE))
     }
 
     fn started(reason: RedactionReason) -> InputEventKind {
@@ -820,10 +814,7 @@ mod tests {
         r.observe_foreground(100, Foreground::Unknown, true, &mut out);
         assert_eq!(kinds(&out), vec![started(RedactionReason::UnknownApp)]);
         // A window whose process cannot be read is no better.
-        let nameless = Foreground::Window(WindowInfo {
-            exe: "",
-            title: "Something",
-        });
+        let nameless = Foreground::Window(WindowInfo::new("", "Something"));
         r.observe_foreground(110, nameless, true, &mut out);
         assert_eq!(out.len(), 1);
         // Once it is known to be a blocked one, the reason follows.
@@ -919,10 +910,7 @@ mod tests {
         let mut out = Vec::new();
         r.observe_foreground(0, editor(), true, &mut out);
         assert!(out.is_empty());
-        let browser = Foreground::Window(WindowInfo {
-            exe: "chrome.exe",
-            title: "Mail",
-        });
+        let browser = Foreground::Window(WindowInfo::new("chrome.exe", "Mail"));
         r.observe_foreground(10, browser, true, &mut out);
         r.observe_foreground(20, vault(), true, &mut out);
         r.observe_foreground(30, editor(), true, &mut out);
