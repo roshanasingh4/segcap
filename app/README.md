@@ -280,8 +280,16 @@ The proxy is chosen per request, in this order:
    used.
 2. Windows "Use setup script" (PAC) and "Automatically detect settings"
    (WPAD). WinHTTP evaluates them (`WinHttpGetProxyForUrl`), once per
-   host, cached for five minutes. Only the scheme, host and port are
-   passed to the script, never the path of a presigned URL.
+   host, cached for five minutes (a lookup that failed, for one minute).
+   The lookup runs on a blocking thread before the request is sent, never
+   on the async runtime, and requests to one host that arrive together
+   share it. The script is asked without the user's Windows credentials
+   first, and with them only if the server holding it asks for a sign-in.
+   A script that answers `DIRECT` means a direct connection, even with a
+   manual proxy configured; only when there is no answer at all (the
+   script cannot be found, fetched or run) is the manual proxy used. Only
+   the scheme, host and port are passed to the script, never the path of
+   a presigned URL.
 3. Windows "Use a proxy server", including per-protocol entries
    (`http=...;https=...`) and the exception list (`*.corp.example`,
    `10.*`, `<local>`).
@@ -712,7 +720,12 @@ Windows build for this change:
   work, and requests to object storage take the proxy the script gives
   for that host. `WinHttpGetProxyForUrl` has not been run here; how long
   it blocks on a network without WPAD is not known (the answer is cached
-  for five minutes per host). A proxy that wants NTLM gives the sign-in
+  for five minutes per host, a failure for one minute, and the lookup
+  runs off the async runtime). A script that returns `DIRECT` for the
+  server with a manual proxy also set: requests go direct. A script on a
+  server that asks for Windows sign-in: the lookup succeeds on the second
+  try, and a script URL that does not exist is asked once, without
+  credentials. A proxy that wants NTLM gives the sign-in
   message. Behind an HTTPS inspecting proxy whose root is in the Windows
   store uploads work; with the root missing the error names the
   certificate.

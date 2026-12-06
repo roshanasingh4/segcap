@@ -33,18 +33,43 @@ pub fn user_settings() -> UserProxySettings {
     imp::user_settings()
 }
 
+/// What automatic configuration says about one URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoProxyAnswer {
+    /// Go through one of these: `host:port`, several separated by `;`.
+    Proxy(String),
+    /// The script (or the detected configuration) says to connect
+    /// directly.
+    Direct,
+    /// No answer: the script could not be found, fetched or run.
+    Failed,
+}
+
 /// Asks WinHTTP which proxy the setup script (`pac_url`) or automatic
-/// detection gives for `url`. Returns the proxy list (`host:port`,
-/// several separated by `;`), or `None` when the answer is a direct
-/// connection or the script could not be found or run. Blocks while
-/// WinHTTP works. Always `None` on other platforms.
-pub fn auto_proxy_for(url: &str, pac_url: Option<&str>, auto_detect: bool) -> Option<String> {
+/// detection gives for `url`. Blocks while WinHTTP works, which can be
+/// seconds (it may look for and download the script): call it from a
+/// thread that may block, and keep the answer for a while. Always
+/// [`AutoProxyAnswer::Failed`] on other platforms.
+///
+/// The script is first asked for without the user's Windows credentials.
+/// Only if the server that holds it answers that a sign-in is needed
+/// (`ERROR_WINHTTP_LOGIN_FAILURE`) is it asked again with them; any other
+/// failure is final.
+pub fn auto_proxy_for(url: &str, pac_url: Option<&str>, auto_detect: bool) -> AutoProxyAnswer {
     imp::auto_proxy_for(url, pac_url, auto_detect)
+}
+
+/// Whether a failed lookup is tried again with the user's credentials:
+/// only when the failure was the sign-in itself.
+pub fn retry_with_logon(win32_error: u32) -> bool {
+    /// `ERROR_WINHTTP_LOGIN_FAILURE`.
+    const LOGIN_FAILURE: u32 = 12015;
+    win32_error == LOGIN_FAILURE
 }
 
 #[cfg(windows)]
 mod imp {
-    use super::UserProxySettings;
+    use super::{retry_with_logon, AutoProxyAnswer, UserProxySettings};
     use std::ffi::c_void;
     use windows::core::{w, BOOL, HSTRING, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
@@ -89,9 +114,9 @@ mod imp {
         }
     }
 
-    pub fn auto_proxy_for(url: &str, pac_url: Option<&str>, auto_detect: bool) -> Option<String> {
+    pub fn auto_proxy_for(url: &str, pac_url: Option<&str>, auto_detect: bool) -> AutoProxyAnswer {
         if pac_url.is_none() && !auto_detect {
-            return None;
+            return AutoProxyAnswer::Failed;
         }
         let url = HSTRING::from(url);
         let pac = pac_url.map(HSTRING::from);
@@ -106,11 +131,12 @@ mod imp {
                 0,
             );
             if session.is_null() {
-                return None;
+                return AutoProxyAnswer::Failed;
             }
-            let mut answer = None;
+            let mut answer = AutoProxyAnswer::Failed;
             // First without sending the user's Windows credentials to
-            // whoever serves the script; only if that fails, with them.
+            // whoever serves the script; with them only if that server
+            // asked for a sign-in.
             for logon in [false, true] {
                 let mut options = WINHTTP_AUTOPROXY_OPTIONS {
                     fAutoLogonIfChallenged: BOOL::from(logon),
@@ -126,11 +152,23 @@ mod imp {
                     options.lpszAutoConfigUrl = PCWSTR(pac.as_ptr());
                 }
                 let mut info = WINHTTP_PROXY_INFO::default();
-                if WinHttpGetProxyForUrl(session, &url, &mut options, &mut info).is_ok() {
-                    let proxy = take(info.lpszProxy);
-                    let _ = take(info.lpszProxyBypass);
-                    answer = proxy;
-                    break;
+                match WinHttpGetProxyForUrl(session, &url, &mut options, &mut info) {
+                    Ok(()) => {
+                        let proxy = take(info.lpszProxy);
+                        let _ = take(info.lpszProxyBypass);
+                        // A script that returns "DIRECT" succeeds with
+                        // no proxy: that is an answer, not a failure.
+                        answer = match proxy.filter(|list| !list.trim().is_empty()) {
+                            Some(list) if info.dwAccessType != WINHTTP_ACCESS_TYPE_NO_PROXY => {
+                                AutoProxyAnswer::Proxy(list)
+                            }
+                            _ => AutoProxyAnswer::Direct,
+                        };
+                        break;
+                    }
+                    // The Win32 code is the low word of the HRESULT.
+                    Err(e) if !logon && retry_with_logon((e.code().0 as u32) & 0xFFFF) => {}
+                    Err(_) => break,
                 }
             }
             let _ = WinHttpCloseHandle(session);
@@ -151,8 +189,8 @@ mod imp {
         _url: &str,
         _pac_url: Option<&str>,
         _auto_detect: bool,
-    ) -> Option<String> {
-        None
+    ) -> super::AutoProxyAnswer {
+        super::AutoProxyAnswer::Failed
     }
 }
 
@@ -165,7 +203,17 @@ mod tests {
         assert_eq!(user_settings(), UserProxySettings::default());
         assert_eq!(
             auto_proxy_for("https://example.com/", Some("http://wpad/x.pac"), true),
-            None
+            AutoProxyAnswer::Failed
         );
+    }
+
+    #[test]
+    fn credentials_are_only_sent_after_a_login_failure() {
+        // ERROR_WINHTTP_LOGIN_FAILURE.
+        assert!(retry_with_logon(12015));
+        // Not found, timed out, bad script, no WPAD: final.
+        for other in [0, 12002, 12007, 12029, 12166, 12167, 12180] {
+            assert!(!retry_with_logon(other), "{other}");
+        }
     }
 }

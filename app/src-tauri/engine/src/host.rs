@@ -67,7 +67,13 @@ impl Host for SystemHost {
             let pac = system.pac_url.clone();
             let detect = system.auto_detect;
             Some(Arc::new(move |url: &str| {
-                segcap_capture::host::proxy::auto_proxy_for(url, pac.as_deref(), detect)
+                use segcap_capture::host::proxy::{auto_proxy_for, AutoProxyAnswer};
+                use segcap_uploader::proxy::AutoAnswer;
+                match auto_proxy_for(url, pac.as_deref(), detect) {
+                    AutoProxyAnswer::Proxy(list) => AutoAnswer::Proxy(list),
+                    AutoProxyAnswer::Direct => AutoAnswer::Direct,
+                    AutoProxyAnswer::Failed => AutoAnswer::Failed,
+                }
             }))
         } else {
             None

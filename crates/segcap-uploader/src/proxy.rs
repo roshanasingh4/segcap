@@ -14,17 +14,28 @@
 //!    PAC script itself; on Windows it asks WinHTTP, which can, once per
 //!    host and again every few minutes ([`AUTO_TTL`]). The engine hands
 //!    that in as an [`AutoProxy`]. Where there is none (other platforms),
-//!    a PAC setting is reported as not supported.
+//!    a PAC setting is reported as not supported. The script's answer
+//!    is final when there is one: "DIRECT" means a direct connection,
+//!    not the manual proxy.
 //! 3. Windows' manual proxy ("Use a proxy server"), with its exception
-//!    list, as the Internet Options or Settings page stores them.
+//!    list, as the Internet Options or Settings page stores them. Also
+//!    used when automatic configuration gave no answer at all (the
+//!    script could not be fetched or run), as Windows does.
 //! 4. No proxy.
+//!
+//! Asking automatic configuration can take seconds. It is never done on
+//! a thread of the async runtime: a request waits for the answer in
+//! [`prepare`], which asks on a blocking thread, and the per-request
+//! choice afterwards only reads what is known ([`ProxyPlan::route_known`]).
+//! Requests to the same host that arrive together share one lookup, and
+//! a lookup that failed is remembered too, for [`AUTO_FAILED_TTL`].
 //!
 //! What works through a proxy: `http://` proxies (HTTPS requests are
 //! tunnelled with `CONNECT`) and `https://` proxies, with no sign-in or
 //! with a user and password in the proxy URL (basic). What does not:
 //! SOCKS proxies (ignored, and said so), and proxies that want NTLM or
 //! Kerberos sign-in (the proxy answers 407; see
-//! [`crate::client::ApiError::explain`]).
+//! [`crate::client::ApiError::problem`]).
 //!
 //! Requests to this machine itself (`localhost`, `127.0.0.0/8`, `::1`)
 //! never go through a proxy.
@@ -64,11 +75,60 @@ impl SystemProxy {
     }
 }
 
+/// How long a failed lookup is remembered: shorter, so a network that
+/// comes up (a VPN, a docking station) is noticed soon.
+pub const AUTO_FAILED_TTL: Duration = Duration::from_secs(60);
+
+/// What automatic configuration says about one URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoAnswer {
+    /// A proxy list as WinHTTP returns it: `host:port`, several
+    /// separated by `;`.
+    Proxy(String),
+    /// Connect directly: the script said so.
+    Direct,
+    /// The system could not tell: no script was found, or it could not
+    /// be fetched or run.
+    Failed,
+}
+
 /// Asks the system which proxy automatic configuration gives for a URL.
-/// The answer is a proxy list as WinHTTP returns it (`host:port`, several
-/// separated by `;`), or `None` for a direct connection or when the
-/// system could not tell.
-pub type AutoProxy = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// May block for seconds.
+pub type AutoProxy = Arc<dyn Fn(&str) -> AutoAnswer + Send + Sync>;
+
+/// What is known about one host from automatic configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AutoRoute {
+    Proxy(Url),
+    Direct,
+    /// No usable answer: the manual proxy decides.
+    Failed,
+}
+
+impl AutoRoute {
+    fn ttl(&self) -> Duration {
+        match self {
+            Self::Failed => AUTO_FAILED_TTL,
+            _ => AUTO_TTL,
+        }
+    }
+}
+
+/// What automatic configuration's answer means for a request with
+/// `scheme`. A list with nothing usable in it (only SOCKS, say) counts
+/// as no answer.
+fn auto_route_of(answer: AutoAnswer, scheme: &str) -> AutoRoute {
+    match answer {
+        AutoAnswer::Direct => AutoRoute::Direct,
+        AutoAnswer::Failed => AutoRoute::Failed,
+        AutoAnswer::Proxy(list) => {
+            match windows_proxy_for(&list, scheme, "automatic configuration", &mut Vec::new()) {
+                Some(proxy) => AutoRoute::Proxy(proxy),
+                None => AutoRoute::Failed,
+            }
+        }
+    }
+}
 
 /// Something in the settings that is not supported and was left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,7 +184,13 @@ pub struct ProxyPlan {
     system_http: Option<Url>,
     bypass: Vec<String>,
     auto: Option<AutoProxy>,
-    auto_cache: Mutex<HashMap<String, (Instant, Option<Url>)>>,
+    auto_cache: Mutex<HashMap<String, (Instant, AutoRoute)>>,
+    /// One lock per host that is being asked about: requests that arrive
+    /// together wait for the one lookup instead of each starting its own.
+    auto_asking: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Lookups started from the per-request choice because nothing was
+    /// known ([`ProxyPlan::route_known`]): one at a time per host.
+    auto_refreshing: Mutex<std::collections::HashSet<String>>,
     unsupported: Vec<Unsupported>,
 }
 
@@ -339,6 +405,8 @@ impl ProxyPlan {
             bypass,
             auto,
             auto_cache: Mutex::new(HashMap::new()),
+            auto_asking: Mutex::new(HashMap::new()),
+            auto_refreshing: Mutex::new(std::collections::HashSet::new()),
             unsupported,
         }
     }
@@ -353,8 +421,52 @@ impl ProxyPlan {
         &self.unsupported
     }
 
-    /// The proxy for a request to `url`, and where it comes from.
+    /// The proxy for a request to `url`, and where it comes from. Asks
+    /// automatic configuration if it has to, which can block for
+    /// seconds: not for a thread of the async runtime (see [`prepare`]
+    /// and [`Self::route_known`]).
     pub fn route(&self, url: &Url) -> (Option<Url>, Source) {
+        self.route_with(url, |auto, key| {
+            Some(self.auto_ask(auto, key, url.scheme()))
+        })
+    }
+
+    /// [`Self::route`] from what is known already, without asking
+    /// anybody: never blocks. When nothing is known about the host from
+    /// automatic configuration, the last answer is used even if it is
+    /// old, and otherwise the request is routed as if the lookup had
+    /// failed; the host is then asked about in the background, so the
+    /// next request knows.
+    pub fn route_known(self: &Arc<Self>, url: &Url) -> (Option<Url>, Source) {
+        self.route_with(url, |_, key| {
+            if let Some(fresh) = self.auto_known(key, false) {
+                return Some(fresh);
+            }
+            self.refresh_in_background(key, url);
+            self.auto_known(key, true)
+        })
+    }
+
+    /// Whether [`Self::route`] would have to ask automatic configuration
+    /// for `url` right now.
+    pub fn needs_lookup(&self, url: &Url) -> bool {
+        let mut needed = false;
+        self.route_with(url, |_, key| {
+            let known = self.auto_known(key, false);
+            needed = known.is_none();
+            known
+        });
+        needed
+    }
+
+    /// The order of the module documentation. `auto_route` answers for
+    /// automatic configuration when it is the one to ask; `None` from it
+    /// is "nothing known", treated like a failed lookup.
+    fn route_with(
+        &self,
+        url: &Url,
+        auto_route: impl FnOnce(&AutoProxy, &str) -> Option<AutoRoute>,
+    ) -> (Option<Url>, Source) {
         let https = url.scheme() == "https";
         let Some(host) = url.host_str() else {
             return (None, Source::Direct);
@@ -378,11 +490,15 @@ impl ProxyPlan {
         }
         if self.system.automatic() {
             if let Some(auto) = &self.auto {
-                if let Some(proxy) = self.auto_route(auto, url) {
-                    return (Some(proxy), Source::AutoConfig);
+                match auto_route(auto, &auto_key(url)) {
+                    Some(AutoRoute::Proxy(proxy)) => return (Some(proxy), Source::AutoConfig),
+                    // The script's word: direct, also when a manual
+                    // proxy is configured next to it.
+                    Some(AutoRoute::Direct) => return (None, Source::AutoConfig),
+                    // No answer: Windows falls back to the manual proxy
+                    // when there is one.
+                    Some(AutoRoute::Failed) | None => {}
                 }
-                // No answer or "direct": Windows falls back to the
-                // manual proxy when there is one.
             }
         }
         let manual = if https {
@@ -398,47 +514,84 @@ impl ProxyPlan {
         }
     }
 
-    /// The proxy for a request to `url`, if any.
+    /// The proxy for a request to `url`, if any. Can block like
+    /// [`Self::route`].
     pub fn proxy_for(&self, url: &Url) -> Option<Url> {
         self.route(url).0
     }
 
+    /// What is known about `key`. `stale`: also an answer that is past
+    /// its time.
+    fn auto_known(&self, key: &str, stale: bool) -> Option<AutoRoute> {
+        let cache = self.auto_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, route) = cache.get(key)?;
+        (stale || at.elapsed() < route.ttl()).then(|| route.clone())
+    }
+
     /// Automatic configuration is asked once per origin and the answer
-    /// kept for [`AUTO_TTL`]: asking can mean fetching a script.
-    fn auto_route(&self, auto: &AutoProxy, url: &Url) -> Option<Url> {
-        let key = format!(
-            "{}://{}:{}",
-            url.scheme(),
-            url.host_str().unwrap_or(""),
-            url.port_or_known_default().unwrap_or(0)
-        );
-        let now = Instant::now();
-        if let Some((at, cached)) = self
-            .auto_cache
+    /// kept: asking can mean fetching a script. Callers that arrive
+    /// while the question is out wait for that answer.
+    fn auto_ask(&self, auto: &AutoProxy, key: &str, scheme: &str) -> AutoRoute {
+        if let Some(known) = self.auto_known(key, false) {
+            return known;
+        }
+        let asking = self
+            .auto_asking
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-        {
-            if now.duration_since(*at) < AUTO_TTL {
-                return cached.clone();
-            }
+            .entry(key.to_string())
+            .or_default()
+            .clone();
+        let _one = asking.lock().unwrap_or_else(|e| e.into_inner());
+        // Whoever held the lock before may have the answer by now.
+        if let Some(known) = self.auto_known(key, false) {
+            return known;
         }
-        // Asked without the lock: a slow lookup for one host does not
-        // hold up requests to another. The path is left out: a presigned
-        // URL is a credential and no script needs it.
-        let answer = auto(&format!("{key}/")).and_then(|list| {
-            windows_proxy_for(
-                &list,
-                url.scheme(),
-                "automatic configuration",
-                &mut Vec::new(),
-            )
-        });
+        // Asked without the cache locked: a slow lookup for one host
+        // does not hold up requests to another. The path is left out: a
+        // presigned URL is a credential and no script needs it.
+        let route = auto_route_of(auto(&format!("{key}/")), scheme);
         self.auto_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, (now, answer.clone()));
-        answer
+            .insert(key.to_string(), (Instant::now(), route.clone()));
+        self.auto_asking
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        route
+    }
+
+    /// Asks about `url`'s host on a thread of its own, unless that is
+    /// under way already.
+    fn refresh_in_background(self: &Arc<Self>, key: &str, url: &Url) {
+        if !self
+            .auto_refreshing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string())
+        {
+            return;
+        }
+        let plan = self.clone();
+        let url = url.clone();
+        let key = key.to_string();
+        let done = key.clone();
+        let spawned = std::thread::Builder::new()
+            .name("segcap-proxy-lookup".into())
+            .spawn(move || {
+                plan.route(&url);
+                plan.auto_refreshing
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+            });
+        if spawned.is_err() {
+            self.auto_refreshing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&done);
+        }
     }
 
     /// One line for a log: where proxies come from, never an address
@@ -454,6 +607,35 @@ impl ProxyPlan {
             "no proxy"
         }
     }
+}
+
+/// The key automatic configuration is asked and remembered under: the
+/// origin, never the path or the query.
+fn auto_key(url: &Url) -> String {
+    format!(
+        "{}://{}:{}",
+        url.scheme(),
+        url.host_str().unwrap_or(""),
+        url.port_or_known_default().unwrap_or(0)
+    )
+}
+
+/// Makes sure the plan in force knows the route for `url`, asking
+/// automatic configuration on a blocking thread if it has to. Await this
+/// before sending a request: the per-request choice in the HTTP client
+/// then only reads the answer and never blocks the async runtime.
+pub async fn prepare(url: &Url) {
+    let plan = current();
+    if !plan.needs_lookup(url) {
+        return;
+    }
+    let url = url.clone();
+    // A lookup that panics or a runtime that is shutting down: the
+    // request goes out routed by what is known.
+    let _ = tokio::task::spawn_blocking(move || {
+        plan.route(&url);
+    })
+    .await;
 }
 
 static CURRENT: RwLock<Option<Arc<ProxyPlan>>> = RwLock::new(None);
@@ -638,7 +820,7 @@ mod tests {
         let counter = asked.clone();
         let auto: AutoProxy = Arc::new(move |_| {
             counter.fetch_add(1, Ordering::SeqCst);
-            Some("pac.corp:8080".into())
+            AutoAnswer::Proxy("pac.corp:8080".into())
         });
         let plan = ProxyPlan::resolve(
             env(&[("HTTPS_PROXY", "http://env.corp:8080")]),
@@ -724,9 +906,11 @@ mod tests {
             log.lock().unwrap().push(target.to_string());
             // The script sends storage through a proxy and has no
             // answer for anything else.
-            target
-                .contains("storage.example")
-                .then(|| "pac1.corp:8080;pac2.corp:8080".to_string())
+            if target.contains("storage.example") {
+                AutoAnswer::Proxy("pac1.corp:8080;pac2.corp:8080".to_string())
+            } else {
+                AutoAnswer::Failed
+            }
         });
         let plan = ProxyPlan::resolve(
             env(&[]),
@@ -760,6 +944,144 @@ mod tests {
         );
         assert_eq!(plan.summary(), "proxy from Windows automatic configuration");
         assert!(plan.unsupported().is_empty());
+    }
+
+    fn pac_and_manual(auto: AutoProxy) -> ProxyPlan {
+        ProxyPlan::resolve(
+            env(&[]),
+            SystemProxy {
+                pac_url: Some("http://wpad.corp/proxy.pac".into()),
+                proxy: Some("manual.corp:3128".into()),
+                ..SystemProxy::default()
+            },
+            Some(auto),
+        )
+    }
+
+    #[test]
+    fn direct_from_the_script_means_direct_not_the_manual_proxy() {
+        let plan = pac_and_manual(Arc::new(|target: &str| {
+            if target.contains("intranet.corp") {
+                AutoAnswer::Direct
+            } else if target.contains("broken.example") {
+                AutoAnswer::Failed
+            } else if target.contains("socks.example") {
+                AutoAnswer::Proxy("socks=sock.corp:1080".into())
+            } else {
+                AutoAnswer::Proxy("pac.corp:8080".into())
+            }
+        }));
+        // The script says DIRECT: no proxy, although a manual one is
+        // configured, and the script is named as the source.
+        assert_eq!(
+            plan.route(&url("https://intranet.corp/upload")),
+            (None, Source::AutoConfig)
+        );
+        // The script gave no answer at all: the manual proxy.
+        let (proxy, source) = plan.route(&url("https://broken.example/"));
+        assert_eq!(proxy.unwrap().as_str(), "http://manual.corp:3128/");
+        assert_eq!(source, Source::SystemSettings);
+        // An answer with nothing usable in it counts as none.
+        assert_eq!(
+            plan.route(&url("https://socks.example/")).1,
+            Source::SystemSettings
+        );
+        // And an ordinary answer is the script's proxy.
+        let (proxy, source) = plan.route(&url("https://segcap.example.com/"));
+        assert_eq!(proxy.unwrap().as_str(), "http://pac.corp:8080/");
+        assert_eq!(source, Source::AutoConfig);
+    }
+
+    #[test]
+    fn a_failed_lookup_is_remembered_and_not_repeated_for_every_request() {
+        let asked = Arc::new(AtomicU32::new(0));
+        let counter = asked.clone();
+        let plan = pac_and_manual(Arc::new(move |_: &str| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            AutoAnswer::Failed
+        }));
+        for _ in 0..5 {
+            assert_eq!(
+                plan.route(&url("https://segcap.example.com/v1/x")).1,
+                Source::SystemSettings
+            );
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(!plan.needs_lookup(&url("https://segcap.example.com/other")));
+        assert!(plan.needs_lookup(&url("https://elsewhere.example/")));
+        assert!(AUTO_FAILED_TTL < AUTO_TTL);
+    }
+
+    #[test]
+    fn requests_that_arrive_together_share_one_lookup() {
+        let asked = Arc::new(AtomicU32::new(0));
+        let counter = asked.clone();
+        let plan = Arc::new(pac_and_manual(Arc::new(move |_: &str| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            // The script is being fetched.
+            std::thread::sleep(Duration::from_millis(200));
+            AutoAnswer::Proxy("pac.corp:8080".into())
+        })));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let plan = plan.clone();
+                std::thread::spawn(move || {
+                    plan.proxy_for(&url(&format!("https://storage.example/part/{i}")))
+                        .map(|u| u.to_string())
+                })
+            })
+            .collect();
+        for t in threads {
+            assert_eq!(t.join().unwrap().as_deref(), Some("http://pac.corp:8080/"));
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_choice_for_a_request_never_waits_for_a_lookup() {
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let gate = release.clone();
+        let asked = Arc::new(AtomicU32::new(0));
+        let counter = asked.clone();
+        let plan = Arc::new(pac_and_manual(Arc::new(move |_: &str| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let (open, cv) = &*gate;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            AutoAnswer::Proxy("pac.corp:8080".into())
+        })));
+        let target = url("https://storage.example/part/1");
+        assert!(plan.needs_lookup(&target));
+        // Nothing known yet and the lookup hangs: the request is routed
+        // at once, as if the lookup had failed, and the lookup runs in
+        // the background, once.
+        for _ in 0..3 {
+            let (proxy, source) = plan.route_known(&target);
+            assert_eq!(proxy.unwrap().as_str(), "http://manual.corp:3128/");
+            assert_eq!(source, Source::SystemSettings);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while asked.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the background lookup never ran");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // The answer arrives: from then on it is used.
+        {
+            let (open, cv) = &*release;
+            *open.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        while plan.needs_lookup(&target) {
+            assert!(Instant::now() < deadline, "the answer never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (proxy, source) = plan.route_known(&target);
+        assert_eq!(proxy.unwrap().as_str(), "http://pac.corp:8080/");
+        assert_eq!(source, Source::AutoConfig);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     #[test]

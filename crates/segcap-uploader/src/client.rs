@@ -475,8 +475,11 @@ pub fn http_client() -> reqwest::Client {
         // clients that exist already. reqwest's own reading of the
         // environment is off: the plan reads it.
         .no_proxy()
+        // Only what is known is read here: this runs on the async
+        // runtime, and asking Windows about a setup script can take
+        // seconds. `proxy::prepare` asks before the request is sent.
         .proxy(reqwest::Proxy::custom(|url| {
-            crate::proxy::current().proxy_for(url)
+            crate::proxy::current().route_known(url).0
         }))
         .connect_timeout(Duration::from_secs(15))
         .user_agent(concat!("segcap-uploader/", env!("CARGO_PKG_VERSION")))
@@ -512,8 +515,12 @@ pub async fn enroll(
     name: &str,
     os_version: &str,
 ) -> ApiResult<Enrollment> {
+    let endpoint = format!("{}/v1/devices", server_url.trim_end_matches('/'));
+    if let Ok(url) = reqwest::Url::parse(&endpoint) {
+        crate::proxy::prepare(&url).await;
+    }
     let resp = http_client()
-        .post(format!("{}/v1/devices", server_url.trim_end_matches('/')))
+        .post(endpoint)
         .bearer_auth(enroll_key)
         .timeout(API_TIMEOUT)
         .json(&serde_json::json!({"name": name, "os_version": os_version}))
@@ -611,6 +618,10 @@ impl ApiClient {
                 code: "unauthorized".into(),
                 message: format!("not sent, the server refuses this device's token ({reason})"),
             });
+        }
+        // The proxy for the server is known before the request goes out.
+        if let Ok(url) = reqwest::Url::parse(&self.base) {
+            crate::proxy::prepare(&url).await;
         }
         let resp = rb.send().await?;
         let status = resp.status().as_u16();
@@ -868,6 +879,11 @@ impl ApiClient {
     where
         S: Stream<Item = std::io::Result<Bytes>> + Send + 'static,
     {
+        // The proxy for the storage host is known before the clock of
+        // the upload starts: asking about it can take seconds.
+        if let Ok(target) = reqwest::Url::parse(url) {
+            crate::proxy::prepare(&target).await;
+        }
         let progress = Arc::new(Mutex::new(Progress {
             started: Instant::now(),
             owed_since: Some(Instant::now()),
