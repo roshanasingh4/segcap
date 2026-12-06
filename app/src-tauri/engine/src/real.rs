@@ -32,7 +32,7 @@
 //! tested on any platform with a fake that seals real journal rows.
 
 use crate::binding;
-use crate::disk::{self, DiskBlock, DiskFacts, StorageStatus};
+use crate::disk::{self, BacklogWait, DiskBlock, DiskFacts, StorageStatus};
 use crate::engine::{
     normalize_server_url, now_rfc3339, repair_redaction, repair_settings, validate_settings,
     BacklogAtRisk, CaptureMethod, EncoderPreference, Engine, EngineError, EngineEvent,
@@ -1506,7 +1506,7 @@ impl Inner {
                 block,
                 limits,
                 facts,
-                self.uploading(),
+                self.backlog_wait(),
             )));
         }
         Ok(())
@@ -1871,10 +1871,6 @@ impl Inner {
         }
     }
 
-    fn uploading(&self) -> bool {
-        lock(&self.uploader).is_some()
-    }
-
     /// Looks at the disk: the free space of the data volume and the size
     /// of the backlog, counted from the journal. Remembered for the
     /// status.
@@ -1931,7 +1927,27 @@ impl Inner {
     /// look at the disk.
     fn disk_message(&self, block: DiskBlock) -> String {
         let limits = lock(&self.settings).storage.limits();
-        disk::message(block, limits, *lock(&self.disk), self.uploading())
+        disk::message(block, limits, *lock(&self.disk), self.backlog_wait())
+    }
+
+    /// What the backlog is waiting for right now, for the sentences
+    /// about a backlog over its limit.
+    fn backlog_wait(&self) -> BacklogWait {
+        let settings = lock(&self.settings).uploads;
+        let (enrolled, token_refused, refused_sessions) = match lock(&self.uploader).as_ref() {
+            Some(run) => {
+                let stats = run.handle.stats();
+                let up = stats.borrow();
+                (
+                    true,
+                    up.auth_rejected.is_some(),
+                    up.parked_sessions.len().min(u32::MAX as usize) as u32,
+                )
+            }
+            None => (false, self.token_missing.load(Ordering::Acquire), 0),
+        };
+        let waiting = uploads::plan(&settings, self.upload_facts(token_refused)).waiting;
+        BacklogWait::of(enrolled, waiting, refused_sessions)
     }
 
     /// The disk's part of a monitor pass, every [`DISK_EVERY`] ticks.
@@ -2897,7 +2913,12 @@ impl Engine for RealEngine {
                 st.enrolled = true;
                 st.backlog_segments = up.backlog_segments.min(u64::from(u32::MAX)) as u32;
                 st.backlog_bytes = up.backlog_bytes;
-                if up == UploaderStats::default() {
+                // (Whether uploads are paused is known before the count.)
+                let uncounted = UploaderStats {
+                    paused: up.paused,
+                    ..UploaderStats::default()
+                };
+                if up == uncounted {
                     // An uploader that has not counted yet (it started a
                     // moment ago): the engine's own count of the journal,
                     // so the backlog never reads as empty meanwhile.
@@ -2939,6 +2960,8 @@ impl Engine for RealEngine {
         // The disk: what holds a recording back, or would refuse a start.
         let facts = *lock(&inner.disk);
         let limits = settings.storage.limits();
+        let backlog_wait =
+            BacklogWait::of(st.enrolled, st.uploads.waiting, st.uploads.refused_sessions);
         let would_refuse = (st.state == RecorderState::Idle)
             .then(|| limits.verdict(facts))
             .flatten();
@@ -2946,9 +2969,9 @@ impl Engine for RealEngine {
             free_bytes: facts.free_bytes,
             blocked: held.or(would_refuse),
             message: held
-                .map(|block| disk::message(block, limits, facts, st.enrolled))
+                .map(|block| disk::message(block, limits, facts, backlog_wait))
                 .or_else(|| {
-                    would_refuse.map(|block| disk::refusal(block, limits, facts, st.enrolled))
+                    would_refuse.map(|block| disk::refusal(block, limits, facts, backlog_wait))
                 }),
             ..StorageStatus::of(&settings.storage)
         };

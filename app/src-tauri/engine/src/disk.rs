@@ -195,34 +195,104 @@ fn gb(bytes: u64) -> String {
     }
 }
 
+/// What the backlog is waiting for. A backlog over its limit holds the
+/// recording, and what brings it back depends on why nothing is being
+/// uploaded: "when uploads have caught up" is only true while they run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BacklogWait {
+    /// No server is connected: nothing ever uploads the backlog.
+    NoServer,
+    /// Uploads run.
+    Uploading,
+    /// The server no longer accepts this device.
+    NeedsEnrollment,
+    /// The user paused uploads.
+    Paused,
+    /// Uploads wait for an unmetered connection.
+    Metered,
+    /// Uploads wait for mains power.
+    Battery,
+    /// Uploads run, but the server refuses this many sessions for this
+    /// device: their recordings stay in the backlog.
+    Refused(u32),
+}
+
+impl BacklogWait {
+    /// From what the status says about uploads. The order is the order
+    /// of [`crate::uploads::plan`]: what the user has to act on first.
+    pub fn of(
+        enrolled: bool,
+        waiting: Option<crate::uploads::UploadWait>,
+        refused_sessions: u32,
+    ) -> Self {
+        use crate::uploads::UploadWait;
+        match waiting {
+            Some(UploadWait::NeedsEnrollment) => Self::NeedsEnrollment,
+            _ if !enrolled => Self::NoServer,
+            Some(UploadWait::Paused) => Self::Paused,
+            Some(UploadWait::Metered) => Self::Metered,
+            Some(UploadWait::Battery) => Self::Battery,
+            None if refused_sessions > 0 => Self::Refused(refused_sessions),
+            None => Self::Uploading,
+        }
+    }
+
+    /// Whether the backlog is one that waits to be uploaded.
+    fn has_server(self) -> bool {
+        self != Self::NoServer
+    }
+
+    /// What brings the recording back while the backlog is over its
+    /// limit.
+    fn way_out(self) -> String {
+        match self {
+            Self::NoServer => "Connect a server so they can be uploaded, or raise the limit in Settings.".into(),
+            Self::Uploading => "Recording continues on its own when uploads have caught up, or raise the limit in Settings.".into(),
+            Self::NeedsEnrollment => "Nothing is uploaded until this device is enrolled again. Enroll it again, or raise the limit in Settings.".into(),
+            Self::Paused => "Uploads are paused. Resume them and recording continues on its own when they have caught up, or raise the limit in Settings.".into(),
+            Self::Metered => "Uploads wait for an unmetered connection, and recording continues on its own when they have caught up. Settings can allow uploads on metered connections, or raise the limit.".into(),
+            Self::Battery => "Uploads wait for mains power, and recording continues on its own when they have caught up. Settings can allow uploads on battery, or raise the limit.".into(),
+            Self::Refused(sessions) => format!(
+                "The server refuses {} for this device, and their recordings stay on this PC. Recording continues on its own when the rest has been uploaded; if that is not enough, raise the limit in Settings.",
+                if sessions == 1 { "1 session".to_string() } else { format!("{sessions} sessions") }
+            ),
+        }
+    }
+}
+
 /// One or two sentences for the user: what happened to the recording and
-/// what brings it back. `enrolled` decides what can be said about the
-/// backlog: without a server nothing ever uploads it.
-pub fn message(block: DiskBlock, limits: DiskLimits, facts: DiskFacts, enrolled: bool) -> String {
+/// what brings it back. `wait` decides what can be said about the
+/// backlog: without a server nothing ever uploads it, and with one it
+/// matters whether uploads run.
+pub fn message(
+    block: DiskBlock,
+    limits: DiskLimits,
+    facts: DiskFacts,
+    wait: BacklogWait,
+) -> String {
     match block {
         DiskBlock::DiskLow => format!(
             "Recording is on hold: the disk with the data folder has {} free, less than the {} segcap keeps free. Everything recorded was kept. Recording continues on its own when there is room again, or change the limit in Settings.",
             facts.free_bytes.map_or_else(|| "little space".to_string(), gb),
             gb(limits.floor_bytes),
         ),
-        DiskBlock::BacklogFull => {
-            let quota = gb(limits.quota_bytes.unwrap_or(0));
-            let held = gb(facts.backlog_bytes);
-            if enrolled {
-                format!(
-                    "Recording is on hold: {held} of recordings wait to be uploaded, more than the limit of {quota}. Everything recorded was kept. Recording continues on its own when uploads have caught up, or raise the limit in Settings."
-                )
-            } else {
-                format!(
-                    "Recording is on hold: {held} of recordings are kept on this PC, more than the limit of {quota}. Everything recorded was kept. Connect a server so they can be uploaded, or raise the limit in Settings."
-                )
-            }
-        }
+        DiskBlock::BacklogFull => format!(
+            "Recording is on hold: {} of recordings {}, more than the limit of {}. Everything recorded was kept. {}",
+            gb(facts.backlog_bytes),
+            if wait.has_server() { "wait to be uploaded" } else { "are kept on this PC" },
+            gb(limits.quota_bytes.unwrap_or(0)),
+            wait.way_out(),
+        ),
     }
 }
 
-/// What a start that the disk refuses is told.
-pub fn refusal(block: DiskBlock, limits: DiskLimits, facts: DiskFacts, enrolled: bool) -> String {
+/// The sentence when a start is refused for the same reasons.
+pub fn refusal(
+    block: DiskBlock,
+    limits: DiskLimits,
+    facts: DiskFacts,
+    wait: BacklogWait,
+) -> String {
     match block {
         DiskBlock::DiskLow => format!(
             "Recording cannot start: the disk with the data folder has {} free, less than the {} segcap keeps free. Free some space, or change the limit in Settings.",
@@ -232,12 +302,11 @@ pub fn refusal(block: DiskBlock, limits: DiskLimits, facts: DiskFacts, enrolled:
         DiskBlock::BacklogFull => format!(
             "Recording cannot start: {} of recordings {}, more than the limit of {}. {}",
             gb(facts.backlog_bytes),
-            if enrolled { "wait to be uploaded" } else { "are kept on this PC" },
+            if wait.has_server() { "wait to be uploaded" } else { "are kept on this PC" },
             gb(limits.quota_bytes.unwrap_or(0)),
-            if enrolled {
-                "Wait for uploads to catch up, or raise the limit in Settings."
-            } else {
-                "Connect a server so they can be uploaded, or raise the limit in Settings."
+            match wait {
+                BacklogWait::Uploading => "Wait for uploads to catch up, or raise the limit in Settings.".to_string(),
+                other => other.way_out(),
             },
         ),
     }
@@ -402,25 +471,120 @@ mod tests {
     }
 
     #[test]
+    fn a_full_backlog_names_what_it_is_really_waiting_for() {
+        use crate::uploads::UploadWait;
+        // The choice, from what the status knows about uploads.
+        assert_eq!(BacklogWait::of(false, None, 0), BacklogWait::NoServer);
+        assert_eq!(BacklogWait::of(true, None, 0), BacklogWait::Uploading);
+        assert_eq!(
+            BacklogWait::of(true, Some(UploadWait::Paused), 2),
+            BacklogWait::Paused
+        );
+        assert_eq!(
+            BacklogWait::of(true, Some(UploadWait::Metered), 0),
+            BacklogWait::Metered
+        );
+        assert_eq!(
+            BacklogWait::of(true, Some(UploadWait::Battery), 0),
+            BacklogWait::Battery
+        );
+        assert_eq!(BacklogWait::of(true, None, 3), BacklogWait::Refused(3));
+        // A token that is gone leaves the device not enrolled; enrolling
+        // again is still what has to happen.
+        for enrolled in [false, true] {
+            assert_eq!(
+                BacklogWait::of(enrolled, Some(UploadWait::NeedsEnrollment), 1),
+                BacklogWait::NeedsEnrollment
+            );
+        }
+
+        // The sentence: "when uploads have caught up" is only promised
+        // without a condition while uploads run.
+        let l = limits(5, Some(50));
+        let f = facts(Some(500), 515);
+        let say = |wait| message(DiskBlock::BacklogFull, l, f, wait);
+        for (wait, needle) in [
+            (BacklogWait::Paused, "Uploads are paused. Resume them"),
+            (BacklogWait::Metered, "wait for an unmetered connection"),
+            (BacklogWait::Battery, "wait for mains power"),
+            (BacklogWait::NeedsEnrollment, "enrolled again"),
+            (BacklogWait::Refused(2), "The server refuses 2 sessions"),
+            (BacklogWait::Refused(1), "The server refuses 1 session for"),
+        ] {
+            let text = say(wait);
+            assert!(text.contains(needle), "{wait:?}: {text}");
+            assert!(
+                text.contains("51.5 GB of recordings wait to be uploaded"),
+                "{text}"
+            );
+            assert!(text.contains("Everything recorded was kept"), "{text}");
+            assert!(
+                !text.contains("on its own when uploads have caught up"),
+                "{wait:?}: {text}"
+            );
+            let refused = refusal(DiskBlock::BacklogFull, l, f, wait);
+            assert!(refused.starts_with("Recording cannot start"), "{refused}");
+            assert!(refused.contains(needle), "{wait:?}: {refused}");
+            assert!(
+                !refused.contains("Wait for uploads to catch up"),
+                "{refused}"
+            );
+            for text in [text, refused] {
+                assert!(!text.contains('\u{2014}') && !text.contains('\u{2013}'));
+            }
+        }
+        assert!(
+            refusal(DiskBlock::BacklogFull, l, f, BacklogWait::Uploading)
+                .contains("Wait for uploads to catch up")
+        );
+        // Nothing about uploads when the disk is what is short.
+        assert_eq!(
+            message(DiskBlock::DiskLow, l, f, BacklogWait::Paused),
+            message(DiskBlock::DiskLow, l, f, BacklogWait::Uploading)
+        );
+    }
+
+    #[test]
     fn the_messages_say_what_was_kept_and_what_brings_recording_back() {
         let l = limits(5, Some(50));
-        let low = message(DiskBlock::DiskLow, l, facts(Some(35), 0), true);
+        let low = message(
+            DiskBlock::DiskLow,
+            l,
+            facts(Some(35), 0),
+            BacklogWait::Uploading,
+        );
         assert!(low.contains("3.5 GB free"), "{low}");
         assert!(low.contains("less than the 5 GB"), "{low}");
         assert!(low.contains("Everything recorded was kept"), "{low}");
-        let full = message(DiskBlock::BacklogFull, l, facts(Some(500), 515), true);
+        let full = message(
+            DiskBlock::BacklogFull,
+            l,
+            facts(Some(500), 515),
+            BacklogWait::Uploading,
+        );
+        assert!(full.contains("when uploads have caught up"), "{full}");
         assert!(
             full.contains("51.5 GB of recordings wait to be uploaded"),
             "{full}"
         );
         assert!(full.contains("limit of 50 GB"), "{full}");
         // Without a server nothing is said to upload.
-        let local = message(DiskBlock::BacklogFull, l, facts(Some(500), 515), false);
+        let local = message(
+            DiskBlock::BacklogFull,
+            l,
+            facts(Some(500), 515),
+            BacklogWait::NoServer,
+        );
         assert!(
             local.contains("kept on this PC") && !local.contains("uploads have"),
             "{local}"
         );
-        let refused = refusal(DiskBlock::DiskLow, l, facts(Some(35), 0), false);
+        let refused = refusal(
+            DiskBlock::DiskLow,
+            l,
+            facts(Some(35), 0),
+            BacklogWait::NoServer,
+        );
         assert!(refused.starts_with("Recording cannot start"), "{refused}");
         // No dashes of the long kinds in anything shown.
         for text in [low, full, local, refused] {
