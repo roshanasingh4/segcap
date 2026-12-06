@@ -19,9 +19,11 @@
 //! mistake. The first probe goes out a few seconds after the first
 //! refusal ([`DEFAULT_CONFIRM_DELAY`]), and only once a probe has been
 //! refused too is the refusal confirmed ([`AuthWatch::confirmed`]): that is
-//! what the status reports, and what "Enroll again" waits for. Nothing in the journal changes meanwhile: the backlog waits,
-//! and goes up when the token works again or the device is enrolled again
-//! (a new uploader with a new token starts with a clean watch).
+//! what the status reports, and what "Enroll again" waits for.
+//!
+//! Nothing in the journal changes meanwhile: the backlog waits, and goes
+//! up when the token works again or the device is enrolled again (a new
+//! uploader with a new token starts with a clean watch).
 //!
 //! A `403` is something else for most routes: the token is fine, but the
 //! session belongs to another device. That parks the session and nothing
