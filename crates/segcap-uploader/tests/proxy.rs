@@ -28,9 +28,20 @@ async fn fake_proxy() -> (String, Arc<Mutex<Vec<String>>>) {
                         _ => return,
                     }
                 }
-                log.lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&head).to_ascii_lowercase());
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                // Read the body too, as a real proxy does. A socket closed
+                // with unread bytes is reset on Windows, and the client
+                // then sees the reset instead of the answer.
+                let length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; length];
+                if sock.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                log.lock().unwrap().push(head);
                 let body = r#"{"device_id":"dev-1","token":"sct_through_the_proxy"}"#;
                 let _ = sock
                     .write_all(
@@ -41,6 +52,7 @@ async fn fake_proxy() -> (String, Arc<Mutex<Vec<String>>>) {
                         .as_bytes(),
                     )
                     .await;
+                let _ = sock.shutdown().await;
             });
         }
     });
