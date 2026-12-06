@@ -11,6 +11,7 @@
 //! * [`host`]: the facts about the machine the engine acts on.
 //! * [`restart`]: when a recording that was interrupted starts again.
 //! * [`shell`]: pure helpers for the tray and for quitting.
+//! * [`uploads`]: why uploads wait, as the status says it.
 //! * [`update`]: update decisions (channel, downgrade refusal, staged
 //!   rollout, halt, schedule) and the update state the window shows.
 //! * [`update_sig`]: the bundle signature check the release pipeline runs.
@@ -25,3 +26,4 @@ pub mod shell;
 pub mod store;
 pub mod update;
 pub mod update_sig;
+pub mod uploads;

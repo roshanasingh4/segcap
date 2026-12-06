@@ -12,6 +12,7 @@
 //! while recording, so engines do not need to push it.
 
 use crate::disk::{StorageSettings, StorageStatus};
+use crate::uploads::UploadsStatus;
 use segcap_core::model::{Hns, SegmentIndex, SegmentState, SessionState, HNS_PER_SEC};
 use segcap_core::redaction::{RedactionReason, RedactionRules};
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,9 @@ pub struct Status {
     pub verified_segments: u64,
     /// Why uploads are not getting through right now, if they are not.
     pub upload_error: Option<String>,
+    /// Why uploads wait although nothing is wrong with the network (the
+    /// device has to be enrolled again): see [`crate::uploads`].
+    pub uploads: UploadsStatus,
     /// Segments in the backlog with a video or events file that is not
     /// in the data folder. They wait for the file to come back and are
     /// given up after the uploader's grace period.
@@ -150,6 +154,7 @@ impl Status {
             uploaded_bytes: 0,
             verified_segments: 0,
             upload_error: None,
+            uploads: UploadsStatus::default(),
             waiting_for_files_segments: 0,
             events_lost_segments: 0,
             events_files_returned: 0,
@@ -795,6 +800,7 @@ impl Engine for MockEngine {
             uploaded_bytes: 0,
             verified_segments: 0,
             upload_error: None,
+            uploads: UploadsStatus::default(),
             waiting_for_files_segments: 0,
             events_lost_segments: 0,
             events_files_returned: 0,

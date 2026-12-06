@@ -3286,3 +3286,100 @@ async fn one_segment_that_cannot_be_deleted_does_not_stop_the_pruner() {
     stop.cancel();
     task.await.unwrap().unwrap();
 }
+
+/// The server stops accepting the device token (the device was removed
+/// there). The uploader stops sending and says why; nothing in the
+/// journal changes and no file is touched. After the device is enrolled
+/// again, a new uploader on the same journal takes the backlog up: what
+/// the server had not heard of goes up under the new device. A session
+/// the server already holds under the old device is refused for the new
+/// one (403): it is parked, its files stay, and it goes up once the
+/// server's operator has given the session to the new device.
+#[tokio::test]
+async fn a_revoked_token_keeps_the_backlog_until_the_device_is_enrolled_again() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let old_token = token(&srv).await;
+    let known = Fixture::new();
+    known.seal(0, 1000);
+    let (stop, task, handle) = start_uploader_with(&srv, &old_token, &known.journal, |cfg| {
+        cfg.auth_probe_delay = Duration::from_millis(300);
+    });
+    wait_for("the first segment verified", || {
+        known.state(0) == SegmentState::Verified
+    })
+    .await;
+
+    // The device is removed on the server.
+    srv.sql(
+        "UPDATE devices SET token_hash = sha256(token_hash) WHERE $1::uuid IS NOT NULL",
+        known.session.0,
+    )
+    .await;
+    // Recording goes on: one more segment of the session the server
+    // knows, and a session it has never heard of.
+    known.seal(1, 1000);
+    let fresh = known.another_session();
+    fresh.seal(0, 1000);
+    handle.notify();
+    let mut rx = handle.stats();
+    let stats = tokio::time::timeout(
+        Duration::from_secs(20),
+        rx.wait_for(|s| s.auth_rejected.is_some()),
+    )
+    .await
+    .expect("the refused token was never noticed")
+    .unwrap()
+    .clone();
+    assert!(stats.auth_rejected.unwrap().contains("401"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(known.state(1), SegmentState::Sealed);
+    assert_eq!(fresh.state(0), SegmentState::Sealed);
+    assert!(known.path(1).is_file() && fresh.path(0).is_file());
+    assert_eq!(handle.stats().borrow().backlog_segments, 2);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+
+    // Enrolled again: a new device, a new token, the same journal.
+    let again = enroll(&srv.base_url, ENROLL_KEY, "DESKTOP-E2E-AGAIN", "Windows 11")
+        .await
+        .unwrap();
+    let (stop, task, handle) = start_uploader_with(&srv, &again.token, &known.journal, |cfg| {
+        cfg.park_retry = Duration::from_secs(2);
+    });
+    wait_for("the unknown session uploaded under the new device", || {
+        fresh.state(0) == SegmentState::Verified
+    })
+    .await;
+    // The session of the old device is refused, not lost.
+    let mut rx = handle.stats();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        rx.wait_for(|s| {
+            s.parked_sessions
+                .iter()
+                .any(|p| p.session_id == known.session)
+        }),
+    )
+    .await
+    .expect("the old device's session was never parked")
+    .unwrap();
+    assert!(handle.stats().borrow().auth_rejected.is_none());
+    assert_eq!(known.state(1), SegmentState::Sealed);
+    assert!(known.path(1).is_file());
+
+    // The operator hands the session to the new device.
+    srv.sql(
+        "UPDATE sessions SET device_id = (SELECT id FROM devices WHERE name = 'DESKTOP-E2E-AGAIN')
+          WHERE id = $1",
+        known.session.0,
+    )
+    .await;
+    wait_for("the rest of the old session verified", || {
+        known.state(1) == SegmentState::Verified
+    })
+    .await;
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}

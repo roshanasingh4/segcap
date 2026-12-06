@@ -395,6 +395,18 @@ pub fn tray_tooltip(status: &Status) -> String {
         RecorderState::Idle if status.restart_required.is_some() => {
             "segcap: restart needed before recording".into()
         }
+        // The server no longer accepts this device: nothing uploads
+        // until it is enrolled again.
+        RecorderState::Idle if status.uploads.needs_enrollment => {
+            if status.backlog_segments > 0 {
+                format!(
+                    "segcap: stopped, {} segments on this PC, enroll this device again",
+                    status.backlog_segments
+                )
+            } else {
+                "segcap: not recording, enroll this device again".into()
+            }
+        }
         // Enrolled but not getting through: do not claim progress.
         RecorderState::Idle
             if status.backlog_segments > 0 && status.enrolled && status.upload_error.is_some() =>

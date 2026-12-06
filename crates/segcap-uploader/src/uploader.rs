@@ -309,6 +309,11 @@ pub struct UploaderConfig {
     /// how often lost segments are checked for a file that came back.
     /// Default: a minute.
     pub absence_relook: Duration,
+    /// How long after the server refused the device token (401) the
+    /// first probe goes out; the wait doubles from there up to fifteen
+    /// minutes. Nothing else is sent meanwhile: see [`crate::auth`].
+    /// Default: a minute.
+    pub auth_probe_delay: Duration,
 }
 
 impl UploaderConfig {
@@ -332,6 +337,7 @@ impl UploaderConfig {
             park_retry: DEFAULT_PARK_RETRY,
             absence_grace: DEFAULT_ABSENCE_GRACE,
             absence_relook: DEFAULT_ABSENCE_RELOOK,
+            auth_probe_delay: crate::auth::DEFAULT_PROBE_DELAY,
         }
     }
 }
@@ -356,6 +362,7 @@ impl std::fmt::Debug for UploaderConfig {
             .field("park_retry", &self.park_retry)
             .field("absence_grace", &self.absence_grace)
             .field("absence_relook", &self.absence_relook)
+            .field("auth_probe_delay", &self.auth_probe_delay)
             .finish_non_exhaustive()
     }
 }
@@ -406,6 +413,10 @@ pub struct UploaderStats {
     /// Lost segments whose video file is on disk again, after the server
     /// had recorded the loss. The files are kept; nothing is uploaded.
     pub lost_files_kept: Vec<KeptLostFile>,
+    /// Set while the server refuses the device token (401): nothing is
+    /// sent but a probe now and then, the backlog waits, and the device
+    /// has to be enrolled again. See [`crate::auth`].
+    pub auth_rejected: Option<String>,
 }
 
 /// Host facts reported in heartbeats; set by the app.
@@ -1021,7 +1032,8 @@ impl Uploader {
         Ok(Self {
             inner: Arc::new(Inner {
                 api: ApiClient::new(&cfg.server_url, &cfg.device_token)
-                    .with_stall_timeout(cfg.stall_timeout),
+                    .with_stall_timeout(cfg.stall_timeout)
+                    .with_auth_probe_delay(cfg.auth_probe_delay),
                 journal,
                 part_size: cfg.part_size,
                 max_retries: cfg.max_retries,
@@ -1106,6 +1118,22 @@ impl Uploader {
             let now = Instant::now();
             let mut next_wake = now + IDLE_WAKE;
 
+            // The server refuses the device token: nothing is sent for
+            // sessions or segments until a probe is accepted (or the
+            // device is enrolled again, which starts a new uploader).
+            // The heartbeat below is that probe.
+            let auth = inner.api.auth();
+            let locked_out = auth.rejected().is_some();
+            if auth.take_recovered() {
+                tracing::info!("the server accepts the device token again");
+                // Parks made while the token was refused say nothing
+                // about the sessions.
+                sessions.parked.clear();
+                sessions.publish(&inner);
+                api_gate.ok();
+                hb_gate.ok();
+            }
+
             // What segment tasks and watermark polls learned about their
             // sessions since the last pass.
             for (id, signal) in signals.drain(..) {
@@ -1118,7 +1146,7 @@ impl Uploader {
 
             // Sessions and events. Backs off as a whole while the server
             // is unreachable, and gives way to shutdown at any point.
-            if api_gate.ready(now) {
+            if !locked_out && api_gate.ready(now) {
                 let sync = async {
                     self.sync_sessions(&mut sessions).await?;
                     self.sync_events(
@@ -1152,7 +1180,10 @@ impl Uploader {
 
             // Files that were given up: which are back, and which lost
             // segments can be taken up again.
-            if look_now || last_absence_look.is_none_or(|t| t.elapsed() >= self.absence_relook) {
+            if !locked_out
+                && (look_now
+                    || last_absence_look.is_none_or(|t| t.elapsed() >= self.absence_relook))
+            {
                 look_now = false;
                 last_absence_look = Some(Instant::now());
                 let server_ok = api_gate.failures == 0;
@@ -1170,6 +1201,7 @@ impl Uploader {
 
             // Local files the server has long since verified.
             if self.local_retention.is_some()
+                && !locked_out
                 && api_gate.failures == 0
                 && last_prune.is_none_or(|t| t.elapsed() >= self.prune_interval)
             {
@@ -1206,7 +1238,7 @@ impl Uploader {
                     let now = Instant::now();
                     // One watermark long poll per session that has
                     // uploaded segments waiting for the server's verdict.
-                    if marks.supported {
+                    if marks.supported && !locked_out {
                         let mut waiting: Vec<SessionId> = rows
                             .iter()
                             .filter(|r| r.state == SegmentState::Uploaded)
@@ -1257,7 +1289,10 @@ impl Uploader {
                     for (lane, lane_rows) in [live_rows, backfill_rows].into_iter().enumerate() {
                         for row in lane_rows {
                             let key = (row.session_id, row.index);
-                            if inflight.contains(&key) || !sessions.usable(row.session_id) {
+                            if locked_out
+                                || inflight.contains(&key)
+                                || !sessions.usable(row.session_id)
+                            {
                                 continue;
                             }
                             let s = sched.entry(key).or_default();
@@ -1334,7 +1369,14 @@ impl Uploader {
             let hb_due = refusals.unreported
                 || absence_unreported
                 || last_heartbeat.is_none_or(|t| t.elapsed() >= HEARTBEAT_EVERY);
-            if hb_due && hb_gate.ready(now) {
+            // While the token is refused the heartbeat is the probe, and
+            // goes by the probe's schedule alone.
+            let probe_at = auth.next_probe();
+            let hb_now = match probe_at {
+                Some(at) => at <= now,
+                None => hb_due && hb_gate.ready(now),
+            };
+            if hb_now {
                 last_heartbeat = Some(now);
                 refusals.unreported = false;
                 absence_unreported = false;
@@ -1400,9 +1442,14 @@ impl Uploader {
                     },
                 }
             }
-            if let Some(t) = last_heartbeat {
-                let due = (t + HEARTBEAT_EVERY).max(hb_gate.not_before.unwrap_or(t));
-                next_wake = next_wake.min(due);
+            match inner.api.auth().next_probe() {
+                Some(at) => next_wake = next_wake.min(at),
+                None => {
+                    if let Some(t) = last_heartbeat {
+                        let due = (t + HEARTBEAT_EVERY).max(hb_gate.not_before.unwrap_or(t));
+                        next_wake = next_wake.min(due);
+                    }
+                }
             }
             inner.publish_backlog(&self.stats_tx, backlog);
 
@@ -2619,6 +2666,7 @@ async fn publish_stats(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone(),
+                auth_rejected: inner.api.auth().rejected(),
                 ..s.clone()
             };
             let changed = *s != next;

@@ -43,6 +43,7 @@ use crate::host::{Host, SystemHost};
 use crate::restart::{self, Clocks, PendingRestart, RestartBudget, RestartPolicy};
 use crate::shell::{ExitGate, Leaving, StartPermit};
 use crate::store::{self, TokenStore};
+use crate::uploads::{UploadFacts, UploadWait, UploadsStatus};
 use segcap_capture::{Recorder, RecorderConfig, RecorderHandle, RecorderStats, StopReason};
 use segcap_core::instance::{InstanceLock, InstanceLockError};
 use segcap_core::journal::{Journal, SegmentRow, JOURNAL_FILE_NAME};
@@ -328,6 +329,13 @@ struct Inner {
     /// no uploader runs.
     local_backlog: Mutex<(u32, u64)>,
     local_backlog_dirty: AtomicBool,
+    /// There is an enrollment for the server in the settings, but its
+    /// token is not in the credential store: nothing can be uploaded
+    /// until the device is enrolled again.
+    token_missing: AtomicBool,
+    /// The user has been told that the device needs to be enrolled
+    /// again; said once per time it becomes true.
+    told_needs_enrollment: AtomicBool,
     shutdown: AtomicBool,
 }
 
@@ -921,16 +929,19 @@ impl RealEngine {
         }
 
         let mut token = None;
+        let mut token_missing = false;
         if let Some(e) = &enrollment {
             match parts.tokens.get(&e.server_url) {
                 Ok(Some(t)) => token = Some(t),
                 Ok(None) => {
+                    token_missing = true;
                     notices.push(
                         "The device token for the server is missing from the credential store. Enroll again in Settings.".into(),
                     );
                     enrollment = None;
                 }
                 Err(err) => {
+                    token_missing = true;
                     notices.push(format!(
                         "The device token could not be read ({err:#}). Enroll again in Settings."
                     ));
@@ -976,6 +987,8 @@ impl RealEngine {
             uploader_swap: Mutex::new(()),
             local_backlog: Mutex::new((0, 0)),
             local_backlog_dirty: AtomicBool::new(true),
+            token_missing: AtomicBool::new(token_missing),
+            told_needs_enrollment: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         });
 
@@ -2077,13 +2090,29 @@ impl Inner {
         }
 
         // 4. Uploader: host facts for its heartbeat, or the local count.
-        let uploading = match lock(&self.uploader).as_ref() {
+        let (uploading, token_refused) = match lock(&self.uploader).as_ref() {
             Some(run) => {
                 run.handle.set_host_metrics(metrics);
-                true
+                (true, run.handle.stats().borrow().auth_rejected.is_some())
             }
-            None => false,
+            None => (false, false),
         };
+        // The server no longer accepts this device: said once, when it
+        // is found out. The status keeps saying it until the device is
+        // enrolled again.
+        if token_refused
+            != self
+                .told_needs_enrollment
+                .swap(token_refused, Ordering::AcqRel)
+        {
+            if token_refused {
+                self.emit(EngineEvent::Error(EngineError {
+                    code: UploadWait::NeedsEnrollment.code().into(),
+                    message: UploadWait::NeedsEnrollment.message().into(),
+                }));
+            }
+            self.emit(EngineEvent::StateChanged);
+        }
         if !uploading
             && (self.local_backlog_dirty.load(Ordering::Acquire)
                 || n.is_multiple_of(LOCAL_BACKLOG_EVERY))
@@ -2581,6 +2610,7 @@ impl Inner {
             )));
         }
         *lock(&self.enrollment) = Some(enrollment.clone());
+        self.token_missing.store(false, Ordering::Release);
         if plan.back_to_open.is_some() {
             // Nothing stays behind: the folder with the backlog is the one
             // in use again, and its uploader starts right after this.
@@ -2681,14 +2711,40 @@ impl Engine for RealEngine {
                 st.enrolled = true;
                 st.backlog_segments = up.backlog_segments.min(u64::from(u32::MAX)) as u32;
                 st.backlog_bytes = up.backlog_bytes;
+                if up == UploaderStats::default() {
+                    // An uploader that has not counted yet (it started a
+                    // moment ago): the engine's own count of the journal,
+                    // so the backlog never reads as empty meanwhile.
+                    let (segments, bytes) = *lock(&inner.local_backlog);
+                    st.backlog_segments = segments;
+                    st.backlog_bytes = bytes;
+                }
                 // Bytes per second, like the rest of the UI's rates.
                 st.upload_rate_bps = up.rate_bytes_per_sec.max(0.0) as u64;
                 st.uploaded_bytes = up.bytes_uploaded;
                 st.verified_segments = up.verified_segments;
                 apply_file_stats(&mut st, &up);
-                st.upload_error = lock(&run.failed).clone().or(up.last_error);
+                let facts = UploadFacts {
+                    token_refused: up.auth_rejected.is_some(),
+                };
+                st.uploads = UploadsStatus::of(
+                    facts,
+                    up.parked_sessions.len().min(u32::MAX as usize) as u32,
+                );
+                // A refused token is said in its own words, not as an
+                // error that will be retried.
+                st.upload_error = lock(&run.failed)
+                    .clone()
+                    .or(up.last_error.filter(|_| !facts.token_refused));
             }
             None => {
+                // An enrollment whose token is gone: say what to do.
+                st.uploads = UploadsStatus::of(
+                    UploadFacts {
+                        token_refused: inner.token_missing.load(Ordering::Acquire),
+                    },
+                    0,
+                );
                 // Not connected: these segments stay on this PC.
                 let (segments, bytes) = *lock(&inner.local_backlog);
                 st.backlog_segments = segments;

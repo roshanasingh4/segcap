@@ -306,3 +306,181 @@ fn a_stop_during_the_seal_of_a_disk_stop_leaves_nothing_held() {
     assert_eq!(e.status().state, RecorderState::Idle);
     assert_eq!(h.fake.starts(), 1);
 }
+
+/* ------------------------------------------------------------------ */
+/* A server that no longer accepts the device                          */
+/* ------------------------------------------------------------------ */
+
+/// A server that enrolls like `fake_server`, handing out `sct_first` and
+/// then `sct_second`, and that has forgotten the first device: requests
+/// with the first token get 401, requests with the second get 404 (which
+/// is all the uploader needs to count as accepted enough to keep asking).
+fn forgetful_server() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let enrolled = Arc::new(AtomicU32::new(0));
+    let log = seen.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let (log, enrolled) = (log.clone(), enrolled.clone());
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                log.lock()
+                    .unwrap()
+                    .push(head.lines().next().unwrap_or_default().to_string());
+                let (status, body) = if head.starts_with("post /v1/devices ") {
+                    let token = if enrolled.fetch_add(1, Ordering::SeqCst) == 0 {
+                        "sct_first"
+                    } else {
+                        "sct_second"
+                    };
+                    (
+                        "201 Created",
+                        format!(r#"{{"device_id":"dev-1","token":"{token}"}}"#),
+                    )
+                } else if head.contains("authorization: bearer sct_first\r\n") {
+                    (
+                        "401 Unauthorized",
+                        r#"{"error":"unauthorized","message":"unknown device token"}"#.to_string(),
+                    )
+                } else if head.starts_with("post /v1/heartbeat ") {
+                    ("204 No Content", String::new())
+                } else {
+                    (
+                        "404 Not Found",
+                        r#"{"error":"not_found","message":"no such route"}"#.to_string(),
+                    )
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    (format!("http://{addr}"), seen)
+}
+
+#[test]
+fn a_device_the_server_forgot_keeps_recording_and_uploads_again_after_enrolling_again() {
+    let h = Harness::new();
+    let (url, seen) = forgetful_server();
+    let e = h.engine();
+    e.enroll(&url, "good-key-123", false).unwrap();
+    assert!(e.status().enrolled);
+
+    // The uploader's first requests come back 401.
+    wait_for("the engine to learn that the token is refused", || {
+        e.tick_now();
+        e.status().uploads.needs_enrollment
+    });
+    let st = e.status();
+    assert_eq!(st.uploads.waiting, Some(UploadWait::NeedsEnrollment));
+    assert!(st
+        .uploads
+        .message
+        .as_deref()
+        .unwrap()
+        .contains("needs to be enrolled again"));
+    // Said in its own words, not as an upload error that will be retried.
+    assert_eq!(st.upload_error, None);
+    assert_eq!(
+        crate::shell::tray_tooltip(&st),
+        "segcap: not recording, enroll this device again"
+    );
+    let told: Vec<_> = h
+        .errors()
+        .into_iter()
+        .filter(|e| e.code == "needs_enrollment")
+        .collect();
+    assert_eq!(told.len(), 1, "said once");
+
+    // Recording is not affected: it continues on this PC.
+    e.start_recording().unwrap();
+    h.session().seal();
+    h.session().seal();
+    e.stop_recording().unwrap();
+    wait_for("the backlog to be counted", || {
+        e.tick_now();
+        e.status().backlog_segments == 3
+    });
+    let session = h.session().id;
+    assert_eq!(all_sealed(&e, session), 3);
+    // The uploader is not hammering the server meanwhile: after the
+    // refusal only probes go out, and the first is a minute away.
+    let after_refusal = seen.lock().unwrap().len();
+    thread::sleep(Duration::from_millis(700));
+    e.tick_now();
+    assert_eq!(seen.lock().unwrap().len(), after_refusal);
+    assert_eq!(
+        h.errors()
+            .iter()
+            .filter(|e| e.code == "needs_enrollment")
+            .count(),
+        1
+    );
+
+    // Enrolled again with the same server: a new token, the same data
+    // folder, the same backlog, and uploads are on their way again.
+    e.enroll(&url, "good-key-123", false).unwrap();
+    wait_for("the engine to see the new token accepted", || {
+        e.tick_now();
+        !e.status().uploads.needs_enrollment
+    });
+    let st = e.status();
+    assert!(st.enrolled);
+    assert_eq!(st.restart_required, None, "the same server: no new folder");
+    assert_eq!(st.backlog_segments, 3, "nothing of the backlog was lost");
+    assert_eq!(all_sealed(&e, session), 3);
+    wait_for("the new token to be used for the backlog's session", || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .skip(after_refusal)
+            .any(|line| line.contains(&format!("/v1/sessions/{session}")))
+    });
+    assert_eq!(
+        FileTokenStore::new(&h.config_dir())
+            .get(&url)
+            .unwrap()
+            .as_deref(),
+        Some("sct_second")
+    );
+}
+
+#[test]
+fn an_enrollment_without_its_token_asks_to_enroll_again() {
+    let h = Harness::new();
+    let url = fake_server("sct_gone");
+    {
+        let e = h.engine();
+        e.enroll(&url, "good-key-123", false).unwrap();
+        e.shutdown();
+    }
+    // The credential store lost the token (a restored profile, say).
+    FileTokenStore::new(&h.config_dir()).remove(&url).unwrap();
+    let e = h.engine();
+    let st = e.status();
+    assert!(!st.enrolled);
+    assert!(st.uploads.needs_enrollment);
+    assert_eq!(st.uploads.waiting, Some(UploadWait::NeedsEnrollment));
+    // Recording works without the server.
+    e.start_recording().unwrap();
+    e.stop_recording().unwrap();
+    // Enrolling again clears it.
+    e.enroll(&url, "good-key-123", false).unwrap();
+    assert!(!e.status().uploads.needs_enrollment);
+    assert!(e.status().enrolled);
+}

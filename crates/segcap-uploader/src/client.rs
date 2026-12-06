@@ -1,6 +1,7 @@
 //! Typed client for the segcap HTTP API (`docs/api.md`) and for presigned
 //! storage URLs.
 
+use crate::auth::{Admit, AuthWatch};
 use bytes::Bytes;
 use futures_util::Stream;
 use segcap_core::model::{SegmentIndex, SegmentInfo, SessionId, SessionMeta, SessionState};
@@ -98,6 +99,12 @@ impl ApiError {
             Self::Server { status: 405, .. } => true,
             _ => false,
         }
+    }
+
+    /// The server does not accept the device token at all: 401. The
+    /// device has to be enrolled again (see [`crate::auth`]).
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Server { status: 401, .. })
     }
 
     /// The server refuses this device for the session (or altogether):
@@ -462,6 +469,8 @@ pub struct ApiClient {
     base: String,
     token: String,
     stall_timeout: Duration,
+    /// Whether the server accepts the token; shared by all clones.
+    auth: Arc<AuthWatch>,
 }
 
 impl std::fmt::Debug for ApiClient {
@@ -479,7 +488,20 @@ impl ApiClient {
             base: server_url.trim_end_matches('/').to_owned(),
             token: device_token.to_owned(),
             stall_timeout: DEFAULT_STALL_TIMEOUT,
+            auth: Arc::new(AuthWatch::default()),
         }
+    }
+
+    /// How long after the server refused the token the first probe goes
+    /// out (see [`crate::auth`]). Call before the client is cloned.
+    pub fn with_auth_probe_delay(mut self, delay: Duration) -> Self {
+        self.auth = Arc::new(AuthWatch::new(delay));
+        self
+    }
+
+    /// Whether the server accepts the device token.
+    pub fn auth(&self) -> &AuthWatch {
+        &self.auth
     }
 
     /// Abandon an upload when storage has not taken a byte for this long
@@ -496,8 +518,43 @@ impl ApiClient {
             .timeout(API_TIMEOUT)
     }
 
-    async fn send(&self, rb: reqwest::RequestBuilder) -> ApiResult<reqwest::Response> {
+    /// Sends a request made with the device token, unless the server is
+    /// known to refuse the token, and notes what the answer says about
+    /// the token. `about_device`: the route is about the device itself,
+    /// not about a session, so a 403 refuses the device too.
+    async fn dispatch(
+        &self,
+        rb: reqwest::RequestBuilder,
+        about_device: bool,
+    ) -> ApiResult<reqwest::Response> {
+        if let Admit::Refuse(reason) = self.auth.admit(Instant::now()) {
+            return Err(ApiError::Server {
+                status: 401,
+                code: "unauthorized".into(),
+                message: format!("not sent, the server refuses this device's token ({reason})"),
+            });
+        }
         let resp = rb.send().await?;
+        let status = resp.status().as_u16();
+        if status == 401 || (status == 403 && about_device) {
+            self.auth
+                .refused(Instant::now(), format!("the server answered {status}"));
+        } else if resp.status().is_success() || status == 304 {
+            self.auth.accepted();
+        }
+        Ok(resp)
+    }
+
+    async fn send(&self, rb: reqwest::RequestBuilder) -> ApiResult<reqwest::Response> {
+        self.checked(rb, false).await
+    }
+
+    async fn checked(
+        &self,
+        rb: reqwest::RequestBuilder,
+        about_device: bool,
+    ) -> ApiResult<reqwest::Response> {
+        let resp = self.dispatch(rb, about_device).await?;
         if resp.status().is_success() {
             Ok(resp)
         } else {
@@ -630,7 +687,7 @@ impl ApiClient {
         if let Some(etag) = known {
             rb = rb.header(reqwest::header::IF_NONE_MATCH, etag);
         }
-        let resp = rb.send().await?;
+        let resp = self.dispatch(rb, false).await?;
         if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(None);
         }
@@ -709,8 +766,12 @@ impl ApiClient {
     }
 
     pub async fn heartbeat(&self, hb: &Heartbeat) -> ApiResult<()> {
-        self.send(self.req(reqwest::Method::POST, "/v1/heartbeat").json(hb))
-            .await?;
+        // About the device, not a session: a 403 here refuses the device.
+        self.checked(
+            self.req(reqwest::Method::POST, "/v1/heartbeat").json(hb),
+            true,
+        )
+        .await?;
         Ok(())
     }
 
