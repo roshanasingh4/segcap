@@ -1018,16 +1018,23 @@ pub async fn adjust(
     };
     // Under the row lock: two requests with one key are one after the
     // other, and the second finds the first.
-    let earlier: Option<(i64, i64, String)> = sqlx::query_as(
-        "SELECT id, accepted_delta_hns, kind FROM ledger_entries
+    #[allow(clippy::type_complexity)]
+    let earlier: Option<(i64, i64, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, accepted_delta_hns, kind, actor, reason FROM ledger_entries
           WHERE session_id = $1 AND idempotency_key = $2",
     )
     .bind(session)
     .bind(&adj.idempotency_key)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some((entry_id, delta, kind)) = earlier {
-        return if kind == "adjustment" && delta == adj.delta_hns {
+    if let Some((entry_id, delta, kind, actor, reason)) = earlier {
+        // The same adjustment: the same amount, by the same name, for the
+        // same reason. Anything else under the key is another one.
+        let same = kind == "adjustment"
+            && delta == adj.delta_hns
+            && actor.as_deref() == Some(adj.actor.as_str())
+            && reason.as_deref() == Some(adj.reason.as_str());
+        return if same {
             Ok((entry_id, true))
         } else {
             Err(AdjustError::KeyReused { entry_id })

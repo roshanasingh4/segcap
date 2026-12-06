@@ -1,8 +1,9 @@
 /**
  * Deleting a session or a device's data: a dialog in two steps. First the
  * server counts what would go (a dry run, which it records); only then,
- * and only after the start of the id is typed, can the deletion be asked
- * for. The admin token is used for these requests and never stored.
+ * and only after the last eight characters of the id are typed (the end
+ * of the id: ids made at the same time share their start), can the
+ * deletion be asked for. The admin token is used for these requests and never stored.
  */
 import { ApiFailure, type Api } from "../api/client";
 import type { Deletion } from "../api/types";

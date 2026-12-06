@@ -375,6 +375,14 @@ async fn adjustments_take_the_admin_token_an_actor_and_a_reason() {
     let (st, v2) = admin.post(&path, other).await;
     assert_eq!(st, 409, "{v2}");
     assert_eq!(entry_count(&srv, sid).await, 2);
+    // So is the same amount by another name or for another reason.
+    for (field, value) in [("actor", "someone else"), ("reason", "another reason")] {
+        let mut other = body.clone();
+        other[field] = json!(value);
+        let (st, v2) = admin.post(&path, other).await;
+        assert_eq!(st, 409, "{field}: {v2}");
+        assert_eq!(entry_count(&srv, sid).await, 2);
+    }
 
     // A later assessment keeps the adjustment.
     ledger::mark_dirty(&srv.state.db, sid.0).await.unwrap();
