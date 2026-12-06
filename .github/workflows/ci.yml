@@ -105,6 +105,151 @@ jobs:
           TEST_DATABASE_URL: postgres://segcap:segcap@localhost:5432/segcap
         run: cargo test --workspace
 
+  # Migrations are only ever appended: compared with the pull request's
+  # base, or on main with the previous commit (the previous canary), and
+  # with the newest release tags. The upgrade itself, from every earlier
+  # schema and with data, is tested in server/tests/migrations.rs (rust
+  # job). The server uses no sqlx query macros, so there is no offline
+  # query data to keep in step.
+  migrations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Migrations are append-only
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          python3 scripts/ci/check_migrations.py --self-test
+          if [ -n "$BASE_REF" ]; then
+            python3 scripts/ci/check_migrations.py --base "origin/$BASE_REF" --release-tags
+          else
+            python3 scripts/ci/check_migrations.py --base HEAD^ --release-tags
+          fi
+
+  # Licenses, advisories, banned crates and sources (deny.toml), cargo
+  # audit over both lockfiles, npm audit (high and critical) over the three
+  # npm projects. The same script runs locally.
+  supply-chain:
+    name: supply chain
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+      # Caches ~/.cargo/bin too, so the two tools are built once.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: supply-chain-tools
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Install cargo-deny and cargo-audit
+        run: |
+          command -v cargo-deny || cargo install --locked cargo-deny@0.22.3
+          command -v cargo-audit || cargo install --locked cargo-audit@0.23.0
+      - name: Check
+        run: scripts/ci/supply_chain.sh
+
+  # The real binaries as processes (scripts/e2e/segcap_e2e.py): the happy
+  # path, then the recorder, the uploader and the server killed mid-run, a
+  # network cut, storage faults, Postgres stopped and started under the
+  # server, the store killed, and a load smoke test against two server
+  # instances on one database. The recorder here is segcap-sim (the
+  # recorder's segmenter, journal and recovery fed from an H.264 file); the
+  # nightly workflow runs the same scenarios with the real recorder on
+  # Windows.
+  e2e:
+    name: end to end (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: e2e
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      # A throwaway local database, not a secret. SUPERUSER: every scenario
+      # creates a database of its own.
+      - name: Start Postgres
+        run: |
+          sudo systemctl start postgresql
+          sudo -u postgres psql -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE segcap LOGIN SUPERUSER PASSWORD 'segcap'" \
+            -c "CREATE DATABASE segcap OWNER segcap"
+      - name: Build
+        run: cargo build --release -p segcap-server -p segcap-core -p segcap-e2e --bins
+      - name: Scenarios
+        env:
+          TEST_DATABASE_URL: postgres://segcap:segcap@localhost:5432/segcap
+        run: >-
+          python3 scripts/e2e/segcap_e2e.py all --recorder sim --require-ffmpeg
+          --bin-dir target/release --out "$RUNNER_TEMP/e2e"
+          --db-stop-cmd "sudo systemctl stop postgresql"
+          --db-start-cmd "sudo systemctl start postgresql"
+      - name: Load smoke test
+        env:
+          TEST_DATABASE_URL: postgres://segcap:segcap@localhost:5432/segcap
+        run: >-
+          python3 scripts/e2e/segcap_e2e.py load --bin-dir target/release
+          --out "$RUNNER_TEMP/e2e-load"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: e2e-linux
+          path: |
+            ${{ runner.temp }}/e2e
+            ${{ runner.temp }}/e2e-load
+          retention-days: 14
+
+  # axe-core in Chromium (Playwright) on every page of the built dashboard
+  # and of the recorder UI's browser preview, light and dark: any WCAG 2 A
+  # or AA violation fails (tests/a11y).
+  accessibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            dashboard/package-lock.json
+            app/package-lock.json
+            tests/a11y/package-lock.json
+      - name: Build the dashboard
+        working-directory: dashboard
+        run: npm ci && npm run build
+      - name: Build the recorder UI
+        working-directory: app
+        run: npm ci && npm run build
+      - name: Install Playwright's Chromium
+        working-directory: tests/a11y
+        run: npm ci && npx playwright install --with-deps chromium
+      - name: Check
+        working-directory: tests/a11y
+        env:
+          A11Y_OUT: ${{ runner.temp }}/a11y
+        run: npm test
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: accessibility
+          path: ${{ runner.temp }}/a11y
+          retention-days: 14
+
   # The real capture pipeline on a real Windows desktop session: Windows
   # Graphics Capture, colour conversion, Media Foundation H.264 (software
   # encoder: hosted runners have no GPU), segmenting, then a hard kill and
@@ -146,14 +291,23 @@ jobs:
         shell: pwsh
         run: scripts/ci-redaction.ps1 -Out "$env:RUNNER_TEMP\segcap-ci\redaction"
       # Software-encoder overhead baseline (see docs/benchmark.md). There is no
-      # performance threshold: shared runners are too noisy for one. Kept
-      # non-blocking until it has a few green runs behind it, so a fault in
-      # the benchmark cannot hide the capture result above.
+      # performance threshold, and there will not be one here: shared runners
+      # are too noisy for one, and the configuration the product is for (a
+      # hardware encoder, 4K60) does not exist on them.
+      #
+      # continue-on-error, decided (docs/benchmark.md, "Is the benchmark a
+      # gate?"): whether it can run at all depends on a window of ours
+      # taking the foreground on the hosted runner, as for the redaction
+      # step. A failed run is never silent: the next step turns it into a
+      # NOT CHECKED warning on the run and in the summary. Remove
+      # continue-on-error once the step has passed on ten consecutive runs
+      # on main; a number will still never fail it.
       #
       # The benchmark needs a window in front that the recorder records:
       # otherwise every frame is a black one, and segcap-bench refuses to
       # report numbers from such a run (exit code 3).
       - name: Overhead benchmark
+        id: bench
         continue-on-error: true
         timeout-minutes: 5
         shell: pwsh
@@ -170,6 +324,13 @@ jobs:
           if (-not $window.WaitForExit(10000)) { Stop-Process -Id $window.Id -Force -ErrorAction SilentlyContinue }
           if ($code -ne 0) { exit $code }
           Get-Content "$out\bench.md" | Add-Content $env:GITHUB_STEP_SUMMARY
+      - name: Say that the benchmark did not run
+        if: steps.bench.outcome == 'failure'
+        shell: pwsh
+        run: |
+          $msg = 'Overhead benchmark: no numbers this run (see the step log). Nothing about recording overhead was measured.'
+          Write-Output "::warning title=NOT CHECKED::$msg"
+          Add-Content $env:GITHUB_STEP_SUMMARY "- NOT CHECKED: $msg"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

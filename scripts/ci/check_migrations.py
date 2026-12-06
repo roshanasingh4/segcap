@@ -17,7 +17,7 @@ exist. `server/tests/migrations.rs` then proves that the server upgrades
 from every prefix of the current files, with data.
 
     python3 scripts/ci/check_migrations.py --base origin/main
-    python3 scripts/ci/check_migrations.py --base HEAD^ --base v1.2.0
+    python3 scripts/ci/check_migrations.py --base HEAD^ --release-tags
     python3 scripts/ci/check_migrations.py --self-test
 """
 
@@ -105,13 +105,17 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base", action="append", default=[], help="revision to compare with (repeatable)")
     ap.add_argument("--repo", default=str(Path(__file__).resolve().parents[2]))
+    ap.add_argument("--release-tags", action="store_true",
+                    help="also compare with the newest stable and dev release tags (the default without --base)")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
     if a.self_test:
         return self_test()
     repo = Path(a.repo)
     new = files_at(None, repo)
-    bases = a.base or release_tags(repo)
+    bases = list(a.base)
+    if a.release_tags or not bases:
+        bases += [t for t in release_tags(repo) if t not in bases]
     bad = shape_problems(new)
     if not bases:
         print("no base revision given and no release tag exists: only the current files were checked")

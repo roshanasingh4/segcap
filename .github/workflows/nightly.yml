@@ -1,0 +1,193 @@
+name: nightly
+
+# What is too slow for every pull request: a long soak with the recorder's
+# memory and handles sampled, the end-to-end and chaos scenarios with the
+# real recorder capturing a real Windows desktop, a larger load test, and
+# a coverage report. Nothing here gates a release; a failure shows up as a
+# failed run of this workflow. docs/testing.md describes every job and how
+# to run it locally.
+#
+# Actions are pinned to the same commits as in ci.yml; the comment names
+# the version. Update all workflows together.
+on:
+  schedule:
+    # 03:17 UTC, outside the busiest hours of the hosted runners.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      soak_minutes:
+        description: Length of the soak runs, in minutes.
+        type: number
+        default: 30
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  SOAK_MINUTES: ${{ inputs.soak_minutes || 30 }}
+
+jobs:
+  # The file-replay recorder (segcap-sim) and the real uploader, server and
+  # store for SOAK_MINUTES. Fails if the recorder's memory or handle count
+  # keeps growing (last quarter against second quarter), if anything dies,
+  # or if a segment is not verified at the end. Then a larger load test.
+  soak-linux:
+    name: soak and load (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: e2e
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      # A throwaway local database, not a secret.
+      - name: Start Postgres
+        run: |
+          sudo systemctl start postgresql
+          sudo -u postgres psql -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE segcap LOGIN SUPERUSER PASSWORD 'segcap'" \
+            -c "CREATE DATABASE segcap OWNER segcap"
+      - name: Build
+        run: cargo build --release -p segcap-server -p segcap-core -p segcap-e2e --bins
+      - name: Soak
+        env:
+          TEST_DATABASE_URL: postgres://segcap:segcap@localhost:5432/segcap
+        run: >-
+          python3 scripts/e2e/segcap_e2e.py soak --recorder sim --minutes "$SOAK_MINUTES"
+          --bin-dir target/release --out "$RUNNER_TEMP/soak"
+      - name: Load
+        if: always()
+        env:
+          TEST_DATABASE_URL: postgres://segcap:segcap@localhost:5432/segcap
+        run: >-
+          python3 scripts/e2e/segcap_e2e.py load --devices 32 --sessions 4 --segments 6
+          --bin-dir target/release --out "$RUNNER_TEMP/load"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: nightly-linux
+          path: |
+            ${{ runner.temp }}/soak
+            ${{ runner.temp }}/load
+          retention-days: 14
+
+  # The real recorder (segcap-rec: Windows Graphics Capture, Media
+  # Foundation software encoder) on the runner's desktop, with a window of
+  # ours in front: the end-to-end and chaos scenarios, then a soak. The
+  # database outage is made by cutting connections (no Postgres service is
+  # stopped here). Anything the runner does not allow (a window that cannot
+  # take the foreground) is reported as NOT CHECKED, not passed.
+  e2e-windows:
+    name: end to end and soak (windows, real recorder)
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: e2e-windows
+      - name: Install ffmpeg
+        run: choco install ffmpeg -y --no-progress
+      - name: Start Postgres
+        shell: pwsh
+        env:
+          PGPASSWORD: root
+        run: |
+          $svc = Get-Service 'postgresql*' | Select-Object -First 1
+          Set-Service -Name $svc.Name -StartupType Manual
+          Start-Service -Name $svc.Name
+          $ready = Join-Path $env:PGBIN 'pg_isready.exe'
+          $deadline = (Get-Date).AddSeconds(30)
+          do {
+            & $ready -h localhost
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds 1
+          } while ((Get-Date) -lt $deadline)
+          if ($LASTEXITCODE -ne 0) { throw 'postgres did not become ready within 30 s' }
+          $psql = Join-Path $env:PGBIN 'psql.exe'
+          & $psql -U postgres -h localhost -v ON_ERROR_STOP=1 -c "CREATE ROLE segcap LOGIN SUPERUSER PASSWORD 'segcap'"
+          if ($LASTEXITCODE -ne 0) { throw 'create role failed' }
+          & $psql -U postgres -h localhost -v ON_ERROR_STOP=1 -c "CREATE DATABASE segcap OWNER segcap"
+          if ($LASTEXITCODE -ne 0) { throw 'create database failed' }
+      - name: Build
+        run: cargo build --release -p segcap-capture -p segcap-core -p segcap-server -p segcap-e2e --bins
+      - name: Scenarios
+        env:
+          TEST_DATABASE_URL: postgres://segcap:segcap@localhost:5432/segcap
+        run: >-
+          python scripts/e2e/segcap_e2e.py all --recorder rec --encoder sw --require-ffmpeg
+          --bin-dir target/release --out "${{ runner.temp }}/e2e"
+      - name: Soak
+        if: always()
+        env:
+          TEST_DATABASE_URL: postgres://segcap:segcap@localhost:5432/segcap
+        run: >-
+          python scripts/e2e/segcap_e2e.py soak --recorder rec --encoder sw --minutes ${{ env.SOAK_MINUTES }}
+          --bin-dir target/release --out "${{ runner.temp }}/soak"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: nightly-windows
+          path: |
+            ${{ runner.temp }}/e2e
+            ${{ runner.temp }}/soak
+          retention-days: 14
+
+  # Line coverage of the Rust workspace's tests (the same tests as the rust
+  # job in ci.yml, Postgres included). A report, not a gate: the summary
+  # goes to the run's summary and the lcov file to an artifact.
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: coverage
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Start Postgres
+        run: |
+          sudo systemctl start postgresql
+          sudo -u postgres psql -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE segcap LOGIN SUPERUSER PASSWORD 'segcap'" \
+            -c "CREATE DATABASE segcap OWNER segcap"
+      - name: Install cargo-llvm-cov
+        run: command -v cargo-llvm-cov || cargo install --locked cargo-llvm-cov@0.9.3
+      - name: Coverage
+        env:
+          TEST_DATABASE_URL: postgres://segcap:segcap@localhost:5432/segcap
+        run: |
+          cargo llvm-cov --workspace --lcov --output-path "$RUNNER_TEMP/lcov.info"
+          {
+            echo "### Line coverage (report only)"
+            echo
+            echo '```'
+            cargo llvm-cov report --summary-only
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: coverage
+          path: ${{ runner.temp }}/lcov.info
+          retention-days: 14
