@@ -217,7 +217,9 @@ Each property has a test in `server/tests/storage.rs`.
   The lock needs a **direct connection or a pooler in session mode**
   (see "Limitations").
 - **Held locks are bounded.** A guarded delete holds its row locks for
-  one `HeadObject` and one `DeleteObject`, at most 20 seconds; past that
+  at most three storage calls: a `HeadObject` of the object, for an
+  uploaded original a second `HeadObject` of its verified copy, and the
+  `DeleteObject` (a guarded abort: one abort). At most 20 seconds; past that
   the run ends with an error, the locks are released, and a later run
   starts over. A `DeleteObject` that was already on its way when the
   time ran out can still take effect afterwards. It is the delete that
@@ -232,9 +234,9 @@ Each property has a test in `server/tests/storage.rs`.
   verifier copying) and the delete would remove it anyway. What waits
   is narrow: only requests that write this one session's row or this
   segment's row (an upload completing for that session, its heartbeat,
-  a state change, its verification), for one `HeadObject` and one
-  `DeleteObject` (or one abort), typically milliseconds and never more
-  than the 20 s above. Requests for every other session go on, and the
+  a state change, its verification), for those few storage calls,
+  typically milliseconds and never more than the 20 s above. Requests
+  for every other session go on, and the
   objects concerned are past their age thresholds, so the sessions
   that own them are seldom still recording. A storage outage long
   enough to reach the bound stalls that session's uploads no more than
@@ -651,7 +653,8 @@ object already written down is not counted again. Two workers at the
 same objects, or a step that is repeated, count each object and each
 byte once. The list is a work table, emptied when the deletion
 completes
-(`a_lease_is_renewed_a_lost_one_stops_the_worker_and_counts_stay_exact`). A failed step is tried again after 30
+(`a_lease_is_renewed_a_lost_one_stops_the_worker_and_counts_stay_exact`).
+A failed step is tried again after 30
 seconds and its error is kept in `last_error`. A completed deletion is
 never taken up again.
 
