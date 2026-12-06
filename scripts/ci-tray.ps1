@@ -4,8 +4,9 @@
 # is read with the Win32 menu calls (UI Automation shows it as an empty
 # pane) and its items are clicked with the mouse. What each step did is
 # checked on disk: the journal (read with scripts/ci/journal_state.py),
-# the segment files (segcap-sim probe) and settings.json. The list of what
-# is covered is in app/README.md, "Covered by CI".
+# the segment files (segcap-sim probe), settings.json and the app's log
+# (logs\segcap.log in the data folder). The list of what is covered is in
+# app/README.md, "Covered by CI".
 #
 # Used by CI (the tray-windows job) and runnable on a Windows PC with a
 # debug build of the app (npx tauri build --debug --no-bundle in app/) and
@@ -365,6 +366,35 @@ function Sealed-Count($session) { @($session.segments | Where-Object state -eq "
 # list is made an array with @() before it is counted.
 function Current-Session { $s = @(Sessions-In "recording"); if ($s.Count -eq 1) { $s[0] } }
 
+# The app's log file (app/README.md, "The log file"): it exists, it says
+# that each of these sessions started and stopped, and it holds no
+# window title.
+$appLog = Join-Path $data "logs\segcap.log"
+function Assert-Log([string]$label, [string[]]$sessionIds, [string[]]$alsoLines) {
+    if (-not (Test-Path -LiteralPath $appLog)) { throw "${label}: the app log $appLog does not exist" }
+    $lines = @(Get-Content -LiteralPath $appLog)
+    foreach ($id in $sessionIds) {
+        $started = @($lines | Where-Object { $_ -match ": recording started( |$)" -and $_.Contains("session=$id") })
+        $stopped = @($lines | Where-Object { $_ -match ": recording stopped( |$)" -and $_.Contains("session=$id") })
+        if ($started.Count -ne 1) { $lines | Select-Object -Last 40; throw "${label}: the app log has $($started.Count) 'recording started' lines for session $id, expected one" }
+        if ($stopped.Count -ne 1) { $lines | Select-Object -Last 40; throw "${label}: the app log has $($stopped.Count) 'recording stopped' lines for session $id, expected one" }
+        "${label}: app log: $($started[0])"
+        "${label}: app log: $($stopped[0])"
+    }
+    foreach ($want in $alsoLines) {
+        if (-not @($lines | Where-Object { $_.Contains($want) }).Count) { $lines | Select-Object -Last 40; throw "${label}: the app log has no line with '$want'" }
+    }
+    $titles = @($lines | Where-Object { $_ -match "title=(?!\[withheld\])" })
+    if ($titles.Count -gt 0) { $titles | Select-Object -First 3; throw "${label}: the app log holds a window title" }
+    # The user's name never appears: paths are written with the profile
+    # folders as %USERPROFILE%, %LOCALAPPDATA%, ... and any other user's
+    # folder as [user].
+    $named = @($lines | Where-Object { $_ -match '(?i)[a-z]:\\+users\\+(?!\[user\])[^\\"]' -or ($env:USERNAME.Length -ge 3 -and $_.IndexOf($env:USERNAME, [StringComparison]::OrdinalIgnoreCase) -ge 0) })
+    if ($named.Count -gt 0) { $named | Select-Object -First 3; throw "${label}: the app log names the user ($env:USERNAME) or a folder under C:\Users" }
+    if (-not @($lines | Where-Object { $_.Contains("data_dir=%LOCALAPPDATA%\segcap-data") }).Count) { $lines | Select-Object -Last 40; throw "${label}: the app log does not give the data folder as %LOCALAPPDATA%\segcap-data" }
+    "${label}: app log $appLog, $($lines.Count) lines, $((Get-Item -LiteralPath $appLog).Length) bytes"
+}
+
 function Assert-AllSealed([string]$label) {
     $j = Journal
     foreach ($s in $j.sessions) {
@@ -479,6 +509,8 @@ try {
     if ((Segment-Files).Count -ne $files) { throw "segment files keep appearing after Stop" }
     Assert-AllSealed "after Stop"
     Covered "Stop recording in the tray menu stops the session (journal: stopped, every segment sealed and hashed, no new files)"
+    Assert-Log "after Stop" @($session.id) @(": segcap started", ": session created", ": segment sealed")
+    Covered "the app log (logs\segcap.log in the data folder) says the session started and stopped, and holds no window title and not the user's name"
 
     Step "start again, then quit from the tray menu while recording"
     Tray-Command "Start recording" "Start recording"
@@ -489,8 +521,11 @@ try {
     if ($script:proc.ExitCode -ne 0) { throw "the app exited with code $($script:proc.ExitCode) after Quit" }
     if ((App-Processes).Count -ne 0) { throw "a segcap-app process is left after Quit" }
     Assert-AllSealed "after Quit"
-    $stopped = @((Journal).sessions).Count
+    $all = @((Journal).sessions)
+    $stopped = $all.Count
     if ($stopped -ne 2) { throw "expected two sessions in the journal, found $stopped" }
+    Assert-Log "after Quit" @($all | ForEach-Object { $_.id }) @(": segcap exiting")
+    Covered "after Quit the app log has the start and stop of both sessions and the app's exit"
     $recovery = & $Sim recover --data-dir $data | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw "segcap-sim recover failed" }
     if (@($recovery.sessions_interrupted).Count -ne 0) { throw "crash recovery found an interrupted session after Quit" }

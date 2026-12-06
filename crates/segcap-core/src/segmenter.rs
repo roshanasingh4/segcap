@@ -665,7 +665,7 @@ impl Segmenter {
                     // so the tombstoned row names no file of ours.
                     drop(writer);
                     if let Err(rm) = fsutil::remove_file_if_exists(&path) {
-                        tracing::warn!(error = %rm, "could not remove {}", path.display());
+                        tracing::warn!(error = %rm, path = %path.display(), "could not remove the new video file");
                     }
                     self.abandon_colliding(index, &events_path);
                 }
@@ -715,7 +715,11 @@ impl Segmenter {
     /// unsalvageable segment of ours and delete it.
     fn abandon_colliding(&self, index: SegmentIndex, existing: &std::path::Path) {
         let reason = format!("{} already exists; not overwritten", existing.display());
-        tracing::error!(index, "{reason}");
+        tracing::error!(
+            index,
+            path = %existing.display(),
+            "a file already exists where the segment goes; not overwritten"
+        );
         if let Err(e) = self
             .journal
             .mark_lost_with_event(self.cfg.session_id, index, &reason)

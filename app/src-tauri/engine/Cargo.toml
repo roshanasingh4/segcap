@@ -24,6 +24,9 @@ segcap-capture = { path = "../../../crates/segcap-capture" }
 segcap-uploader = { path = "../../../crates/segcap-uploader" }
 # The engine owns the runtime the uploader runs on.
 tokio = { version = "1", features = ["rt-multi-thread"] }
+# The app's log file (src/applog.rs): the recorder's own `tracing` events.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # Update decisions (src/update.rs): version ordering and rollout buckets.
 semver = "1"
 sha2 = "0.10"

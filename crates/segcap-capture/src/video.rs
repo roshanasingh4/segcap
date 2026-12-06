@@ -234,7 +234,7 @@ fn build(s: &VideoSettings, fixed: Option<&Fixed>) -> Result<(Stack, VideoReady)
     }
     let source = source::open(s.method, &monitor, &dev, fps)?;
     for n in &notices {
-        tracing::warn!("{n}");
+        tracing::warn!(notice = %n, "capture notice");
     }
     let rotation = Rotation::from_dxgi(monitor.info.rotation);
     let geometry = DisplayGeometry {

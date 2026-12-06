@@ -861,7 +861,10 @@ mod win {
                             "segmenter did not finish within {} s (disk stalled?); the open segment will be recovered on the next start",
                             SEGMENTER_JOIN_TIMEOUT.as_secs()
                         );
-                        tracing::error!("{msg}");
+                        tracing::error!(
+                            timeout_s = SEGMENTER_JOIN_TIMEOUT.as_secs(),
+                            "segmenter did not finish in time (disk stalled?); the open segment will be recovered on the next start"
+                        );
                         self.counters.set_error(msg.clone());
                         bail!(msg);
                     }

@@ -126,7 +126,11 @@ fn recover_session(
 
     if !dir_present {
         let why = format!("session directory {} not found", session.dir.display());
-        tracing::warn!(%id, "{why}; leaving the session for a later run");
+        tracing::warn!(
+            %id,
+            dir = %session.dir.display(),
+            "session directory not found; leaving the session for a later run"
+        );
         report.sessions_skipped.push((id, why));
         out.deferred = segments
             .iter()
@@ -137,7 +141,12 @@ fn recover_session(
         for seg in &segments {
             if let Err(e) = recover_segment(journal, seg, &mut out, report) {
                 let msg = format!("segment {id}/{}: {e:#}", seg.index);
-                tracing::error!("{msg}");
+                tracing::error!(
+                    %id,
+                    index = seg.index,
+                    error = %format!("{e:#}"),
+                    "segment could not be recovered"
+                );
                 report.errors.push(msg);
                 out.deferred.push(seg.index);
             }

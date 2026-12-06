@@ -3521,7 +3521,8 @@ impl Inner {
                 tracing::error!(
                     session = %id, index = idx, server_state = %remote.state,
                     server_events_sha256 = ?remote.events_sha256, server_events_size = ?remote.events_size,
-                    local_events, "{reason}"
+                    local_events,
+                    "the server already holds this video with an events file that is neither the one sealed here nor the one that is here; it cannot be replaced"
                 );
                 self.note_error(format!("segment {id}/{idx}: {reason}"));
                 let detail = serde_json::json!({
@@ -3596,7 +3597,11 @@ impl Inner {
                     // Back to `Sealed`, where the very same check
                     // decides between lost and "the volume is away".
                     let m = "segment file went missing during the upload";
-                    tracing::warn!(session = %id, index = idx, "{m}");
+                    tracing::warn!(
+                        session = %id,
+                        index = idx,
+                        "segment file went missing during the upload"
+                    );
                     self.j(move |j| j.reset_upload(id, idx, m)).await?;
                     return Ok(Outcome::Progress);
                 }
@@ -3771,7 +3776,11 @@ impl Inner {
                     // "the volume is away", and a file that comes back is
                     // uploaded from scratch.
                     let m = "segment file went missing during the upload";
-                    tracing::warn!(session = %id, index = idx, "{m}");
+                    tracing::warn!(
+                        session = %id,
+                        index = idx,
+                        "segment file went missing during the upload"
+                    );
                     self.j(move |j| j.reset_upload(id, idx, m)).await?;
                     return Ok(Outcome::Progress);
                 }

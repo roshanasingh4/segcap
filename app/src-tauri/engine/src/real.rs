@@ -563,7 +563,7 @@ impl Drop for InstanceGuardThread {
 }
 
 /// The folder a `data_dir` setting names.
-fn data_dir_of(raw: &str) -> PathBuf {
+pub fn data_dir_of(raw: &str) -> PathBuf {
     let raw = raw.trim();
     if raw.is_empty() {
         crate::engine::default_data_dir()
@@ -1135,6 +1135,12 @@ impl Inner {
     }
 
     fn emit(&self, e: EngineEvent) {
+        if let EngineEvent::Error(err) = &e {
+            // `error`, not `message`: a field of that name would be taken
+            // for the event's own message. Written through the log's path
+            // rewriting, like every error text.
+            tracing::warn!(code = %err.code, error = %err.message, "error reported to the user");
+        }
         (self.sink)(e);
     }
 
@@ -1413,6 +1419,18 @@ impl Inner {
             },
         };
         let reason = outcome.reason;
+        tracing::info!(
+            session = %previous,
+            reason = %reason,
+            by = match by {
+                StoppedBy::User => "user",
+                StoppedBy::Monitor => "recorder",
+                StoppedBy::Disk(_) => "disk",
+            },
+            error = outcome.error.as_deref().unwrap_or(""),
+            slept_ms = outcome.slept.as_millis() as u64,
+            "recording stopped"
+        );
         let interrupted = reason.restartable();
         // Sleep the recorder saw before this point (it noticed the
         // interruption only after the machine was back).
@@ -1589,7 +1607,10 @@ impl Inner {
             }
         }));
         let active = catch_unwind(AssertUnwindSafe(|| self.backend.start(cfg)))
-            .unwrap_or_else(|payload| Err(anyhow::anyhow!(panic_reason(payload))))?;
+            .unwrap_or_else(|payload| Err(anyhow::anyhow!(panic_reason(payload))))
+            .inspect_err(
+                |e| tracing::error!(error = %format!("{e:#}"), "recording could not start"),
+            )?;
         let stats = active.stats();
         let id = active.session_id();
         // The session's own frame rate: a software encoder limit can make
@@ -1602,6 +1623,15 @@ impl Inner {
             .map(|row| row.meta.fps)
             .filter(|fps| *fps > 0)
             .unwrap_or(settings.fps);
+        tracing::info!(
+            session = %id,
+            fps,
+            input_logging = settings.input_logging,
+            blocklist_rules = settings.redaction.blocklist.len(),
+            allow_only = settings.redaction.allow_only,
+            data_dir = %core.data_dir.display(),
+            "recording started"
+        );
         let view = SessionView {
             id,
             started: Instant::now(),

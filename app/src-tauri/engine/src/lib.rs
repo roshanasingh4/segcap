@@ -2,6 +2,7 @@
 //! the tray. The app crate (`segcap-app`) turns these calls into Tauri
 //! commands and events.
 //!
+//! * [`applog`]: the app's log file.
 //! * [`engine`]: the [`engine::Engine`] trait the UI talks to, the types it
 //!   exchanges, and the simulated engine.
 //! * [`real`]: the production engine (capture, journal, recovery, uploads).
@@ -18,6 +19,7 @@
 //!   rollout, halt, schedule) and the update state the window shows.
 //! * [`update_sig`]: the bundle signature check the release pipeline runs.
 
+pub mod applog;
 pub mod binding;
 pub mod disk;
 pub mod engine;

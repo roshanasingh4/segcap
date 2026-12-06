@@ -794,6 +794,9 @@ pub fn run() {
         );
         return;
     }
+    // The log file (`logs\segcap.log` in the data folder, see
+    // engine/src/applog.rs) before anything else that may report.
+    segcap_app_engine::applog::start_for_app(&context.package_info().version.to_string());
     let autostart = engine::is_autostart_launch(std::env::args().skip(1));
     let builder = tauri::Builder::default()
         // Must be the first plugin: a second launch focuses this window and exits.
@@ -895,10 +898,14 @@ pub fn run() {
             // With the last window closed the app would exit. It lives in
             // the tray instead: only an exit that was asked for (Quit, an
             // update, both with an exit code) goes through.
-            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                if code.is_none() {
-                    api.prevent_exit();
+            match event {
+                tauri::RunEvent::ExitRequested { api, code, .. } => {
+                    if code.is_none() {
+                        api.prevent_exit();
+                    }
                 }
+                tauri::RunEvent::Exit => segcap_app_engine::applog::exiting(),
+                _ => {}
             }
         });
 }
