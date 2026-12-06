@@ -963,7 +963,9 @@ pub struct Adjustment {
 #[derive(Debug)]
 pub enum AdjustError {
     NoLedger,
-    Deleted,
+    /// The session was deleted and its final assessment counted
+    /// everything that was final: the ledger is closed.
+    Closed,
     /// The session would end up with less than no accepted time.
     BelowZero {
         payable_hns: i64,
@@ -990,6 +992,12 @@ impl From<sqlx::Error> for AdjustError {
 /// what the session counts for now. A later assessment that accepts
 /// less can still leave the session below zero; such sessions are
 /// listed (`below_zero`) and counted in the metrics rather than hidden.
+///
+/// A deleted session's ledger is closed, with one exception: when its
+/// final assessment did not count everything that was final (it failed,
+/// it could not catch up with a device that kept uploading, or it was
+/// not run), the time it missed can only be put right by hand. Such a
+/// session takes adjustments, and each says so in its `detail`.
 pub async fn adjust(
     db: &sqlx::PgPool,
     session: Uuid,
@@ -1025,8 +1033,27 @@ pub async fn adjust(
             Err(AdjustError::KeyReused { entry_id })
         };
     }
+    let mut detail = serde_json::json!({});
     if deleted {
-        return Err(AdjustError::Deleted);
+        let missed: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT detail->>'final_assessment', (detail->>'final_segments_not_assessed')::bigint
+               FROM ledger_entries
+              WHERE session_id = $1 AND kind = 'deletion'
+              ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(session)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (final_assessment, not_assessed) = missed.unwrap_or_default();
+        let final_assessment = final_assessment.unwrap_or_else(|| "unknown".to_owned());
+        if final_assessment == "done" && not_assessed.unwrap_or(0) <= 0 {
+            return Err(AdjustError::Closed);
+        }
+        detail = serde_json::json!({
+            "after_deletion": true,
+            "final_assessment": final_assessment,
+            "final_segments_not_assessed": not_assessed,
+        });
     }
     if accepted + adjusted + adj.delta_hns < 0 {
         return Err(AdjustError::BelowZero {
@@ -1047,8 +1074,8 @@ pub async fn adjust(
         "INSERT INTO ledger_entries
                 (session_id, device_id, seq, kind, rule_version, rule_key,
                  accepted_delta_hns, accepted_hns, rejected, adjusted_hns,
-                 assessed_through, actor, reason, idempotency_key)
-         VALUES ($1, $2, $3, 'adjustment', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                 assessed_through, actor, reason, idempotency_key, detail)
+         VALUES ($1, $2, $3, 'adjustment', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          RETURNING id",
     )
     .bind(session)
@@ -1064,6 +1091,7 @@ pub async fn adjust(
     .bind(&adj.actor)
     .bind(&adj.reason)
     .bind(&adj.idempotency_key)
+    .bind(detail)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

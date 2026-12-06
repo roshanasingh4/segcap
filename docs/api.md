@@ -654,7 +654,10 @@ never appears with a lower id or an earlier time than one that could
 already be read. `seq` is the entry's place in its own session.
 `detail` holds what else the entry records: the thresholds of an
 assessment; for a deletion, `deletion_id`, `final_assessment` (`done`,
-`failed` or `not_run`) and `not_final_seconds`.
+`failed`, `incomplete` or `not_run`, see `docs/ledger.md`),
+`final_segments_not_assessed` and `not_final_seconds`; for an
+adjustment made after the session was deleted, `after_deletion: true`
+and the deletion's `final_assessment`.
 
 `GET /v1/ledger/devices?limit=<1..200, default 50>&from=<time>&to=<time>&after=<device id>` → `200`
 `{"devices": [{"device_id", "name", "sessions", "accepted_seconds",
@@ -716,7 +719,10 @@ not 0 and at most 31 days either way; `actor`, `reason` and
 adjustment, unique per session: the same request sent again returns
 the first entry with `"replayed": true` and changes nothing; the same
 key with another amount, actor or reason is `409`. `404` when the
-session has no ledger yet, `409` when it was deleted, `400` when the
+session has no ledger yet, `409` when it was deleted after a final
+assessment that counted everything (a deleted session whose final
+assessment was `failed`, `incomplete` or `not_run` takes adjustments,
+see `docs/ledger.md`), `400` when the
 adjustment would take the session below 0 payable seconds (a bound
 that holds at the time of the adjustment; see `docs/ledger.md`).
 Unknown fields are refused.

@@ -289,15 +289,34 @@ async fn add_removed<'e>(
     Ok(())
 }
 
-/// How the last assessment before a deletion went, for the ledger entry.
+/// How the last assessment before a deletion went, for the ledger entry
+/// (`detail.final_assessment`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Final {
-    /// Everything that was final is in the ledger.
+    /// Everything that was final is in the ledger (`done`).
     Done,
-    /// The assessment failed; the deletion went ahead without it.
+    /// The assessment failed; the deletion went ahead without it
+    /// (`failed`).
     Failed,
-    /// Do not check (the caller decides).
-    Unchecked,
+    /// It ran [`FINAL_ASSESSMENTS`] times and more of the session became
+    /// final each time (the device was still uploading): the deletion
+    /// went ahead with what was assessed by then (`incomplete`;
+    /// `final_segments_not_assessed` says how much was left).
+    Incomplete,
+    /// The caller removed the rows without a final assessment
+    /// ([`delete_session_rows`]; `not_run`).
+    NotRun,
+}
+
+impl Final {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Incomplete => "incomplete",
+            Self::NotRun => "not_run",
+        }
+    }
 }
 
 enum Rows {
@@ -319,7 +338,7 @@ pub async fn delete_session_rows(
     reason: &str,
 ) -> sqlx::Result<bool> {
     Ok(matches!(
-        delete_rows(db, deletion, session, actor, reason, Final::Unchecked).await?,
+        delete_rows(db, deletion, session, actor, reason, Final::NotRun).await?,
         Rows::Deleted
     ))
 }
@@ -368,6 +387,11 @@ async fn delete_rows(
     if assessed == Final::Done && behind > 0 && !closed {
         return Ok(Rows::Unassessed);
     }
+    // The last round may have caught up after all.
+    let assessed = match assessed {
+        Final::Incomplete if behind == 0 => Final::Done,
+        other => other,
+    };
     let segments: i64 = sqlx::query_scalar("SELECT count(*) FROM segments WHERE session_id = $1")
         .bind(session)
         .fetch_one(&mut *tx)
@@ -447,11 +471,7 @@ async fn delete_rows(
     .bind(actor)
     .bind(reason)
     .bind(deletion)
-    .bind(match assessed {
-        Final::Done => "done",
-        Final::Failed => "failed",
-        Final::Unchecked => "not_run",
-    })
+    .bind(assessed.as_str())
     .bind(behind)
     .bind((not_final as f64 / 1e4).round() / 1e3)
     .bind(closed)
@@ -483,7 +503,7 @@ async fn delete_session(
         // The device may still be uploading: after a few rounds the
         // rest is deleted unassessed, and the entry says how much.
         let how = if attempt + 1 >= FINAL_ASSESSMENTS && assessed == Final::Done {
-            Final::Unchecked
+            Final::Incomplete
         } else {
             assessed
         };

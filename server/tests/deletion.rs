@@ -401,6 +401,85 @@ async fn a_session_never_assessed_is_assessed_before_it_is_deleted() {
     srv.stop().await;
 }
 
+/// When the final assessment fails, the deletion goes ahead and the
+/// ledger misses the session's final time. Its ledger is closed to the
+/// rules, but an administrator can still put the missed time right by
+/// hand: the adjustment is taken, and it says that it came after the
+/// deletion and why that was allowed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_whose_final_assessment_failed_can_still_be_adjusted() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let admin = Api::new(&srv, ADMIN_TOKEN);
+    let (device_id, token) = enroll_earlier(&srv, "A").await;
+    let dev = Api::new(&srv, &token);
+    let sid = SessionId::new();
+    record(&dev, sid, ago(5), 16, 0, &[Input::Human]).await;
+    // A configuration document the assessment cannot read: it refuses
+    // to assess rather than guess the policy.
+    let (st, v) = admin
+        .put(
+            &format!("/v1/admin/config/devices/{device_id}"),
+            json!({"config": {}, "actor": "maria", "reason": "setup"}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    sqlx::query("UPDATE remote_config SET config = '{\"apps\": 7}'::jsonb WHERE device_id = $1")
+        .bind(device_id)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(ask(&admin, session_request(sid, false)).await.0, 202);
+    deletion::run_until_idle(&srv.state).await.unwrap();
+    let viewer = Api::viewer(&srv);
+    let (_, l) = viewer.get(&format!("/v1/ledger/sessions/{sid}")).await;
+    assert!(!l["deleted_at"].is_null(), "{l}");
+    assert_eq!(l["accepted_seconds"], 0.0, "{l}");
+    assert_eq!(l["entry_list"][0]["detail"]["final_assessment"], "failed");
+
+    let adjust = |key: &'static str, reason: &'static str| {
+        let admin = Api::new(&srv, ADMIN_TOKEN);
+        async move {
+            admin
+                .post(
+                    &format!("/v1/admin/ledger/sessions/{sid}/adjustments"),
+                    json!({"delta_seconds": 60, "actor": "maria", "reason": reason,
+                           "idempotency_key": key}),
+                )
+                .await
+        }
+    };
+    let (st, a) = adjust(
+        "missed",
+        "final assessment failed; 60 s from the device log",
+    )
+    .await;
+    assert_eq!(st, 200, "{a}");
+    assert_eq!(a["replayed"], false);
+    assert_eq!(a["ledger"]["payable_seconds"], 60.0);
+    let (_, l) = viewer.get(&format!("/v1/ledger/sessions/{sid}")).await;
+    let e = &l["entry_list"][0];
+    assert_eq!(e["kind"], "adjustment");
+    assert_eq!(e["detail"]["after_deletion"], true);
+    assert_eq!(e["detail"]["final_assessment"], "failed");
+    // Sent again, it is the same adjustment.
+    let (st, again) = adjust(
+        "missed",
+        "final assessment failed; 60 s from the device log",
+    )
+    .await;
+    assert_eq!(st, 200, "{again}");
+    assert_eq!(again["replayed"], true);
+    assert_eq!(again["entry_id"], a["entry_id"]);
+    // The rules still do not reopen it.
+    ledger::mark_dirty(&srv.state.db, sid.0).await.unwrap();
+    ledger::run_until_idle(&srv.state).await.unwrap();
+    let (_, l) = viewer.get(&format!("/v1/ledger/sessions/{sid}")).await;
+    assert_eq!(l["entry_list"].as_array().unwrap().len(), 2, "{l}");
+    srv.stop().await;
+}
+
 /// The ledger rows of a session that the assessment never reached (the
 /// low-level row deletion, as used when the final assessment cannot
 /// run) still get the deletion entry.

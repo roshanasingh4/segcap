@@ -878,31 +878,32 @@ pub async fn adjust(
         reason,
         idempotency_key: key.to_owned(),
     };
-    let (entry_id, replayed) = match ledger::adjust(&state.db, id, &adj).await {
-        Ok(done) => done,
-        Err(AdjustError::NoLedger) => {
-            return Err(ApiError::not_found(
-                "no ledger for this session (not assessed yet, or no such session)",
-            ))
-        }
-        Err(AdjustError::Deleted) => {
-            return Err(ApiError::conflict(
-                "the session was deleted; its ledger is closed",
-            ))
-        }
-        Err(AdjustError::KeyReused { entry_id }) => {
-            return Err(ApiError::conflict(format!(
-                "idempotency_key was used for entry {entry_id}, which is another adjustment"
-            )))
-        }
-        Err(AdjustError::BelowZero { payable_hns }) => {
-            return Err(ApiError::invalid(format!(
-                "the session counts for {} s; an adjustment cannot take it below 0",
-                secs(payable_hns)
-            )))
-        }
-        Err(AdjustError::Db(e)) => return Err(e.into()),
-    };
+    let (entry_id, replayed) =
+        match ledger::adjust(&state.db, id, &adj).await {
+            Ok(done) => done,
+            Err(AdjustError::NoLedger) => {
+                return Err(ApiError::not_found(
+                    "no ledger for this session (not assessed yet, or no such session)",
+                ))
+            }
+            Err(AdjustError::Closed) => return Err(ApiError::conflict(
+                "the session was deleted after its final assessment counted everything that was \
+                 final; its ledger is closed. Only a session whose final assessment missed time \
+                 (failed, incomplete or not run) takes adjustments after deletion",
+            )),
+            Err(AdjustError::KeyReused { entry_id }) => {
+                return Err(ApiError::conflict(format!(
+                    "idempotency_key was used for entry {entry_id}, which is another adjustment"
+                )))
+            }
+            Err(AdjustError::BelowZero { payable_hns }) => {
+                return Err(ApiError::invalid(format!(
+                    "the session counts for {} s; an adjustment cannot take it below 0",
+                    secs(payable_hns)
+                )))
+            }
+            Err(AdjustError::Db(e)) => return Err(e.into()),
+        };
     let row: HeadRow = sqlx::query_as(&format!(
         "SELECT {HEAD_COLUMNS} FROM ledger_sessions WHERE session_id = $1"
     ))

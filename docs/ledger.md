@@ -275,7 +275,8 @@ takes away seconds by hand, with a name and a reason that are stored in
 the entry. An adjustment is its own entry and its own number
 (`adjusted_seconds`): it never alters what the rules found, and a later
 assessment does not undo it. A session cannot be adjusted by more than
-31 days at once, nor after it was deleted. There is one admin token, so
+31 days at once, nor after it was deleted, unless its final assessment
+missed time (see "Deleted sessions"). There is one admin token, so
 the name is a declared name, not an authenticated identity.
 
 Every adjustment carries an `idempotency_key` chosen by the caller,
@@ -359,16 +360,31 @@ the session is assessed one last time, so whatever was final and not
 yet assessed is on the ledger. The ledger keeps the session's numbers
 and all its entries, adds a `deletion` entry with zero difference,
 drops the signals (their spans and evidence describe the recording),
-and closes: no more assessments, no adjustments. A deleted session's
-time stays in every total it was in.
+and closes: no more assessments, and no adjustments either unless the
+last assessment missed something (below). A deleted session's time
+stays in every total it was in.
 
 What the last assessment cannot count is said, not hidden: time that
 was uploaded but not final (not verified yet, or behind a gap) was
 never assessed and goes with the recording. The dry run shows it as
 `found.not_final_seconds`, and the `deletion` entry records it in
-`detail` together with `final_assessment` (`done`, or `failed` if the
-assessment could not run and the deletion went ahead after three
-attempts).
+`detail` together with `final_assessment`:
+
+| `final_assessment` | Meaning |
+|---|---|
+| `done` | everything that was final is on the ledger |
+| `failed` | the assessment failed (a configuration document it cannot read, the database); the deletion went ahead without it |
+| `incomplete` | it ran three times and each time more of the session had become final (the device was still uploading); `final_segments_not_assessed` says how many final segments it did not get to |
+| `not_run` | the rows were removed without a final assessment (only a direct call of the row deletion does this) |
+
+When it is anything but `done`, final time may be missing from the
+ledger, and the recording that could show it is gone. Such a session
+still takes adjustments: an administrator who knows the time from
+elsewhere puts it right by hand. Each such adjustment carries
+`detail.after_deletion: true` and the `final_assessment` that allowed
+it. A deleted session whose final assessment was `done` refuses
+adjustments with `409` and says why
+(`a_session_whose_final_assessment_failed_can_still_be_adjusted`).
 
 ## What a signal can and cannot show
 
