@@ -182,7 +182,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -274,6 +274,9 @@ pub struct UploaderConfig {
     pub max_retries: u32,
     /// Shared upload bandwidth limit. `None` or `Some(0)`: unlimited.
     pub bandwidth_limit_bytes_per_sec: Option<u64>,
+    /// Start with segment uploads paused (see [`UploadLimits`]); resume
+    /// with [`UploaderHandle::set_limits`].
+    pub start_paused: bool,
     /// An upload that makes no progress for this long is abandoned and
     /// retried.
     pub stall_timeout: Duration,
@@ -331,6 +334,7 @@ impl UploaderConfig {
             max_concurrent_segments: 2,
             max_retries: 5,
             bandwidth_limit_bytes_per_sec: None,
+            start_paused: false,
             stall_timeout: crate::client::DEFAULT_STALL_TIMEOUT,
             local_retention: Some(DEFAULT_LOCAL_RETENTION),
             prune_interval: DEFAULT_PRUNE_INTERVAL,
@@ -378,6 +382,8 @@ pub struct UploaderStats {
     /// Smoothed upload rate, bytes per second.
     pub rate_bytes_per_sec: f64,
     pub in_flight_segments: u64,
+    /// Segment uploads are paused (see [`UploadLimits`]).
+    pub paused: bool,
     /// Segments verified by this process.
     pub verified_segments: u64,
     pub last_error: Option<String>,
@@ -427,12 +433,30 @@ pub struct HostMetrics {
     pub encoder: Option<String>,
 }
 
+/// What may be changed while the uploader runs: whether segment uploads
+/// are paused, and how fast they may go.
+///
+/// A pause stops the bytes, not the bookkeeping: sessions are still
+/// registered, events and heartbeats still go out (a few hundred bytes
+/// each), so the server keeps seeing the device and its backlog. Segment
+/// uploads that are under way are abandoned at once and resume later
+/// from the last part the journal has. Nothing is deleted or given up
+/// while paused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UploadLimits {
+    /// No segment is uploaded or polled.
+    pub paused: bool,
+    /// Upload cap in bytes per second over all segments; 0 is unlimited.
+    pub bytes_per_sec: u64,
+}
+
 /// Cheap handle for the recorder and UI.
 #[derive(Clone)]
 pub struct UploaderHandle {
     notify: Arc<Notify>,
     stats: watch::Receiver<UploaderStats>,
     metrics: Arc<watch::Sender<HostMetrics>>,
+    limits: Arc<watch::Sender<UploadLimits>>,
 }
 
 impl UploaderHandle {
@@ -449,6 +473,24 @@ impl UploaderHandle {
     pub fn set_host_metrics(&self, m: HostMetrics) {
         self.metrics.send_replace(m);
     }
+
+    /// Pauses or resumes segment uploads and sets the bandwidth cap,
+    /// from now on. See [`UploadLimits`].
+    pub fn set_limits(&self, limits: UploadLimits) {
+        let changed = self.limits.send_if_modified(|current| {
+            let changed = *current != limits;
+            *current = limits;
+            changed
+        });
+        if changed {
+            self.notify.notify_one();
+        }
+    }
+
+    /// The limits in force.
+    pub fn limits(&self) -> UploadLimits {
+        *self.limits.borrow()
+    }
 }
 
 type Key = (SessionId, SegmentIndex);
@@ -462,6 +504,8 @@ struct Inner {
     meter: Arc<RateMeter>,
     verified: AtomicU64,
     in_flight: AtomicU64,
+    /// Segment uploads are paused (see [`UploadLimits`]).
+    paused: AtomicBool,
     last_error: Mutex<Option<String>>,
     parked: Mutex<Vec<ParkedSession>>,
     refused: Mutex<Vec<RefusedSegment>>,
@@ -492,6 +536,7 @@ pub struct Uploader {
     stats_tx: Arc<watch::Sender<UploaderStats>>,
     stats_rx: watch::Receiver<UploaderStats>,
     metrics_tx: Arc<watch::Sender<HostMetrics>>,
+    limits_tx: Arc<watch::Sender<UploadLimits>>,
 }
 
 /// What a segment task achieved; decides when the segment is looked at next.
@@ -1029,6 +1074,10 @@ impl Uploader {
         let journal = cfg.journal.open_additional()?;
         let (stats_tx, stats_rx) = watch::channel(UploaderStats::default());
         let (metrics_tx, _) = watch::channel(HostMetrics::default());
+        let (limits_tx, _) = watch::channel(UploadLimits {
+            paused: cfg.start_paused,
+            bytes_per_sec: cfg.bandwidth_limit_bytes_per_sec.unwrap_or(0),
+        });
         Ok(Self {
             inner: Arc::new(Inner {
                 api: ApiClient::new(&cfg.server_url, &cfg.device_token)
@@ -1037,13 +1086,14 @@ impl Uploader {
                 journal,
                 part_size: cfg.part_size,
                 max_retries: cfg.max_retries,
-                throttle: cfg
-                    .bandwidth_limit_bytes_per_sec
-                    .filter(|&b| b > 0)
-                    .map(|b| Arc::new(Throttle::new(b))),
+                // Always there: the cap can be set while uploads run.
+                throttle: Some(Arc::new(Throttle::new(
+                    cfg.bandwidth_limit_bytes_per_sec.unwrap_or(0),
+                ))),
                 meter: Arc::new(RateMeter::default()),
                 verified: AtomicU64::new(0),
                 in_flight: AtomicU64::new(0),
+                paused: AtomicBool::new(cfg.start_paused),
                 last_error: Mutex::new(None),
                 parked: Mutex::new(Vec::new()),
                 refused: Mutex::new(Vec::new()),
@@ -1068,6 +1118,7 @@ impl Uploader {
             stats_tx: Arc::new(stats_tx),
             stats_rx,
             metrics_tx: Arc::new(metrics_tx),
+            limits_tx: Arc::new(limits_tx),
         })
     }
 
@@ -1076,6 +1127,7 @@ impl Uploader {
             notify: self.notify.clone(),
             stats: self.stats_rx.clone(),
             metrics: self.metrics_tx.clone(),
+            limits: self.limits_tx.clone(),
         }
     }
 
@@ -1084,7 +1136,8 @@ impl Uploader {
     /// part) on the next run.
     pub async fn run(self, shutdown: CancellationToken) -> anyhow::Result<()> {
         let inner = self.inner.clone();
-        let tasks_cancel = shutdown.child_token();
+        let mut tasks_cancel = shutdown.child_token();
+        let mut was_paused = false;
         let mut tasks: JoinSet<(Key, Outcome)> = JoinSet::new();
         let mut wm_tasks: JoinSet<WatermarkTaskOutput> = JoinSet::new();
         let mut wm_ids: HashMap<tokio::task::Id, SessionId> = HashMap::new();
@@ -1124,6 +1177,23 @@ impl Uploader {
             // The heartbeat below is that probe.
             let auth = inner.api.auth();
             let locked_out = auth.rejected().is_some();
+
+            // The limits may have changed (see `UploadLimits`). A pause
+            // ends the segment uploads under way at once; they resume
+            // from the last journaled part when uploads are let go again.
+            let limits = *self.limits_tx.borrow();
+            if let Some(t) = &inner.throttle {
+                t.set_rate(limits.bytes_per_sec);
+            }
+            inner.paused.store(limits.paused, Ordering::Relaxed);
+            if limits.paused && !was_paused {
+                tasks_cancel.cancel();
+                tasks_cancel = shutdown.child_token();
+            }
+            was_paused = limits.paused;
+            // No segment work while the token is refused or uploads are
+            // paused.
+            let hold_segments = locked_out || limits.paused;
             if auth.take_recovered() {
                 tracing::info!("the server accepts the device token again");
                 // Parks made while the token was refused say nothing
@@ -1289,7 +1359,7 @@ impl Uploader {
                     for (lane, lane_rows) in [live_rows, backfill_rows].into_iter().enumerate() {
                         for row in lane_rows {
                             let key = (row.session_id, row.index);
-                            if locked_out
+                            if hold_segments
                                 || inflight.contains(&key)
                                 || !sessions.usable(row.session_id)
                             {
@@ -2639,6 +2709,7 @@ async fn publish_stats(
                 bytes_uploaded: inner.meter.total(),
                 rate_bytes_per_sec: rate,
                 in_flight_segments: inner.in_flight.load(Ordering::Relaxed),
+                paused: inner.paused.load(Ordering::Relaxed),
                 verified_segments: inner.verified.load(Ordering::Relaxed),
                 last_error: inner.last_error.lock().unwrap().clone(),
                 parked_sessions: inner
@@ -2676,9 +2747,32 @@ async fn publish_stats(
     }
 }
 
+/// Called for every segment file that is opened to be read from start to
+/// end (hashing, uploading).
+pub type BulkReadHook = Arc<dyn Fn(&std::fs::File) + Send + Sync>;
+
+static BULK_READ_HOOK: std::sync::OnceLock<BulkReadHook> = std::sync::OnceLock::new();
+
+/// Sets what is done to every segment file opened for hashing or
+/// uploading, for the whole process: the app lowers the disk priority of
+/// such reads, so they queue behind the editing application's. The first
+/// call wins.
+pub fn set_bulk_read_hook(hook: BulkReadHook) {
+    let _ = BULK_READ_HOOK.set(hook);
+}
+
+/// Opens a segment file that is about to be read through.
+fn open_for_bulk_read(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::open(path)?;
+    if let Some(hook) = BULK_READ_HOOK.get() {
+        hook(&file);
+    }
+    Ok(file)
+}
+
 /// SHA-256 and size of a file, streaming.
 fn digest_file(path: &Path) -> std::io::Result<(u64, String)> {
-    let mut f = std::fs::File::open(path)?;
+    let mut f = open_for_bulk_read(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut total = 0u64;
@@ -2842,7 +2936,11 @@ fn part_body(
             return Ok(None);
         }
         if st.file.is_none() {
-            let mut f = tokio::fs::File::open(&st.path).await?;
+            let path = st.path.clone();
+            let opened = tokio::task::spawn_blocking(move || open_for_bulk_read(&path))
+                .await
+                .map_err(std::io::Error::other)??;
+            let mut f = tokio::fs::File::from_std(opened);
             f.seek(std::io::SeekFrom::Start(st.offset)).await?;
             st.file = Some(f);
         }

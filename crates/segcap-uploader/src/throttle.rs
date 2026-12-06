@@ -7,37 +7,53 @@ use std::time::{Duration, Instant};
 /// Token bucket shared by all concurrent uploads. Callers ask for `n`
 /// bytes before sending them and are delayed so the long-run rate stays at
 /// or below the limit. Burst is one second's worth. A limit of 0 means
-/// unlimited.
+/// unlimited. The limit can be changed while uploads run
+/// ([`Throttle::set_rate`]); the next chunk goes by the new one.
 pub struct Throttle {
-    rate: f64,
+    /// Bytes per second; 0 is unlimited.
+    rate: AtomicU64,
     state: Mutex<(f64, Instant)>,
 }
 
 impl Throttle {
     pub fn new(bytes_per_sec: u64) -> Self {
-        let rate = bytes_per_sec as f64;
         Self {
-            rate,
-            state: Mutex::new((rate, Instant::now())),
+            rate: AtomicU64::new(bytes_per_sec),
+            state: Mutex::new((bytes_per_sec as f64, Instant::now())),
+        }
+    }
+
+    /// The limit in bytes per second; 0 is unlimited.
+    pub fn rate(&self) -> u64 {
+        self.rate.load(Ordering::Relaxed)
+    }
+
+    /// Changes the limit. What was sent under the old limit is not
+    /// counted against the new one: the bucket starts full, so a lower
+    /// limit takes hold within a second and a higher one at once.
+    pub fn set_rate(&self, bytes_per_sec: u64) {
+        if self.rate.swap(bytes_per_sec, Ordering::Relaxed) != bytes_per_sec {
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                (bytes_per_sec as f64, Instant::now());
         }
     }
 
     /// How long to wait before `n` bytes may be sent, reserving them.
     fn reserve(&self, n: u64, now: Instant) -> Duration {
-        if self.rate == 0.0 {
+        let rate = self.rate() as f64;
+        if rate == 0.0 {
             return Duration::ZERO;
         }
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (tokens, at) = &mut *s;
-        *tokens =
-            (*tokens + now.saturating_duration_since(*at).as_secs_f64() * self.rate).min(self.rate);
+        *tokens = (*tokens + now.saturating_duration_since(*at).as_secs_f64() * rate).min(rate);
         *at = now;
         // Debt is allowed: the bucket goes negative and later callers wait.
         *tokens -= n as f64;
         if *tokens >= 0.0 {
             Duration::ZERO
         } else {
-            Duration::from_secs_f64(-*tokens / self.rate)
+            Duration::from_secs_f64(-*tokens / rate)
         }
     }
 
@@ -107,6 +123,31 @@ mod tests {
         // Half a second later the debt is paid; another 500 waits 0.5 s.
         let w = t.reserve(500, t0 + Duration::from_millis(500));
         assert!((w.as_secs_f64() - 0.5).abs() < 1e-6, "{w:?}");
+    }
+
+    #[test]
+    fn the_limit_can_change_while_uploads_run() {
+        let t = Throttle::new(0);
+        let t0 = Instant::now();
+        assert_eq!(t.reserve(1 << 30, t0), Duration::ZERO);
+        // A cap is set: one second's worth goes at once, then it waits.
+        t.set_rate(1000);
+        let t1 = Instant::now();
+        assert_eq!(t.reserve(1000, t1), Duration::ZERO);
+        let w = t.reserve(2000, t1);
+        assert!((w.as_secs_f64() - 2.0).abs() < 0.05, "{w:?}");
+        // Raised: the debt made under the old cap is forgotten.
+        t.set_rate(1_000_000);
+        assert_eq!(t.reserve(1000, Instant::now()), Duration::ZERO);
+        // Setting the same value again does not refill the bucket.
+        let t2 = Instant::now();
+        assert_eq!(t.reserve(600_000, t2), Duration::ZERO);
+        t.set_rate(1_000_000);
+        assert!(t.reserve(600_000, t2) > Duration::ZERO);
+        // Lifted.
+        t.set_rate(0);
+        assert_eq!(t.rate(), 0);
+        assert_eq!(t.reserve(u64::MAX / 16, Instant::now()), Duration::ZERO);
     }
 
     #[test]

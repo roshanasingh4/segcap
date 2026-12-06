@@ -189,6 +189,19 @@ async fn set_input_logging(
 }
 
 #[tauri::command]
+async fn set_uploads_paused(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paused: bool,
+) -> CmdResult<Status> {
+    // Persists the choice (a file write), so off the main thread.
+    let engine = state.engine.clone();
+    blocking(move || engine.set_uploads_paused(paused)).await?;
+    push_status(&app);
+    Ok(state.status())
+}
+
+#[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> Settings {
     state.engine.settings()
 }
@@ -753,6 +766,7 @@ pub fn run() {
             start_recording,
             stop_recording,
             set_input_logging,
+            set_uploads_paused,
             get_settings,
             builtin_blocklist,
             save_settings,

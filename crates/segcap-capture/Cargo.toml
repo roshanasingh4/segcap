@@ -29,6 +29,8 @@ windows = { version = "0.61", features = [
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
+    "Networking",
+    "Networking_Connectivity",
     "Wdk_System_SystemServices",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",

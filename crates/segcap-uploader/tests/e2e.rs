@@ -16,7 +16,9 @@ use segcap_core::model::{
 use segcap_server::mp4scan::{scan, synth};
 use segcap_server::testing::{TestOptions, TestServer, ENROLL_KEY, VIEWER_TOKEN};
 use segcap_server::verify::SegmentProber;
-use segcap_uploader::{enroll, ApiClient, CancellationToken, Uploader, UploaderConfig};
+use segcap_uploader::{
+    enroll, ApiClient, CancellationToken, UploadLimits, Uploader, UploaderConfig,
+};
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
 use std::path::Path;
@@ -3378,6 +3380,76 @@ async fn a_revoked_token_keeps_the_backlog_until_the_device_is_enrolled_again() 
     .await;
     wait_for("the rest of the old session verified", || {
         known.state(1) == SegmentState::Verified
+    })
+    .await;
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// Paused uploads send no segment bytes, keep the server informed, and
+/// pick up where they were when they are let go again. A cap set while
+/// running takes hold without a restart.
+#[tokio::test]
+async fn paused_uploads_wait_and_resume_and_the_cap_can_change_while_running() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    // About 120 kB.
+    let (info, _) = fx.seal(0, 1000);
+    assert!(info.size_bytes > 100_000, "{}", info.size_bytes);
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.start_paused = true;
+    });
+    assert!(handle.limits().paused);
+    // The session is registered and the backlog is known, but no
+    // segment moves.
+    let mut rx = handle.stats();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        rx.wait_for(|s| s.paused && s.backlog_segments == 1),
+    )
+    .await
+    .expect("the paused uploader never reported its backlog")
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(fx.state(0), SegmentState::Sealed);
+    assert_eq!(handle.stats().borrow().bytes_uploaded, 0);
+
+    // Let go, with a cap: the segment goes up, and not faster than the
+    // cap allows (over 100 kB at 50 kB/s with one second of burst: a
+    // second at least).
+    let began = std::time::Instant::now();
+    handle.set_limits(UploadLimits {
+        paused: false,
+        bytes_per_sec: 50_000,
+    });
+    wait_for("the segment verified after the pause", || {
+        fx.state(0) == SegmentState::Verified
+    })
+    .await;
+    assert!(
+        began.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(!handle.stats().borrow().paused);
+
+    // Paused again while more is sealed: it waits. The cap is lifted
+    // with the same call that resumes.
+    handle.set_limits(UploadLimits {
+        paused: true,
+        bytes_per_sec: 50_000,
+    });
+    fx.seal(1, 1000);
+    handle.notify();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(fx.state(1), SegmentState::Sealed);
+    assert!(fx.path(1).is_file());
+    handle.set_limits(UploadLimits::default());
+    wait_for("the second segment verified", || {
+        fx.state(1) == SegmentState::Verified
     })
     .await;
     stop.cancel();

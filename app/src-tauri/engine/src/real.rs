@@ -44,7 +44,7 @@ use crate::intent::{self, Intent, LaunchDecision, NoResume};
 use crate::restart::{self, Clocks, PendingRestart, RestartBudget, RestartPolicy};
 use crate::shell::{ExitGate, Leaving, StartPermit};
 use crate::store::{self, TokenStore};
-use crate::uploads::{UploadFacts, UploadWait, UploadsStatus};
+use crate::uploads::{self, UploadFacts, UploadWait, UploadsStatus};
 use segcap_capture::{Recorder, RecorderConfig, RecorderHandle, RecorderStats, StopReason};
 use segcap_core::instance::{InstanceLock, InstanceLockError};
 use segcap_core::journal::{Journal, SegmentRow, JOURNAL_FILE_NAME};
@@ -52,8 +52,8 @@ use segcap_core::model::{SegmentIndex, SegmentState, SessionId, HNS_PER_SEC};
 use segcap_core::redaction::RedactionRules;
 use segcap_core::segmenter::SealedSegment;
 use segcap_uploader::{
-    ApiError, CancellationToken, HostMetrics, Uploader, UploaderConfig, UploaderHandle,
-    UploaderStats,
+    ApiError, CancellationToken, HostMetrics, UploadLimits, Uploader, UploaderConfig,
+    UploaderHandle, UploaderStats,
 };
 use std::collections::BTreeSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -73,6 +73,9 @@ const LOCAL_BACKLOG_EVERY: u32 = 20;
 /// Ticks between looks at the disk (free space and backlog): 2 seconds.
 /// At 4K60 that is a few tens of megabytes of recording.
 const DISK_EVERY: u32 = 4;
+/// Ticks between looks at the network cost and the power source: 5
+/// seconds.
+const CONDITIONS_EVERY: u32 = 10;
 /// Every this many ticks the system's proxy settings are read again.
 const PROXY_EVERY: u32 = 120;
 
@@ -292,6 +295,8 @@ struct Inner {
     intent: Intent,
     /// The last look at the disk (see [`Inner::read_disk`]).
     disk: Mutex<DiskFacts>,
+    /// The last look at the network and the power: (metered, on battery).
+    conditions: Mutex<(bool, bool)>,
     settings: Mutex<Settings>,
     /// Serializes every "change the settings in memory, then write the
     /// file": two saves never interleave and the file always holds the
@@ -906,9 +911,15 @@ impl RealEngine {
             _ => {}
         }
 
+        // Uploading and hashing run below the edit: each thread of this
+        // runtime lowers its priority as it starts, and segment files are
+        // read at low disk priority (`Host::background_*`).
+        let (thread_host, file_host) = (parts.host.clone(), parts.host.clone());
+        segcap_uploader::set_bulk_read_hook(Arc::new(move |file| file_host.background_file(file)));
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("segcap-upload")
+            .on_thread_start(move || thread_host.background_thread())
             .enable_all()
             .build()
         {
@@ -979,8 +990,9 @@ impl RealEngine {
             backend: parts.recorder,
             restart_policy: parts.restart,
             gate: parts.gate,
-            host: parts.host,
             disk: Mutex::new(DiskFacts::default()),
+            conditions: Mutex::new((parts.host.metered(), parts.host.on_battery())),
+            host: parts.host,
             input_paused: Arc::new(AtomicBool::new(!settings.input_logging)),
             settings: Mutex::new(settings),
             settings_io: Mutex::new(()),
@@ -1133,7 +1145,13 @@ impl Inner {
         binding::bind(&core.data_dir, server_url).map_err(|why| anyhow::anyhow!(why))?;
         let uploader = {
             let _in_runtime = rt.enter();
-            Uploader::new(UploaderConfig::new(server_url, token, core.journal.clone()))?
+            let mut cfg = UploaderConfig::new(server_url, token, core.journal.clone());
+            // As the settings and the machine say right now; kept current
+            // by `apply_upload_plan`.
+            let plan = self.upload_plan(false);
+            cfg.start_paused = plan.hold;
+            cfg.bandwidth_limit_bytes_per_sec = Some(plan.bytes_per_sec);
+            Uploader::new(cfg)?
         };
         let handle = uploader.handle();
         let cancel = CancellationToken::new();
@@ -1799,6 +1817,48 @@ impl Inner {
         plan.unsupported().iter().map(|u| u.message()).collect()
     }
 
+    fn upload_facts(&self, token_refused: bool) -> UploadFacts {
+        let (metered, on_battery) = *lock(&self.conditions);
+        UploadFacts {
+            token_refused,
+            metered,
+            on_battery,
+        }
+    }
+
+    fn upload_plan(&self, token_refused: bool) -> uploads::UploadPlan {
+        let settings = lock(&self.settings).uploads;
+        uploads::plan(&settings, self.upload_facts(token_refused))
+    }
+
+    /// Tells the running uploader what the settings and the machine say
+    /// now: whether segment uploads are held, and the cap.
+    fn apply_upload_plan(&self) {
+        let plan = self.upload_plan(false);
+        if let Some(run) = lock(&self.uploader).as_ref() {
+            run.handle.set_limits(UploadLimits {
+                paused: plan.hold,
+                bytes_per_sec: plan.bytes_per_sec,
+            });
+        }
+    }
+
+    /// Looks at the network and the power every [`CONDITIONS_EVERY`]
+    /// ticks, and adjusts the uploads when either changed.
+    fn conditions_pass(&self, n: u32) {
+        if !n.is_multiple_of(CONDITIONS_EVERY) {
+            return;
+        }
+        let now = (self.host.metered(), self.host.on_battery());
+        let changed = std::mem::replace(&mut *lock(&self.conditions), now) != now;
+        // Applied every time, not only on a change: an uploader that
+        // started in between is told too.
+        self.apply_upload_plan();
+        if changed {
+            self.emit(EngineEvent::StateChanged);
+        }
+    }
+
     fn uploading(&self) -> bool {
         lock(&self.uploader).is_some()
     }
@@ -2002,6 +2062,7 @@ impl Inner {
     /// read) ends this pass, not the monitor: the next pass runs as usual.
     fn tick(self: &Arc<Self>, n: u32) {
         let _ = catch_unwind(AssertUnwindSafe(|| self.tick_pass(n)));
+        self.conditions_pass(n);
         // A laptop changes networks: the proxy settings are read again
         // once a minute.
         if n.is_multiple_of(PROXY_EVERY) {
@@ -2800,10 +2861,9 @@ impl Engine for RealEngine {
                 st.uploaded_bytes = up.bytes_uploaded;
                 st.verified_segments = up.verified_segments;
                 apply_file_stats(&mut st, &up);
-                let facts = UploadFacts {
-                    token_refused: up.auth_rejected.is_some(),
-                };
+                let facts = inner.upload_facts(up.auth_rejected.is_some());
                 st.uploads = UploadsStatus::of(
+                    &settings.uploads,
                     facts,
                     up.parked_sessions.len().min(u32::MAX as usize) as u32,
                 );
@@ -2816,9 +2876,8 @@ impl Engine for RealEngine {
             None => {
                 // An enrollment whose token is gone: say what to do.
                 st.uploads = UploadsStatus::of(
-                    UploadFacts {
-                        token_refused: inner.token_missing.load(Ordering::Acquire),
-                    },
+                    &settings.uploads,
+                    inner.upload_facts(inner.token_missing.load(Ordering::Acquire)),
                     0,
                 );
                 // Not connected: these segments stay on this PC.
@@ -2862,6 +2921,27 @@ impl Engine for RealEngine {
             self.inner.intent.cleared();
         }
         stopped
+    }
+
+    fn set_uploads_paused(&self, paused: bool) -> EngineResult<()> {
+        let inner = &self.inner;
+        let saved = inner.update_settings(
+            true,
+            |current| {
+                let mut next = current.clone();
+                next.uploads.paused = paused;
+                Ok((next, ()))
+            },
+            |()| {},
+        )?;
+        inner.apply_upload_plan();
+        inner.emit(EngineEvent::StateChanged);
+        saved.map(|_| ()).map_err(|e| {
+            EngineFailure::Internal(format!(
+                "Uploads are now {}, but the choice could not be saved: {e:#}",
+                if paused { "paused" } else { "running" }
+            ))
+        })
     }
 
     fn resume_on_launch(&self) -> EngineResult<bool> {
@@ -2999,6 +3079,8 @@ impl Engine for RealEngine {
             let _ = inner.host.set_autostart(autostart_was);
         }
         let saved = saved?;
+        // A changed cap or pause reaches the running uploader now.
+        inner.apply_upload_plan();
         let saved = saved.map_err(|e| {
             EngineFailure::Internal(format!("The settings could not be saved: {e:#}"))
         })?;

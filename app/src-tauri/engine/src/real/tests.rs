@@ -304,6 +304,8 @@ struct FakeHost {
     autostart: Mutex<Vec<bool>>,
     /// The next such request fails.
     autostart_fails: AtomicBool,
+    metered: AtomicBool,
+    on_battery: AtomicBool,
 }
 
 impl FakeHost {
@@ -315,6 +317,14 @@ impl FakeHost {
 impl crate::host::Host for FakeHost {
     fn free_space(&self, _dir: &Path) -> Option<u64> {
         *self.free.lock().unwrap()
+    }
+
+    fn metered(&self) -> bool {
+        self.metered.load(Ordering::SeqCst)
+    }
+
+    fn on_battery(&self) -> bool {
+        self.on_battery.load(Ordering::SeqCst)
     }
 
     fn set_autostart(&self, wanted: bool) -> Result<(), String> {

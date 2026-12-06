@@ -20,6 +20,20 @@ pub trait Host: Send + Sync + 'static {
     fn proxy(&self) -> (SystemProxy, Option<AutoProxy>) {
         (SystemProxy::default(), None)
     }
+    /// Windows says the connection to the internet is metered. False
+    /// when it is not known.
+    fn metered(&self) -> bool {
+        false
+    }
+    /// The PC runs on battery. False when it is not known.
+    fn on_battery(&self) -> bool {
+        false
+    }
+    /// Called on each thread that uploads or hashes, once, as it starts:
+    /// such work stays out of the way of the edit.
+    fn background_thread(&self) {}
+    /// Called for each segment file opened to be hashed or uploaded.
+    fn background_file(&self, _file: &std::fs::File) {}
 }
 
 /// The machine the app runs on.
@@ -59,5 +73,23 @@ impl Host for SystemHost {
             None
         };
         (system, auto)
+    }
+
+    fn metered(&self) -> bool {
+        use segcap_capture::host::conditions::{network_cost, NetworkCost};
+        network_cost() == NetworkCost::Metered
+    }
+
+    fn on_battery(&self) -> bool {
+        use segcap_capture::host::conditions::{power_source, PowerSource};
+        power_source() == PowerSource::Battery
+    }
+
+    fn background_thread(&self) {
+        segcap_capture::host::priority::lower_current_thread();
+    }
+
+    fn background_file(&self, file: &std::fs::File) {
+        segcap_capture::host::priority::low_io_priority(file);
     }
 }

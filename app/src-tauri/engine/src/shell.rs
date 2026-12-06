@@ -1147,6 +1147,9 @@ mod tests {
         fn set_input_logging(&self, enabled: bool) -> EngineResult<()> {
             self.inner.set_input_logging(enabled)
         }
+        fn set_uploads_paused(&self, paused: bool) -> EngineResult<()> {
+            self.inner.set_uploads_paused(paused)
+        }
         fn toggle_input_logging(&self) -> EngineResult<bool> {
             self.inner.toggle_input_logging()
         }

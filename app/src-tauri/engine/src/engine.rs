@@ -13,7 +13,7 @@
 
 use crate::disk::{StorageSettings, StorageStatus};
 use crate::intent::StartupSettings;
-use crate::uploads::UploadsStatus;
+use crate::uploads::{UploadSettings, UploadsStatus};
 pub use segcap_capture::host::autostart::is_autostart_launch;
 pub use segcap_capture::host::window::{exclude_from_capture, SelfCapture};
 use segcap_core::model::{Hns, SegmentIndex, SegmentState, SessionState, HNS_PER_SEC};
@@ -217,6 +217,9 @@ pub struct Settings {
     /// Starting with Windows, and resuming a recording that was cut off:
     /// see [`crate::intent`].
     pub startup: StartupSettings,
+    /// Pausing and capping uploads, metered connections, battery: see
+    /// [`crate::uploads`].
+    pub uploads: UploadSettings,
     pub input_logging: bool,
     /// Store foreground window titles in focus events. Titles can include
     /// document and file names.
@@ -242,6 +245,7 @@ impl Default for Settings {
             data_dir: default_data_dir().to_string_lossy().into_owned(),
             storage: StorageSettings::default(),
             startup: StartupSettings::default(),
+            uploads: UploadSettings::default(),
             input_logging: true,
             record_window_titles: true,
             pause_hotkey: "Ctrl+Shift+F9".into(),
@@ -488,6 +492,10 @@ pub trait Engine: Send + Sync + 'static {
     fn recent_sessions(&self) -> Vec<RecentSession>;
     /// Clear the recovery banner.
     fn dismiss_recovery(&self);
+    /// Pause or resume uploads (`Settings::uploads.paused`), persisted.
+    /// Recording is not affected; what is recorded meanwhile stays on
+    /// this PC.
+    fn set_uploads_paused(&self, paused: bool) -> EngineResult<()>;
     /// Called once when the app has started: starts recording again if a
     /// recording was cut off when the app last ended and the user agreed
     /// to resuming (`Settings::startup`, see [`crate::intent`]). Returns
@@ -820,7 +828,11 @@ impl Engine for MockEngine {
             uploaded_bytes: 0,
             verified_segments: 0,
             upload_error: None,
-            uploads: UploadsStatus::default(),
+            uploads: UploadsStatus::of(
+                &s.settings.uploads,
+                crate::uploads::UploadFacts::default(),
+                0,
+            ),
             waiting_for_files_segments: 0,
             events_lost_segments: 0,
             events_files_returned: 0,
@@ -905,6 +917,11 @@ impl Engine for MockEngine {
 
     fn set_input_logging(&self, enabled: bool) -> EngineResult<()> {
         self.state.lock().unwrap().settings.input_logging = enabled;
+        Ok(())
+    }
+
+    fn set_uploads_paused(&self, paused: bool) -> EngineResult<()> {
+        self.state.lock().unwrap().settings.uploads.paused = paused;
         Ok(())
     }
 
@@ -1025,6 +1042,7 @@ pub fn validate_settings(s: &Settings) -> EngineResult<()> {
         return Err(EngineFailure::Invalid("Enter the data folder as a full path, for example C:\\Users\\you\\AppData\\Local\\segcap-data.".into()));
     }
     s.storage.validate().map_err(EngineFailure::Invalid)?;
+    s.uploads.validate().map_err(EngineFailure::Invalid)?;
     if !s.server_url.is_empty() {
         normalize_server_url(&s.server_url)?;
     }
@@ -1060,6 +1078,14 @@ pub fn repair_settings(s: &mut Settings) -> Vec<&'static str> {
     if s.data_dir.trim().is_empty() || !Path::new(s.data_dir.trim()).is_absolute() {
         s.data_dir = d.data_dir.clone();
         reset.push("data folder");
+    }
+    if s.uploads.validate().is_err() {
+        // The pause is a choice, not a number that can be wrong.
+        s.uploads = UploadSettings {
+            paused: s.uploads.paused,
+            ..d.uploads
+        };
+        reset.push("upload limits");
     }
     if s.storage.validate().is_err() {
         s.storage = d.storage.clone();

@@ -1095,3 +1095,152 @@ fn a_critical_shutdown_that_never_asked_is_sealed_too() {
     assert_eq!(*reported.lock().unwrap(), vec![SessionEndEvent::Sealed]);
     assert!(h.intent_on_disk());
 }
+
+/* ------------------------------------------------------------------ */
+/* When uploads run, and how fast                                      */
+/* ------------------------------------------------------------------ */
+
+use segcap_uploader::UploadLimits;
+
+/// What the running uploader was last told.
+fn limits(e: &RealEngine) -> UploadLimits {
+    lock(&e.inner.uploader)
+        .as_ref()
+        .expect("an uploader runs")
+        .handle
+        .limits()
+}
+
+#[test]
+fn pausing_uploads_holds_them_keeps_recording_and_survives_a_restart() {
+    let mut h = Harness::new();
+    let url = fake_server("sct_pause");
+    let e = h.engine();
+    e.enroll(&url, "good-key-123", false).unwrap();
+    assert_eq!(limits(&e), UploadLimits::default());
+    assert_eq!(e.status().uploads.waiting, None);
+
+    e.set_uploads_paused(true).unwrap();
+    assert!(limits(&e).paused);
+    let st = e.status();
+    assert!(st.uploads.paused);
+    assert_eq!(st.uploads.waiting, Some(UploadWait::Paused));
+    assert!(st
+        .uploads
+        .message
+        .unwrap()
+        .starts_with("Uploads are paused"));
+    // Recording is not affected, and what is recorded is kept.
+    e.start_recording().unwrap();
+    h.session().seal();
+    e.stop_recording().unwrap();
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert_eq!(e.status().backlog_segments, 2);
+
+    // The pause is a setting: the next launch starts paused.
+    e.shutdown();
+    let e = h.relaunch(e);
+    assert!(e.settings().uploads.paused);
+    assert!(limits(&e).paused, "the uploader starts paused");
+    assert_eq!(e.status().uploads.waiting, Some(UploadWait::Paused));
+
+    e.set_uploads_paused(false).unwrap();
+    assert_eq!(limits(&e), UploadLimits::default());
+    assert_eq!(e.status().uploads.waiting, None);
+    assert!(!e.settings().uploads.paused);
+}
+
+#[test]
+fn a_saved_cap_reaches_the_running_uploader() {
+    let h = Harness::new();
+    let url = fake_server("sct_cap");
+    let e = h.engine();
+    e.enroll(&url, "good-key-123", false).unwrap();
+    let mut s = e.settings();
+    // 8 Mbit/s is 1 MB/s.
+    s.uploads.limit_kbps = 8000;
+    e.save_settings(s.clone(), false).unwrap();
+    assert_eq!(
+        limits(&e),
+        UploadLimits {
+            paused: false,
+            bytes_per_sec: 1_000_000
+        }
+    );
+    assert_eq!(e.status().uploads.limit_bytes_per_sec, 1_000_000);
+    // Too low to be useful is refused, with the floor in the message.
+    s.uploads.limit_kbps = 5;
+    let refused = e.save_settings(s.clone(), false).unwrap_err();
+    assert!(matches!(refused, EngineFailure::Invalid(_)), "{refused}");
+    assert_eq!(limits(&e).bytes_per_sec, 1_000_000);
+    // 0 lifts it.
+    s.uploads.limit_kbps = 0;
+    e.save_settings(s, false).unwrap();
+    assert_eq!(limits(&e), UploadLimits::default());
+}
+
+#[test]
+fn uploads_wait_on_a_metered_connection_and_on_battery_and_say_why() {
+    let h = Harness::new();
+    let url = fake_server("sct_conditions");
+    let e = h.engine();
+    e.enroll(&url, "good-key-123", false).unwrap();
+    let changes = h.state_changes();
+
+    // The laptop is unplugged. Recording goes on; uploads wait.
+    h.host.on_battery.store(true, Ordering::SeqCst);
+    e.tick_now();
+    assert!(limits(&e).paused);
+    let st = e.status();
+    assert_eq!(st.uploads.waiting, Some(UploadWait::Battery));
+    assert!(st.uploads.on_battery && !st.uploads.paused);
+    assert!(h.state_changes() > changes, "the window is told");
+    e.start_recording().unwrap();
+    assert_eq!(e.status().state, RecorderState::Recording);
+    e.stop_recording().unwrap();
+    // The user opts in.
+    let mut s = e.settings();
+    s.uploads.on_battery = true;
+    e.save_settings(s.clone(), false).unwrap();
+    assert!(!limits(&e).paused);
+    assert_eq!(e.status().uploads.waiting, None);
+
+    // Tethered to a phone: metered. Waits by default.
+    h.host.metered.store(true, Ordering::SeqCst);
+    e.tick_now();
+    assert!(limits(&e).paused);
+    assert_eq!(e.status().uploads.waiting, Some(UploadWait::Metered));
+    // Capped instead.
+    s.uploads.metered = crate::uploads::MeteredPolicy::Limit;
+    s.uploads.metered_limit_kbps = 800;
+    e.save_settings(s.clone(), false).unwrap();
+    assert_eq!(
+        limits(&e),
+        UploadLimits {
+            paused: false,
+            bytes_per_sec: 100_000
+        }
+    );
+    let st = e.status();
+    assert_eq!(st.uploads.waiting, None);
+    assert!(st.uploads.metered);
+    assert_eq!(st.uploads.limit_bytes_per_sec, 100_000);
+
+    // Back on the office network and on mains: no cap, nothing waits.
+    h.host.metered.store(false, Ordering::SeqCst);
+    h.host.on_battery.store(false, Ordering::SeqCst);
+    e.tick_now();
+    assert_eq!(limits(&e), UploadLimits::default());
+    assert_eq!(e.status().uploads, crate::uploads::UploadsStatus::default());
+}
+
+#[test]
+fn an_uploader_that_starts_on_battery_starts_held() {
+    let h = Harness::new();
+    let url = fake_server("sct_battery_start");
+    h.host.on_battery.store(true, Ordering::SeqCst);
+    let e = h.engine();
+    e.enroll(&url, "good-key-123", false).unwrap();
+    assert!(limits(&e).paused);
+    assert_eq!(e.status().uploads.waiting, Some(UploadWait::Battery));
+}

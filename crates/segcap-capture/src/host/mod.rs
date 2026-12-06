@@ -10,7 +10,9 @@
 //! Linux CI.
 
 pub mod autostart;
+pub mod conditions;
 pub mod disk;
+pub mod priority;
 pub mod proxy;
 pub mod session_end;
 pub mod window;
