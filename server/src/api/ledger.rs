@@ -580,6 +580,83 @@ pub struct Totals {
     pub devices: i64,
 }
 
+/// The longest a totals read waits for an append that is being committed
+/// before it answers `503`. Appends hold the lock for one small insert
+/// and a commit, so this is reached only when something is wrong.
+pub const TOTALS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// The longest one statement of the short transaction that turns a time
+/// range into entry ids may run. It holds the append lock (shared), so
+/// it must be short whatever the size of the ledger: both statements are
+/// probes of `ledger_entries_created`.
+pub const TOTALS_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The longest the sums over a range of entry ids may run. They hold no
+/// lock that an append waits for.
+pub const TOTALS_SUM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `SET LOCAL` a timeout for the rest of the transaction.
+async fn set_local(
+    tx: &mut sqlx::PgConnection,
+    name: &str,
+    d: std::time::Duration,
+) -> sqlx::Result<()> {
+    // `SET` takes no bind parameters; `set_config` does.
+    sqlx::query("SELECT set_config($1, $2, true)")
+        .bind(name)
+        .bind(format!("{}ms", d.as_millis()))
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
+/// A statement that ran out of time (`57014`) or a lock that was not
+/// granted in time (`55P03`): the database is busy, not broken.
+fn busy(e: sqlx::Error) -> ApiError {
+    match &e {
+        sqlx::Error::Database(d) if matches!(d.code().as_deref(), Some("57014" | "55P03")) => {
+            tracing::warn!(error = %e, "ledger totals ran out of time; answering 503");
+            ApiError {
+                retry_after: Some(crate::error::POOL_RETRY_AFTER_SECS),
+                ..ApiError::unavailable("the ledger is busy; retry later")
+            }
+        }
+        _ => e.into(),
+    }
+}
+
+/// The entry ids a time range covers: `(last id before from, last id
+/// before to)`.
+///
+/// An append stamped before `to` may not have committed yet, so this
+/// waits for the append lock, shared, and appends that start later are
+/// stamped later. The lock is held only for this short transaction: two
+/// index probes under [`TOTALS_SNAPSHOT_TIMEOUT`], after a wait of at
+/// most [`TOTALS_LOCK_WAIT`]. The sums run afterwards, without it: the
+/// entries up to an id that was committed never change (migration 0008).
+async fn ids_for_period(
+    db: &sqlx::PgPool,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> sqlx::Result<(i64, i64)> {
+    let mut tx = db.begin().await?;
+    set_local(&mut tx, "lock_timeout", TOTALS_LOCK_WAIT).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(ledger::ENTRY_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    // Only now: a statement timeout counts the wait for a lock as well.
+    set_local(&mut tx, "statement_timeout", TOTALS_SNAPSHOT_TIMEOUT).await?;
+    let ids = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT COALESCE((SELECT max(id) FROM ledger_entries WHERE created_at < $1), 0),
+                COALESCE((SELECT max(id) FROM ledger_entries WHERE created_at < $2), 0)",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(ids)
+}
+
 /// `GET /v1/ledger/totals`: by entry ids (`after_entry`, optionally
 /// `through_entry`), or by time (`from` and `to`).
 ///
@@ -587,13 +664,15 @@ pub struct Totals {
 /// so a range of ids that ends at an entry that exists is complete for
 /// good. A time range is turned into a range of ids once no append
 /// that began before `to` can still be in flight: `to` must lie a
-/// margin in the past, and the read waits for the append lock.
+/// margin in the past, and [`ids_for_period`] waits for the append lock
+/// in a transaction of its own. The sums then run without any lock an
+/// append waits for, under [`TOTALS_SUM_TIMEOUT`]: a slow read never
+/// holds up the ledger.
 pub async fn totals(
     _auth: ViewerAuth,
     State(state): State<AppState>,
     Query(q): Query<TotalsQuery>,
 ) -> ApiResult<Json<Totals>> {
-    let mut tx = state.db.begin().await?;
     let (after, through) = match (q.from, q.to, q.after_entry, q.through_entry) {
         (Some(from), Some(to), None, None) => {
             if to <= from {
@@ -608,7 +687,7 @@ pub async fn totals(
                 sqlx::query_scalar("SELECT $1 <= clock_timestamp() - make_interval(secs => $2)")
                     .bind(to)
                     .bind(TOTALS_MARGIN_SECS as f64)
-                    .fetch_one(&mut *tx)
+                    .fetch_one(&state.db)
                     .await?;
             if !settled {
                 return Err(ApiError::invalid(format!(
@@ -616,25 +695,14 @@ pub async fn totals(
                      now, ask by entry (after_entry)"
                 )));
             }
-            // An append stamped before `to` may not have committed yet:
-            // wait for it. Appends that start later are stamped later.
-            sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
-                .bind(ledger::ENTRY_LOCK)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query_as::<_, (i64, i64)>(
-                "SELECT COALESCE((SELECT max(id) FROM ledger_entries WHERE created_at < $1), 0),
-                        COALESCE((SELECT max(id) FROM ledger_entries WHERE created_at < $2), 0)",
-            )
-            .bind(from)
-            .bind(to)
-            .fetch_one(&mut *tx)
-            .await?
+            ids_for_period(&state.db, from, to).await.map_err(busy)?
         }
         (None, None, Some(after), through) => {
+            // No lock: an id that is visible was committed, and every
+            // lower id was committed (or rolled back) before it.
             let newest: i64 =
                 sqlx::query_scalar("SELECT COALESCE(max(id), 0) FROM ledger_entries")
-                    .fetch_one(&mut *tx)
+                    .fetch_one(&state.db)
                     .await?;
             // Nothing beyond the newest entry: an id that does not
             // exist yet would make the range grow later.
@@ -653,28 +721,14 @@ pub async fn totals(
         }
     };
     const RANGE: &str = "e.id > $1 AND e.id <= $2 AND ($3::UUID IS NULL OR e.device_id = $3)";
-    let (assessed, adjusted, entries, sessions, devices): (i64, i64, i64, i64, i64) =
-        sqlx::query_as(&format!(
-            "SELECT COALESCE(sum(accepted_delta_hns) FILTER (WHERE kind = 'assessment'), 0)::bigint,
-                    COALESCE(sum(accepted_delta_hns) FILTER (WHERE kind <> 'assessment'), 0)::bigint,
-                    count(*), count(DISTINCT session_id), count(DISTINCT device_id)
-               FROM ledger_entries e WHERE {RANGE}"
-        ))
-        .bind(after)
-        .bind(through)
-        .bind(q.device_id)
-        .fetch_one(&mut *tx)
+    // One snapshot for both sums; no lock, a bound on time.
+    let mut tx = state.db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
         .await?;
-    let by_reason: Vec<(String, i64)> = sqlx::query_as(&format!(
-        "SELECT r.key, sum(r.value::bigint)::bigint
-           FROM ledger_entries e, jsonb_each_text(e.rejected_delta) r
-          WHERE {RANGE} GROUP BY r.key ORDER BY r.key"
-    ))
-    .bind(after)
-    .bind(through)
-    .bind(q.device_id)
-    .fetch_all(&mut *tx)
-    .await?;
+    set_local(&mut tx, "statement_timeout", TOTALS_SUM_TIMEOUT).await?;
+    let sums = sum_range(&mut tx, after, through, q.device_id, RANGE).await;
+    let (assessed, adjusted, entries, sessions, devices, by_reason) = sums.map_err(busy)?;
     tx.commit().await?;
     Ok(Json(Totals {
         from: q.from,
@@ -691,6 +745,40 @@ pub async fn totals(
         sessions,
         devices,
     }))
+}
+
+type Sums = (i64, i64, i64, i64, i64, Vec<(String, i64)>);
+
+async fn sum_range(
+    tx: &mut sqlx::PgConnection,
+    after: i64,
+    through: i64,
+    device: Option<Uuid>,
+    range: &str,
+) -> sqlx::Result<Sums> {
+    let (assessed, adjusted, entries, sessions, devices): (i64, i64, i64, i64, i64) =
+        sqlx::query_as(&format!(
+            "SELECT COALESCE(sum(accepted_delta_hns) FILTER (WHERE kind = 'assessment'), 0)::bigint,
+                    COALESCE(sum(accepted_delta_hns) FILTER (WHERE kind <> 'assessment'), 0)::bigint,
+                    count(*), count(DISTINCT session_id), count(DISTINCT device_id)
+               FROM ledger_entries e WHERE {range}"
+        ))
+        .bind(after)
+        .bind(through)
+        .bind(device)
+        .fetch_one(&mut *tx)
+        .await?;
+    let by_reason: Vec<(String, i64)> = sqlx::query_as(&format!(
+        "SELECT r.key, sum(r.value::bigint)::bigint
+           FROM ledger_entries e, jsonb_each_text(e.rejected_delta) r
+          WHERE {range} GROUP BY r.key ORDER BY r.key"
+    ))
+    .bind(after)
+    .bind(through)
+    .bind(device)
+    .fetch_all(&mut *tx)
+    .await?;
+    Ok((assessed, adjusted, entries, sessions, devices, by_reason))
 }
 
 #[derive(Debug, Deserialize)]

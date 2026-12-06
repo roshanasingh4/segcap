@@ -689,7 +689,12 @@ two ways (`400` for both at once or neither), each optionally for one
   (`400` otherwise), and the request waits for an append that is still
   being committed, so the answer for a period does not change later.
   The answer also carries the `after_entry` and `through_entry` the
-  period came to.
+  period came to. The wait is at most 5 s; past it the answer is
+  `503 unavailable` with `Retry-After`.
+
+Either way the sums are bounded to 30 s (`503 unavailable` with
+`Retry-After` past that) and hold no lock that an append to the ledger
+waits for.
 
 `assessed_seconds` is what assessments added (less what they took
 back), `adjusted_seconds` what adjustments did, `payable_seconds` their

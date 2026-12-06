@@ -329,6 +329,16 @@ The price is that appends to the ledger are serialized across the
 deployment: one at a time, each for the length of one small insert and
 a commit.
 
+A read never makes them wait for long. A totals request for a period
+takes the append lock (shared) in a transaction of its own that does
+two index probes and commits, each statement bounded to 2 s, after a
+wait for the lock of at most 5 s. It then sums the entries up to the
+id it found, in another transaction that holds no such lock, bounded
+to 30 s. Entries up to an id that was committed never change, so the
+sums need no lock. A request that runs out of time is answered `503`
+with `Retry-After`
+(`a_totals_read_that_cannot_get_the_append_lock_gives_up_and_holds_nothing_up`).
+
 The per-session and per-device routes show the standing now, and take
 `from` and `to` as a filter on when sessions **started**. The two views
 answer different questions and their numbers differ by design.

@@ -1152,6 +1152,51 @@ async fn totals_for_a_period_wait_for_an_entry_that_is_still_being_committed() {
     srv.stop().await;
 }
 
+/// A totals read for a period waits for an append being committed, but
+/// not for ever: past the bound it answers `503` with `Retry-After`, and
+/// lets go of everything it held, so the append it waited for, and the
+/// ones queued behind it, go on as before. Asked again, it answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_totals_read_that_cannot_get_the_append_lock_gives_up_and_holds_nothing_up() {
+    use segcap_server::api::ledger::TOTALS_LOCK_WAIT;
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let db = srv.state.db.clone();
+    let device = uuid::Uuid::new_v4();
+    let to = chrono::Utc::now() - chrono::Duration::seconds(30);
+    let from = to - chrono::Duration::hours(1);
+
+    // An append that does not commit.
+    let mut stuck = db.begin().await.unwrap();
+    append(&mut stuck, device, 10).await;
+    let asked = std::time::Instant::now();
+    let r = Api::viewer(&srv).get_raw(&range(from, to)).await;
+    let waited = asked.elapsed();
+    assert_eq!(r.status(), 503);
+    assert!(r.headers().contains_key("retry-after"));
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["error"], "unavailable", "{body}");
+    assert!(waited >= TOTALS_LOCK_WAIT, "gave up after {waited:?}");
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(held, 0, "the read left a lock request behind");
+
+    // The append commits; another one is not held up by the read that
+    // gave up.
+    stuck.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    append(&mut tx, device, 20).await;
+    tx.commit().await.unwrap();
+    let (st, t) = Api::viewer(&srv).get(&range(from, to)).await;
+    assert_eq!(st, 200, "{t}");
+    srv.stop().await;
+}
+
 /// Totals by entry need no clock: each answer says through which entry
 /// it counted, and the next one continues from there. Every entry is in
 /// exactly one answer, whatever commits in between.
