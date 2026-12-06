@@ -130,10 +130,16 @@ jobs:
         run: scripts/ci-capture.ps1 -Out "$env:RUNNER_TEMP\segcap-ci"
       # What must never be recorded (docs/privacy.md), against a real
       # window: keys typed into a password box, and a window whose title is
-      # on the blocklist. Non-blocking until it has a few green runs behind
-      # it: whether a hosted runner lets a window take the foreground and
-      # receive synthetic keys is nothing the script controls, and a fault
-      # in the script must not hide the capture result above.
+      # on the blocklist.
+      #
+      # continue-on-error for now: whether a hosted runner lets a window
+      # take the foreground and receive synthetic keys is nothing the
+      # script controls, and the script has not run there yet. Whatever it
+      # could not check it reports as a "NOT CHECKED" warning on the run
+      # and in the step summary, so a pass that checked nothing is visible.
+      # Make this step a gate (remove continue-on-error) once it has
+      # passed on ten consecutive runs on main without a NOT CHECKED
+      # warning.
       - name: Redaction
         continue-on-error: true
         timeout-minutes: 5
@@ -143,14 +149,27 @@ jobs:
       # performance threshold: shared runners are too noisy for one. Kept
       # non-blocking until it has a few green runs behind it, so a fault in
       # the benchmark cannot hide the capture result above.
+      #
+      # The benchmark needs a window in front that the recorder records:
+      # otherwise every frame is a black one, and segcap-bench refuses to
+      # report numbers from such a run (exit code 3).
       - name: Overhead benchmark
         continue-on-error: true
         timeout-minutes: 5
         shell: pwsh
         run: |
-          target\release\segcap-bench.exe --seconds 20 --fps 30 --encoder sw --load ui --out "$env:RUNNER_TEMP\segcap-ci\bench"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-Content "$env:RUNNER_TEMP\segcap-ci\bench\bench.md" | Add-Content $env:GITHUB_STEP_SUMMARY
+          $out = "$env:RUNNER_TEMP\segcap-ci\bench"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $window = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -ArgumentList @(
+            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts\ci-redaction-window.ps1",
+            "-Log", "$out\window.jsonl", "-HoldSeconds", "180", "-StopFile", "$out\window.stop")
+          Start-Sleep -Seconds 3
+          target\release\segcap-bench.exe --seconds 20 --fps 30 --encoder sw --load ui --out $out
+          $code = $LASTEXITCODE
+          New-Item -ItemType File -Force "$out\window.stop" | Out-Null
+          if (-not $window.WaitForExit(10000)) { Stop-Process -Id $window.Id -Force -ErrorAction SilentlyContinue }
+          if ($code -ne 0) { exit $code }
+          Get-Content "$out\bench.md" | Add-Content $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

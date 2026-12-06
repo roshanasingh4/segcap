@@ -11,7 +11,9 @@
 #   pwsh scripts/ci-redaction.ps1 -Encoder auto
 # What it cannot check: audio (a hosted runner has no output device), and
 # anything at all when the machine does not let the helper window take the
-# foreground. In that case it says so and passes.
+# foreground. In that case it passes, and says NOT CHECKED as a warning on
+# the workflow run and in the step summary: a pass that checked nothing
+# must not look like one that did.
 param(
     [string]$Encoder = "sw",
     [int]$Fps = 30,
@@ -31,6 +33,14 @@ function Format-Argument([string]$a) {
     $a = $a -replace '(\\*)"', '$1$1\"'
     $a = $a -replace '(\\+)$', '$1$1'
     return '"' + $a + '"'
+}
+
+# Something this script could not check on this machine. Said where it is
+# seen, not only in the log.
+function Write-NotChecked([string]$what) {
+    if ($env:GITHUB_ACTIONS -eq "true") { "::warning title=NOT CHECKED::$what" }
+    if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "- NOT CHECKED (redaction): $what" }
+    "NOT CHECKED: $what"
 }
 
 function Read-Lines($path) {
@@ -72,7 +82,7 @@ $steps | ForEach-Object { "  {0,6} ms  {1,-18} foreground={2}" -f $_.ms, $_.phas
 $behind = @($steps | Where-Object { $_.phase -ne "done" -and -not $_.foreground })
 if ($steps.Count -lt 11 -or $behind.Count -gt 0) {
     Get-Content "$Out\logs\window.err" -Tail 20 -ErrorAction SilentlyContinue
-    "redaction: the helper window did not run in the foreground on this machine; NOT CHECKED"
+    Write-NotChecked "redaction, all of it: the helper window did not run in the foreground on this machine"
     exit 0
 }
 
@@ -102,7 +112,7 @@ if (-not $countedKeys) { $countedKeys = 0 }
 $keysChecked = $true
 if (($a.Count + $c.Count + $e.Count) -eq 0 -and $countedKeys -eq 0) {
     # Same caveat as in ci-capture.ps1: a session without an input desktop.
-    "synthetic key presses did not reach the recorder on this machine; the key checks are NOT CHECKED"
+    Write-NotChecked "that keys typed into a password box or a blocked window are left out: synthetic key presses did not reach the recorder on this machine"
     $keysChecked = $false
 } else {
     foreach ($set in @(@("A", $a), @("C", $c), @("E", $e))) {
@@ -168,6 +178,6 @@ if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
     "video: $($kinds.Count) frames decoded, black for $($m.Length) frames between frames that show the window"
     if ($m.Length -lt ($Fps * 3) -or $m.Length -gt ($Fps * 6)) { throw "the window was blocked for 4 s; the video is black for $($m.Length) frames at $Fps fps" }
 } else {
-    "ffmpeg is not installed; the pixels are NOT CHECKED (the recorder's own count was)"
+    Write-NotChecked "that the video is black while the window is blocked, by its pixels: ffmpeg is not installed (the recorder's own count of black frames was checked)"
 }
 "all redaction checks passed"

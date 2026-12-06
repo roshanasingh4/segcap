@@ -34,6 +34,55 @@ function Read-Events($path) {
     Get-Content $path | Where-Object { $_.Trim().StartsWith("{") } | ForEach-Object { $_ | ConvertFrom-Json }
 }
 
+# Something this script could not check on this machine. Said where it is
+# seen: as a warning on the workflow run and in the step summary, not only
+# in the log.
+function Write-NotChecked([string]$what) {
+    if ($env:GITHUB_ACTIONS -eq "true") { "::warning title=NOT CHECKED::$what" }
+    if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "- NOT CHECKED (capture): $what" }
+    "NOT CHECKED: $what"
+}
+
+# A window of our own in front for as long as this script records. Without
+# one a hosted runner has no foreground window the recorder can name, and
+# it then records black frames and no input at all (docs/privacy.md):
+# every check below would pass on a recording of nothing.
+$shell = (Get-Process -Id $PID).Path
+$windowLog = "$Out\logs\window.jsonl"
+$windowStop = "$Out\logs\window.stop"
+$script:window = $null
+function Start-Window {
+    $windowArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $PSScriptRoot "ci-redaction-window.ps1"), "-Log", $windowLog, "-HoldSeconds", "600", "-StopFile", $windowStop) | ForEach-Object { Format-Argument $_ }
+    $script:window = Start-Process -FilePath $shell -ArgumentList $windowArgs -PassThru -NoNewWindow -RedirectStandardOutput "$Out\logs\window.out" -RedirectStandardError "$Out\logs\window.err"
+    $deadline = (Get-Date).AddSeconds(60)
+    while (-not (Read-Window | Where-Object phase -eq "clear")) {
+        if ($script:window.HasExited -or (Get-Date) -gt $deadline) {
+            Get-Content "$Out\logs\window.err" -Tail 20 -ErrorAction SilentlyContinue
+            "WARNING: the helper window did not come up"
+            return
+        }
+        Start-Sleep -Milliseconds 200
+    }
+}
+function Stop-Window {
+    if (-not $script:window) { return }
+    New-Item -ItemType File -Force $windowStop | Out-Null
+    if (-not $script:window.WaitForExit(10000)) { Stop-Process -Id $script:window.Id -Force -ErrorAction SilentlyContinue }
+    $script:window = $null
+}
+function Read-Window {
+    @(Get-Content -LiteralPath $windowLog -ErrorAction SilentlyContinue | Where-Object { $_.Trim().StartsWith("{") } | ForEach-Object { $_ | ConvertFrom-Json })
+}
+# Whether the helper was the foreground window every time it looked,
+# from its note number $from on.
+function Test-WindowInFront([int]$from = 0) {
+    $notes = @(Read-Window | Where-Object { $_.phase -ne "done" })
+    if ($notes.Count -le $from) { return $false }
+    @($notes | Select-Object -Skip $from | Where-Object { -not $_.foreground }).Count -eq 0
+}
+# The window must not outlive a failed run: the next step shows its own.
+trap { Stop-Window; break }
+
 function Assert-Segments($label) {
     $files = Get-ChildItem -Recurse $data -Filter "seg_*.mp4"
     if ($files.Count -eq 0) { throw "${label}: no segment files" }
@@ -67,6 +116,11 @@ if ($probeCode -ne 0) {
     Get-Content "$Out\logs\probe.log" -Tail 20 -ErrorAction SilentlyContinue
 }
 
+"== a window of our own in front"
+Start-Window
+$windowUp = Test-WindowInFront
+"helper window in front: $windowUp"
+
 "== record 20 s"
 & $rec record --data-dir $data --seconds 20 --fps $Fps --encoder $Encoder --capture auto 2> "$Out\logs\record.log" | Tee-Object "$Out\logs\record.jsonl"
 $code = $LASTEXITCODE
@@ -76,6 +130,45 @@ $sealed = @($ev | Where-Object event -eq "segment_sealed")
 if ($code -ne 0 -or -not $summary -or -not $summary.ok) { Get-Content "$Out\logs\record.log" -Tail 80; throw "record failed (exit $code)" }
 if ($sealed.Count -lt 4) { throw "expected at least 4 sealed segments in 20 s, got $($sealed.Count)" }
 Assert-Segments "clean"
+
+"== clean capture: the screen, not black frames"
+# The recorder blacks every frame while it cannot name the window in
+# front. A few such frames at the start are normal (nothing is shown
+# before the first look at the foreground). More than a small share means
+# this run recorded nothing, and nothing below would be checking capture.
+$stats = $summary.summary.stats
+$windowInFront = Test-WindowInFront
+"frames: $($stats.frames_encoded) encoded, $($stats.frames_redacted) redacted in $($stats.redaction_spans) redactions; helper window in front throughout: $windowInFront"
+if ($stats.frames_encoded -le 0) { throw "the clean capture encoded no frames" }
+if ($stats.frames_redacted * 10 -gt $stats.frames_encoded) {
+    $reasons = @($sealed | ForEach-Object { Read-Events ($_.events_path) | Where-Object type -eq "redaction_started" } | ForEach-Object reason | Sort-Object -Unique) -join ", "
+    throw "$($stats.frames_redacted) of $($stats.frames_encoded) frames of the clean capture are black (redactions: $reasons; helper window in front: $windowInFront). The capture checks would be checking black frames."
+}
+if (-not $windowInFront) {
+    Write-NotChecked "the pixels of the clean capture: the helper window was not in front the whole time, so what the frames should show is not known"
+} elseif (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
+    # Every frame of one segment from the middle as an 8x8 grey thumbnail.
+    # The helper window is white and covers most of the runner's screen:
+    # a frame that shows it has a bright pixel, a black frame has none.
+    $mid = $sealed | Sort-Object index | Select-Object -Skip 1 -First 1
+    $raw = "$Out\logs\clean-frames.raw"
+    & ffmpeg -v error -y -i $mid.path -vf "scale=8:8:flags=area,format=gray" -f rawvideo -pix_fmt gray $raw
+    if ($LASTEXITCODE -ne 0) { throw "ffmpeg could not decode $($mid.path)" }
+    $bytes = [System.IO.File]::ReadAllBytes($raw)
+    Remove-Item -LiteralPath $raw
+    $total = 0; $bright = 0
+    for ($o = 0; $o + 64 -le $bytes.Length; $o += 64) {
+        $max = 0
+        for ($k = $o; $k -lt $o + 64; $k++) { if ($bytes[$k] -gt $max) { $max = $bytes[$k] } }
+        $total++
+        if ($max -ge 160) { $bright++ }
+    }
+    "pixels: $bright of $total frames of segment $($mid.index) show the white helper window"
+    if ($total -eq 0) { throw "ffmpeg decoded no frames from $($mid.path)" }
+    if ($bright * 10 -lt $total * 9) { throw "only $bright of $total frames of segment $($mid.index) show the helper window that was in front" }
+} else {
+    Write-NotChecked "the pixels of the clean capture: ffmpeg is not installed (the recorder's own count of black frames was checked)"
+}
 
 "== clean stop: reason, geometry, audio track"
 # A requested stop is reported as such (and is not restartable).
@@ -126,6 +219,7 @@ $p = Start-Process -FilePath $rec -ArgumentList $crashArgs -PassThru -NoNewWindo
 # stream. Injection itself is best effort: a session without an input
 # desktop simply produces no such event.
 Start-Sleep -Seconds 5
+$notesBefore = @(Read-Window | Where-Object { $_.phase -ne "done" }).Count
 $injectedSent = $false
 try {
     Add-Type -Namespace SegcapCi -Name Input -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, System.UIntPtr dwExtraInfo);'
@@ -137,6 +231,8 @@ try {
     "could not synthesise input: $_"
 }
 Start-Sleep -Seconds 9
+# In front from a second before the key was sent until now.
+$crashWindowInFront = Test-WindowInFront ([Math]::Max($notesBefore - 1, 0))
 if ($p.HasExited) { Get-Content "$Out\logs\crash.log" -Tail 80; throw "recorder exited before it could be killed" }
 Stop-Process -Id $p.Id -Force
 $p.WaitForExit()
@@ -147,16 +243,20 @@ if ($injectedSent) {
     $keys = @(Read-Events "$Out\logs\crash.jsonl" | Where-Object event -eq "segment_sealed" | ForEach-Object {
         Read-Events ($_.events_path) | Where-Object { $_.type -eq "key" -and $_.vk -eq 126 }
     })
-    $redacted = @(Read-Events "$Out\logs\crash.jsonl" | Where-Object event -eq "segment_sealed" | ForEach-Object {
-        Read-Events ($_.events_path) | Where-Object type -eq "redaction_started"
-    })
-    if ($keys.Count -eq 0 -and $redacted.Count -gt 0) {
-        # Nothing was in front that the recorder could name, so it recorded
-        # no keys at all (docs/privacy.md). scripts/ci-redaction.ps1 checks
-        # the injected flag with a window of its own in front.
-        "injected input: the key press was redacted ($(@($redacted | ForEach-Object reason | Sort-Object -Unique) -join ', ')); not checked here"
-    } elseif ($keys.Count -eq 0) {
-        "injected input: the synthetic key press did not reach the recorder (no input desktop?); not checked"
+    if ($keys.Count -eq 0) {
+        # The key was sent. With a window the recorder records in front it
+        # has to be in the stream; a key that was redacted, or lost, is a
+        # failure, not something to skip. Only a machine where the helper
+        # window could not stay in front (so nothing says the key had
+        # anywhere to go) is let off, loudly.
+        $left = @(Read-Events "$Out\logs\crash.jsonl" | Where-Object event -eq "segment_sealed" | ForEach-Object {
+            Read-Events ($_.events_path) | Where-Object { $_.type -eq "redaction_started" -or $_.type -eq "input_redacted" }
+        })
+        $why = @($left | Where-Object type -eq "redaction_started" | ForEach-Object reason | Sort-Object -Unique) -join ", "
+        if ($crashWindowInFront -or $left.Count -gt 0) {
+            throw "the synthetic key press is not in the recording (helper window in front: $crashWindowInFront; redactions: $why)"
+        }
+        Write-NotChecked "the injected flag on synthetic input: the key press did not reach the recorder and the helper window was not in front (no input desktop?)"
     } else {
         $unflagged = @($keys | Where-Object { -not $_.injected })
         if ($unflagged.Count -gt 0) { throw "a synthetic key press was recorded without injected=true" }
@@ -175,4 +275,5 @@ Assert-Segments "after recovery"
 "== second recovery pass must find nothing"
 $again = & $sim recover --data-dir $data | ConvertFrom-Json
 if (@($again.sessions_interrupted).Count -ne 0) { throw "recovery is not idempotent" }
+Stop-Window
 "all capture checks passed"

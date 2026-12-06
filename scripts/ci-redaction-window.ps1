@@ -5,7 +5,18 @@
 # stream shows which phase each recorded or missing key belongs to.
 # Every step is written to -Log with whether the form was the foreground
 # window at that moment.
-param([Parameter(Mandatory)][string]$Log)
+#
+# With -HoldSeconds the form does none of that. It only stays in front,
+# with the focus in the plain text box, until the file -StopFile exists
+# or the time is up, and notes once per second whether it still is the
+# foreground window. scripts/ci-capture.ps1 and the benchmark step use it
+# so that what they record is a real window and not the black frames of
+# "no window that can be named is in front".
+param(
+    [Parameter(Mandatory)][string]$Log,
+    [int]$HoldSeconds = 0,
+    [string]$StopFile = ""
+)
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -13,6 +24,10 @@ Add-Type -Namespace SegcapCi -Name Win -MemberDefinition @"
 [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, System.UIntPtr dwExtraInfo);
 [DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr hWnd);
+[DllImport("user32.dll")] public static extern bool BringWindowToTop(System.IntPtr hWnd);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr hWnd, System.IntPtr processId);
+[DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+[DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
 "@
 
 $form = New-Object System.Windows.Forms.Form
@@ -62,10 +77,53 @@ $steps = @(
     @{ at = 15500; name = "type-clear-again"; run = { Tap 0x45 } },
     @{ at = 17500; name = "done"; run = { } }
 )
+# Take the foreground. Windows refuses SetForegroundWindow to a process
+# that is not in front already, unless its thread shares the input state
+# of the thread that is.
+function Take-Foreground {
+    $front = [SegcapCi.Win]::GetForegroundWindow()
+    if ($front -eq $form.Handle) { return }
+    $own = [SegcapCi.Win]::GetCurrentThreadId()
+    $other = 0
+    if ($front -ne [IntPtr]::Zero) { $other = [SegcapCi.Win]::GetWindowThreadProcessId($front, [IntPtr]::Zero) }
+    $attached = $false
+    if ($other -ne 0 -and $other -ne $own) { $attached = [SegcapCi.Win]::AttachThreadInput($own, $other, $true) }
+    [void][SegcapCi.Win]::BringWindowToTop($form.Handle)
+    [void][SegcapCi.Win]::SetForegroundWindow($form.Handle)
+    if ($attached) { [void][SegcapCi.Win]::AttachThreadInput($own, $other, $false) }
+    $form.Activate()
+}
+
 $script:next = 0
+$script:held = $false
+$script:nextNote = 1500
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 50
 $timer.Add_Tick({
+    if ($HoldSeconds -gt 0) {
+        $ms = $clock.ElapsedMilliseconds
+        $stop = $ms -ge ($HoldSeconds * 1000) -or ($StopFile -ne "" -and (Test-Path -LiteralPath $StopFile))
+        if ($stop) {
+            Note "done"
+            $timer.Stop()
+            $form.Close()
+            return
+        }
+        if (-not $script:held -and $ms -ge 500) {
+            $script:held = $true
+            Take-Foreground
+            [void]$plain.Focus()
+            Note "clear"
+        } elseif ($script:held -and $ms -ge $script:nextNote) {
+            $script:nextNote += 1000
+            # Something else came to the front: take it back, and say so.
+            $wasFront = [SegcapCi.Win]::GetForegroundWindow() -eq $form.Handle
+            if (-not $wasFront) { Take-Foreground; [void]$plain.Focus() }
+            $line = @{ phase = "hold"; ms = $ms; foreground = $wasFront } | ConvertTo-Json -Compress
+            Add-Content -LiteralPath $Log -Value $line
+        }
+        return
+    }
     while ($script:next -lt $steps.Count -and $clock.ElapsedMilliseconds -ge $steps[$script:next].at) {
         $step = $steps[$script:next]
         $script:next++
@@ -83,8 +141,7 @@ $form.Add_Shown({
     # receive input. F15 is a key no application reacts to.
     [SegcapCi.Win]::keybd_event(0x7E, 0, 0, [UIntPtr]::Zero)
     [SegcapCi.Win]::keybd_event(0x7E, 0, 2, [UIntPtr]::Zero)
-    [void][SegcapCi.Win]::SetForegroundWindow($form.Handle)
-    $form.Activate()
+    Take-Foreground
     $clock.Restart()
     $timer.Start()
 })
