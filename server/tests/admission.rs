@@ -96,20 +96,27 @@ async fn held_long_polls_do_not_block_other_requests() {
     dev.register(sid).await;
     let path = format!("/v1/sessions/{sid}/watermark?after=0&wait=20");
 
+    // One at a time: until it waits, a long poll holds a request slot like
+    // any other request, and a fifth request in flight is refused with 503
+    // at once. So each is started only once the one before is waiting.
+    // Getting there has no bound but the request deadline.
+    let deadline = srv.state.config.limits.request_timeout;
     let mut waiters = Vec::new();
     for api in [&dev, &viewer] {
         for _ in 0..6 {
             let (api, path) = (api.clone(), path.clone());
-            waiters.push(tokio::spawn(async move { api.get(&path).await }));
-            // One at a time: starting a long poll needs a slot briefly.
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            let w = tokio::spawn(async move { api.get(&path).await });
+            let want = waiters.len() + 1;
+            let t = Instant::now();
+            while srv.state.long_polls.waiting() < want {
+                if w.is_finished() {
+                    panic!("long poll {want} answered at once: {:?}", w.await);
+                }
+                assert!(t.elapsed() < deadline, "long poll {want} never waited");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            waiters.push(w);
         }
-    }
-    for _ in 0..100 {
-        if srv.state.long_polls.waiting() == 12 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(srv.state.long_polls.waiting(), 12);
     assert_eq!(
