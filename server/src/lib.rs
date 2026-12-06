@@ -1,8 +1,36 @@
 //! segcap-server: ingest API, verification workers and HLS playlists.
 //!
-//! The binary (`src/main.rs`) is a thin wrapper around [`run`]. Everything
-//! is exposed as a library so integration tests can start the real server
-//! in-process against a throwaway database and an in-process S3 fake.
+//! Recorders enrol, register sessions and upload segments straight to
+//! object storage through presigned URLs; this crate hands out those URLs,
+//! verifies every uploaded segment, advances each session's processed
+//! watermark and serves playlists, the dashboard's read routes and the
+//! admin routes. The HTTP contract is `docs/api.md`; deployment and every
+//! setting are in `docs/deploy.md`.
+//!
+//! Entry points:
+//!
+//! - [`run`]: the production server. Reads nothing itself; the binary
+//!   (`src/main.rs`) builds a [`config::Config`] from the environment and
+//!   calls it.
+//! - [`serve`]: the API on a listener plus every background task, until a
+//!   cancellation token fires. [`connect_db`] opens the pool and runs the
+//!   embedded migrations ([`MIGRATOR`], `server/migrations`).
+//! - [`api::router`]: the routes.
+//!
+//! Background tasks started by [`serve`]:
+//!
+//! - [`jobs`] and [`verify`]: the Postgres job queue and the verification
+//!   workers that turn `uploaded` into `verified` or `failed`.
+//! - [`watermark`]: the stored processed watermark and the `LISTEN`
+//!   task that wakes long polls on any instance.
+//! - [`lifecycle`]: the storage job (stale uploads, orphans, retention),
+//!   with [`usage`] for accounting (`docs/storage.md`).
+//! - [`ledger`]: the ledger of accepted time (`docs/ledger.md`).
+//! - [`deletion`]: deletion on request (`docs/storage.md`, "Deletion").
+//!
+//! Everything is exposed as a library so integration tests can start the
+//! real server in-process against a throwaway database and an in-process
+//! S3-compatible store (module `testing`, feature `testing`).
 
 /// A query text put together with `format!` from pieces of SQL that are
 /// constants of this crate (column lists, shared clauses, a column chosen

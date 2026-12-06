@@ -16,6 +16,22 @@
 //! plain Rust and unit tested on every platform. On non-Windows targets the
 //! public API still exists and returns [`UnsupportedPlatform`] errors, so the
 //! workspace builds and tests on Linux CI.
+//!
+//! Entry points:
+//!
+//! - [`Recorder::start`] with a [`RecorderConfig`] starts a session and
+//!   returns a [`RecorderHandle`]: live [`RecorderStats`], the
+//!   [`StopReason`] once the pipeline stops on its own, and
+//!   [`RecorderHandle::stop`], which seals the last segment and returns a
+//!   [`RecorderSummary`]. What a session contains: `docs/capture.md`.
+//! - [`redaction`]: what capture-time redaction blacks out or leaves out,
+//!   as plain decisions (`docs/privacy.md`).
+//! - [`host`]: facts about the machine the tray app acts on (free disk
+//!   space, network cost and battery, autostart, sign-out, proxies,
+//!   priority, the recorder's own window).
+//! - [`bench`]: the overhead benchmark (`docs/benchmark.md`).
+//! - Binaries: `segcap-rec` (record from the command line, one JSON line
+//!   per sealed segment) and `segcap-bench`.
 
 pub mod aac;
 pub mod bench;

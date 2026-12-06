@@ -16,6 +16,13 @@
 //! - [`fsutil`]: hashing and durability helpers
 //! - [`instance`]: single-instance lock for a data directory
 //! - [`sim`]: feeds elementary stream files through the segmenter (simulator, tests)
+//!
+//! The recorder (`segcap-capture`) feeds samples into a
+//! [`segmenter::Segmenter`], which seals segment files and records them in
+//! the [`journal::Journal`]; [`recovery`] runs before the next recording
+//! and salvages or tombstones what a crash left unsealed. The binary
+//! `segcap-sim` runs the same segmenter, journal and recovery from H.264
+//! and AAC files on any platform, and exports datasets.
 
 pub mod actions;
 pub mod codec;
