@@ -419,6 +419,60 @@ Windows build for this change:
 - **The label of the stop item** follows "Stop recording", "Stopping..."
   and "Stop recording (restart pending)" while the stop menu is attached.
 
+What the recorder leaves out ([docs/privacy.md](../docs/privacy.md)) is
+decided by code that is tested on any platform, from what a thin layer
+of Windows calls reports. That layer has only been compiled for
+Windows, not run. To confirm on a real machine, while recording with
+"Never record these programs" at its built-in list unless said
+otherwise:
+
+- **A long window title.** In Edge, open an InPrivate window on a page
+  whose title is longer than 600 characters. Expected: black video and
+  "Not recording this window" for as long as it is in front.
+- **A dialog of a blocked window.** In that InPrivate window press
+  Ctrl+S. Expected: the "Save As" dialog is black as well. The same
+  dialog from a normal Edge window is recorded.
+- **A Store application.** Add `CalculatorApp.exe` to the list and
+  start Calculator. Expected: black from its first frame on (the last
+  frame of the window before it may repeat for a fifth of a second),
+  with `blocked_app`, never a frame that shows it. Without the rule:
+  recorded, and the `focus_change` event names `CalculatorApp.exe`,
+  not `ApplicationFrameHost.exe`. With "Record only listed programs"
+  and `ApplicationFrameHost.exe` on that list: Calculator stays black.
+- **A Store application that is slow to start.** Start a large Store
+  application on a busy machine. Expected: its frame is never shown
+  empty; after a fifth of a second the video is black (`unknown_app`)
+  until the content appears, then the application is judged by its own
+  name.
+- **A short path.** In a command prompt run
+  `for %I in ("C:\Program Files\KeePass Password Safe 2\KeePass.exe") do %~sI`
+  (any program on the list will do; a volume without short names
+  cannot show this). Expected: black, as when started normally.
+- **Switching between windows.** Alt+Tab quickly between two programs
+  that are not on the list for a minute. Expected: no black frames and
+  no `redaction_started` with the scope `all` in the events; at most a
+  repeated frame at a switch.
+- **Sound.** Play sound in a blocked program, switch to it and away.
+  Expected: silence from the moment it is in front until a tenth of a
+  second after it is not, also when the machine is busy.
+- **The pointer at the start.** Start a recording while a blocked
+  program is in front. Expected: no `pointer_monitor`, mouse or key
+  event before the `redaction_ended` event.
+- **A key held across a redaction.** Hold Shift in a normal window,
+  click into a password field, release Shift there. Expected: the
+  events have the Shift press and its release, and nothing typed in
+  the field.
+- **The tray tooltip** ends in ", not recording this window" or
+  ", leaving out keys" while that is so, and loses the ending when it
+  is over.
+- **The capture check in CI** (`scripts/ci-capture.ps1`) and the
+  redaction check (`scripts/ci-redaction.ps1`) are PowerShell that has
+  not been run. On the first run look for: the helper window coming to
+  the front on a hosted runner (if it cannot, the capture check fails
+  at once with a line that starts with `ENVIRONMENT:`), the count of
+  injected F15 presses that were recorded, and any `NOT CHECKED`
+  warning on the run.
+
 ## Checks
 
 ```sh
