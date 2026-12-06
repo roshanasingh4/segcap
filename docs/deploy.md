@@ -178,6 +178,28 @@ enforcing runs the database has not), keeps such objects for 30 days,
 and refuses to delete them when there are many; none of that replaces
 looking before enforcing again.
 
+**Upgrading to ledger rules version 2 and facts version 2.** This
+version changes what ends a lock, a pause or a blind stretch that is
+never closed (only input without the `injected` flag does, see
+`docs/ledger.md`). Know two things before rolling it out:
+
+- Every stored events file is read once more. Facts of version 1 are
+  computed again from their events file wherever it is still stored,
+  `FACTS_VERSION` being bumped, and every session is assessed again
+  under the new rule key. The catch-up walk queues 500 sessions a
+  minute and pauses while 2000 wait, so this spreads over hours on a
+  large deployment, with storage reads to match.
+- Old sessions may gain entries that take time away. A session whose
+  injected input used to end such a stretch now keeps the stretch open,
+  and where its events files expired, facts of version 1 that hold any
+  injected event no longer end a stretch at all. Either way the new
+  assessment can accept less, and its entry has a negative
+  `accepted_delta_seconds`, dated at the time of the reassessment. The
+  totals of the period in which the upgrade runs show it.
+
+Migration `0012_device_installation` adds two nullable columns and a
+partial unique index on `devices` (empty at that point): milliseconds.
+
 ## 3. Secrets
 
 ```

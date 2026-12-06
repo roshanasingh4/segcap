@@ -378,6 +378,12 @@ never assessed and goes with the recording. The dry run shows it as
 | `incomplete` | it ran three times and each time more of the session had become final (the device was still uploading); `final_segments_not_assessed` says how many final segments it did not get to |
 | `not_run` | the rows were removed without a final assessment (only a direct call of the row deletion does this) |
 
+Deletion entries written before `incomplete` existed carry `not_run`
+in that case too: an older `not_run` entry may mean that the
+assessment ran three times and could not catch up. Its
+`final_segments_not_assessed` tells the two apart only where it is
+above 0.
+
 When it is anything but `done`, final time may be missing from the
 ledger, and the recording that could show it is gone. Such a session
 still takes adjustments: an administrator who knows the time from
