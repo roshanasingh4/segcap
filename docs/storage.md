@@ -637,7 +637,10 @@ deletion of any size therefore stay with the worker that is doing them
 renewals run beside the step, not in its place: a renewal that waits
 for the deletion's row while the step's own transaction holds it does
 not keep the step from finishing that transaction
-(`a_renewal_waiting_for_the_step_does_not_hold_the_step_up`).
+(`a_renewal_waiting_for_the_step_does_not_hold_the_step_up`). They end
+with the step however it ends, also when it panics or the worker
+running it is dropped: the lease then runs out and another worker takes
+the deletion (`a_step_dropped_midway_stops_renewing_its_lease`).
 
 A step runs on connections of its own (at most four), on which Postgres
 ends a statement that waits longer than a minute for a lock or runs
@@ -675,18 +678,25 @@ itself needs still holds the deletion up until it is let go. When the
 start the assessment again
 (`assessments_stopped_at_the_step_limit_as_often_as_allowed_let_the_deletion_go_ahead`).
 A step's connections show in `pg_stat_activity` as `segcap deletion
-step`, or as the `application_name` of `DATABASE_URL` followed by
-`deletion step` when it sets one.
+step <token>`, or as the `application_name` of `DATABASE_URL` followed
+by `deletion step <token>` when it sets one; the token is new for each
+step.
 One
 step runs for at most an hour: a step that does not end for any other
 reason (a storage call that never answers) is stopped there and tried
 again in the same way
 (`a_step_that_hangs_is_stopped_at_the_step_limit_and_tried_again`).
-A step that is stopped (at its limit, or because its lease was lost)
-has its connections ended (`pg_terminate_backend`): a statement it was
-waiting on and a transaction it had open end with it and let go of
-their locks, so stopped steps do not pile up connections
-(`steps_stopped_at_their_limit_do_not_pile_up_connections`). Should
+A step that is stopped (at its limit, because its lease was lost, or
+dropped) has its connections ended (`pg_terminate_backend`): a
+statement it was waiting on and a transaction it had open end with it
+and let go of their locks, so stopped steps do not pile up connections
+(`steps_stopped_at_their_limit_do_not_pile_up_connections`). They are
+found by the step's own `application_name`, never by process id: a
+backend that once served the step may by then serve someone else (a
+pooler in session mode hands server connections on), and no backend
+with another name is ended
+(`ending_a_steps_connections_ends_no_other_backend`). The step's pool
+keeps its connections for as long as the step runs. Should
 that fail, the step's own timeouts end them: a waiting statement at
 the statement timeout, a transaction left idle at the same ten minutes
 (`idle_in_transaction_session_timeout`). When a

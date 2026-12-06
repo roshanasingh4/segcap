@@ -1507,7 +1507,7 @@ fn release_once_the_assessment_gives_up(
         // else that writes facts (a verifier) or waits for the holder.
         let assessing = "SELECT count(*) FROM pg_stat_activity
                           WHERE datname = current_database() AND wait_event_type = 'Lock'
-                            AND application_name = $2
+                            AND starts_with(application_name, $2 || ' ')
                             AND query ILIKE '%segment_facts%'
                             AND $1 = ANY (pg_blocking_pids(pid))";
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -1780,6 +1780,149 @@ async fn a_renewal_waiting_for_the_step_does_not_hold_the_step_up() {
     assert!(matches!(done, Ok(Ok(true))), "the step did not finish");
     let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
     assert_eq!(d["state"], "sweeping", "{d}");
+    srv.stop().await;
+}
+
+/// Ending a step's connections goes by the step's own name: a backend
+/// named for another step, or for anything else, is never ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_a_steps_connections_ends_no_other_backend() {
+    use sqlx::{ConnectOptions, Connection};
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let base = (*srv.state.db.connect_options()).clone();
+    let this = deletion::step_application_name(None, "aaaa");
+    let other_step = deletion::step_application_name(None, "bbbb");
+    let connect = |name: &str| {
+        let options = base.clone().application_name(name);
+        async move { options.connect().await.unwrap() }
+    };
+    let mut mine = connect(&this).await;
+    let mut theirs = connect(&other_step).await;
+    let mut unrelated = connect("segcap").await;
+    // The prefix alone is not the name: no backend of another step goes.
+    let mut prefix = connect(deletion::STEP_APPLICATION_NAME).await;
+
+    assert_eq!(
+        deletion::end_step_connections(&srv.state.db, &this)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(sqlx::query("SELECT 1").execute(&mut mine).await.is_err());
+    for (what, conn) in [
+        ("another step's", &mut theirs),
+        ("an unrelated", &mut unrelated),
+        ("the bare prefix's", &mut prefix),
+    ] {
+        sqlx::query("SELECT 1")
+            .execute(&mut *conn)
+            .await
+            .unwrap_or_else(|e| panic!("{what} backend was ended: {e}"));
+    }
+    for conn in [theirs, unrelated, prefix] {
+        conn.close().await.unwrap();
+    }
+    srv.stop().await;
+}
+
+/// A step whose future is dropped in the middle (its task aborted, or a
+/// panic unwinding it) stops renewing its lease, so the lease runs out
+/// and another worker can take the deletion; and its connections are
+/// ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_dropped_midway_stops_renewing_its_lease() {
+    let lease = Duration::from_millis(300);
+    let Some(srv) = TestServer::start_with(TestOptions {
+        deletion_lease: lease,
+        deletion_lock_wait: Duration::from_secs(30),
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (id, holder) = deletion_held_up(&srv).await;
+    let state = srv.state.clone();
+    let step = tokio::spawn(async move { deletion::run_one(&state).await });
+    let steps = "SELECT count(*) FROM pg_stat_activity
+                  WHERE datname = current_database()
+                    AND starts_with(application_name, $1 || ' ')";
+    let waiting = |db: sqlx::PgPool| async move {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE datname = current_database()
+                AND starts_with(application_name, $1 || ' ')
+                AND wait_event_type = 'Lock'",
+        )
+        .bind(deletion::STEP_APPLICATION_NAME)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        n
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while waiting(srv.state.db.clone()).await == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the step never waited"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Renewals are going on: the lease moves.
+    let lease_until = || async {
+        let t: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT lease_until FROM deletions WHERE id = $1")
+                .bind(id)
+                .fetch_one(&srv.state.db)
+                .await
+                .unwrap();
+        t
+    };
+    let before = lease_until().await;
+    tokio::time::sleep(lease).await;
+    assert!(lease_until().await > before, "no renewal ran");
+
+    step.abort();
+    assert!(step.await.unwrap_err().is_cancelled());
+    // A renewal already on its way may still land; after that the lease
+    // runs out. While renewals go on it never does.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let expired: bool =
+            sqlx::query_scalar("SELECT lease_until < now() FROM deletions WHERE id = $1")
+                .bind(id)
+                .fetch_one(&srv.state.db)
+                .await
+                .unwrap();
+        if expired {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "renewals went on after the step"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // And the dropped step's connections are ended.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let left: i64 = sqlx::query_scalar(steps)
+            .bind(deletion::STEP_APPLICATION_NAME)
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+        if left == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{left} connections left"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    holder.rollback().await.unwrap();
     srv.stop().await;
 }
 

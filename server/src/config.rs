@@ -52,7 +52,7 @@ pub struct Config {
     pub deletion_statement_timeout: Duration,
     /// How often in a row a deletion's final assessment may give up
     /// waiting before the session is deleted without it
-    /// ([`crate::deletion::ASSESSMENT_GIVE_UPS`]).
+    /// ([`crate::deletion::ASSESSMENT_GIVE_UPS`]). 0 counts as 1.
     pub deletion_assessment_give_ups: u32,
 }
 

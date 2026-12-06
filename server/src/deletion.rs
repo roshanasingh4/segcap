@@ -78,13 +78,45 @@ pub const ASSESSMENT_GIVE_UPS: u32 = 120;
 /// [`step_application_name`]).
 pub const STEP_APPLICATION_NAME: &str = "segcap deletion step";
 
-/// The `application_name` of a step's connections: the server's own
-/// followed by "deletion step", or [`STEP_APPLICATION_NAME`].
-pub fn step_application_name(server: Option<&str>) -> String {
-    match server.map(str::trim).filter(|s| !s.is_empty()) {
+/// The `application_name` of one step's connections: the server's own
+/// followed by "deletion step", or [`STEP_APPLICATION_NAME`], and then
+/// `token`, which is the step's own. Postgres keeps 63 bytes of it; the
+/// server's part is shortened so that the token is never cut off.
+pub fn step_application_name(server: Option<&str>, token: &str) -> String {
+    let base = match server.map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => format!("{name} deletion step"),
         None => STEP_APPLICATION_NAME.to_owned(),
-    }
+    };
+    // Postgres turns anything but printable ASCII into '?'.
+    let base: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    let room = 63usize.saturating_sub(token.len() + 1);
+    format!("{} {token}", &base[..base.len().min(room)])
+}
+
+/// End the backends of one step's connections: those whose
+/// `application_name` is exactly `name` (see [`step_application_name`]),
+/// which no other connection carries. Never ends the backend it runs
+/// on. Returns how many it ended.
+pub async fn end_step_connections(db: &sqlx::PgPool, name: &str) -> sqlx::Result<u64> {
+    let ended: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (
+             SELECT pg_terminate_backend(pid) AS ended FROM pg_stat_activity
+              WHERE application_name = $1 AND pid <> pg_backend_pid()) AS t
+          WHERE ended",
+    )
+    .bind(name)
+    .fetch_one(db)
+    .await?;
+    Ok(ended as u64)
 }
 
 tokio::task_local! {
@@ -548,16 +580,17 @@ async fn delete_rows(
 
 /// Whether `e` says the work did not get its turn rather than that it
 /// failed: Postgres ended a statement at a lock wait (`lock_timeout`,
-/// 55P03) or cancelled it (57014: the statement timeout [`step_pool`]
-/// sets, or an operator's `pg_cancel_backend`), or no connection of the
-/// step's pool became free in time.
+/// 55P03), cancelled it (57014: the statement timeout [`step_pool`]
+/// sets, or an operator's `pg_cancel_backend`) or ended a transaction
+/// left idle (25P03, `idle_in_transaction_session_timeout`), or no
+/// connection of the step's pool became free in time.
 fn gave_up_waiting(e: &anyhow::Error) -> bool {
     e.chain().any(|c| match c.downcast_ref::<sqlx::Error>() {
         Some(sqlx::Error::PoolTimedOut) => true,
         Some(e) => e
             .as_database_error()
             .and_then(|d| d.code())
-            .is_some_and(|code| code == "55P03" || code == "57014"),
+            .is_some_and(|code| matches!(code.as_ref(), "55P03" | "57014" | "25P03")),
         None => false,
     })
 }
@@ -595,7 +628,8 @@ async fn delete_session(
             .bind(deletion)
             .fetch_one(&state.db)
             .await?;
-    let cap = state.config.deletion_assessment_give_ups;
+    // At least one try: a limit of 0 would never assess at all.
+    let cap = state.config.deletion_assessment_give_ups.max(1);
     let mut assessed = Final::Done;
     if i64::from(gave_up_before) >= i64::from(cap) {
         // Earlier steps were stopped in the assessment (at the step
@@ -952,44 +986,71 @@ async fn work(state: &AppState, job: &Job) -> anyhow::Result<()> {
 /// guarded deletes do. Also returns the backend ids of the connections
 /// it opened, for [`work_renewing`] to end them should the step be
 /// dropped.
-fn step_pool(state: &AppState) -> (sqlx::PgPool, Arc<Mutex<Vec<i32>>>) {
+fn step_pool(state: &AppState, name: String) -> sqlx::PgPool {
     let ms = |d: Duration| d.as_millis().clamp(1, i32::MAX as u128).to_string();
     let lock = ms(state.config.deletion_lock_wait);
-    let options = (*state.db.connect_options()).clone();
-    let name = step_application_name(options.get_application_name());
     let statement = ms(state.config.deletion_statement_timeout);
-    let backends = Arc::new(Mutex::new(Vec::new()));
-    let seen = backends.clone();
-    let pool = PgPoolOptions::new()
+    PgPoolOptions::new()
         .max_connections(STEP_CONNECTIONS)
         .min_connections(0)
         .acquire_timeout(Duration::from_secs(30))
+        // The pool lives as long as one step: its connections are not
+        // closed and replaced while the step runs.
+        .idle_timeout(None)
+        .max_lifetime(None)
         // Set on the session rather than as startup options, which some
         // poolers refuse. A transaction left open and idle (its step
         // dropped between two statements) is ended by Postgres after
         // the statement timeout at the latest.
         .after_connect(move |conn, _| {
             let (lock, statement, name) = (lock.clone(), statement.clone(), name.clone());
-            let seen = seen.clone();
             Box::pin(async move {
-                let (pid,): (i32,) = sqlx::query_as(
-                    "SELECT pg_backend_pid() FROM (SELECT
-                            set_config('lock_timeout', $1, false),
+                sqlx::query(
+                    "SELECT set_config('lock_timeout', $1, false),
                             set_config('statement_timeout', $2, false),
                             set_config('idle_in_transaction_session_timeout', $2, false),
-                            set_config('application_name', $3, false)) AS s",
+                            set_config('application_name', $3, false)",
                 )
                 .bind(lock)
                 .bind(statement)
                 .bind(name)
-                .fetch_one(conn)
+                .execute(conn)
                 .await?;
-                seen.lock().unwrap_or_else(|p| p.into_inner()).push(pid);
                 Ok(())
             })
         })
-        .connect_lazy_with(options);
-    (pool, backends)
+        .connect_lazy_with((*state.db.connect_options()).clone())
+}
+
+/// Aborts the lease renewals, and ends the step's connections unless the
+/// step finished, when it is dropped: also when the step panics or the
+/// future running it is dropped, so that no renewal outlives its step.
+struct StepGuard {
+    renewer: Option<JoinHandle<()>>,
+    db: sqlx::PgPool,
+    name: String,
+    deletion: i64,
+    finished: bool,
+}
+
+impl Drop for StepGuard {
+    fn drop(&mut self) {
+        if let Some(r) = self.renewer.take() {
+            r.abort();
+        }
+        if self.finished {
+            return;
+        }
+        let (db, name, deletion) = (self.db.clone(), self.name.clone(), self.deletion);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                if let Err(e) = end_step_connections(&db, &name).await {
+                    tracing::warn!(deletion, error = %e,
+                        "ending a dropped step's connections failed; their own timeouts end them");
+                }
+            });
+        }
+    }
 }
 
 /// Do the job's next step while renewing its lease on a timer, a third of
@@ -1003,31 +1064,42 @@ fn step_pool(state: &AppState) -> (sqlx::PgPool, Arc<Mutex<Vec<i32>>>) {
 /// it began, a transaction or a statement waiting for a lock, outlives
 /// it holding locks.
 async fn work_renewing(state: &AppState, job: &Job) -> anyhow::Result<()> {
-    let (pool, backends) = step_pool(state);
+    let token = Uuid::new_v4().simple().to_string();
+    let name = step_application_name(state.db.connect_options().get_application_name(), &token);
+    let pool = step_pool(state, name.clone());
     let on_step = AppState {
         db: pool.clone(),
         ..state.clone()
     };
-    let (result, finished) = renewing(state, &on_step, job).await;
+    let mut guard = StepGuard {
+        renewer: None,
+        db: state.db.clone(),
+        name,
+        deletion: job.id,
+        finished: false,
+    };
+    let (result, finished) = renewing(state, &on_step, job, &mut guard).await;
     if !finished {
-        let pids = std::mem::take(&mut *backends.lock().unwrap_or_else(|p| p.into_inner()));
-        if let Err(e) =
-            sqlx::query("SELECT pg_terminate_backend(pid) FROM unnest($1::int[]) AS pid")
-                .bind(&pids)
-                .execute(&state.db)
-                .await
-        {
+        if let Err(e) = end_step_connections(&state.db, &guard.name).await {
             tracing::warn!(deletion = job.id, error = %e,
                 "ending a stopped step's connections failed; their own timeouts end them");
         }
     }
+    guard.finished = true;
+    drop(guard);
     tokio::spawn(async move { pool.close().await });
     result
 }
 
-/// The step, beside the timer that renews its lease. `false`: the step
-/// was dropped before it finished.
-async fn renewing(state: &AppState, on_step: &AppState, job: &Job) -> (anyhow::Result<()>, bool) {
+/// The step, beside the timer that renews its lease; `guard` stops the
+/// timer whatever happens. `false`: the step was dropped before it
+/// finished.
+async fn renewing(
+    state: &AppState,
+    on_step: &AppState,
+    job: &Job,
+    guard: &mut StepGuard,
+) -> (anyhow::Result<()>, bool) {
     let held = Held {
         id: job.id,
         token: job.lease_token,
@@ -1045,7 +1117,7 @@ async fn renewing(state: &AppState, on_step: &AppState, job: &Job) -> (anyhow::R
     // it awaited here, the step would not be polled meanwhile and would
     // never let go.
     let (lost_tx, mut lost) = tokio::sync::oneshot::channel::<()>();
-    let renewer = tokio::spawn({
+    guard.renewer = Some(tokio::spawn({
         let state = state.clone();
         async move {
             let mut ticker = tokio::time::interval(every);
@@ -1067,7 +1139,7 @@ async fn renewing(state: &AppState, on_step: &AppState, job: &Job) -> (anyhow::R
                 }
             }
         }
-    });
+    }));
     let out = tokio::select! {
         r = &mut step => match r {
             Ok(r) => (r, true),
@@ -1093,7 +1165,9 @@ async fn renewing(state: &AppState, on_step: &AppState, job: &Job) -> (anyhow::R
             false,
         ),
     };
-    renewer.abort();
+    if let Some(r) = guard.renewer.take() {
+        r.abort();
+    }
     out
 }
 
@@ -1194,12 +1268,26 @@ mod tests {
 
     #[test]
     fn a_step_names_its_connections_after_the_server() {
-        assert_eq!(step_application_name(None), STEP_APPLICATION_NAME);
-        assert_eq!(step_application_name(Some(" ")), STEP_APPLICATION_NAME);
+        let token = Uuid::nil().simple().to_string();
         assert_eq!(
-            step_application_name(Some("segcap-eu")),
-            "segcap-eu deletion step"
+            step_application_name(None, &token),
+            format!("{STEP_APPLICATION_NAME} {token}")
         );
+        assert_eq!(
+            step_application_name(Some(" "), &token),
+            format!("{STEP_APPLICATION_NAME} {token}")
+        );
+        assert_eq!(
+            step_application_name(Some("segcap-eu"), &token),
+            format!("segcap-eu deletion step {token}")
+        );
+        // A long name gives way; the token stays whole within 63 bytes.
+        let long = step_application_name(Some(&"x".repeat(80)), &token);
+        assert!(long.len() <= 63, "{long}");
+        assert!(long.ends_with(&format!(" {token}")), "{long}");
+        // Postgres would turn this into '?'; the server's part does so
+        // first, so the byte count above is the one Postgres keeps.
+        assert!(step_application_name(Some("caf\u{e9}"), &token).starts_with("caf? "));
     }
 
     #[test]
@@ -1208,6 +1296,6 @@ mod tests {
             session: Uuid::nil(),
         });
         assert!(e.downcast_ref::<AssessmentGaveUp>().is_some());
-        assert!(format!("{e:#}").contains("gave up waiting"));
+        assert!(format!("{e:#}").contains("was cancelled, gave up waiting or ran out of time"));
     }
 }

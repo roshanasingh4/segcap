@@ -105,8 +105,9 @@ The server keeps at most 16 connections per process, plus one more while
 a run of the storage job is in progress and up to four more while a
 deletion step runs (`docs/storage.md`, "Deletion"). A step that is
 stopped has its connections ended at once (`pg_terminate_backend` on
-its own backends, which the server's role may do); should that fail,
-Postgres ends them within ten minutes.
+the backends that carry the step's own `application_name`, which the
+server's role may do); should that fail, Postgres ends them within ten
+minutes.
 
 Use a **direct connection, or a pooler in session mode**. The server
 relies on connection state: the storage job's run lock is a
