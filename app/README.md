@@ -684,6 +684,56 @@ that seals real journal rows and files. Capture itself only works on
 Windows; elsewhere `start_recording` returns the capture crate's
 "unsupported platform" error and everything else works.
 
+## Covered by CI
+
+The `tray-windows` job (`scripts/ci-tray.ps1`) runs a debug build of the
+app with the real engine on a hosted Windows runner (Windows Server 2025)
+and drives it as a user would: it finds the icon in the notification
+area (in the overflow flyout, where Windows puts a new icon) with UI
+Automation and right-clicks it, and clicks menu items with the mouse
+where they are on the screen. UI Automation shows the open tray menu as
+an empty pane there, so the script reads the menu's items with the
+Win32 menu calls (`MN_GETHMENU`, `GetMenuString`, `GetMenuItemRect`).
+After every step it checks the journal, the segment files and
+`settings.json`. Covered, with no server enrolled:
+
+- The app starts, shows its window and a tray icon whose tooltip reads
+  "segcap: not recording".
+- Closing the window keeps the app and its tray icon, and the
+  `msedgewebview2.exe` processes that belonged to it exit, while idle
+  and while recording; recording continues with the window closed.
+- "Start recording" in the tray menu starts a session (the journal
+  says recording, segments are sealed, the tooltip says recording);
+  while it records the menu reads "Stop recording", "Show segcap",
+  "Quit segcap".
+- "Show segcap", a left click on the tray icon and a second launch
+  open a window that shows the recording (its Stop key); two quick
+  clicks on the icon open one window.
+- A window that is open on the enrollment page because it opened there
+  (not enrolled, nothing recording) follows a recording started from
+  the tray: the same window shows the recording and its Stop key. A
+  user who opened enrollment from Settings stays on it
+  (`ui/src/start.ts`, unit tests).
+- The pause shortcut (Ctrl+Shift+F9) pauses and resumes input logging
+  with the window closed: `settings.json`, the tooltip ("input logging
+  paused") and the `input_logging` events in the recording follow it.
+- A second launch exits, starts no second recorder (one process, one
+  recording session in the journal) and shows the running app's window.
+- "Stop recording" in the tray menu stops the session: the journal says
+  stopped, every segment is sealed with its checksum and complete, and
+  no new segment files appear.
+- "Quit segcap" while recording exits with code 0, the journal says
+  stopped with every segment sealed, crash recovery finds nothing to
+  repair, and the tray icon goes away; after a second launch and a
+  recording, a second Quit does the same.
+
+The `audio-windows` job (`scripts/ci-audio.ps1`) installs a virtual
+audio device (Scream) on the runner, which has none, and records with
+`segcap-rec` while a 997 Hz tone plays through the default output
+device: every segment has an AAC track, the decoded audio holds the
+tone, and a recording made with nothing playing is silent. The recorder
+records loopback only, so there is no microphone to check.
+
 ## To verify on Windows
 
 The tests run on any platform with a fake recorder and without the
@@ -798,16 +848,11 @@ Windows build for this change:
   capture and encoder threads are unchanged. Whether the lower priority
   slows uploads noticeably on a busy PC, and whether the low I/O hint is
   honoured on a network share, is not known.
-- **The window comes and goes.** Close the window while recording:
-  recording and uploads continue, the pause shortcut works, and the
-  `msedgewebview2.exe` processes that belonged to segcap exit. Open it
-  from the tray menu, by clicking the tray icon and by starting
-  segcap a second time: the window shows the current state, and is not
-  in the recording. Open it twice quickly: one window. Close it and let
-  a recording fail to restart: the window that opens shows the error.
-  Quit and an update still end the app. None of this was run; creating
-  a window after start-up on Windows, off the main thread, is used as
-  Tauri documents it.
+- **The window comes and goes,** the parts CI does not drive (see
+  "Covered by CI" above for the rest): uploads continue while the
+  window is closed; a window opened during a recording is not in the
+  recording; close the window and let a recording fail to restart: the
+  window that opens shows the error; an update still ends the app.
 - **Memory and CPU.** The four claims under "What is claimed, and what
   is measured" above.
 

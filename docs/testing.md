@@ -15,6 +15,8 @@ what is too slow for that).
 | Uploader against a real server | `crates/segcap-uploader/tests` | `rust` | Linux, Windows |
 | Dashboard and recorder UI logic | `dashboard/test`, `app/ui/src/*.test.ts`, `app/src-tauri/engine` | `dashboard`, `app-shell`, `app-shell-windows` | Linux, Windows |
 | Native capture on a real desktop | `scripts/ci-capture.ps1`, `scripts/ci-redaction.ps1` | `capture-windows` | Windows |
+| System audio with a virtual output device | `scripts/ci-audio.ps1`, `scripts/ci/audio_tone.py` | `audio-windows` | Windows |
+| Tray app driven through its icon, menu, window and shortcut | `scripts/ci-tray.ps1`, `scripts/ci/journal_state.py` | `tray-windows` | Windows |
 | Overhead benchmark | `segcap-bench` ([benchmark.md](benchmark.md)) | `capture-windows` | Windows |
 | End to end and chaos, as processes | `scripts/e2e/segcap_e2e.py`, `tools/segcap-e2e` | `e2e` (Linux), nightly `e2e-windows` | Linux, Windows |
 | Load smoke test, two server instances | `segcap_e2e.py load` | `e2e`, nightly `soak-linux` | Linux |
@@ -117,6 +119,43 @@ window are kept out of the recording (see [privacy.md](privacy.md)). Both
 say `NOT CHECKED` on the run and in its summary for anything the machine
 did not allow (a window that cannot take the foreground). Run them on a
 Windows machine after `cargo build --release -p segcap-capture -p segcap-core --bins`.
+
+## System audio on Windows
+
+`scripts/ci-audio.ps1` records with `segcap-rec` while it plays a 997 Hz
+tone through the default output device, then `scripts/ci/audio_tone.py`
+checks every segment with ffprobe (one AAC audio stream) and the audio
+decoded by ffmpeg: sounding in at least nine of every ten quarter
+seconds, the strongest frequency within 5 Hz of the tone, most of the
+energy near it. A recording made first with nothing playing must be
+silent. The CI job installs the Scream virtual sound card first (hosted
+runners have no audio device; the download is pinned by URL and
+SHA-256 in the workflow) and starts the Windows Audio service. Locally,
+on a PC whose default output device plays nothing else:
+
+```sh
+cargo build --release -p segcap-capture --bin segcap-rec
+pwsh scripts/ci-audio.ps1
+python3 scripts/ci/audio_tone.py self-test   # the analysis alone, any platform
+```
+
+## The tray app on Windows
+
+`scripts/ci-tray.ps1` starts a debug build of the app and drives it
+through the notification area icon, the tray menu, the window and the
+pause shortcut with UI Automation and synthetic mouse and key input,
+checking the journal (`scripts/ci/journal_state.py`), the segments and
+`settings.json` after every step. What it covers, and how it reads the
+tray menu, is listed in [app/README.md](../app/README.md) under
+"Covered by CI". It starts from a fresh install, so locally it needs
+`-Fresh`, which deletes `%APPDATA%\segcap` and
+`%LOCALAPPDATA%\segcap-data` (settings and local recordings):
+
+```sh
+(cd app && npm ci && npx tauri build --debug --no-bundle)
+cargo build --release -p segcap-core --bin segcap-sim
+powershell -File scripts/ci-tray.ps1 -Fresh
+```
 
 ## End to end and chaos
 
