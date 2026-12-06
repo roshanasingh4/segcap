@@ -104,11 +104,17 @@ msedge.exe: [InPrivate]
 - A line names a program by the file name of its executable. Letter
   case does not matter, `.exe` can be left off, and `*` stands for any
   run of characters.
-- A full path can be pasted, with or without the quotes that "Copy as
-  path" adds. It is reduced to the file name, and the field shows the
-  rule that way as soon as it is left:
+- A full path can be pasted: plain, in the double quotes that "Copy as
+  path" adds, in single quotes, or as a `file:///` address. It is
+  reduced to the file name, and the field shows the rule that way as
+  soon as it is left:
   `"C:\Program Files\1Password\app\8\1Password.exe"` becomes
-  `1Password.exe`. A rule is never stored in a form that cannot match.
+  `1Password.exe`.
+- A line whose program part is not something a file can be called is
+  refused with a message, not stored: an empty name, a name that is
+  only wildcards, or one that still contains `\`, `/`, `:`, `"`, `<`,
+  `>`, `|` or `?`. (The recorder cannot know whether a program of the
+  given name exists; a misspelt name is stored and matches nothing.)
 - Text after a colon restricts the rule to windows whose title contains
   that text (letter case does not matter, `*` is allowed).
 - A rule with title text is applied on the safe side when the title is
@@ -116,11 +122,14 @@ msedge.exe: [InPrivate]
   read is left out. (A title is read whole, however long it is.)
 - A dialog is judged by the window it belongs to as well as by its own
   title: "Save As", opened from an InPrivate window, is left out with
-  it.
+  it. If the title of that window cannot be read, the dialog is left
+  out as well.
 - Applications from the Microsoft Store run inside a window of
   `ApplicationFrameHost.exe`. The recorder looks up the application
   behind that window, so a rule names the application itself, for
-  example `CalculatorApp.exe`.
+  example `CalculatorApp.exe`. A frame whose application cannot be
+  found is treated as a window that cannot be named (see "What happens
+  in doubt").
 
 "Add the built-in programs back" puts the entries of the built-in list
 that are missing back at the end of the list and keeps everything else.
@@ -227,6 +236,14 @@ on, which is checked when there is no foreground window.
   showed until a window is in front and has been judged. After 200 ms
   "nothing in front" is treated as unknown and left out
   (`unknown_app`).
+- **A window that cannot be judged yet.** Two kinds of window are in
+  front before the recorder can say which program they belong to: the
+  frame of a Store application whose content does not exist yet, and a
+  program that reports its file name in the short form (`1PASSW~1.EXE`)
+  until the long name has been looked up. They are treated like "no
+  foreground window": nothing new is shown and keys are not recorded
+  for up to 200 ms, and a window that is still not known then is left
+  out (`unknown_app`), with either kind of list.
 - **No title for the window in front.** See "Programs that are never
   recorded": a rule that depends on the title leaves the window out.
 - **No answer about the focus.** See "Password fields": keys are left
@@ -308,15 +325,17 @@ These are real. Read them before relying on the feature.
   something else, is another program to the recorder and needs its own
   rule. The recorder does not look at publishers, signatures or
   folders. (A program started through its short "8.3" path is known by
-  its long name.)
-- **Store applications are named a moment after their window
-  appears.** Until the application behind an `ApplicationFrameHost.exe`
-  window can be found (while it starts, typically well under a
-  second), the window is judged as the host's. In "record only listed
-  programs" mode it is left out for that moment. Otherwise a rule that
-  names the application does not apply yet; a rule with title text
-  does, because the title is the window's own. An application that
-  shows its window without a frame of that kind is not affected.
+  its long name. If the file system does not give the long name, for
+  example because a folder on the way cannot be read, the short name
+  is what the rules see.)
+- **A Store application that is slow to show its content is black for
+  that time.** Until the application behind an
+  `ApplicationFrameHost.exe` window can be found, the window is not
+  recorded: the last frame is repeated for 200 ms, then the video is
+  black with the reason `unknown_app` until the content exists. The
+  same holds for a frame that never gets content the recorder can
+  find. This errs towards leaving out; it cannot show a blocked
+  application under the host's name.
 - **A dialog that another program shows is judged on its own.** The
   owner's title is only used when owner and dialog belong to the same
   program. A file picker that Windows runs in a process of its own for
@@ -326,7 +345,10 @@ These are real. Read them before relying on the feature.
   title text, a window with an empty title is left out, since an empty
   title is also what a title that cannot be read looks like. Such a
   program's menus and popups are judged by the window that owns them
-  when they have an owner; one that has none and no title is black.
+  when they have an owner with a title; one that has none and no title
+  is black. The same goes for a dialog whose owner has no title: with
+  a rule that depends on the title it is black, whatever its own title
+  says.
 - **Private browser windows are recognised by their title only.** Edge
   and Firefox name them in the window title. Chrome's Incognito windows
   carry no such mark and cannot be told from normal ones; put

@@ -455,7 +455,7 @@ seen of it, and marked:
 | `input_paused` | Input logging was paused or resumed while it was down. |
 | `input_blind` | The recorder's hooks stopped receiving input, or started again, while it was down (`input_blind`, `input_restored`). |
 | `session_locked` | The workstation was locked or unlocked while it was down. Win+L itself ends this way: the lock screen takes the releases. |
-| `redacted` | The recorder began or ended a redaction while it was down (`redaction_started`, `redaction_ended`): the release was typed into a password field, or went to a blocked application. |
+| `redacted` | The recorder began or ended a redaction while it was down (`redaction_started`, `redaction_ended`). The action is cut there because what was typed or clicked in between is not recorded. The release itself is still in `events.jsonl`: the recorder writes the release of every press it recorded, also inside a redaction. |
 | `missing_release` | The same button went down again without a release in between, or the same key did more than 2 s after its last down (too late to be an auto-repeat). |
 | `timeout` | Cut by a limit of the reducer: still down after 10 minutes (`max_action_hold_hns`); a 17th non-modifier key went down while 16 were held (`max_keys_down`), which cuts the one held longest; or more finished actions were waiting behind this one than are kept (`max_held_actions`, `max_held_path_points`, see below). |
 | `end` | Still down at the end of the session. |
