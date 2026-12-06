@@ -23,6 +23,11 @@ What the recorder leaves out while it records (keys typed into password
 fields, programs on a never-recorded list, the lock screen), and where
 that falls short: [`docs/privacy.md`](docs/privacy.md).
 
+Which recorded time is accepted, which is not and why, and what those
+signals can and cannot show: [`docs/ledger.md`](docs/ledger.md).
+Deleting a session or a device's data on request is described in
+`docs/storage.md` ("Deletion").
+
 ## Releases
 
 The recorder ships on three channels (canary, dev, stable) with signed

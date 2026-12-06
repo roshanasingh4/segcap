@@ -500,6 +500,128 @@ cannot be enforced here.
 Before enabling retention, run in `dry-run` with the windows set and
 read what would go.
 
+## Deletion
+
+Retention removes files by age. Deletion removes a whole session, or
+everything of a device, because someone asked for it: a person
+withdrawing their recordings, a device that should never have been
+enrolled. It is an administrator's action, it cannot be undone, and it
+leaves a record that cannot be removed.
+
+`POST /v1/admin/deletions` (admin token; shapes in `docs/api.md`) takes
+a scope (`session` or `device`), the id, a name, a reason and
+`dry_run`, which has no default: every request says whether it means
+it.
+
+- **Dry run.** Counts what the deletion would cover (sessions,
+  segments, stored bytes by the rows, uploads in progress, what the
+  ledger holds) and records the request as a `preview`. Nothing else
+  happens. The count is from the database; objects are not listed for
+  it.
+- **Deletion.** Recorded as `pending` and answered with `202`. A worker
+  (in every instance unless `SEGCAP_DELETION_WORKER=off`) does the
+  rest.
+
+### What happens, in order
+
+1. **Rows.** Per session, in one transaction under the session lock: a
+   tombstone in `deleted_sessions`, a `deletion` entry in the ledger,
+   then the session row and with it its segments, client events and
+   ledger facts. From that commit on the session takes nothing.
+2. **First sweep**, at once: every object under the session's two key
+   prefixes (`uploads/<session>/`, `verified/<session>/`) is deleted and
+   its multipart uploads are aborted.
+3. **Last sweep**, after the presigned URL lifetime
+   (`SEGCAP_PRESIGN_SECS`) plus two minutes: the same again. A URL
+   issued before step 1 can still write to the bucket until it expires,
+   and a verifier that was copying at that moment can leave a copy. The
+   last sweep takes both. Then the tombstones are marked swept and the
+   deletion is `completed`, with what was removed (`removed`).
+
+For a device, first the device's token is made unusable (its requests
+get `401` from then on), then its sessions go one by one as above, then
+the device row and its remote configuration document. Other devices are
+not touched.
+
+### What stays
+
+- The row in `deletions`: who asked, when, why, what was found and what
+  was removed. Dry runs too.
+- The tombstones (`deleted_sessions`, `deleted_devices`): ids and
+  times, nothing of the recording.
+- The session's ledger numbers and entries, marked deleted (see
+  `docs/ledger.md`, "Deleted sessions"). Signals, with their spans and
+  application names, go.
+- `storage_audit` rows about the session's objects from earlier runs of
+  the storage job, and the audit trail of the device's remote
+  configuration.
+
+The database refuses to delete or truncate `deletions` and the two
+tombstone tables. A superuser can drop the triggers; nothing short of
+that removes the record.
+
+### Why a deleted session cannot come back
+
+- **Registering the id again is refused in the database.** A trigger on
+  `sessions` refuses a row whose id has a tombstone, whatever inserts
+  it. The trigger and the deletion take the same advisory lock per
+  session id, so a registration racing the deletion either commits
+  first (and is deleted with the rest) or sees the tombstone. The
+  recorder gets `403 session_deleted` and stops for that session.
+- **Uploads, completions, events and state changes** for the session
+  get `403 session_deleted` when the caller is the device that owned
+  it, and the same `404` as for any unknown session otherwise, so no
+  other device learns that the id existed.
+- **A verification in flight** drops its verdict when the session is
+  gone. A copy it made a moment before is removed by the last sweep.
+- **A presigned URL issued earlier** works at the store until it
+  expires. What it writes is removed by the last sweep.
+
+### If a worker dies
+
+Every step can be repeated. A deletion is held under a lease (ten
+minutes); when it runs out another worker starts where the row says the
+first one was: sessions whose rows are gone are skipped, sweeps list
+and delete what is there, counts of removed objects are only added for
+objects this pass removed. A failed step is tried again after 30
+seconds and its error is kept in `last_error`. A completed deletion is
+never taken up again.
+
+### The storage job and deletion
+
+Between step 1 and the last sweep the session's objects have no rows.
+The storage job would see them as unexplained copies, and enough of
+them trip its circuit breaker. It therefore leaves the keys of a
+session whose tombstone is not swept to the deletion: not judged, not
+counted as unexplained, reported as `being_deleted` in the run's
+stats. After the last sweep anything that still turns up under those
+prefixes is ordinary garbage and the job's age rules apply.
+
+### Limits
+
+- **Backups are not reached.** A database backup taken before the
+  deletion still has the rows, and bucket versioning or a provider's
+  own soft delete still has the objects until they expire there. After
+  restoring an old backup, the tombstones made since are missing too:
+  repeat the deletions from your own records, since the storage job
+  will treat the rows as live.
+- **Recorders keep their own files.** Deletion removes what the server
+  holds. A recorder whose session was deleted stops sending for it and
+  keeps the local files until its user removes them.
+- **Consumers that already fetched a segment** have their copy.
+- **Bytes in `found` are what the rows say is stored**; `removed` counts
+  what the sweeps actually deleted, including uploads that were never
+  verified, so the two differ.
+- **One open deletion per target.** A second request for a session or
+  device that a deletion is still working on is `409`.
+- **Tested against a local S3-compatible store**, like the storage job
+  (see "Limitations").
+
+Metrics: `segcap_deletions_open` (asked for and not completed) and
+`segcap_deletions_oldest_open_seconds`. A deletion normally completes a
+little after the presigned URL lifetime (17 minutes by default). Alert
+when the oldest is much older than that.
+
 ## Settings
 
 | Variable | Default | |

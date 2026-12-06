@@ -538,10 +538,162 @@ refused, by the four codes above).
 - `GET /v1/sessions/{id}/segments/{index}/events` → JSON array of `InputEvent`
 - `GET /v1/devices?limit=<1..500, default 100>&after=<cursor>` → devices
   with last heartbeat and watermark, paged
+- `GET /v1/ledger/sessions`, `GET /v1/ledger/sessions/{id}`,
+  `GET /v1/ledger/devices`, `GET /v1/ledger/devices/{id}`,
+  `GET /v1/ledger/totals` → accepted, rejected and pending time with
+  the signals behind it (shapes under "Ledger routes")
+- `GET /v1/deletions`, `GET /v1/deletions/{id}` → what was deleted on
+  request, by whom and why (under "Deletion")
 - `GET /v1/storage`, `GET /v1/storage/devices`, `GET /v1/storage/sessions`,
   `GET /v1/storage/audit` → stored bytes in total, per device and per
   session, a cost estimate, and what the storage job removed (shapes under
   "Storage routes")
+
+### Ledger routes
+
+What the numbers mean is in [`docs/ledger.md`](ledger.md). Viewer token
+unless noted. Times are seconds as numbers, rounded to the millisecond.
+
+`GET /v1/ledger/sessions?limit=<1..200, default 50>&device_id=<uuid>&from=<time>&to=<time>&signal=<kind>&cursor=<next_cursor>` → `200`
+`{"sessions": [SessionLedger], "next_cursor"}`, newest start first.
+`from` and `to` filter on when the session started (`from` inclusive,
+`to` exclusive, RFC 3339). `signal` keeps sessions that show that
+signal; an unknown kind is `400`. `next_cursor` is `null` on the last
+page.
+
+```json
+{
+  "session_id": "0193a8f2-6c1e-7b3a-9d40-2f6e8c1a7b55",
+  "device_id": "5f0c2a9e-0d7b-4c6e-9a53-1b2f8e7d6c40",
+  "started_at": "2026-01-10T10:00:00Z",
+  "accepted_seconds": 179.2,
+  "adjusted_seconds": 0.0,
+  "payable_seconds": 179.2,
+  "rejected_seconds": 120.8,
+  "rejected_by_reason": {"idle": 120.8},
+  "pending_seconds": 0.0,
+  "rule_key": "1:3f9a1c0b7d2e",
+  "assessed_through": 5,
+  "assessed_at": "2026-01-10T10:07:02Z",
+  "entries": 2,
+  "deleted_at": null,
+  "signals": [
+    {"kind": "idle", "rejects": true, "seconds": 120.8,
+     "spans": [[179.2, 300.0]], "spans_truncated": false,
+     "evidence": {"stretches": 1, "longest_seconds": 120.8,
+                  "allowed_seconds": 120}}
+  ]
+}
+```
+
+`payable_seconds` is `accepted_seconds + adjusted_seconds`.
+`assessed_through` is the watermark the assessment saw: segments below
+it were final. `spans` are `[start, end)` on the session clock, at most
+200 per signal. `evidence` differs by kind; its keys are listed with
+the rules in `docs/ledger.md`. A deleted session keeps its numbers,
+has `deleted_at` set and no signals.
+
+`GET /v1/ledger/sessions/{id}?limit=<1..200, default 50>&before=<seq>` → `200`
+the `SessionLedger` fields plus `"entry_list": [Entry]` (newest first)
+and `"next_before"`. `404` when the session was never assessed.
+
+```json
+{"id": 41, "seq": 2, "created_at": "2026-01-10T10:07:02Z",
+ "kind": "assessment", "rule_version": 1, "rule_key": "1:3f9a1c0b7d2e",
+ "accepted_delta_seconds": 59.2,
+ "rejected_delta_by_reason": {"idle": 120.8},
+ "accepted_seconds": 179.2, "adjusted_seconds": 0.0,
+ "rejected_by_reason": {"idle": 120.8}, "assessed_through": 5,
+ "actor": null, "reason": null}
+```
+
+`kind` is `assessment`, `adjustment` or `deletion`. The `_delta_` fields
+are what this entry changed; the others are the standing after it.
+`actor` and `reason` are set on adjustments and deletions.
+
+`GET /v1/ledger/devices?limit=<1..200, default 50>&from=<time>&to=<time>&after=<device id>` → `200`
+`{"devices": [{"device_id", "name", "sessions", "accepted_seconds",
+"adjusted_seconds", "payable_seconds", "rejected_seconds",
+"pending_seconds", "sessions_with_rejections"}], "next_after"}`, by
+device id: the sums of the sessions of each device that started in the
+range. `name` is `null` for a device that was deleted.
+
+`GET /v1/ledger/devices/{id}?from=<time>&to=<time>` → `200` the same
+fields plus `"rejected_by_reason"`, `"signals": [{"kind", "rejects",
+"sessions", "seconds"}]` and `"sessions_started_before_enrollment"`
+(`null` for a deleted device). `404` when no session of the device was
+ever assessed.
+
+`GET /v1/ledger/totals?from=<time>&to=<time>&device_id=<uuid>` → `200`
+`{"from", "to", "device_id", "payable_seconds", "assessed_seconds",
+"adjusted_seconds", "rejected_seconds", "rejected_by_reason", "entries",
+"sessions", "devices"}`: the sum of the ledger entries **created** in
+`[from, to)`. Both bounds are required and at most 366 days apart.
+`assessed_seconds` is what assessments added (less what they took
+back), `adjusted_seconds` what adjustments did, `payable_seconds` their
+sum. This is the figure for a period: consecutive periods never count
+anything twice.
+
+`POST /v1/admin/ledger/sessions/{id}/adjustments` (admin token)
+`{"delta_seconds": -60.0, "actor": "name", "reason": "why"}` → `200`
+`{"entry_id", "ledger": SessionLedger}`. `delta_seconds` is not 0 and at
+most 31 days either way; `actor` and `reason` are required. `404` when
+the session has no ledger yet, `409` when it was deleted, `400` when
+the adjustment would take the session below 0 payable seconds. Unknown
+fields are refused.
+
+Metrics are listed in `docs/ledger.md`.
+
+### Deletion
+
+What a deletion does, in which order, and what stays is in
+[`docs/storage.md`](storage.md) ("Deletion").
+
+`POST /v1/admin/deletions` (admin token)
+
+```json
+{"scope": "session", "session_id": "0193a8f2-6c1e-7b3a-9d40-2f6e8c1a7b55",
+ "actor": "name", "reason": "why", "dry_run": true}
+```
+
+`scope` is `session` (with `session_id`) or `device` (with
+`device_id`); giving both ids or the wrong one is `400`. `dry_run` is
+required. → `200` with a `Deletion` for a dry run (nothing is removed),
+`202` for a deletion (a worker carries it out). `404` when there is no
+such session or device; `409` when it was already deleted, or a
+deletion that covers it is still at work (the message names it).
+
+```json
+{"id": 7, "created_at": "2026-01-12T09:00:00Z", "scope": "session",
+ "session_id": "0193a8f2-6c1e-7b3a-9d40-2f6e8c1a7b55",
+ "device_id": "5f0c2a9e-0d7b-4c6e-9a53-1b2f8e7d6c40",
+ "actor": "name", "reason": "why", "dry_run": false,
+ "state": "sweeping",
+ "found": {"sessions": 1, "segments": 144, "stored_bytes": 1460000000,
+           "uploads_in_progress": 2, "ledger_payable_seconds": 1236.0,
+           "ledger_entries": 9},
+ "removed": {"sessions": 1, "segments": 144, "objects": 290,
+             "bytes": 1463000000, "multipart_uploads": 2, "device": false},
+ "rows_deleted_at": "2026-01-12T09:00:01Z",
+ "last_sweep_due_at": "2026-01-12T09:17:01Z",
+ "completed_at": null, "last_error": null}
+```
+
+`state` is `preview` (a dry run; final), `pending`, `sweeping` (the
+rows are gone, the last sweep is due at `last_sweep_due_at`) or
+`completed`. `found` is counted from the database when the request is
+made; `removed` grows as the worker goes.
+
+`GET /v1/deletions?limit=<1..200, default 50>&before=<id>&device_id=<uuid>` → `200`
+`{"deletions": [Deletion], "next_before"}`, newest first, dry runs
+included. `GET /v1/deletions/{id}` → `200` `Deletion`. Both take the
+viewer token: what was deleted, by whom and why is not a secret from
+those who can see the recordings.
+
+After a deletion the session's read routes answer `404`, and the device
+that owned it gets `403 session_deleted` on everything it sends for
+that session (see "Errors"). The uploader parks the session like any
+other `403`; nothing is retried and local files are kept.
 
 ### `GET /healthz` → `200 ok` (no auth)
 Liveness: the process is up.
@@ -575,6 +727,8 @@ zero; queue gauges are read from the database on each request.
 | `segcap_watermark_advances_total` | counter | watermark advances |
 | `segcap_stale_verified_copies_deleted_total` | counter | copies of replaced uploads deleted |
 | `segcap_storage_*` | gauges and counters | stored bytes by kind and by device, the cost estimate, and the storage job's last run; listed in `docs/storage.md` |
+| `segcap_ledger_*` | gauges and a counter | accepted, rejected and pending time, signals, and the assessment queue; listed in `docs/ledger.md` |
+| `segcap_deletions_open`, `segcap_deletions_oldest_open_seconds` | gauges | deletions asked for and not completed, and the age of the oldest |
 | `segcap_http_requests_total{method,route,status}` | counter | requests answered; see below for the labels |
 
 Every label of `segcap_http_requests_total` comes from a closed set, so

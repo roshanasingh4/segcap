@@ -342,3 +342,27 @@ Pass 5, retention:
 - If a file is deleted while a playlist loaded earlier is playing, the
   player says so once and reloads the playlist, which lists the segment
   as a gap; it is not reported as a playback failure.
+
+Pass 6, ledger and deletion:
+- The ledger is a third screen, two plain tables: devices, then
+  sessions. Figures are right-hand columns of tabular numerals; the
+  reason for a rejection sits under its figure in the muted second line
+  the devices table already uses. At 420px each row becomes a labelled
+  list, since six unlabelled figures in a column say nothing.
+- A signal is named by what was measured ("Idle", "Injected input"),
+  never by a verdict. The sentence under it gives the numbers. The
+  footnote says once that a signal is evidence for a person to weigh.
+  No colour says "bad": time that was not accepted is an ink outline
+  around the hatch (the mark for "this time does not count as picture"),
+  and a signal that rejects nothing is an empty amber outline. Both
+  differ in shape, so they read in grayscale.
+- The session timeline gains a fourth lane, "Ledger", drawn only when
+  the session has spans to show. Each signal lists its spans as small
+  keys that move the playhead there, so the claim can be checked
+  against the picture and the input lane above it.
+- Deleting is a quiet key at the foot of the ledger panel, not a red
+  one: red stays the recording lamp. The dialog asks for the admin
+  token (kept only for that request), a name and a reason, shows a dry
+  run first with what would go and what stays, and only then offers the
+  delete key, which needs the first eight characters of the id typed.
+  Sample data offers no delete.

@@ -245,6 +245,32 @@ nothing), `SEGCAP_STORAGE_JOB_INTERVAL_SECS`,
 `SEGCAP_STORAGE_PRICE_PER_GB_MONTH`. They are explained in
 [`docs/storage.md`](storage.md).
 
+The ledger of accepted time runs in every instance by default. Its
+worker and thresholds are `SEGCAP_LEDGER_WORKER`,
+`SEGCAP_LEDGER_ASSESS_INTERVAL_SECS`, `SEGCAP_LEDGER_IDLE_SECS`,
+`SEGCAP_LEDGER_WINDOW_SECS`, `SEGCAP_LEDGER_INJECTED_MIN_EVENTS`,
+`SEGCAP_LEDGER_INJECTED_SHARE`, `SEGCAP_LEDGER_SCRIPTED_MIN_GAPS`,
+`SEGCAP_LEDGER_SCRIPTED_VARIATION`, `SEGCAP_LEDGER_POINTER_ONLY_SECS`,
+`SEGCAP_LEDGER_WALL_CLOCK_SLACK_SECS`,
+`SEGCAP_LEDGER_OVERLAP_SLACK_SECS` and
+`SEGCAP_LEDGER_ACCEPT_WITHOUT_INPUT`, all optional and explained in
+[`docs/ledger.md`](ledger.md). Give every instance the same threshold
+values: a change of threshold makes the ledger assess every session
+again and record the differences, which is what you want when you
+change a rule and not what you want from two instances that disagree.
+
+Deletion on request (`docs/storage.md`, "Deletion") needs
+`SEGCAP_ADMIN_TOKEN` to be asked for and a deletion worker to be
+carried out. The worker runs in every instance unless
+`SEGCAP_DELETION_WORKER=off`; at least one instance must run it.
+
+Upgrading an existing deployment: migrations 0008 to 0010 add the
+ledger and deletion tables. 0009 builds an index on the segments'
+hashes with `CREATE INDEX CONCURRENTLY`, so it does not block uploads
+but takes as long as a pass over the `segments` table. After the
+upgrade every existing session is assessed once, 500 sessions a minute
+being queued; `segcap_ledger_queue_sessions` shows the backlog.
+
 What `enforce` can delete under `verified/`, where the recordings are:
 
 - With a retention window: the files of verified segments, once the
