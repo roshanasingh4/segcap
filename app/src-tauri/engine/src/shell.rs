@@ -646,9 +646,10 @@ fn seal<E: Engine + ?Sized>(
 /// running or starting is not one.
 ///
 /// Either way the engine is told that the app stays
-/// ([`Engine::leaving_called_off`]): if nothing records after this, the
-/// wish to record that the seal had kept is over, and the next launch
-/// does not resume a recording the user was just told had ended.
+/// ([`Engine::leaving_called_off`]): if the seal ended nothing, the wish
+/// to record that it had kept is over. If the start failed, the wish
+/// stands: the app failed, the user did not decide to stop, and the next
+/// launch tries again (with the user's consent, see [`crate::intent`]).
 pub fn resume_after_install<E: Engine + ?Sized>(
     engine: &E,
     gate: &Arc<ExitGate>,
@@ -660,7 +661,7 @@ pub fn resume_after_install<E: Engine + ?Sized>(
         return Ok(false);
     }
     let resumed = resume_what_was_sealed(engine, gate, sealed);
-    engine.leaving_called_off();
+    engine.leaving_called_off(resumed.is_err());
     resumed
 }
 

@@ -479,9 +479,13 @@ pub trait Engine: Send + Sync + 'static {
     }
     /// Called when the app is not leaving after all, after
     /// [`Self::resume_after_seal`] was tried or was not due. Whatever was
-    /// kept for the way out is settled: if nothing records now, the wish
-    /// to record is over, and the next launch does not resume.
-    fn leaving_called_off(&self) {}
+    /// kept for the way out is settled: if nothing records now because
+    /// the seal ended nothing, the wish to record is over, and the next
+    /// launch does not resume. `resume_failed`: the resume was due and
+    /// failed; the wish to record stands then (see [`crate::intent`]).
+    fn leaving_called_off(&self, resume_failed: bool) {
+        let _ = resume_failed;
+    }
     /// Pause or resume input logging; video keeps recording. Writes an
     /// `InputLogging` event into the stream and persists the choice.
     fn set_input_logging(&self, enabled: bool) -> EngineResult<()>;

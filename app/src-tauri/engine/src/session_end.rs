@@ -35,8 +35,8 @@
 //! If the end of the session is called off, the gate opens again and a
 //! recording this seal ended starts again, in a new session, like after
 //! an install that was given up; a recording that was waiting for room
-//! on the disk waits again. If that does not work the user is told, and
-//! the intent to record is over.
+//! on the disk waits again. If that does not work the user is told; the
+//! intent to record stands, and the next launch tries again.
 //!
 //! Windows answers the question with "it ends now" or "called off". If
 //! neither arrives within [`SessionEndLimits::answer_wait`], the end
@@ -281,7 +281,7 @@ impl SessionEnd {
                     // The seal never came to rest. The app stays, and what
                     // was kept for the way out is settled all the same.
                     if self.gate.leaving().is_none() {
-                        self.engine.leaving_called_off();
+                        self.engine.leaving_called_off(false);
                     }
                     SessionEndEvent::CalledOff { resumed: false }
                 }

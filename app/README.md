@@ -229,12 +229,19 @@ the config folder, written when it changes:
 | What happens | The intent to record |
 | --- | --- |
 | The user starts a recording and it runs | set |
-| Stop (window, tray), or Quit | cleared |
+| Stop (window, tray), or Quit | cleared, whenever pressed and whatever it is answered |
 | Sealed before an update is installed | kept |
 | Sealed because Windows ends the session | kept |
+| Update given up or shutdown called off, and the seal had ended nothing | cleared |
+| A resume that fails (at launch, or after an update given up or a shutdown called off) | kept |
 | Waiting to restart (after sleep, a full disk) | kept |
 | Ended on its own for good (error, restart budget used up) | cleared |
 | Crash, power loss | kept (the file is already written) |
+
+The record also says when the recording was last known to be meant to
+run (`confirmed_at`: written when it starts and about once an hour while
+it runs). An intent older than seven days is not resumed, and a record
+without that time counts as old.
 
 At launch (`Engine::resume_on_launch`, once): no intent, nothing starts,
 and that includes the first run. An intent without consent starts nothing
@@ -244,7 +251,9 @@ recording from last week. With consent a new session starts, says
 event. If three launches within ten minutes each resumed, the fourth
 does not and says why: a resume that ends the app is not repeated without
 end. A resume onto a full disk is held like any recording the disk holds
-back. A resume that fails is shown as an error and not tried again.
+back. A resume that fails is shown as an error; the intent stands (the
+app failed, the user did not stop), so the next launch tries again,
+within the two limits above. Stop or Quit ends it.
 
 ### Sign-out, restart and shutdown (`engine/src/session_end.rs`, `host/session_end.rs`)
 
@@ -258,16 +267,23 @@ A hidden top-level window receives `WM_QUERYENDSESSION` and
 2. Only if the seal is still running after 3 s is a shutdown block
    reason created ("Saving the last seconds of the recording."), which
    the Windows shutdown screen shows.
-3. On "the session ends" the seal gets up to 4 s more. Then the reason
+3. While a reason is held Windows sends nothing more, so the seal
+   thread wakes the window's thread when it is done and the reason is
+   destroyed at that moment. If the seal hangs, the reason is destroyed
+   after 10 s regardless.
+4. On "the session ends" the seal gets up to 4 s more. Then the reason
    is destroyed, sealed or not. It is never held longer than the seal
    runs.
-4. Anything not sealed by then is repaired at the next launch by crash
+5. Anything not sealed by then is repaired at the next launch by crash
    recovery, exactly as after a power loss.
 
 If the shutdown is called off, recording starts again in a new session.
-The intent to record is kept through a shutdown, so with the consent
-above the next launch goes on recording. The same two messages are sent
-when an installer closes the app through the Restart Manager.
+If Windows never answers its own question, the end counts as called off
+after 45 s. The intent to record is kept through a shutdown, so with the
+consent above the next launch goes on recording. The same two messages
+are sent when an installer closes the app through the Restart Manager
+(`ENDSESSION_CLOSEAPP`): then nobody ends the process, so after the seal
+the app exits by itself.
 
 ### Proxies and inspected HTTPS (`segcap-uploader/src/proxy.rs`, `host/proxy.rs`)
 

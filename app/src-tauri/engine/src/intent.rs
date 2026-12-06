@@ -25,8 +25,12 @@
 //!   That seal has its own entry point; nothing the user can reach goes
 //!   through it;
 //! - if the app then does not leave after all (the install is given up,
-//!   the shutdown called off) and no recording is running again, the
-//!   intent is over: the user was told, and is the one to start again;
+//!   the shutdown called off) and the seal had ended no recording, the
+//!   intent is over;
+//! - a resume that fails (at launch, or after an install given up or a
+//!   shutdown called off) keeps it, and keeps it held: the app could not
+//!   start the recording, the user did not decide against it. The user
+//!   is told, and the next launch tries again, within the limits below;
 //! - a recording that is waiting to restart on its own (after sleep,
 //!   after the disk filled) keeps it: the state is `resuming`, not idle;
 //! - a recording that ended for good on its own clears it: the restart
@@ -154,9 +158,12 @@ pub fn after_launch(record: &IntentRecord, decision: LaunchDecision, now: i64) -
                 .filter(|&at| at <= now && now - at < RESUME_WINDOW_SECS)
                 .collect();
             resumes.push(now);
+            // Not confirmed by the decision: only a recording that runs
+            // confirms the intent (`Intent::started`). A resume that
+            // keeps failing must not keep an intent young for ever.
             IntentRecord {
                 recording: true,
-                confirmed_at: now,
+                confirmed_at: record.confirmed_at,
                 resumes,
             }
         }
@@ -334,9 +341,18 @@ impl Intent {
         self.set(&mut state, next);
     }
 
-    /// The launch's resume did not get a recording going.
+    /// A resume did not get a recording going: the one at launch, or
+    /// the one after an install given up or a shutdown called off. That
+    /// was the app's failure, not the user's choice: the intent stands
+    /// and stays held, so the monitor does not end it while the
+    /// recorder is idle. The user's Stop, their quit or a recording that
+    /// runs and ends for good still ends it; otherwise the next launch
+    /// tries again ([`MAX_RESUMES`], [`MAX_INTENT_AGE_SECS`]).
     pub fn resume_failed(&self) {
-        self.cleared();
+        let mut state = self.state();
+        if state.record.recording {
+            state.held = true;
+        }
     }
 }
 
@@ -563,6 +579,38 @@ mod tests {
         intent.idle();
         assert!(!intent.recording());
         assert!(!Intent::load(dir.path()).recording());
+    }
+
+    #[test]
+    fn a_failed_resume_keeps_the_intent_and_its_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        Intent::load(dir.path()).started(NOW);
+        let launch = Intent::load(dir.path());
+        assert_eq!(launch.at_launch(true, NOW + 60), LaunchDecision::Resume);
+        launch.resume_failed();
+        // The monitor finds the recorder idle: still meant to record.
+        launch.idle();
+        assert!(launch.recording());
+        assert!(Intent::load(dir.path()).recording(), "and on disk");
+        // The decision did not make the intent younger: a resume that
+        // fails at every launch still grows old.
+        assert_eq!(Intent::load(dir.path()).state().record.confirmed_at, NOW);
+        let late = Intent::load(dir.path());
+        assert_eq!(
+            late.at_launch(true, NOW + MAX_INTENT_AGE_SECS + 1),
+            LaunchDecision::Stay(NoResume::TooOld)
+        );
+        // The user's stop still ends a held intent.
+        let next = Intent::load(dir.path());
+        next.started(NOW);
+        next.hold(NOW);
+        next.resume_failed();
+        next.cleared();
+        assert!(!Intent::load(dir.path()).recording());
+        // Without an intent nothing is held.
+        next.resume_failed();
+        next.idle();
+        assert!(!next.recording());
     }
 
     #[test]

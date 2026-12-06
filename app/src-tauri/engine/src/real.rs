@@ -465,6 +465,9 @@ enum StoppedBy {
 const RESUMED_ON_LAUNCH: &str =
     "Recording resumed when segcap started: it was running when segcap last ended.";
 
+/// Said when a resume at launch failed: the intent stands.
+const RESUME_AGAIN: &str = "Press Record to start, or segcap tries again the next time it starts.";
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3040,7 +3043,7 @@ impl Engine for RealEngine {
         }
     }
 
-    fn leaving_called_off(&self) {
+    fn leaving_called_off(&self, resume_failed: bool) {
         let inner = &self.inner;
         let idle = {
             let mut rec = lock(&inner.rec);
@@ -3048,7 +3051,12 @@ impl Engine for RealEngine {
             rec.stopped_after_seal = false;
             rec.state == RecorderState::Idle
         };
-        if idle {
+        if resume_failed {
+            // The app could not start it again: the wish stands, and is
+            // kept from the monitor while the recorder is idle. The next
+            // launch tries again.
+            inner.intent.resume_failed();
+        } else if idle {
             // Nothing records and nothing waits to: the user was told,
             // and is the one to start again. The next launch does not.
             inner.intent.cleared();
@@ -3082,7 +3090,6 @@ impl Engine for RealEngine {
         let inner = &self.inner;
         let consent = lock(&inner.settings).startup.resume_recording;
         let failed = |message: String| {
-            inner.intent.resume_failed();
             {
                 let mut rec = lock(&inner.rec);
                 if rec.state == RecorderState::Idle {
@@ -3108,11 +3115,20 @@ impl Engine for RealEngine {
                 }
                 // No room on the disk: held like a recording the disk
                 // stopped, and started when there is room.
+                // Anything else: the app failed, the user did not decide
+                // to stop. The intent stands and the next launch tries
+                // again, within the limits of `intent`.
                 Err(EngineFailure::Storage(message)) => match inner.wait_for_disk(&message) {
                     Some(waiting) => Ok(waiting),
-                    None => failed(format!("Recording was not resumed. {message}")),
+                    None => {
+                        inner.intent.resume_failed();
+                        failed(format!("Recording was not resumed. {message} {RESUME_AGAIN}"))
+                    }
                 },
-                Err(e) => failed(format!("Recording was not resumed. {e}")),
+                Err(e) => {
+                    inner.intent.resume_failed();
+                    failed(format!("Recording was not resumed. {e} {RESUME_AGAIN}"))
+                }
             },
         }
     }

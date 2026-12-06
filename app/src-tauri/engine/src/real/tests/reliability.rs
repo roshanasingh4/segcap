@@ -762,7 +762,7 @@ fn a_resume_onto_a_full_disk_waits_for_room() {
 }
 
 #[test]
-fn a_resume_that_cannot_start_says_so_and_is_not_repeated() {
+fn a_resume_that_cannot_start_says_so_and_is_tried_again_at_the_next_launch() {
     let mut h = Harness::new();
     h.consent_to_resume();
     let e = h.engine();
@@ -775,13 +775,37 @@ fn a_resume_that_cannot_start_says_so_and_is_not_repeated() {
         "{refused}"
     );
     assert!(refused.contains("no monitor is attached"), "{refused}");
+    assert!(refused.contains("tries again"), "{refused}");
     assert_eq!(e.status().last_error.as_deref(), Some(refused.as_str()));
-    assert!(!h.intent_on_disk());
+    // The app failed, the user did not stop it: the intent stands, also
+    // when the monitor finds the recorder idle.
+    assert!(h.intent_on_disk());
+    e.tick_now();
+    assert!(h.intent_on_disk());
     *h.fake.refuse.lock().unwrap() = None;
     let starts = h.fake.starts();
     let e = h.relaunch(e);
+    assert!(matches!(e.resume_on_launch(), Ok(true)));
+    assert_eq!(h.fake.starts(), starts + 1);
+    assert_eq!(e.status().state, RecorderState::Recording);
+}
+
+#[test]
+fn the_users_stop_ends_an_intent_whose_resume_failed() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    *h.fake.refuse.lock().unwrap() = Some("no monitor is attached".into());
+    let e = h.relaunch(e);
+    assert!(e.resume_on_launch().is_err());
+    assert!(h.intent_on_disk());
+    // Stop, pressed with the recorder idle: the user's word.
+    let _ = e.stop_recording();
+    assert!(!h.intent_on_disk());
+    *h.fake.refuse.lock().unwrap() = None;
+    let e = h.relaunch(e);
     assert!(matches!(e.resume_on_launch(), Ok(false)));
-    assert_eq!(h.fake.starts(), starts);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1478,7 +1502,7 @@ fn a_stop_by_the_user_after_the_seal_ends_the_intent_although_nothing_records() 
 }
 
 #[test]
-fn a_recording_that_could_not_be_started_again_is_not_resumed_by_the_next_launch() {
+fn a_recording_that_could_not_be_started_again_is_resumed_by_the_next_launch() {
     for way in Way::BOTH {
         let mut h = Harness::new();
         h.consent_to_resume();
@@ -1488,7 +1512,7 @@ fn a_recording_that_could_not_be_started_again_is_not_resumed_by_the_next_launch
         let sealed = way.seal(&e);
         assert!(h.intent_on_disk());
         // The app stays after all, and the recorder does not start: the
-        // user is told that nothing records and to press Record.
+        // user is told that nothing records.
         *h.fake.refuse.lock().unwrap() = Some("no monitor is attached".into());
         way.call_off(&h.gate);
         assert!(matches!(
@@ -1496,31 +1520,33 @@ fn a_recording_that_could_not_be_started_again_is_not_resumed_by_the_next_launch
             Err(EngineFailure::Internal(_))
         ));
         assert_eq!(e.status().state, RecorderState::Idle);
-        // Having been told that, they do not find a recording running
-        // after the next launch.
-        assert!(!h.intent_on_disk(), "{way:?}");
+        // The app failed, the user did not stop it: the intent stands,
+        // also when the monitor finds the recorder idle.
+        assert!(h.intent_on_disk(), "{way:?}");
         e.tick_now();
-        assert!(!h.intent_on_disk(), "{way:?}");
+        assert!(h.intent_on_disk(), "{way:?}");
         *h.fake.refuse.lock().unwrap() = None;
+        let starts = h.fake.starts();
+        let resumed = h.relaunch(Arc::into_inner(e).unwrap());
+        assert!(matches!(resumed.resume_on_launch(), Ok(true)), "{way:?}");
+        assert_eq!(h.fake.starts(), starts + 1);
 
-        // Nothing is stuck: Record sets the intent again, and a
-        // recording that then ends for good on its own takes it along.
-        e.start_recording().unwrap();
-        assert!(h.intent_on_disk());
+        // Nothing is stuck: a recording that then ends for good on its
+        // own takes the intent along.
         h.session()
             .fail_with(StopReason::Error, "encoder: device removed");
-        wait_state(&e, RecorderState::Idle);
-        e.tick_now();
+        wait_state(&resumed, RecorderState::Idle);
+        resumed.tick_now();
         assert!(!h.intent_on_disk(), "{way:?}");
         let starts = h.fake.starts();
-        let e = h.relaunch(Arc::into_inner(e).unwrap());
+        let e = h.relaunch(resumed);
         assert!(matches!(e.resume_on_launch(), Ok(false)), "{way:?}");
         assert_eq!(h.fake.starts(), starts);
     }
 }
 
 #[test]
-fn a_called_off_shutdown_that_cannot_resume_says_so_and_ends_the_intent() {
+fn a_called_off_shutdown_that_cannot_resume_says_so_and_keeps_the_intent() {
     let mut h = Harness::new();
     h.consent_to_resume();
     let e = Arc::new(h.engine());
@@ -1536,12 +1562,14 @@ fn a_called_off_shutdown_that_cannot_resume_says_so_and_ends_the_intent() {
         "{reported:?}"
     );
     assert_eq!(h.gate.leaving(), None);
-    assert!(!h.intent_on_disk());
+    assert!(h.intent_on_disk());
+    e.tick_now();
+    assert!(h.intent_on_disk());
     drop(end);
     *h.fake.refuse.lock().unwrap() = None;
     let e = h.relaunch(Arc::into_inner(e).unwrap());
-    assert!(matches!(e.resume_on_launch(), Ok(false)));
-    assert_eq!(e.status().state, RecorderState::Idle);
+    assert!(matches!(e.resume_on_launch(), Ok(true)));
+    assert_eq!(e.status().state, RecorderState::Recording);
 }
 
 #[test]

@@ -499,9 +499,9 @@ fn install_now(app: &AppHandle) -> CmdResult<()> {
             // or the server was changed and waits for a restart).
             Err(e) => {
                 // Shown now or when a window next opens. The intent to
-                // record ended with it (`resume_after_install`): the
-                // next launch does not resume what the user is told
-                // here has stopped.
+                // record stands (`resume_after_install`): the app
+                // failed, the user did not stop it, and the next launch
+                // tries again.
                 super::report_error(
                     app,
                     segcap_app_engine::engine::EngineError {
