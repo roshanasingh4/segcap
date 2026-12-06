@@ -44,6 +44,12 @@ pub struct Config {
     /// The longest one step of a deletion may run
     /// ([`crate::deletion::STEP_LIMIT`]).
     pub deletion_step_limit: Duration,
+    /// How long one statement of a deletion step waits for a lock
+    /// ([`crate::deletion::LOCK_WAIT`]).
+    pub deletion_lock_wait: Duration,
+    /// How long one statement of a deletion step may run
+    /// ([`crate::deletion::STATEMENT_TIMEOUT`]).
+    pub deletion_statement_timeout: Duration,
 }
 
 /// What the storage job may do (`SEGCAP_STORAGE_JOB`).
@@ -658,6 +664,8 @@ impl Config {
             },
             deletion_lease: crate::deletion::LEASE,
             deletion_step_limit: crate::deletion::STEP_LIMIT,
+            deletion_lock_wait: crate::deletion::LOCK_WAIT,
+            deletion_statement_timeout: crate::deletion::STATEMENT_TIMEOUT,
             database_url: req("DATABASE_URL")?,
             s3: S3Config {
                 endpoint: opt("S3_ENDPOINT"),

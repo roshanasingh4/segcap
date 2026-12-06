@@ -67,6 +67,10 @@ pub struct TestOptions {
     pub deletion_lease: Duration,
     /// The longest one step of a deletion may run.
     pub deletion_step_limit: Duration,
+    /// How long one statement of a deletion step waits for a lock.
+    pub deletion_lock_wait: Duration,
+    /// How long one statement of a deletion step may run.
+    pub deletion_statement_timeout: Duration,
 }
 
 impl Default for TestOptions {
@@ -90,6 +94,8 @@ impl Default for TestOptions {
             },
             deletion_lease: crate::deletion::LEASE,
             deletion_step_limit: crate::deletion::STEP_LIMIT,
+            deletion_lock_wait: crate::deletion::LOCK_WAIT,
+            deletion_statement_timeout: crate::deletion::STATEMENT_TIMEOUT,
         }
     }
 }
@@ -400,6 +406,8 @@ impl TestServer {
             deletion_worker: false,
             deletion_lease: opts.deletion_lease,
             deletion_step_limit: opts.deletion_step_limit,
+            deletion_lock_wait: opts.deletion_lock_wait,
+            deletion_statement_timeout: opts.deletion_statement_timeout,
         };
         let state = AppState::new(config, db, opts.prober);
         state

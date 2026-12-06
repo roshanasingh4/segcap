@@ -1289,6 +1289,9 @@ async fn a_step_that_hangs_is_stopped_at_the_step_limit_and_tried_again() {
     let Some(srv) = TestServer::start_with(TestOptions {
         deletion_lease: lease,
         deletion_step_limit: limit,
+        // A lock wait past the limit, so that the limit is what stops
+        // the step (the lock wait has its own test below).
+        deletion_lock_wait: Duration::from_secs(30),
         ..Default::default()
     })
     .await
@@ -1341,6 +1344,123 @@ async fn a_step_that_hangs_is_stopped_at_the_step_limit_and_tried_again() {
     let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
     assert_eq!(d["state"], "sweeping", "{d}");
     assert_eq!(d["removed"]["sessions"], 1, "{d}");
+    srv.stop().await;
+}
+
+/// Backends of this test's database that wait for a lock.
+async fn waiting_for_a_lock(srv: &TestServer) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event_type = 'Lock'",
+    )
+    .fetch_one(&srv.state.db)
+    .await
+    .unwrap()
+}
+
+/// Request a session's deletion and hold its row, as a forgotten session
+/// idle in a transaction would. Returns the deletion's id and the holder.
+async fn deletion_held_up(srv: &TestServer) -> (i64, sqlx::Transaction<'static, sqlx::Postgres>) {
+    let admin = Api::new(srv, ADMIN_TOKEN);
+    let (_, token) = enroll_earlier(srv, "A").await;
+    let dev = Api::new(srv, &token);
+    let sid = SessionId::new();
+    record(&dev, sid, ago(5), 16, 0, &[Input::Human]).await;
+    let (st, d) = ask(&admin, session_request(sid, false)).await;
+    assert_eq!(st, 202, "{d}");
+    let id = d["id"].as_i64().unwrap();
+    let mut holder = srv.state.db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(sid.0)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    (id, holder)
+}
+
+async fn due_now(srv: &TestServer, id: i64) {
+    sqlx::query("UPDATE deletions SET not_before = now() WHERE id = $1")
+        .bind(id)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+}
+
+/// A lock that is never let go fails the step after the lock wait, with
+/// the reason, and the step's connection is free again: attempt after
+/// attempt, nothing is left waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_held_up_by_a_lock_gives_up_and_leaves_nothing_waiting() {
+    let Some(srv) = TestServer::start_with(TestOptions {
+        deletion_lock_wait: Duration::from_millis(300),
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (id, holder) = deletion_held_up(&srv).await;
+    for _ in 0..4 {
+        let started = std::time::Instant::now();
+        assert!(deletion::run_one(&srv.state).await.unwrap());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
+        assert_eq!(d["state"], "pending", "{d}");
+        assert!(
+            d["last_error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("lock timeout"),
+            "{d}"
+        );
+        assert_eq!(waiting_for_a_lock(&srv).await, 0);
+        due_now(&srv, id).await;
+    }
+    holder.commit().await.unwrap();
+    assert!(deletion::run_one(&srv.state).await.unwrap());
+    let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
+    assert_eq!(d["state"], "sweeping", "{d}");
+    srv.stop().await;
+}
+
+/// A step stopped at its limit while a statement waits for a lock gives
+/// its connection back once the lock wait is over: repeated attempts do
+/// not pile up connections that wait for the same lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn steps_stopped_at_their_limit_do_not_pile_up_connections() {
+    let lock_wait = Duration::from_millis(1500);
+    let Some(srv) = TestServer::start_with(TestOptions {
+        deletion_step_limit: Duration::from_secs(1),
+        deletion_lock_wait: lock_wait,
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (id, holder) = deletion_held_up(&srv).await;
+    let mut most = 0;
+    for _ in 0..4 {
+        assert!(deletion::run_one(&srv.state).await.unwrap());
+        let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
+        assert!(
+            d["last_error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("longer than"),
+            "{d}"
+        );
+        most = most.max(waiting_for_a_lock(&srv).await);
+        due_now(&srv, id).await;
+    }
+    // A stopped step's statement still waits, for the rest of its lock
+    // wait at most, so with a wait of one and a half steps it can
+    // overlap the next attempt's: two at once, never more, however many
+    // attempts there are.
+    assert!(most <= 2, "{most} connections waited for the lock at once");
+    tokio::time::sleep(lock_wait + Duration::from_millis(500)).await;
+    assert_eq!(waiting_for_a_lock(&srv).await, 0);
+    holder.commit().await.unwrap();
     srv.stop().await;
 }
 

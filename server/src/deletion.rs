@@ -32,6 +32,7 @@ use crate::storage::{UPLOADS_PREFIX, VERIFIED_PREFIX};
 use crate::AppState;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sqlx::postgres::PgPoolOptions;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -41,13 +42,28 @@ use uuid::Uuid;
 /// before another takes it over (`Config::deletion_lease`).
 pub const LEASE: Duration = Duration::from_secs(600);
 /// The longest one step may run (`Config::deletion_step_limit`). The
-/// lease is renewed on a timer while a step runs, so a step that hangs
-/// (waiting on a lock that is never let go, a storage call that never
-/// answers) would otherwise keep its deletion for ever. Past the limit
-/// the step is dropped and tried again after [`RETRY_AFTER`], by any
-/// worker. Steps can be repeated and pick up where the last one got to,
-/// so a long deletion still finishes, one step at a time.
+/// lease is renewed on a timer while a step runs, so a step that does
+/// not end (a storage call that never answers) would otherwise keep its
+/// deletion for ever. Past the limit the step is dropped and tried again
+/// after [`RETRY_AFTER`], by any worker. Steps can be repeated and pick
+/// up where the last one got to, so a long deletion still finishes, one
+/// step at a time.
 pub const STEP_LIMIT: Duration = Duration::from_secs(3600);
+/// How long one statement of a step waits for a lock before Postgres
+/// ends it (`Config::deletion_lock_wait`). A lock that is never let go
+/// (a forgotten session idle in a transaction) fails the step here, and
+/// the connection is free again. Dropping a step does not end a
+/// statement that is waiting: its connection would stay out of the pool
+/// until the wait was over, one more with every attempt. The longest
+/// legitimate wait is a guarded delete's (20 s, `docs/storage.md`).
+pub const LOCK_WAIT: Duration = Duration::from_secs(60);
+/// How long one statement of a step may run before Postgres ends it
+/// (`Config::deletion_statement_timeout`), lock waits included. Below
+/// [`STEP_LIMIT`], so that a step stopped at its limit gives its
+/// connection back within this time at the latest.
+pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(600);
+/// Connections one step may use at once.
+const STEP_CONNECTIONS: u32 = 4;
 /// Allowance for clocks, on top of what [`sweep_wait`] derives.
 pub const SWEEP_MARGIN: Duration = Duration::from_secs(60);
 /// How often the rows step assesses a session again because more of it
@@ -818,21 +834,69 @@ async fn work(state: &AppState, job: &Job) -> anyhow::Result<()> {
     }
 }
 
+/// The connections a step runs on: its own few, on which Postgres ends a
+/// statement that waits for a lock longer than [`LOCK_WAIT`] or runs
+/// longer than [`STATEMENT_TIMEOUT`]. The lease renewals and the release
+/// stay on the server's pool, out of reach of anything the step waits
+/// for. Needs a direct connection or a pooler in session mode, as the
+/// guarded deletes do.
+fn step_pool(state: &AppState) -> sqlx::PgPool {
+    let ms = |d: Duration| d.as_millis().clamp(1, i32::MAX as u128).to_string();
+    let lock = ms(state.config.deletion_lock_wait);
+    let statement = ms(state.config.deletion_statement_timeout);
+    PgPoolOptions::new()
+        .max_connections(STEP_CONNECTIONS)
+        .min_connections(0)
+        .acquire_timeout(Duration::from_secs(30))
+        // Set on the session rather than as startup options, which some
+        // poolers refuse.
+        .after_connect(move |conn, _| {
+            let (lock, statement) = (lock.clone(), statement.clone());
+            Box::pin(async move {
+                sqlx::query(
+                    "SELECT set_config('lock_timeout', $1, false),
+                            set_config('statement_timeout', $2, false)",
+                )
+                .bind(lock)
+                .bind(statement)
+                .execute(conn)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect_lazy_with((*state.db.connect_options()).clone())
+}
+
 /// Do the job's next step while renewing its lease on a timer, a third of
 /// the lease apart, whatever the step is doing: one session's final
 /// assessment, or one storage listing, may take longer than the lease.
 /// The step itself also renews before it deletes anything ([`keep`]).
-/// When a renewal finds the lease is someone else's, the step is dropped
-/// where it stands (an open transaction rolls back) and this worker
-/// stops.
+/// When a renewal finds the lease is someone else's, or the step runs
+/// past its limit, the step is dropped where it stands (an open
+/// transaction rolls back once its statement has ended, which
+/// [`step_pool`] bounds) and the step ends with an error: tried again
+/// later, by whoever holds the lease then.
 async fn work_renewing(state: &AppState, job: &Job) -> anyhow::Result<()> {
+    let pool = step_pool(state);
+    let on_step = AppState {
+        db: pool.clone(),
+        ..state.clone()
+    };
+    let result = renewing(state, &on_step, job).await;
+    // Closing waits for a dropped step's connection to come back, at
+    // most until its statement ends; nothing needs to wait for that.
+    tokio::spawn(async move { pool.close().await });
+    result
+}
+
+async fn renewing(state: &AppState, on_step: &AppState, job: &Job) -> anyhow::Result<()> {
     let held = Held {
         id: job.id,
         token: job.lease_token,
     };
     let every = (state.config.deletion_lease / 3).max(Duration::from_millis(50));
     let limit = state.config.deletion_step_limit;
-    let step = tokio::time::timeout(limit, work(state, job));
+    let step = tokio::time::timeout(limit, work(on_step, job));
     tokio::pin!(step);
     let mut ticker = tokio::time::interval(every);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

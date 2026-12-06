@@ -102,7 +102,8 @@ DATABASE_URL=postgres://user:password@ep-xxx.region.aws.neon.tech/segcap?sslmode
 Migrations (`server/migrations/`) are embedded in the binary and run at
 startup, so there is no separate migration step. Any Postgres 13+ works.
 The server keeps at most 16 connections per process, plus one more while
-a run of the storage job is in progress.
+a run of the storage job is in progress and up to four more while a
+deletion step runs (`docs/storage.md`, "Deletion").
 
 Use a **direct connection, or a pooler in session mode**. The server
 relies on connection state: the storage job's run lock is a
