@@ -279,6 +279,143 @@ capture paths: the frame shows what is behind it. On Windows builds
 before 19041 the window is recorded like any other window; see the
 limitations below.
 
+## Identifying the window in front
+
+Redaction fails closed: a window whose program is not known is left out
+(`unknown_app`, see [privacy.md](privacy.md)). The recorder holds the
+last frame for 200 ms before it blacks anything out, so a window that
+is identified within that time costs at most a few repeated frames and
+no blackout. Blackouts of a third to almost half a second when
+Calculator started or the OneDrive flyout opened meant that some
+windows took longer than that to identify.
+
+### Why it took about 400 ms
+
+The foreground is looked at synchronously, on every video frame, every
+audio read and every key, and on the `EVENT_SYSTEM_FOREGROUND` event;
+there is no polling interval to shorten. The time went into two kinds
+of window that could not be identified when they first came to the
+front:
+
+- **Store applications** (Calculator, Settings) are shown in a frame
+  that belongs to `ApplicationFrameHost.exe`. The recorder named the
+  application by the process of the content window inside the frame,
+  and that window is only put into the frame once the application has
+  started. Until then the frame was "not identified yet". On the
+  hosted runner (Windows Server 2025) Settings was black for 1,466 ms
+  on its first start and 400 ms on a second one.
+- **Shell surfaces** (the notification centre, flyouts of the
+  notification area such as OneDrive's) take the input before they have
+  a window that Windows calls the foreground window, so for a while
+  there is no foreground window at all. That is treated as unknown
+  after the grace. On the runner the notification centre left the
+  foreground empty for 482 ms, of which 300 ms were black.
+
+### What the recorder does now
+
+- **A Store application is named from its package.** The frame carries
+  the application's AppUserModelID (the window property
+  `System.AppUserModel.ID`) from the moment it is shown. The id names
+  the package family and the application in it; the recorder finds the
+  installed packages of the family (`GetPackagesByPackageFamily`,
+  `GetPackagePathByFullName`) and reads the `Executable` of that
+  application from their `AppxManifest.xml`, for example
+  `CalculatorApp.exe`. That is the same name the content window would
+  give, so the same rules apply. The lookup is done by a thread of its
+  own (`segcap-identify`), not under the lock that video, audio and
+  input share. It holds no guess:
+  - When the family has several packages (an update being installed,
+    two architectures), the one with the highest version decides;
+    packages without the application (resource packages) are left
+    aside. Packages of that version that name different executables, or
+    a version that cannot be read, leave the window unresolved.
+  - What a manifest says is kept per package full name, which includes
+    the version, so an update that renames the executable is read
+    afresh. A manifest that could not be read is not read again for
+    5 s, and meanwhile the window is unresolved.
+  - The package names the application the frame was opened for; the
+    content window is the process that is actually there. Once the
+    content window exists, its process decides, and if that process
+    cannot be read the window is unresolved again, whatever the package
+    said.
+  - A frame without an id is judged by its content window when that
+    appears, as before. Short 8.3 file names are expanded on the same
+    thread.
+- **With no foreground window, what is on the screen decides.** Once
+  the grace is over and there is still no foreground window, the rules
+  are applied to every top-level window that is visible, not minimised
+  and not cloaked on any monitor. If none of them is blocked and all
+  are named, the screen is recorded; if one is blocked, the video is
+  black with that window's reason; if a window cannot be named it stays
+  `unknown_app` (`unnamed_window_on_screen` in the log), and so it does
+  when there are no windows at all (`no_windows_on_screen`). This is
+  stricter than the foreground rule, not looser: a blocked program that
+  is merely visible behind the flyout also blacks the screen out. The
+  secure desktop and a locked session are recognised before this and
+  keep their own reason.
+
+  Enumerating the windows and opening their processes is more than a
+  look at one window, so it is not done under the lock or in the input
+  hooks. While there is no foreground window, the video thread collects
+  the windows for every frame slot, after it took the frame, and the
+  audio thread at most every 20 ms, both before they take the lock. The
+  hooks use the newest collection if it is at most 150 ms old and
+  otherwise count the screen as unknown. On the runner a collection
+  took 0.3 to 0.4 ms. Nothing is kept from one collection to the next, so a
+  process id that is used again is never taken for the program it was.
+
+Nothing became less careful. A window that is still not known after the
+grace is black, as before.
+
+### Measured on every pull request
+
+`scripts/ci-switch.ps1` (the `capture-windows` job, step "Window
+switching") checks both directions.
+
+First, ordinary switching. It records with the built-in list while it
+starts, switches to and closes ordinary programs: Notepad, Alt+Tab
+between two Notepads, a command prompt, Explorer, Character Map,
+Calculator, Settings twice, the Start menu, the notification centre,
+quick settings and the hidden icons of the notification area. None of
+them is on the list. A probe reads the foreground window every
+millisecond next to the recording, so the summary says what was in
+front at each moment. The step fails if any `unknown_app` redaction
+after the first switch lasts longer than 100 ms. That bound is three
+frames at 30 fps: a window that is identified when it comes to the
+front is never blacked out at all, so any blackout here means a window
+went unidentified for longer than the 200 ms grace, and more than three
+black frames is plainly visible.
+
+The first recording ends with no window in front on purpose (the
+foreground handed to the desktop), and every stretch of 300 ms or more
+without a foreground window must have the recorder judge the windows on
+the screen, so that path is checked whenever the machine produces such
+a stretch; the summary says how often it did.
+
+Then a blocked Store application, with Settings in the light theme.
+Over a plain red window the script records Settings once with
+`SystemSettings.exe` not on the list, as a control, and then twice with
+it on the list. Every decoded frame (as a 16x12 thumbnail, the taskbar
+row left aside) is sorted into black (dark and flat), the screen as it
+was before Settings started, or something else. The control must show
+Settings in at least a second of frames, so the classifier is known to
+see it; with Settings on the list, not one frame may show it.
+
+On the runner, before and after this change:
+
+| Surface | Before | After |
+| --- | --- | --- |
+| Settings, first start | 1,466 ms black | no blackout (named from its package in 20 to 118 ms) |
+| Settings, second start | 400 ms black | no blackout (named in 1 to 20 ms) |
+| Notification centre | 300 ms black | no blackout (no foreground window for about 220 to 245 ms, the windows on the screen judged in 0.3 to 0.4 ms) |
+| Every other program and surface | no blackout | no blackout |
+| Settings with `SystemSettings.exe` blocked | (not checked) | black from the first frame it was in front: 0 of about 720 frames show Settings (in the control, without the rule, about 75 of 565 do) |
+
+The runner has no Calculator Store application and no OneDrive (its
+Calculator is the classic `win32calc.exe`), so those two cases are
+covered by the mechanisms above, not by the run itself; see "To verify
+on Windows" in [app/README.md](../app/README.md).
+
 ## Encoder selection and CPU budget
 
 A hardware H.264 encoder on the capture adapter is preferred; the

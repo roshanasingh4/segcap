@@ -233,12 +233,21 @@ on, which is checked when there is no foreground window.
   is, for a moment, no foreground window at all. That is not news about
   what is on the screen, so no redaction is started for 200 ms. Nothing
   new is shown in that time either: the video repeats the last frame it
-  showed until a window is in front and has been judged. After 200 ms
-  "nothing in front" is treated as unknown and left out
-  (`unknown_app`).
+  showed until a window is in front and has been judged. The shell's
+  own surfaces (the notification centre, flyouts of the notification
+  area) can leave the foreground empty for longer. After 200 ms every
+  window that can be seen on the screen is judged instead: if none of
+  them is blocked and every one can be named, the screen is recorded;
+  if one is blocked, the video is black with its reason; otherwise, and
+  when no window can be seen, it is left out (`unknown_app`). A key
+  pressed meanwhile is judged by the newest such look if it was made
+  at most 150 ms before; without one the screen counts as unknown. See
+  "Identifying the window in front" in [capture.md](capture.md).
 - **A window that cannot be judged yet.** Two kinds of window are in
   front before the recorder can say which program they belong to: the
-  frame of a Store application whose content does not exist yet, and a
+  frame of a Store application whose content does not exist yet, until
+  the application has been named from its package (usually well within
+  a tenth of a second), and a
   program that reports its file name in the short form (`1PASSW~1.EXE`)
   until the long name has been looked up. They are treated like "no
   foreground window": nothing new is shown and keys are not recorded
@@ -328,14 +337,19 @@ These are real. Read them before relying on the feature.
   its long name. If the file system does not give the long name, for
   example because a folder on the way cannot be read, the short name
   is what the rules see.)
-- **A Store application that is slow to show its content is black for
-  that time.** Until the application behind an
-  `ApplicationFrameHost.exe` window can be found, the window is not
-  recorded: the last frame is repeated for 200 ms, then the video is
-  black with the reason `unknown_app` until the content exists. The
-  same holds for a frame that never gets content the recorder can
-  find. This errs towards leaving out; it cannot show a blocked
-  application under the host's name.
+- **A Store application is named from its package, or else waits for
+  its content.** The application behind an `ApplicationFrameHost.exe`
+  window is named from the frame's AppUserModelID and the package's
+  manifest, which does not wait for the application to start. When the
+  family has several packages the newest one decides, and packages of
+  that version that disagree name nothing. Once the application's own
+  window is in the frame, its process decides; a process that cannot
+  be read is unknown, whatever the package said. A frame without that
+  id, or whose package names no executable, is judged by its content
+  window once that exists: until then the last frame is repeated for
+  200 ms, then the video is black with the reason `unknown_app`. The same holds for a frame that never gets content the
+  recorder can find. This errs towards leaving out; it cannot show a
+  blocked application under the host's name.
 - **A dialog that another program shows is judged on its own.** The
   owner's title is only used when owner and dialog belong to the same
   program. A file picker that Windows runs in a process of its own for

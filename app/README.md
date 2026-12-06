@@ -437,6 +437,102 @@ are claims to check, not results:
   alone and does not upload, so this comparison has to be made with the
   app running next to it; see [docs/benchmark.md](../docs/benchmark.md).
 
+## The log file
+
+The app writes a diagnostic log (`engine/src/applog.rs`) to
+
+```text
+%LOCALAPPDATA%\segcap-data\logs\segcap.log
+```
+
+that is, `logs\segcap.log` in the data folder. The folder is the one in
+the settings when the app starts; a data folder chosen while the app
+runs gets the log from the next start on. When the chosen folder cannot
+be opened, the log goes to the default folder above instead.
+
+It is plain text, one line per event: a UTC time, the level, where it
+came from, the message and the fields. By default it holds segcap's own
+events (the recorder, the journal and recovery, the uploader, the
+engine and the app) at level INFO and above, and those of the libraries
+the app is built on (the window toolkit, HTTP) at WARN and above.
+`SEGCAP_LOG` replaces that filter, in the `RUST_LOG` syntax
+(`SEGCAP_LOG=info,segcap_capture=debug` adds the recorder's details).
+
+Size: the file is rotated before a line would take it past 4 MiB.
+Rotation moves the file aside first, and only once that worked are the
+older files moved up (`segcap.1.log` to `segcap.3.log`, the oldest
+replaced). A file that cannot be moved, for example because another
+program holds it open, is emptied instead and the older files stay as
+they are; if it cannot be emptied either, the log stops until the next
+start. Whatever fails, there are never more than four log files of at
+most 4 MiB each: never more than 16 MiB. Tests make every file
+operation fail at random and check that bound after each line.
+
+Logging never waits for the disk: a line is handed to a writer thread
+through a queue of 4096 lines without waiting. When the disk is so slow
+that the queue is full, lines are dropped, and the writer then says how
+many (`dropped_lines`). The input hooks and the capture threads log
+under the redaction lock; none of them writes to a file. Only quitting
+and a panic wait for the lines before them to be written, for at most
+one second and half a second, and a panic on the writer thread itself
+does not wait at all. Tests stall the disk with the queue full and check
+both.
+
+What it holds:
+
+- `segcap started` with the version, `segcap exiting`, and a panic
+  (where it happened, not its message), if there is one.
+- `recording started` (session id, frame rate, whether input logging
+  is on, the number of rules in the lists and the data folder) and
+  `recording stopped` (session id, why, who stopped it: the user, the
+  recorder or a full disk, and the error, if any); `recording could not
+  start` with the reason.
+- From the recorder: the capture method and the encoder that were
+  chosen, every sealed segment, every gap in the video with its cause,
+  a capture loop that is blocked, audio devices coming and going (by an
+  opaque endpoint tag), restarts and every error shown to the user.
+- `redaction started` and `redaction ended`: the reason
+  (`blocked_app`, `unknown_app`, `secure_desktop`, ...), the scope, for
+  `unknown_app` why the window was not known (`no_foreground_window`,
+  `not_identified_yet`, `no_program_name`, `unnamed_window_on_screen`,
+  `no_windows_on_screen`), and how long it lasted in milliseconds.
+
+What it never holds: keys or anything typed, window titles, program and
+executable names, window classes, device names, tokens or passwords.
+The user's name is removed from paths under the profile folders and
+under `\Users\` (or `/home/`). This is enforced where the lines are
+written, not left to whoever writes a log call:
+
+- **Fields are allowed by name, everything else is withheld.** Only
+  the fields on the list `ALLOWED_FIELDS` in `applog.rs` (numbers,
+  states, reasons and codes from segcap itself, hardware and codec
+  details, paths and error texts) are written with their value. Any
+  other field, whatever its name or type, is written as `[withheld]`,
+  and a value that is withheld is not even formatted.
+- **Messages are fixed text.** A test reads every log call in the
+  sources of the recorder, the uploader, the engine and the app, and
+  fails on a message that has a value formatted into it, and on a field
+  that is on neither the allowed list nor the list of fields withheld
+  on purpose. Values go into fields, where the list applies. The
+  message of an event from a library is not written at all
+  (`[message withheld]`), since what it holds is not known.
+- **The user's name does not appear in paths.** The profile folders are
+  written as `%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%` and
+  `%TEMP%`, and the folder after any other `\Users\` or `/home/` as
+  `[user]`, in fields and messages alike. The data folder appears as
+  `%LOCALAPPDATA%\segcap-data`. What is not recognised: a data folder
+  the user named after themselves (`D:\anna\segcap`), and a profile that
+  is redirected or roams to a place outside `\Users\` whose path is
+  not the value of one of those variables, such as a network share.
+
+The tests in `applog.rs` drive the real redaction state machine with a
+blocked program, a key typed into it and a stretch with no window in
+front, and check that no program name, title or key ends up in the
+file; they log fields named after private things (`application`,
+`executable`, `image_path`, `keycode`, `apikey`, a structure with a
+title in it) and check that each is withheld. `scripts/ci-tray.ps1`
+checks the file the real app writes on Windows.
+
 ## Commands
 
 Invoked from the UI with `invoke(name, args)`. Argument keys are camelCase
@@ -727,6 +823,23 @@ After every step it checks the journal, the segment files and
   repair, and the tray icon goes away; after a second launch and a
   recording, a second Quit exits with code 0 and every session is
   stopped and sealed.
+- The log file: after Stop and after each Quit, `logs\segcap.log` in the
+  data folder exists and holds `segcap started`, exactly one
+  `recording started` and one `recording stopped` line for each session
+  (by its id), sealed segments and, after Quit, `segcap exiting`; no
+  window title other than `[withheld]`, not the name of the user the
+  runner runs as and no other folder under `C:\Users`, and the data
+  folder as `%LOCALAPPDATA%\segcap-data`.
+
+The `capture-windows` job runs `scripts/ci-switch.ps1`, which records
+with the built-in list while ordinary programs, Settings (a Store
+application) and the shell's flyouts come and go, and fails on any
+`unknown_app` blackout longer than 100 ms. It then records Settings
+once without and twice with `SystemSettings.exe` on the list: the frame
+check must see Settings in the first, and with it on the list every
+decoded frame must be black or the screen as it was before Settings
+started. See "Identifying the window in front" in
+[docs/capture.md](../docs/capture.md).
 
 The `audio-windows` job (`scripts/ci-audio.ps1`) installs a virtual
 audio device (Scream) on the runner, which has none, and records with
@@ -878,10 +991,33 @@ otherwise:
   not `ApplicationFrameHost.exe`. With "Record only listed programs"
   and `ApplicationFrameHost.exe` on that list: Calculator stays black.
 - **A Store application that is slow to start.** Start a large Store
-  application on a busy machine. Expected: its frame is never shown
-  empty; after a fifth of a second the video is black (`unknown_app`)
-  until the content appears, then the application is judged by its own
-  name.
+  application on a busy machine, and Calculator, with neither on the
+  list. Expected: its frame is never shown empty, and no black frames
+  and no `redaction started reason=unknown_app` in the log: the
+  application is named from its package before its content exists
+  (with `SEGCAP_LOG=info,segcap_capture=debug` the log says "named from
+  its package" and how long it took). Still to confirm on Windows 11:
+  that the frame carries the AppUserModelID from the moment it comes to
+  the front, as it does on the CI runner.
+- **Shell flyouts.** Open the OneDrive flyout, the notification centre
+  (Win+N), quick settings (Win+A) and the calendar flyout of the clock,
+  with a program in front that is not on the list. Expected: no black
+  frames; the last frame may repeat for up to a fifth of a second. With
+  a program on the list visible behind the flyout: black
+  (`blocked_app`) while no window is in front, which is the intended,
+  stricter behaviour.
+- **The log on a real PC.** Record for an hour with a few blocked
+  programs and a password box in use, then read
+  `%LOCALAPPDATA%\segcap-data\logs\segcap.log`. Expected: the capture
+  method and encoder, sealed segments, every video gap with its cause
+  and every redaction with its reason and length; no program name,
+  window title, key or user name anywhere in it, and paths under the
+  profile written as `%LOCALAPPDATA%` and the like. Also hold the file
+  open in a viewer that does not let it be renamed while the app logs a
+  lot (`SEGCAP_LOG=debug`): the folder keeps at most four files of at
+  most 4 MiB. A video gap like the one of 2.27 s
+  seen on a laptop (not reproduced on the runner) should now be in the
+  log with its cause.
 - **A short path.** In a command prompt run
   `for %I in ("C:\Program Files\KeePass Password Safe 2\KeePass.exe") do %~sI`
   (any program on the list will do; a volume without short names
