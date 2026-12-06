@@ -367,6 +367,96 @@ jobs:
           path: ${{ runner.temp }}/segcap-ci
           retention-days: 14
 
+  # System audio end to end (scripts/ci-audio.ps1). Hosted runners have no
+  # audio device, so the job installs one: the Scream virtual sound card
+  # (open source, a signed driver; it plays into the network and is
+  # unused otherwise), then starts the Windows Audio service. segcap-rec
+  # records with audio on while the job plays a 997 Hz tone through the
+  # default render device; every segment must carry an AAC track, the
+  # decoded audio must hold the tone (strongest frequency within 5 Hz),
+  # and a recording made with nothing playing must be silent. Scream has
+  # no capture endpoint, and the recorder records loopback only.
+  #
+  # Every download is pinned to a release asset and its SHA-256.
+  audio-windows:
+    name: audio (windows, virtual device)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      SCREAM_URL: https://github.com/duncanthrax/scream/releases/download/3.6/Scream3.6.zip
+      SCREAM_SHA256: 25ea5e778b4e6995a98d448b9b5f6d321f681663f1aeeec69d8e63183d008b19
+      FFMPEG_URL: https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip
+      FFMPEG_SHA256: 04861d3339c5ebe38b56c19a15cf2c0cc97f5de4fa8910e4d47e5e6404e4a2d4
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: release
+      - name: Build recorder
+        run: cargo build --release -p segcap-capture --bin segcap-rec
+      - name: Download ffmpeg and Scream (pinned)
+        shell: pwsh
+        run: |
+          function Get-Pinned([string]$url, [string]$sha, [string]$out) {
+            Invoke-WebRequest -Uri $url -OutFile $out -MaximumRetryCount 3 -RetryIntervalSec 10
+            $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $out).Hash.ToLowerInvariant()
+            if ($got -ne $sha) { throw "SHA-256 of $url is $got, expected $sha" }
+            "verified $url"
+          }
+          $dl = "$env:RUNNER_TEMP\dl"
+          New-Item -ItemType Directory -Force $dl | Out-Null
+          Get-Pinned $env:FFMPEG_URL $env:FFMPEG_SHA256 "$dl\ffmpeg.zip"
+          Get-Pinned $env:SCREAM_URL $env:SCREAM_SHA256 "$dl\scream.zip"
+          Expand-Archive -LiteralPath "$dl\ffmpeg.zip" -DestinationPath "$env:RUNNER_TEMP\ffmpeg"
+          Expand-Archive -LiteralPath "$dl\scream.zip" -DestinationPath "$env:RUNNER_TEMP\scream"
+          $bin = (Get-ChildItem -Recurse -LiteralPath "$env:RUNNER_TEMP\ffmpeg" -Filter ffmpeg.exe | Select-Object -First 1).DirectoryName
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin
+          & "$bin\ffmpeg.exe" -hide_banner -version | Select-Object -First 1
+      # devcon asks before installing a driver from a publisher that is not
+      # trusted yet, in a dialog nobody can answer here: the publisher of
+      # the driver's catalog is trusted first. Nothing is signed or
+      # generated here; the certificate is the one the release ships with.
+      # Scream 3.6, not a later release: its catalog carries a timestamp,
+      # so its chain (through a root that expired in 2020) still verifies;
+      # the 4.0 catalog has none, Windows cannot verify it and devcon
+      # waits on the dialog.
+      - name: Install the virtual audio device
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $drv = "$env:RUNNER_TEMP\scream\Install\driver"
+          $sig = Get-AuthenticodeSignature -LiteralPath "$drv\scream.cat"
+          "catalog signature: $($sig.Status), signer $($sig.SignerCertificate.Subject)"
+          if (-not $sig.SignerCertificate) { throw "the driver catalog is not signed" }
+          $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("TrustedPublisher", "LocalMachine")
+          $store.Open("ReadWrite")
+          $store.Add($sig.SignerCertificate)
+          $store.Close()
+          $devcon = "$env:RUNNER_TEMP\scream\Install\helpers\devcon.exe"
+          $p = Start-Process -FilePath $devcon -ArgumentList @("install", "Scream.inf", "*Scream") -WorkingDirectory $drv -PassThru -NoNewWindow
+          $null = $p.Handle
+          if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; throw "devcon did not finish within 3 minutes" }
+          if ($p.ExitCode -ne 0) { throw "devcon install failed (exit $($p.ExitCode))" }
+          Set-Service -Name Audiosrv -StartupType Automatic
+          Set-Service -Name AudioEndpointBuilder -StartupType Automatic
+          Start-Service -Name AudioEndpointBuilder
+          Restart-Service -Name Audiosrv -Force
+          Get-Service AudioEndpointBuilder, Audiosrv | Format-Table -AutoSize Name, Status, StartType
+          Get-CimInstance Win32_SoundDevice | Format-Table -AutoSize Name, Status, Manufacturer
+      - name: Record a tone
+        shell: pwsh
+        run: scripts/ci-audio.ps1 -Out "$env:RUNNER_TEMP\segcap-audio" -ExpectDevice Scream
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: audio-windows
+          path: ${{ runner.temp }}/segcap-audio
+          retention-days: 14
+
   dashboard:
     runs-on: ubuntu-latest
     defaults:
@@ -453,3 +543,4 @@ jobs:
       - name: engine tests
         working-directory: app/src-tauri
         run: cargo test --locked -p segcap-app-engine
+
