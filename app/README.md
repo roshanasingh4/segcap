@@ -78,8 +78,9 @@ About section shows).
 
 - **Single instance.** A second launch focuses the running window and exits
   (`tauri-plugin-single-instance`).
-- **Closing the window** hides it; recording continues and the tray icon
-  stays. Quit from the tray. Quitting hides the window, stops a running
+- **Closing the window** destroys it and its webview; recording and
+  uploads continue and the tray icon stays (see "The window comes and
+  goes" below). Quit from the tray. Quitting closes the window, stops a running
   session off the main thread so the last segment is sealed, then exits
   (also if the stop fails: crash recovery covers it next launch). A second
   Quit while that runs is ignored.
@@ -302,6 +303,87 @@ that the certificate is not trusted on this PC and what to install,
 instead of a bare "network error". Certificate checks cannot be switched
 off.
 
+## Staying out of the way
+
+Recording is the urgent part; everything else gives way to the work the
+PC is used for.
+
+### When uploads run (`engine/src/uploads.rs`)
+
+One function, `uploads::plan`, decides from the settings and three facts
+(the device is refused, the connection is metered, the PC is on battery)
+whether segment uploads are held, at what rate they run, and the one
+reason shown to the user. The engine asks Windows for the two machine
+facts every five seconds and applies the plan when it changes; a
+transfer in flight is cancelled when uploads become held and resumes
+from the parts the server already has.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| Pause uploads (main window, `set_uploads_paused`) | off | Nothing is uploaded until resumed. Persisted across restarts |
+| Upload limit, Mbit/s (`uploads.limit_kbps`) | 0, no limit | A token bucket over all segment uploads together; changes apply to transfers in flight. At least 0.064 |
+| On a metered connection (`uploads.metered`) | wait | `pause`: wait for an unmetered connection. `limit`: upload at the lower of the upload limit and the metered limit (default 1 Mbit/s). `allow`: as on any connection |
+| Upload on battery (`uploads.on_battery`) | off | When off, uploads wait for mains power |
+
+When more than one reason holds, the status names the one the user can
+act on first: enrolling again, then their own pause, then the metered
+connection, then battery. `Status.uploads.waiting` carries the reason
+(`needs_enrollment`, `paused`, `metered`, `battery`) and
+`Status.uploads.message` the sentence the window shows; the tray tooltip
+names the reason while segments wait and nothing records.
+
+"Held" means segment bytes. The device still says hello to the server
+and registers sessions, a few hundred bytes a minute. Nothing recorded
+is deleted while uploads wait; the backlog limit under "Disk space"
+bounds what accumulates, by holding the recording when it is reached.
+When Windows cannot say whether the connection is metered or what the
+power source is, uploads run.
+
+### Priority (`host/priority.rs`)
+
+The uploader's threads, which also hash segments before upload, run at
+background priority (`THREAD_MODE_BACKGROUND_BEGIN`, which lowers CPU,
+I/O and memory priority together), and the segment files it reads are
+opened with a low I/O priority hint. Capture and encoding threads are
+not touched. On a PC with idle cores this changes nothing measurable;
+it is meant for the moment an export wants every core and the disk.
+
+### The window comes and goes (`src/lib.rs`)
+
+The window and its WebView2 webview exist only while the window is
+open. Closing it destroys both; the tray icon, the recorder, the
+uploader and the pause shortcut live in the Rust process and continue.
+"Show segcap", a second launch, or an error that needs the user creates
+the window again and its page reloads its state from `get_status`. The
+new window is left out of recordings before it is shown.
+
+- With no window left the app does not exit: only an exit that was
+  asked for (Quit, an update) goes through.
+- Errors raised while no window listens are kept (the newest eight,
+  `shell::MissedErrors`) and handed over when the next window calls
+  `take_missed_errors` after attaching its listeners.
+- A launch with `--autostart` creates no window at all.
+- The window opens at its default position each time; the position is
+  not kept across a close.
+
+### What is claimed, and what is measured
+
+No memory or CPU figure for any of this was measured where it was
+written: it needs Windows, WebView2 and a real network. The following
+are claims to check, not results:
+
+- With the window closed, no `msedgewebview2.exe` process belongs to
+  segcap, and the app's own working set no longer includes a webview.
+- With uploads held or paused, the app sends no segment bytes, and its
+  CPU time outside the recorder is that of a 500 ms status tick.
+- With an upload limit set, the send rate averaged over ten seconds
+  does not exceed it.
+- With uploads running during an export, the recorder's own figures in
+  `segcap-bench` (frame drops, capture and encode latency) are not
+  worse than with uploads paused. `segcap-bench` measures the recorder
+  alone and does not upload, so this comparison has to be made with the
+  app running next to it; see [docs/benchmark.md](../docs/benchmark.md).
+
 ## Commands
 
 Invoked from the UI with `invoke(name, args)`. Argument keys are camelCase
@@ -315,6 +397,8 @@ on the JS side (Tauri converts them). Errors reject with
 | `start_recording` | | `Status` | Works without a server (recordings stay on this PC); `busy` if one is running, or while the app quits, installs an update or Windows shuts down; `storage` while a disk limit is crossed |
 | `stop_recording` | | `Status` | Seals the open segment; uploads continue |
 | `set_input_logging` | `{ enabled }` | `Status` | Video keeps recording |
+| `set_uploads_paused` | `{ paused }` | `Status` | Recording is not affected; persisted |
+| `take_missed_errors` | | `EngineError[]` | Called once by a new window after it listens: errors raised while no window was open |
 | `get_settings` | | `Settings` | |
 | `save_settings` | `{ settings, confirmAbandonBacklog? }` | `Settings` | Validates, registers a changed pause shortcut, writes or removes the Run value when `startup.autostart` changed, persists; keeps `server_url` |
 | `enroll` | `{ serverUrl, enrollKey, confirmAbandonBacklog? }` | `Enrollment` | `POST /v1/devices`; the key is not stored; one at a time |
@@ -336,7 +420,7 @@ Types are defined in `src-tauri/engine/src/engine.rs` and mirrored in
 | `segment_sealed` | `{ index, duration_hns, size_bytes, recovered }` | A segment file was closed, fsynced and hashed |
 | `upload_progress` | `{ index, state, bytes_sent, bytes_total, backlog_segments, backlog_bytes, rate_bps }` | During uploads (simulated engine only; the real one reports uploads through `status`) |
 | `recovery_report` | `{ session_id, kept_segments, repaired_segments, lost_segments, recovered_at }` | After crash recovery on launch (also kept in `Status.recovery`) |
-| `error` | `{ code, message }` | Engine, tray or shortcut failures |
+| `error` | `{ code, message }` | Engine, tray or shortcut failures. Kept for the next window when none is open |
 | `update` | `UpdateStatus` | Every change of the update state, including download progress |
 
 ## Updates
@@ -625,6 +709,41 @@ Windows build for this change:
   message. Behind an HTTPS inspecting proxy whose root is in the Windows
   store uploads work; with the root missing the error names the
   certificate.
+- **Pausing and limiting uploads.** With a backlog, press "Pause
+  uploads": the send rate drops to zero within a few seconds and the
+  window says uploads are paused; "Resume uploads" continues without
+  re-sending verified parts. Set a limit of 2 Mbit/s and compare the
+  rate in Task Manager's network graph over a minute. The token bucket
+  and the pause are tested against a local server; the rate on a real
+  link has not been looked at.
+- **Metered connections.** Mark the Wi-Fi as metered in Windows
+  settings, or tether to a phone: within about five seconds uploads
+  wait and the window says why; with "Upload with the metered limit"
+  they run at that limit. `GetInternetConnectionProfile` and
+  `GetConnectionCost` have not been run here, including what they
+  answer with no connection and on a VPN over a metered link.
+- **Battery.** Unplug a laptop with a backlog: uploads wait and the
+  window says why; plug it in: they continue. With "Upload on battery"
+  on they do not wait. `GetSystemPowerStatus` on a desktop without a
+  battery and on a UPS has not been run.
+- **Background priority.** While uploading, the uploader threads show
+  priority "Lowest" in Process Explorer and their I/O priority is "Very
+  low"; capture and encoder threads are unchanged. Whether
+  `THREAD_MODE_BACKGROUND_BEGIN` slows uploads noticeably on a busy PC,
+  and whether the low I/O hint is honoured on a network share, is not
+  known.
+- **The window comes and goes.** Close the window while recording:
+  recording and uploads continue, the pause shortcut works, and the
+  `msedgewebview2.exe` processes that belonged to segcap exit. Open it
+  from the tray menu, by clicking the tray icon and by starting
+  segcap a second time: the window shows the current state, and is not
+  in the recording. Open it twice quickly: one window. Close it and let
+  a recording fail to restart: the window that opens shows the error.
+  Quit and an update still end the app. None of this was run; creating
+  a window after start-up on Windows, off the main thread, is used as
+  Tauri documents it.
+- **Memory and CPU.** The four claims under "What is claimed, and what
+  is measured" above.
 
 What the recorder leaves out ([docs/privacy.md](../docs/privacy.md)) is
 decided by code that is tested on any platform, from what a thin layer

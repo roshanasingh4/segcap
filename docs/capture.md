@@ -268,6 +268,8 @@ Windows. The behaviour is described in
 | `host::autostart` | `HKCU\...\Run` | Starting with Windows, in the tray |
 | `host::session_end` | `WM_QUERYENDSESSION`, `WM_ENDSESSION`, `ShutdownBlockReasonCreate` | Sealing the open segment before sign-out or shutdown |
 | `host::proxy` | `WinHttpGetIEProxyConfigForCurrentUser`, `WinHttpGetProxyForUrl` | The user's proxy settings, and evaluating a setup script |
+| `host::conditions` | `NetworkInformation.GetInternetConnectionProfile`, `GetConnectionCost`, `GetSystemPowerStatus` | Whether the connection is metered and whether the PC runs on battery, for holding uploads |
+| `host::priority` | `SetThreadPriority(THREAD_MODE_BACKGROUND_BEGIN)`, `SetFileInformationByHandle(FileIoPriorityHintInfo)` | Running uploads and hashing below the user's own work. Capture and encoder threads are not touched |
 
 On other platforms every one of them answers "not available" and
 nothing is held, excluded or registered.
