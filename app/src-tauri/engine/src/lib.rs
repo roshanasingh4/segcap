@@ -7,6 +7,8 @@
 //! * [`real`]: the production engine (capture, journal, recovery, uploads).
 //! * [`store`]: settings, the enrollment record and the device token.
 //! * [`binding`]: which server a data folder's recordings belong to.
+//! * [`disk`]: the free space floor and the backlog quota.
+//! * [`host`]: the facts about the machine the engine acts on.
 //! * [`restart`]: when a recording that was interrupted starts again.
 //! * [`shell`]: pure helpers for the tray and for quitting.
 //! * [`update`]: update decisions (channel, downgrade refusal, staged
@@ -14,7 +16,9 @@
 //! * [`update_sig`]: the bundle signature check the release pipeline runs.
 
 pub mod binding;
+pub mod disk;
 pub mod engine;
+pub mod host;
 pub mod real;
 pub mod restart;
 pub mod shell;

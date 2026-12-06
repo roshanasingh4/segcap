@@ -26,6 +26,7 @@ pub mod cpu_convert;
 pub mod cursor;
 pub mod gate;
 pub mod geometry;
+pub mod host;
 pub mod instance;
 pub mod latency;
 pub mod pacing;

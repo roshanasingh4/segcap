@@ -17,6 +17,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::AtomicU32;
 
+mod reliability;
+
 /* ------------------------------------------------------------------ */
 /* Fake recorder                                                       */
 /* ------------------------------------------------------------------ */
@@ -293,9 +295,29 @@ impl RecorderBackend for FakeBackend {
 /* Harness                                                             */
 /* ------------------------------------------------------------------ */
 
+/// The machine as the test wants it. Unknown free space by default, like
+/// a volume that does not say: nothing is ever held back for that.
+#[derive(Default)]
+struct FakeHost {
+    free: Mutex<Option<u64>>,
+}
+
+impl FakeHost {
+    fn set_free_gb(&self, gb: u64) {
+        *self.free.lock().unwrap() = Some(gb << 30);
+    }
+}
+
+impl crate::host::Host for FakeHost {
+    fn free_space(&self, _dir: &Path) -> Option<u64> {
+        *self.free.lock().unwrap()
+    }
+}
+
 struct Harness {
     dir: tempfile::TempDir,
     fake: Arc<FakeState>,
+    host: Arc<FakeHost>,
     events: Arc<Mutex<Vec<EngineEvent>>>,
     /// The app's exit gate, shared with every engine of this harness.
     gate: Arc<ExitGate>,
@@ -306,6 +328,7 @@ impl Harness {
         let h = Self {
             dir: tempfile::tempdir().unwrap(),
             fake: Arc::new(FakeState::default()),
+            host: Arc::new(FakeHost::default()),
             events: Arc::new(Mutex::new(Vec::new())),
             gate: Arc::new(ExitGate::default()),
         };
@@ -345,6 +368,7 @@ impl Harness {
                 recorder,
                 restart: RestartPolicy::default(),
                 gate: self.gate.clone(),
+                host: self.host.clone(),
             },
         )
     }
@@ -2530,6 +2554,7 @@ fn a_failure_is_reported_before_the_journal_is_read_again() {
             recorder: Box::new(FakeBackend(h.fake.clone())),
             restart: RestartPolicy::default(),
             gate: h.gate.clone(),
+            host: h.host.clone(),
         },
     ));
     *engine.lock().unwrap() = Some(e.clone());

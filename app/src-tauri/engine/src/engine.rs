@@ -11,6 +11,7 @@
 //! turns them into Tauri events. `status` is pulled every 500 ms by the app
 //! while recording, so engines do not need to push it.
 
+use crate::disk::{StorageSettings, StorageStatus};
 use segcap_core::model::{Hns, SegmentIndex, SegmentState, SessionState, HNS_PER_SEC};
 use segcap_core::redaction::{RedactionReason, RedactionRules};
 use serde::{Deserialize, Serialize};
@@ -114,6 +115,9 @@ pub struct Status {
     /// one sentence saying where and for whom recording continues. Until
     /// then nothing can be recorded.
     pub restart_required: Option<String>,
+    /// Free space of the data volume, the limits from the settings, and
+    /// whether one of them holds the recording back: see [`crate::disk`].
+    pub storage: StorageStatus,
     /// Last crash recovery, until the user dismisses it.
     pub recovery: Option<RecoveryReport>,
     /// True when the simulated engine is running: nothing is captured or
@@ -156,6 +160,7 @@ impl Status {
             enrolled: false,
             device_name: String::new(),
             restart_required: None,
+            storage: StorageStatus::of(&settings.storage),
             recovery: None,
             simulated: false,
             hotkey_registered: false,
@@ -194,6 +199,8 @@ pub struct Settings {
     pub capture_method: CaptureMethod,
     pub audio: bool,
     pub data_dir: String,
+    /// How much of the disk the recorder may use: see [`crate::disk`].
+    pub storage: StorageSettings,
     pub input_logging: bool,
     /// Store foreground window titles in focus events. Titles can include
     /// document and file names.
@@ -217,6 +224,7 @@ impl Default for Settings {
             capture_method: CaptureMethod::Auto,
             audio: true,
             data_dir: default_data_dir().to_string_lossy().into_owned(),
+            storage: StorageSettings::default(),
             input_logging: true,
             record_window_titles: true,
             pause_hotkey: "Ctrl+Shift+F9".into(),
@@ -392,6 +400,10 @@ pub enum EngineFailure {
     Network(String),
     #[error("{0}")]
     Internal(String),
+    /// The disk says no: the data volume is under its free space floor or
+    /// the backlog is over its quota (see [`crate::disk`]).
+    #[error("{0}")]
+    Storage(String),
     /// The action would leave segments behind that have not been uploaded.
     /// It is refused until the user confirms it, and only the user can:
     /// the same call with `confirm_abandon_backlog` set.
@@ -797,6 +809,7 @@ impl Engine for MockEngine {
                 .map(|e| e.device_name.clone())
                 .unwrap_or_default(),
             restart_required: None,
+            storage: StorageStatus::of(&s.settings.storage),
             recovery: s.recovery.clone(),
             simulated: true,
             hotkey_registered: false,
@@ -984,6 +997,7 @@ pub fn validate_settings(s: &Settings) -> EngineResult<()> {
     if !Path::new(s.data_dir.trim()).is_absolute() {
         return Err(EngineFailure::Invalid("Enter the data folder as a full path, for example C:\\Users\\you\\AppData\\Local\\segcap-data.".into()));
     }
+    s.storage.validate().map_err(EngineFailure::Invalid)?;
     if !s.server_url.is_empty() {
         normalize_server_url(&s.server_url)?;
     }
@@ -1019,6 +1033,10 @@ pub fn repair_settings(s: &mut Settings) -> Vec<&'static str> {
     if s.data_dir.trim().is_empty() || !Path::new(s.data_dir.trim()).is_absolute() {
         s.data_dir = d.data_dir.clone();
         reset.push("data folder");
+    }
+    if s.storage.validate().is_err() {
+        s.storage = d.storage.clone();
+        reset.push("disk space limits");
     }
     if !s.server_url.is_empty() && normalize_server_url(&s.server_url).is_err() {
         s.server_url = d.server_url.clone();

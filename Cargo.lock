@@ -2982,6 +2982,7 @@ dependencies = [
  "anyhow",
  "clap",
  "crossbeam-channel",
+ "libc",
  "segcap-core",
  "serde",
  "serde_json",

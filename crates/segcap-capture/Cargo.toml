@@ -16,6 +16,10 @@ clap.workspace = true
 segcap-core.workspace = true
 crossbeam-channel = "0.5"
 
+# Free space of the data volume on development hosts (src/host/disk.rs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.61"
 windows = { version = "0.61", features = [

@@ -32,12 +32,14 @@
 //! tested on any platform with a fake that seals real journal rows.
 
 use crate::binding;
+use crate::disk::{self, DiskBlock, DiskFacts, StorageStatus};
 use crate::engine::{
     normalize_server_url, now_rfc3339, repair_redaction, repair_settings, validate_settings,
     BacklogAtRisk, CaptureMethod, EncoderPreference, Engine, EngineError, EngineEvent,
     EngineFailure, EngineResult, Enrollment, EventSink, RecentSession, RecorderState,
     RecoveryReport, SegmentSealed, SegmentTile, Settings, Status,
 };
+use crate::host::{Host, SystemHost};
 use crate::restart::{self, Clocks, PendingRestart, RestartBudget, RestartPolicy};
 use crate::shell::{ExitGate, Leaving, StartPermit};
 use crate::store::{self, TokenStore};
@@ -66,6 +68,9 @@ const TICK: Duration = Duration::from_millis(500);
 const UPLOADER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Ticks between recounts of the segments kept on this PC (no server).
 const LOCAL_BACKLOG_EVERY: u32 = 20;
+/// Ticks between looks at the disk (free space and backlog): 2 seconds.
+/// At 4K60 that is a few tens of megabytes of recording.
+const DISK_EVERY: u32 = 4;
 
 /* ------------------------------------------------------------------ */
 /* Recorder boundary                                                   */
@@ -163,6 +168,8 @@ pub struct EngineParts {
     /// the user does: none begins while the app quits or installs an
     /// update.
     pub gate: Arc<ExitGate>,
+    /// The machine: free disk space and the like.
+    pub host: Arc<dyn Host>,
 }
 
 impl EngineParts {
@@ -176,6 +183,7 @@ impl EngineParts {
             recorder: Box::new(CaptureBackend),
             restart: RestartPolicy::default(),
             gate: Arc::new(ExitGate::default()),
+            host: Arc::new(SystemHost),
         }
     }
 
@@ -241,6 +249,20 @@ struct Rec {
     /// The user asked to stop while the monitor was sealing: whatever
     /// ended the recorder, nothing restarts.
     stop_requested: bool,
+    /// Set while the disk holds the recording back (state `Resuming`,
+    /// with no restart pending): it starts again when there is room. A
+    /// user stop takes it away, like a pending restart.
+    disk_hold: Option<DiskHold>,
+}
+
+/// A recording the disk stopped or would not let start again.
+#[derive(Debug, Clone, Copy)]
+struct DiskHold {
+    block: DiskBlock,
+    /// The session that was held back; the new one names it.
+    previous: Option<SessionId>,
+    /// The start that ends the hold is running right now.
+    in_flight: bool,
 }
 
 struct UploaderRun {
@@ -261,6 +283,9 @@ struct Inner {
     backend: Box<dyn RecorderBackend>,
     restart_policy: RestartPolicy,
     gate: Arc<ExitGate>,
+    host: Arc<dyn Host>,
+    /// The last look at the disk (see [`Inner::read_disk`]).
+    disk: Mutex<DiskFacts>,
     settings: Mutex<Settings>,
     /// Serializes every "change the settings in memory, then write the
     /// file": two saves never interleave and the file always holds the
@@ -373,6 +398,7 @@ impl Drop for TransitionGuard<'_> {
             let mut rec = lock(&self.inner.rec);
             rec.state = RecorderState::Idle;
             rec.pending = None;
+            rec.disk_hold = None;
             rec.monitor_sealing = false;
             rec.stop_requested = false;
             rec.last_error = Some(self.message.to_string());
@@ -401,6 +427,9 @@ enum StoppedBy {
     User,
     /// The monitor, because the pipeline failed on its own.
     Monitor,
+    /// The monitor, because the disk is under its floor or the backlog
+    /// over its quota. The pipeline was healthy.
+    Disk(DiskBlock),
 }
 
 const START_INTERNAL_ERROR: &str = "Recording could not start: internal error";
@@ -917,6 +946,8 @@ impl RealEngine {
             backend: parts.recorder,
             restart_policy: parts.restart,
             gate: parts.gate,
+            host: parts.host,
+            disk: Mutex::new(DiskFacts::default()),
             input_paused: Arc::new(AtomicBool::new(!settings.input_logging)),
             settings: Mutex::new(settings),
             settings_io: Mutex::new(()),
@@ -936,6 +967,7 @@ impl RealEngine {
                 budget: RestartBudget::default(),
                 monitor_sealing: false,
                 stop_requested: false,
+                disk_hold: None,
             }),
             recovery: Mutex::new(recovery.clone()),
             runtime,
@@ -956,7 +988,8 @@ impl RealEngine {
         if !notices.is_empty() {
             *lock(&inner.notice) = Some(notices.join(" "));
         }
-        inner.refresh_local_backlog();
+        // Also counts the backlog, which the status shows from the start.
+        inner.read_disk();
         if let Some(r) = recovery {
             (inner.sink)(EngineEvent::RecoveryReport(r));
         }
@@ -1288,6 +1321,13 @@ impl Inner {
         let policy = &self.restart_policy;
         let mut code = "recorder_failed";
         let message;
+        // What a hold by the disk tells the user. Worked out before the
+        // state lock is taken; it is not an error of the recording and
+        // does not become `last_error`.
+        let mut held = match by {
+            StoppedBy::Disk(block) => Some(self.disk_message(block)),
+            _ => None,
+        };
         {
             let mut rec = lock(&self.rec);
             let mut next = RecorderState::Idle;
@@ -1328,6 +1368,24 @@ impl Inner {
                     "Recording stopped because of an error: {}. Everything recorded before it was kept.",
                     error.unwrap_or_else(|| "the capture pipeline stopped unexpectedly".into())
                 )),
+                // The user's stop arrived while this was sealing, or the
+                // app is quitting: over, quietly, and nothing is held.
+                (StoppedBy::Disk(_), _) if stop_requested || self.gate.quitting() => {
+                    held = None;
+                    None
+                }
+                // Sealed like a stop by the user, and held: it starts
+                // again when there is room (`disk_pass`).
+                (StoppedBy::Disk(block), _) => {
+                    rec.disk_hold = Some(DiskHold {
+                        block,
+                        previous: Some(previous),
+                        in_flight: false,
+                    });
+                    next = RecorderState::Resuming;
+                    code = block.code();
+                    None
+                }
             };
             rec.state = next;
             rec.last_error = message.clone();
@@ -1346,6 +1404,12 @@ impl Inner {
                 message: message.clone(),
             }));
         }
+        if let Some(message) = held {
+            self.emit(EngineEvent::Error(EngineError {
+                code: code.into(),
+                message,
+            }));
+        }
         self.emit(EngineEvent::StateChanged);
         self.refresh_tiles();
         self.refresh_local_backlog();
@@ -1361,6 +1425,24 @@ impl Inner {
     /// middle of one. An automatic restart passes the same checks as a
     /// start by the user.
     fn start_gates(&self, core: &Core, settings: &Settings) -> EngineResult<()> {
+        self.folder_gates(core, settings)?;
+        // Looked at now, not taken from the last pass of the monitor.
+        let facts = self.read_disk();
+        let limits = settings.storage.limits();
+        if let Some(block) = limits.verdict(facts) {
+            return Err(EngineFailure::Storage(disk::refusal(
+                block,
+                limits,
+                facts,
+                self.uploading(),
+            )));
+        }
+        Ok(())
+    }
+
+    /// The part of [`Self::start_gates`] that is about the data folder
+    /// and the server, and not about how full the disk is.
+    fn folder_gates(&self, core: &Core, settings: &Settings) -> EngineResult<()> {
         if let Some(restart) = self.restart_required(settings) {
             // Recording into the old folder now would leave those
             // segments behind at the next start.
@@ -1641,6 +1723,206 @@ impl Inner {
         }
     }
 
+    /// Whether an uploader runs: the backlog is on its way somewhere.
+    fn uploading(&self) -> bool {
+        lock(&self.uploader).is_some()
+    }
+
+    /// Looks at the disk: the free space of the data volume and the size
+    /// of the backlog, counted from the journal. Remembered for the
+    /// status.
+    fn read_disk(&self) -> DiskFacts {
+        let Some(core) = &self.core else {
+            return DiskFacts::default();
+        };
+        self.refresh_local_backlog();
+        let facts = DiskFacts {
+            free_bytes: self.host.free_space(&core.data_dir),
+            backlog_bytes: lock(&self.local_backlog).1,
+        };
+        *lock(&self.disk) = facts;
+        facts
+    }
+
+    /// Which line the last look at the disk found crossed, if any.
+    fn disk_block(&self) -> Option<DiskBlock> {
+        let limits = lock(&self.settings).storage.limits();
+        limits.verdict(*lock(&self.disk))
+    }
+
+    /// The sentence for a recording the disk holds back, from the last
+    /// look at the disk.
+    fn disk_message(&self, block: DiskBlock) -> String {
+        let limits = lock(&self.settings).storage.limits();
+        disk::message(block, limits, *lock(&self.disk), self.uploading())
+    }
+
+    /// The disk's part of a monitor pass, every [`DISK_EVERY`] ticks.
+    ///
+    /// A recording that runs while the data volume is under its floor or
+    /// the backlog over its quota is stopped the way the user stops one:
+    /// the open segment is sealed and nothing is deleted. It is then held
+    /// (state `Resuming`, with `Rec::disk_hold` set), and this pass starts
+    /// it again, in a new session, once [`disk::DiskLimits::clear`] says
+    /// there is room. That start goes through the exit gate like every
+    /// other. Stop cancels a hold.
+    fn disk_pass(self: &Arc<Self>, n: u32) {
+        if !n.is_multiple_of(DISK_EVERY) {
+            return;
+        }
+        let Some(core) = self.core.as_ref() else {
+            return;
+        };
+        let facts = self.read_disk();
+        let limits = lock(&self.settings).storage.limits();
+        let over = {
+            let mut rec = lock(&self.rec);
+            match limits.verdict(facts) {
+                Some(block) if rec.state == RecorderState::Recording && rec.active.is_some() => {
+                    rec.state = RecorderState::Stopping;
+                    // A stop by the user that arrives during the seal is
+                    // remembered, and then nothing is held.
+                    rec.monitor_sealing = true;
+                    rec.stop_requested = false;
+                    rec.active.take().map(|active| (active, block))
+                }
+                _ => None,
+            }
+        };
+        if let Some((active, block)) = over {
+            let guard = TransitionGuard::arm(self, STOP_INTERNAL_ERROR);
+            self.emit(EngineEvent::StateChanged);
+            self.finish_stop(active, guard, StoppedBy::Disk(block));
+            return;
+        }
+
+        enum Due {
+            No,
+            Go(StartPermit),
+            Cancelled,
+        }
+        let due = {
+            let mut guard = lock(&self.rec);
+            let rec = &mut *guard;
+            match rec.disk_hold.as_mut() {
+                Some(hold) if rec.state == RecorderState::Resuming && !hold.in_flight => {
+                    if !limits.clear(facts) {
+                        // Which line is crossed can change while held.
+                        if let Some(block) = limits.verdict(facts) {
+                            hold.block = block;
+                        }
+                        Due::No
+                    } else {
+                        match self.gate.enter_start() {
+                            Err(Leaving::Quitting) => {
+                                rec.disk_hold = None;
+                                rec.state = RecorderState::Idle;
+                                Due::Cancelled
+                            }
+                            // Held a little longer; the installer's seal
+                            // cancels it like a pending restart.
+                            Err(_) => Due::No,
+                            Ok(permit) => {
+                                hold.in_flight = true;
+                                Due::Go(permit)
+                            }
+                        }
+                    }
+                }
+                _ => Due::No,
+            }
+        };
+        match due {
+            Due::No => {}
+            Due::Cancelled => self.emit(EngineEvent::StateChanged),
+            Due::Go(permit) => self.resume_from_hold(core, permit),
+        }
+    }
+
+    /// Starts recording again after a hold by the disk, on the monitor
+    /// thread. The state is `Resuming` with the hold marked in flight.
+    /// Like a restart attempt, every way out leaves a definite state: the
+    /// new session records and names the one it continues; a gate or the
+    /// recorder refuses and the state is `Idle` with the reason; or the
+    /// user stopped meanwhile (the hold is gone), whatever was started is
+    /// sealed at once and the state is `Idle` without an error.
+    fn resume_from_hold(self: &Arc<Self>, core: &Core, _permit: StartPermit) {
+        let guard = TransitionGuard::arm(self, START_INTERNAL_ERROR);
+        let end = |guard: TransitionGuard<'_>, code: &str, message: String| {
+            let shown = {
+                let mut rec = lock(&self.rec);
+                let cancelled = rec.disk_hold.take().is_none();
+                rec.state = RecorderState::Idle;
+                if !cancelled {
+                    rec.last_error = Some(message.clone());
+                }
+                !cancelled
+            };
+            guard.disarm();
+            if shown {
+                self.emit(EngineEvent::Error(EngineError {
+                    code: code.into(),
+                    message,
+                }));
+            }
+            self.emit(EngineEvent::StateChanged);
+        };
+        let settings;
+        let gate = {
+            let _io = lock(&self.settings_io);
+            settings = lock(&self.settings).clone();
+            match self.folder_gates(core, &settings) {
+                Err(refused) => Err(format!("Recording was not restarted. {refused}")),
+                Ok(()) => match lock(&self.rec).disk_hold.as_ref() {
+                    Some(hold) => Ok((hold.block, hold.previous)),
+                    None => Err(String::new()),
+                },
+            }
+        };
+        let (block, previous) = match gate {
+            Ok(hold) => hold,
+            Err(message) => return end(guard, "restart_refused", message),
+        };
+        match self.launch(core, &settings) {
+            Ok((active, mut view)) => {
+                if let Some(previous) = previous {
+                    let _ = core.journal.log_event(
+                        view.id,
+                        "session_continues",
+                        &serde_json::json!({
+                            "previous_session_id": previous.to_string(),
+                            "reason": block.continue_reason(),
+                            "at": now_rfc3339(),
+                        }),
+                    );
+                }
+                let mut rec = lock(&self.rec);
+                if rec.disk_hold.take().is_none() {
+                    // Stopped by the user while this was starting.
+                    rec.view = Some(view);
+                    drop(rec);
+                    self.finish_stop(active, guard, StoppedBy::User);
+                    return;
+                }
+                view.continued = Some(block.resumed_notice().into());
+                rec.last_error = None;
+                self.go_live(&mut rec, active, view);
+                drop(rec);
+                guard.disarm();
+                self.refresh_tiles();
+                self.notify_uploader();
+                self.emit(EngineEvent::StateChanged);
+            }
+            Err(e) => end(
+                guard,
+                "restart_failed",
+                format!(
+                    "Recording could not continue after there was room on the disk again: {e:#}. Everything recorded before was kept. Press Record to try again."
+                ),
+            ),
+        }
+    }
+
     /// One monitor pass. A panic in it (a recorder's counters, a journal
     /// read) ends this pass, not the monitor: the next pass runs as usual.
     fn tick(self: &Arc<Self>, n: u32) {
@@ -1671,6 +1953,10 @@ impl Inner {
             self.finish_stop(active, guard, StoppedBy::Monitor);
         }
 
+        // 1a. The disk: a recording over one of its lines is sealed and
+        //     held, and a held one starts again when there is room.
+        self.disk_pass(n);
+
         // 1b. A pending restart whose moment has come. Looked at on every
         //     pass: this is also how the machine sleeping and coming back
         //     is noticed.
@@ -1687,7 +1973,12 @@ impl Inner {
             Go(StartPermit),
             Cancelled,
             Exhausted(String),
+            /// The disk has no room: the restart becomes a hold.
+            Held(DiskBlock),
         }
+        // No restart is attempted while the disk says stop: the restart
+        // waits as a hold and goes ahead when there is room again.
+        let disk_block = self.disk_block();
         let due = {
             let now = self.backend.clocks();
             let policy = &self.restart_policy;
@@ -1698,6 +1989,8 @@ impl Inner {
                     // Asked on every pass: `ready` also follows the clocks.
                     if !p.ready(now, policy) {
                         Due::No
+                    } else if let Some(block) = disk_block {
+                        Due::Held(block)
                     } else {
                         match self.gate.enter_start() {
                             Err(Leaving::Installing) => Due::No,
@@ -1729,6 +2022,14 @@ impl Inner {
                     rec.state = RecorderState::Idle;
                     rec.last_error = Some(message.clone());
                 }
+                Due::Held(block) => {
+                    let previous = rec.pending.take().map(|p| p.previous);
+                    rec.disk_hold = Some(DiskHold {
+                        block: *block,
+                        previous,
+                        in_flight: false,
+                    });
+                }
                 Due::No | Due::Go(_) => {}
             }
             due
@@ -1737,6 +2038,13 @@ impl Inner {
             Due::No => {}
             Due::Go(permit) => self.restart_attempt(permit),
             Due::Cancelled => self.emit(EngineEvent::StateChanged),
+            Due::Held(block) => {
+                self.emit(EngineEvent::Error(EngineError {
+                    code: block.code().into(),
+                    message: self.disk_message(block),
+                }));
+                self.emit(EngineEvent::StateChanged);
+            }
             Due::Exhausted(message) => {
                 self.emit(EngineEvent::Error(EngineError {
                     code: "restart_budget_exhausted".into(),
@@ -2316,6 +2624,7 @@ impl Engine for RealEngine {
         let inner = &self.inner;
         let settings = lock(&inner.settings).clone();
         let mut st = Status::idle(&settings);
+        let held;
         {
             let rec = lock(&inner.rec);
             st.state = rec.state;
@@ -2325,6 +2634,13 @@ impl Engine for RealEngine {
                 .as_ref()
                 .filter(|_| rec.state == RecorderState::Resuming)
                 .map(|p| restart::resuming_label(p.reason).to_string());
+            held = rec
+                .disk_hold
+                .filter(|_| rec.state == RecorderState::Resuming)
+                .map(|hold| hold.block);
+            if st.resuming.is_none() {
+                st.resuming = held.map(|block| block.waiting_label().to_string());
+            }
             if let Some(v) = &rec.view {
                 if v.live {
                     st.notices.extend(v.continued.clone());
@@ -2380,6 +2696,22 @@ impl Engine for RealEngine {
             }
         }
         st.recovery = lock(&inner.recovery).clone();
+        // The disk: what holds a recording back, or would refuse a start.
+        let facts = *lock(&inner.disk);
+        let limits = settings.storage.limits();
+        let would_refuse = (st.state == RecorderState::Idle)
+            .then(|| limits.verdict(facts))
+            .flatten();
+        st.storage = StorageStatus {
+            free_bytes: facts.free_bytes,
+            blocked: held.or(would_refuse),
+            message: held
+                .map(|block| disk::message(block, limits, facts, st.enrolled))
+                .or_else(|| {
+                    would_refuse.map(|block| disk::refusal(block, limits, facts, st.enrolled))
+                }),
+            ..StorageStatus::of(&settings.storage)
+        };
         st
     }
 
@@ -2398,7 +2730,8 @@ impl Engine for RealEngine {
                     // that is being attempted right now cannot be
                     // interrupted: it finds its restart gone, seals
                     // whatever it started and goes idle.
-                    let in_flight = rec.pending.take().is_some_and(|p| p.in_flight);
+                    let in_flight = rec.pending.take().is_some_and(|p| p.in_flight)
+                        | rec.disk_hold.take().is_some_and(|hold| hold.in_flight);
                     rec.last_error = None;
                     rec.state = if in_flight {
                         RecorderState::Stopping

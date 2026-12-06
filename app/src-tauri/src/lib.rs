@@ -93,6 +93,7 @@ impl From<EngineFailure> for CommandError {
             EngineFailure::Busy(_) => "busy",
             EngineFailure::Network(_) => "network",
             EngineFailure::Internal(_) => "internal",
+            EngineFailure::Storage(_) => "storage",
             EngineFailure::NeedsConfirmation { .. } => "needs_confirmation",
         };
         let message = e.to_string();
