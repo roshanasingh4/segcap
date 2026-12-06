@@ -103,21 +103,33 @@ export function recorderView(app: App): View {
   const backlog = h("span", { class: "num" });
   const upRate = h("span", { class: "num" });
   const upError = h("p", { class: "priv-warn", hidden: true });
-  // Why uploads wait, when it is something the user can act on.
-  const upNote = h("p", { class: "priv-warn", hidden: true });
+  // Why uploads wait, when it is something the user can act on. The link
+  // is made once and only shown or hidden: a status arrives twice a
+  // second, and a link made again with each one would lose the keyboard
+  // focus as soon as it had it.
+  const upNoteText = h("span");
+  const enrollAgain = h("button", { class: "link", type: "button", hidden: true, onclick: () => app.go("enroll") }, "Enroll again");
+  const upNote = h("p", { class: "priv-warn", hidden: true }, upNoteText, enrollAgain);
   // Uploads can be paused without touching the recording.
   const upPause = h("button", { class: "link", type: "button" });
   const upCap = h("span");
   const upControl = h("p", { class: "help", hidden: true }, upCap, upPause);
+  // Busy is said with aria-disabled, not `disabled`: a disabled button
+  // drops the keyboard focus, and it is not given back when the button
+  // is enabled again.
+  let pausing = false;
   upPause.addEventListener("click", async () => {
-    upPause.disabled = true;
+    if (pausing) return;
+    pausing = true;
+    upPause.setAttribute("aria-disabled", "true");
     try {
       app.status = await app.backend.invoke("set_uploads_paused", { paused: !app.status.uploads.paused });
       update(app.status);
     } catch (e) {
       app.fail(e);
     } finally {
-      upPause.disabled = false;
+      pausing = false;
+      upPause.removeAttribute("aria-disabled");
     }
   });
   // Segments whose files are not where they were sealed. Each row shows
@@ -156,7 +168,12 @@ export function recorderView(app: App): View {
   /* Input logging */
   const privState = h("p", { class: "priv-state" });
   const pauseKey = h("button", { class: "key wide pause", type: "button", "aria-pressed": "false" });
-  const hotkeyWarn = h("p", { class: "priv-warn", hidden: true });
+  // Made once, like the link under the uploads.
+  const hotkeyWarnText = h("span");
+  const hotkeyWarn = h("p", { class: "priv-warn", hidden: true }, hotkeyWarnText, h("button", { class: "link", type: "button", onclick: () => app.go("settings") }, "Choose another in Settings"));
+  const pauseLabel = h("span");
+  const pauseKbd = h("kbd", { hidden: true });
+  pauseKey.append(pauseLabel, pauseKbd);
   const privacy = h(
     "section",
     { class: "unit privacy", "aria-label": "Input logging" },
@@ -181,7 +198,8 @@ export function recorderView(app: App): View {
   recKey.addEventListener("click", async () => {
     if (busy) return;
     busy = true;
-    recKey.disabled = true;
+    // Not `disabled`: that would take the keyboard focus off the key.
+    recKey.setAttribute("aria-disabled", "true");
     // A stop wins in every state with a recording to end, also while one
     // is being saved; a start is only sent from idle (see transport.ts).
     const before = app.status.state;
@@ -198,7 +216,7 @@ export function recorderView(app: App): View {
       else app.fail(e);
     } finally {
       busy = false;
-      recKey.disabled = false;
+      recKey.removeAttribute("aria-disabled");
     }
   });
 
@@ -355,7 +373,9 @@ export function recorderView(app: App): View {
     );
     const note = uploadsNote(s);
     upNote.hidden = !note;
-    if (note) replace(upNote, `${note.text} `, note.enroll ? h("button", { class: "link", type: "button", onclick: () => app.go("enroll") }, "Enroll again") : null);
+    const noteText = note ? `${note.text} ` : "";
+    if (upNoteText.textContent !== noteText) upNoteText.textContent = noteText;
+    enrollAgain.hidden = !note?.enroll;
     // Nothing to pause without a server, or while the server refuses the device.
     upControl.hidden = !s.enrolled || s.uploads.needs_enrollment;
     const cap = meteredCapNote(s);
@@ -368,10 +388,15 @@ export function recorderView(app: App): View {
     const inputLine = inputLoggingLine(s.input_logging, recording, recording ? s.redaction : null);
     if (privState.textContent !== inputLine) privState.textContent = inputLine;
     pauseKey.setAttribute("aria-pressed", String(!s.input_logging));
-    // Advertise the shortcut only when it is registered and works.
-    replace(pauseKey, s.input_logging ? "Pause input logging" : "Resume input logging", s.hotkey_registered ? h("kbd", null, hotkey) : null);
+    // Advertise the shortcut only when it is registered and works. Text
+    // is only written on a change, so the focused key is left alone.
+    const pauseText = s.input_logging ? "Pause input logging" : "Resume input logging";
+    if (pauseLabel.textContent !== pauseText) pauseLabel.textContent = pauseText;
+    pauseKbd.hidden = !s.hotkey_registered;
+    if (pauseKbd.textContent !== hotkey) pauseKbd.textContent = hotkey;
     hotkeyWarn.hidden = s.hotkey_registered;
-    if (!s.hotkey_registered) replace(hotkeyWarn, `The shortcut ${hotkey} is not working: another app may already use it. `, h("button", { class: "link", type: "button", onclick: () => app.go("settings") }, "Choose another in Settings"));
+    const warnText = `The shortcut ${hotkey} is not working: another app may already use it. `;
+    if (!s.hotkey_registered && hotkeyWarnText.textContent !== warnText) hotkeyWarnText.textContent = warnText;
   };
 
   return {

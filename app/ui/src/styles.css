@@ -346,6 +346,13 @@ kbd {
   box-shadow: none;
   transform: translateY(1px);
 }
+/* Busy while a start or stop is sent: aria-disabled, not disabled, so
+   the key keeps the keyboard focus. */
+.rec-key[aria-disabled="true"],
+.link[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: progress;
+}
 .rec-lamp {
   width: 14px;
   height: 14px;
