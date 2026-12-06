@@ -171,8 +171,12 @@ recorder discarded `n` events). Anything else is `400 invalid`. See
 - Starting or resuming asks object storage for the multipart upload. If
   storage cannot be reached, does not answer in time or says it is
   unavailable, the answer is `503 unavailable` with a `Retry-After` header
-  (in seconds), never `500`: the request changed nothing, and the client tries
-  again later with the same body.
+  (in seconds), never `500`: the request changed nothing, and the client
+  tries again later with the same body. A misconfigured storage endpoint
+  (a host name that does not resolve, a wrong port) cannot be told apart
+  from one that is down and is answered the same; `GET /readyz` then
+  reports the bucket as unavailable, and the server's log names the
+  cause.
 
 ### `POST /v1/sessions/{session_id}/segments/{index}/complete`
 Body `{"upload_id": "...", "parts": [{"part_number": 1, "etag": "\"abc\""}]}`

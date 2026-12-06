@@ -199,14 +199,21 @@ pub struct StorageUnavailable;
 
 /// Whether a failed storage call may well succeed if repeated later: no
 /// connection, no answer in time, a broken answer, or a `5xx`/`SlowDown`
-/// from the service.
+/// from the service. `501 Not Implemented` is left out: the service does
+/// not support the call, and asking again changes nothing.
+///
+/// A connection that cannot be made counts as transient whatever the
+/// reason, so a misconfigured endpoint (a host name that does not
+/// resolve, a wrong port) is answered `503` too, never `500`. The log
+/// line of each such answer and `GET /readyz` show the cause.
 fn transient<E: ProvideErrorMetadata>(e: &SdkError<E, HttpResponse>) -> bool {
     match e {
         SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) | SdkError::ResponseError(_) => {
             true
         }
         SdkError::ServiceError(s) => {
-            s.raw().status().is_server_error()
+            let status = s.raw().status();
+            (status.is_server_error() && status.as_u16() != 501)
                 || matches!(
                     s.err().code(),
                     Some("SlowDown" | "ServiceUnavailable" | "InternalError")
