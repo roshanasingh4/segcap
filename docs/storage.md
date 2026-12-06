@@ -631,7 +631,13 @@ for as long as a step runs, and once more before each session and
 before each batch of objects. A step that takes longer than the lease
 (the final assessment of a long recording, a slow listing) and a
 deletion of any size therefore stay with the worker that is doing them
-(`a_step_that_takes_longer_than_the_lease_keeps_its_deletion`). When a worker dies, its lease runs
+(`a_step_that_takes_longer_than_the_lease_keeps_its_deletion`). One
+step runs for at most an hour: a step that hangs (a lock never let go,
+a storage call that never answers) is stopped there, the deletion is
+let go with the reason in `last_error`, and it is tried again after 30
+seconds, from where it got to
+(`a_step_that_hangs_is_stopped_at_the_step_limit_and_tried_again`).
+When a worker dies, its lease runs
 out and another worker starts where the row says the first one was:
 sessions whose rows are gone are skipped, sweeps list and delete what
 is there. A worker that comes back after its lease was taken over

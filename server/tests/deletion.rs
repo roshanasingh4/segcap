@@ -1278,6 +1278,72 @@ async fn a_step_that_takes_longer_than_the_lease_keeps_its_deletion() {
     srv.stop().await;
 }
 
+/// A step that hangs (here: the session's row is never let go) does not
+/// keep its deletion for ever by renewing its lease: past the step limit
+/// it is stopped, the deletion is let go with the reason, and a later
+/// step finishes the work once the row is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_that_hangs_is_stopped_at_the_step_limit_and_tried_again() {
+    let lease = Duration::from_millis(600);
+    let limit = Duration::from_secs(2);
+    let Some(srv) = TestServer::start_with(TestOptions {
+        deletion_lease: lease,
+        deletion_step_limit: limit,
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let admin = Api::new(&srv, ADMIN_TOKEN);
+    let (_, token) = enroll_earlier(&srv, "A").await;
+    let dev = Api::new(&srv, &token);
+    let sid = SessionId::new();
+    record(&dev, sid, ago(5), 16, 0, &[Input::Human]).await;
+    let (st, d) = ask(&admin, session_request(sid, false)).await;
+    assert_eq!(st, 202, "{d}");
+    let id = d["id"].as_i64().unwrap();
+
+    let mut holder = srv.state.db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(sid.0)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    assert!(deletion::run_one(&srv.state).await.unwrap());
+    assert!(started.elapsed() >= limit);
+    let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
+    assert_eq!(d["state"], "pending", "{d}");
+    assert!(
+        d["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("longer than"),
+        "{d}"
+    );
+    // Let go: no lease stands in the way of the next worker.
+    let (lease_left,): (Option<uuid::Uuid>,) =
+        sqlx::query_as("SELECT lease_token FROM deletions WHERE id = $1")
+            .bind(id)
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    assert!(lease_left.is_none());
+
+    holder.commit().await.unwrap();
+    sqlx::query("UPDATE deletions SET not_before = now() WHERE id = $1")
+        .bind(id)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    assert!(deletion::run_one(&srv.state).await.unwrap());
+    let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
+    assert_eq!(d["state"], "sweeping", "{d}");
+    assert_eq!(d["removed"]["sessions"], 1, "{d}");
+    srv.stop().await;
+}
+
 /// A worker keeps its lease for as long as it works and renews it; a
 /// worker whose lease ran out stops before it deletes anything more;
 /// and two workers at the same objects count each one once.

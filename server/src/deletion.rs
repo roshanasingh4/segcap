@@ -40,6 +40,14 @@ use uuid::Uuid;
 /// How long a worker may hold a deletion without renewing its lease
 /// before another takes it over (`Config::deletion_lease`).
 pub const LEASE: Duration = Duration::from_secs(600);
+/// The longest one step may run (`Config::deletion_step_limit`). The
+/// lease is renewed on a timer while a step runs, so a step that hangs
+/// (waiting on a lock that is never let go, a storage call that never
+/// answers) would otherwise keep its deletion for ever. Past the limit
+/// the step is dropped and tried again after [`RETRY_AFTER`], by any
+/// worker. Steps can be repeated and pick up where the last one got to,
+/// so a long deletion still finishes, one step at a time.
+pub const STEP_LIMIT: Duration = Duration::from_secs(3600);
 /// Allowance for clocks, on top of what [`sweep_wait`] derives.
 pub const SWEEP_MARGIN: Duration = Duration::from_secs(60);
 /// How often the rows step assesses a session again because more of it
@@ -823,14 +831,21 @@ async fn work_renewing(state: &AppState, job: &Job) -> anyhow::Result<()> {
         token: job.lease_token,
     };
     let every = (state.config.deletion_lease / 3).max(Duration::from_millis(50));
-    let step = work(state, job);
+    let limit = state.config.deletion_step_limit;
+    let step = tokio::time::timeout(limit, work(state, job));
     tokio::pin!(step);
     let mut ticker = tokio::time::interval(every);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await; // the first tick is immediate
     loop {
         tokio::select! {
-            r = &mut step => return r,
+            r = &mut step => {
+                return r.unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!(
+                        "the step ran longer than {limit:?} and was stopped; it is tried again"
+                    ))
+                })
+            }
             _ = ticker.tick() => match renew(state, &held).await {
                 Ok(true) => {}
                 Ok(false) => anyhow::bail!(

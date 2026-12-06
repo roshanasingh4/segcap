@@ -65,6 +65,8 @@ pub struct TestOptions {
     pub ledger: crate::ledger::LedgerConfig,
     /// How long a deletion worker's lease lasts between renewals.
     pub deletion_lease: Duration,
+    /// The longest one step of a deletion may run.
+    pub deletion_step_limit: Duration,
 }
 
 impl Default for TestOptions {
@@ -87,6 +89,7 @@ impl Default for TestOptions {
                 ..Default::default()
             },
             deletion_lease: crate::deletion::LEASE,
+            deletion_step_limit: crate::deletion::STEP_LIMIT,
         }
     }
 }
@@ -396,6 +399,7 @@ impl TestServer {
             // Tests run [`crate::deletion::run_until_idle`] themselves.
             deletion_worker: false,
             deletion_lease: opts.deletion_lease,
+            deletion_step_limit: opts.deletion_step_limit,
         };
         let state = AppState::new(config, db, opts.prober);
         state

@@ -41,6 +41,9 @@ pub struct Config {
     pub deletion_worker: bool,
     /// How long a deletion worker's lease lasts between renewals.
     pub deletion_lease: Duration,
+    /// The longest one step of a deletion may run
+    /// ([`crate::deletion::STEP_LIMIT`]).
+    pub deletion_step_limit: Duration,
 }
 
 /// What the storage job may do (`SEGCAP_STORAGE_JOB`).
@@ -654,6 +657,7 @@ impl Config {
                 Some(other) => bail!("SEGCAP_DELETION_WORKER must be on or off, got {other:?}"),
             },
             deletion_lease: crate::deletion::LEASE,
+            deletion_step_limit: crate::deletion::STEP_LIMIT,
             database_url: req("DATABASE_URL")?,
             s3: S3Config {
                 endpoint: opt("S3_ENDPOINT"),
