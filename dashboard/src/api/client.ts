@@ -1,4 +1,4 @@
-import type { ApiError, BlockedOn, Device, DeviceList, DeviceWatermark, Heartbeat, InputEvent, RefusedSegment, SegmentRow, SegmentState, SessionDetail, SessionState, SessionSummary, Watermark } from "./types";
+import type { ApiError, BlockedOn, Deletion, DeletionRequest, Device, DeviceLedger, LedgerEntry, LedgerList, LedgerSignal, SessionLedger, SessionLedgerDetail, DeviceList, DeviceWatermark, Heartbeat, InputEvent, RefusedSegment, SegmentRow, SegmentState, SessionDetail, SessionState, SessionSummary, Watermark } from "./types";
 
 export interface Api {
   readonly demo: boolean;
@@ -20,6 +20,17 @@ export interface Api {
    * devices than were read; the view has to say so too.
    */
   listDevices(): Promise<DeviceList>;
+  /** Sessions with their ledger, newest first: one page. */
+  listLedgerSessions(deviceId?: string): Promise<LedgerList<SessionLedger>>;
+  /** Devices with their ledger sums: one page. */
+  listLedgerDevices(): Promise<LedgerList<DeviceLedger>>;
+  /** One session's ledger, or null when it has none yet (or the server is older). */
+  getSessionLedger(id: string): Promise<SessionLedgerDetail | null>;
+  /**
+   * Ask for a deletion (or, with `dry_run`, for what it would cover).
+   * Takes the admin token for this one request; it is never stored.
+   */
+  requestDeletion(adminToken: string, req: DeletionRequest): Promise<Deletion>;
   /** Absolute playlist URL, or null when there is no real video (demo mode). */
   playlistUrl(d: SessionDetail): string | null;
   /** Bearer token for media requests made by hls.js. */
@@ -272,6 +283,91 @@ export function toDevice(w: Loose): Device {
   };
 }
 
+export function toSignal(w: Loose): LedgerSignal {
+  const spans: [number, number][] = [];
+  if (Array.isArray(w.spans)) {
+    for (const p of w.spans) {
+      if (Array.isArray(p) && typeof p[0] === "number" && typeof p[1] === "number" && p[1] > p[0]) spans.push([p[0], p[1]]);
+    }
+  }
+  return {
+    kind: str(w.kind, "unknown"),
+    rejects: w.rejects === true,
+    seconds: num(w.seconds),
+    spans,
+    spans_truncated: w.spans_truncated === true,
+    evidence: isObj(w.evidence) ? w.evidence : {},
+  };
+}
+
+export function toSessionLedger(w: Loose): SessionLedger {
+  const reasons: Record<string, number> = {};
+  if (isObj(w.rejected_by_reason)) {
+    for (const [k, v] of Object.entries(w.rejected_by_reason)) if (typeof v === "number" && v > 0) reasons[k] = v;
+  }
+  return {
+    session_id: str(w.session_id),
+    device_id: str(w.device_id),
+    started_at: str(w.started_at),
+    accepted_seconds: num(w.accepted_seconds),
+    adjusted_seconds: num(w.adjusted_seconds),
+    payable_seconds: num(w.payable_seconds, num(w.accepted_seconds) + num(w.adjusted_seconds)),
+    rejected_seconds: num(w.rejected_seconds),
+    rejected_by_reason: reasons,
+    pending_seconds: num(w.pending_seconds),
+    assessed_at: typeof w.assessed_at === "string" ? w.assessed_at : null,
+    deleted_at: typeof w.deleted_at === "string" ? w.deleted_at : null,
+    signals: objects(w.signals).map(toSignal),
+  };
+}
+
+export function toLedgerEntry(w: Loose): LedgerEntry {
+  return {
+    id: num(w.id),
+    seq: num(w.seq),
+    created_at: str(w.created_at),
+    kind: str(w.kind, "assessment"),
+    rule_version: num(w.rule_version),
+    accepted_delta_seconds: num(w.accepted_delta_seconds),
+    actor: typeof w.actor === "string" ? w.actor : null,
+    reason: typeof w.reason === "string" ? w.reason : null,
+  };
+}
+
+export function toDeviceLedger(w: Loose): DeviceLedger {
+  return {
+    device_id: str(w.device_id),
+    name: typeof w.name === "string" ? w.name : null,
+    sessions: num(w.sessions),
+    accepted_seconds: num(w.accepted_seconds),
+    adjusted_seconds: num(w.adjusted_seconds),
+    payable_seconds: num(w.payable_seconds, num(w.accepted_seconds) + num(w.adjusted_seconds)),
+    rejected_seconds: num(w.rejected_seconds),
+    pending_seconds: num(w.pending_seconds),
+    sessions_with_rejections: num(w.sessions_with_rejections),
+  };
+}
+
+export function toDeletion(w: Loose): Deletion {
+  const f = isObj(w.found) ? w.found : {};
+  return {
+    id: num(w.id),
+    scope: w.scope === "device" ? "device" : "session",
+    dry_run: w.dry_run === true,
+    state: str(w.state, "pending"),
+    found: {
+      sessions: num(f.sessions),
+      segments: num(f.segments),
+      stored_bytes: num(f.stored_bytes),
+      uploads_in_progress: num(f.uploads_in_progress),
+      ledger_payable_seconds: num(f.ledger_payable_seconds),
+    },
+  };
+}
+
+/** Rows per ledger view. */
+export const LEDGER_PAGE = 100;
+
 /** Rows per request of the paged segments route (the server's maximum). */
 export const SEGMENTS_PAGE = 1000;
 /** Devices per request of `GET /v1/devices` (the server's maximum). */
@@ -470,6 +566,52 @@ export class HttpApi implements Api {
       return { items: objects(r.devices).map(toDevice), next: typeof r.next_after === "string" && r.next_after ? r.next_after : null };
     });
     return { devices: all.items, truncated: all.truncated };
+  }
+
+  async listLedgerSessions(deviceId?: string): Promise<LedgerList<SessionLedger>> {
+    const device = deviceId ? `&device_id=${encodeURIComponent(deviceId)}` : "";
+    const r = await this.get<Loose>(`/v1/ledger/sessions?limit=${LEDGER_PAGE}${device}`);
+    return { items: objects(r.sessions).map(toSessionLedger), truncated: typeof r.next_cursor === "string" };
+  }
+
+  async listLedgerDevices(): Promise<LedgerList<DeviceLedger>> {
+    const r = await this.get<Loose>(`/v1/ledger/devices?limit=${LEDGER_PAGE}`);
+    return { items: objects(r.devices).map(toDeviceLedger), truncated: typeof r.next_after === "string" };
+  }
+
+  async getSessionLedger(id: string): Promise<SessionLedgerDetail | null> {
+    try {
+      const r = await this.get<Loose>(`/v1/ledger/sessions/${encodeURIComponent(id)}?limit=20`);
+      return { ...toSessionLedger(r), entry_list: objects(r.entry_list).map(toLedgerEntry) };
+    } catch (err) {
+      // Not assessed yet, or a server without a ledger.
+      if (err instanceof ApiFailure && err.status === 404) return null;
+      throw err;
+    }
+  }
+
+  async requestDeletion(adminToken: string, req: DeletionRequest): Promise<Deletion> {
+    let res: Response;
+    try {
+      res = await fetch(this.base + "/v1/admin/deletions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}`, Accept: "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify(req),
+      });
+    } catch {
+      throw new ApiFailure(0, "offline", `Could not reach the server at ${this.base || location.origin}.`);
+    }
+    let body: unknown = null;
+    try {
+      body = await res.json();
+    } catch {
+      /* non-JSON body */
+    }
+    if (!res.ok) {
+      const e = isObj(body) ? body : {};
+      throw new ApiFailure(res.status, str(e.error, "internal"), str(e.message, `${res.status} ${res.statusText}`));
+    }
+    return toDeletion(isObj(body) ? body : {});
   }
 
   /**

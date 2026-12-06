@@ -544,7 +544,8 @@ th.c-duration {
   grid-template-columns: minmax(0, 1fr) 320px;
   grid-template-areas:
     "stage facts"
-    "tl tl";
+    "tl tl"
+    "ledger ledger";
   background: var(--panel);
 }
 .stage {
@@ -836,6 +837,7 @@ th.c-duration {
     grid-template-areas:
       "stage"
       "tl"
+      "ledger"
       "facts";
   }
   .tl {
@@ -1023,4 +1025,199 @@ th.c-duration {
   .devices .c-version {
     font-size: var(--step-s);
   }
+}
+
+/* ---------- ledger ---------- */
+
+@media (max-width: 720px) {
+  .ledger-devices tr,
+  .ledger-sessions tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    padding: 12px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .ledger-devices td[data-label],
+  .ledger-sessions td[data-label] {
+    display: grid;
+    grid-template-columns: 9.5rem minmax(0, 1fr);
+    column-gap: var(--space-3);
+    text-align: left;
+    font-size: var(--step-s);
+  }
+  .ledger-devices td[data-label]::before,
+  .ledger-sessions td[data-label]::before {
+    content: attr(data-label);
+    color: var(--ink-muted);
+  }
+  .ledger-devices td[data-label] .small,
+  .ledger-sessions td[data-label] .small {
+    grid-column: 2;
+  }
+}
+
+.sw-rejected {
+  /* Time the ledger did not accept: hatched inside an ink outline. */
+  background: repeating-linear-gradient(-45deg, var(--ink) 0 1px, transparent 1px 4px);
+  box-shadow: inset 0 0 0 1px var(--ink);
+}
+.sw-evidence {
+  /* A signal that rejects nothing: an empty amber outline. */
+  box-shadow: inset 0 0 0 1px var(--amber);
+}
+.section-title {
+  font-size: var(--step-l);
+  font-stretch: var(--label-stretch);
+  font-weight: var(--label-weight);
+  margin: var(--space-5) 0 var(--space-3);
+}
+.ledger-devices td .small,
+.ledger-sessions td .small {
+  display: block;
+}
+.sig-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+.sig-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--step-s);
+  white-space: nowrap;
+}
+.ledger-foot {
+  max-width: 72ch;
+  margin-top: var(--space-4);
+}
+.ledger-panel {
+  grid-area: ledger;
+  padding: var(--space-4) var(--space-5) var(--space-5);
+  border-top: 1px solid var(--rule);
+  display: grid;
+  gap: var(--space-3);
+}
+.ledger-panel h2 {
+  font-size: var(--step-s);
+  font-stretch: var(--label-stretch);
+  font-weight: var(--label-weight);
+  color: var(--ink-muted);
+}
+.ledger-sums {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px var(--space-4);
+}
+.ledger-sums dt {
+  color: var(--ink-muted);
+  font-size: var(--step-s);
+  font-stretch: var(--label-stretch);
+  font-weight: var(--label-weight);
+}
+.ledger-sums dd {
+  margin: 0;
+}
+.signals,
+.entries {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: var(--space-3);
+}
+.entries {
+  gap: 2px;
+  font-size: var(--step-s);
+}
+.signal {
+  display: grid;
+  grid-template-columns: 10px 1fr;
+  gap: var(--space-3);
+  align-items: start;
+  max-width: 90ch;
+}
+.signal .sw {
+  margin-top: 4px;
+}
+.signal-name {
+  margin: 0;
+  font-size: var(--step-m);
+  font-weight: 620;
+}
+.signal p {
+  margin: 2px 0 0;
+}
+.signal-spans {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.span-key {
+  min-height: 26px;
+  padding: 0 8px;
+  font-size: var(--step-xs);
+}
+.ledger-actions {
+  margin-top: var(--space-2);
+}
+
+/* ---------- dialog ---------- */
+
+.dialog {
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r-key);
+  background: var(--panel);
+  color: var(--ink);
+  padding: var(--space-5);
+  width: min(520px, calc(100vw - 2 * var(--space-4)));
+}
+.dialog::backdrop {
+  background: rgb(0 0 0 / 0.45);
+}
+.dialog-form {
+  display: grid;
+  gap: var(--space-3);
+}
+.dialog-title {
+  font-size: var(--step-l);
+  font-stretch: var(--title-stretch);
+  font-weight: var(--title-weight);
+}
+.dialog-row {
+  display: grid;
+  gap: 4px;
+}
+.dialog-row .field {
+  width: 100%;
+}
+.dialog-actions {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.dialog-preview {
+  display: grid;
+  gap: var(--space-3);
+  border-top: 1px solid var(--rule);
+  padding-top: var(--space-3);
+}
+.dialog-preview ul {
+  margin: 0;
+  padding-left: 18px;
+}
+.dialog-status {
+  min-height: 1.45em;
+  color: var(--ink-muted);
+}
+.key.solid {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--rack);
+}
+.key:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }

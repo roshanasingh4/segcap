@@ -9,6 +9,7 @@ import { h, replace, svg } from "./dom";
 import { MARK_SVG } from "./mark";
 import { mountAuth } from "./views/auth";
 import { mountDevices } from "./views/devices";
+import { mountLedger } from "./views/ledger";
 import { mountSession } from "./views/session";
 import { mountSessions } from "./views/sessions";
 
@@ -30,7 +31,7 @@ function navLink(href: string, label: string) {
   return h("a", { class: "nav-link", href }, label);
 }
 
-const nav = h("nav", { class: "nav", "aria-label": "Primary" }, navLink("#/", "Sessions"), navLink("#/devices", "Devices"));
+const nav = h("nav", { class: "nav", "aria-label": "Primary" }, navLink("#/", "Sessions"), navLink("#/devices", "Devices"), navLink("#/ledger", "Ledger"));
 
 const status = h("div", { class: "shell-status" });
 if (demo) {
@@ -101,6 +102,7 @@ function route(): void {
   const session = hash.match(/^\/s\/([0-9a-fA-F-]{8,})$/);
   if (session) cleanup = mountSession(main, ctx, session[1], new URLSearchParams(query));
   else if (hash.startsWith("/devices")) cleanup = mountDevices(main, ctx);
+  else if (hash.startsWith("/ledger")) cleanup = mountLedger(main, ctx, new URLSearchParams(query));
   else cleanup = mountSessions(main, ctx);
 }
 

@@ -43,6 +43,12 @@ export interface TimelineData {
   processed: { t: Hns; label: string } | null;
   fps: number;
   segmentTarget: Hns;
+  /**
+   * Stretches the ledger has a signal for. Rejected time is drawn
+   * hatched in an outline, evidence-only stretches as an empty outline.
+   * The lane is there only when there is something to show.
+   */
+  ledger?: { start: Hns; end: Hns; kind: string; rejects: boolean }[];
 }
 
 export interface TimelineOptions {
@@ -70,6 +76,7 @@ interface Layout {
   seg: [number, number];
   input: [number, number];
   app: [number, number];
+  ledger: [number, number] | null;
 }
 
 const toneColor = (P: Palette, tone: CellTone): string => (tone === "cobalt" ? P.cobalt : tone === "faint" ? P.faint : P.ink);
@@ -197,6 +204,8 @@ export class Timeline {
 
   setData(d: TimelineData): void {
     const prevEnd = this.data?.end ?? 0;
+    // The ledger lane comes and goes with its data.
+    if (!!this.data?.ledger?.length !== !!d.ledger?.length) this.layout = null;
     this.data = d;
     this.byIndex = new Map(d.segments.map((s) => [s.index, s]));
     this.dataVersion++;
@@ -242,6 +251,8 @@ export class Timeline {
       item("recovered", "Recovered after crash"),
       item("processed", "Processed through here"),
       item("rec", "Recording"),
+      item("rejected", "Not accepted by the ledger"),
+      item("evidence", "Ledger signal, time accepted"),
     );
   }
 
@@ -259,6 +270,8 @@ export class Timeline {
     // The mark is only worth a legend entry while something is still behind it.
     if (d.processed && d.processed.t < known) present.add("processed");
     present.add("verified");
+    if (d.ledger?.some((m) => m.rejects)) present.add("rejected");
+    if (d.ledger?.some((m) => !m.rejects)) present.add("evidence");
     for (const li of this.el.querySelectorAll<HTMLElement>(".tl-legend li")) li.hidden = !present.has(li.dataset.k ?? "");
     const lost = d.segments.filter((s) => s.state === "lost");
     const lostTime = lost.reduce((a, s) => a + s.duration_hns, 0);
@@ -323,8 +336,13 @@ export class Timeline {
     const input = lane(narrow ? 40 : 48);
     y += 8;
     const app = lane(22);
+    let ledger: [number, number] | null = null;
+    if (this.data?.ledger?.length) {
+      y += 8;
+      ledger = lane(14);
+    }
     y += 4;
-    return { width, height: y, gutter, plotX: gutter, plotW: Math.max(10, width - gutter - 2), narrow, ruler, seg, input, app };
+    return { width, height: y, gutter, plotX: gutter, plotW: Math.max(10, width - gutter - 2), narrow, ruler, seg, input, app, ledger };
   }
 
   private readPalette(): Palette {
@@ -391,11 +409,12 @@ export class Timeline {
     this.drawSegments(c, L, P, d);
     this.drawInput(c, L, P);
     this.drawApps(c, L, P);
+    this.drawLedger(c, L, P, d);
     this.drawMarkers(c, L, P, d);
     this.drawPlayhead(c, L, P);
     if (this.hoverX !== null && !this.scrubbing) {
       c.fillStyle = P.faint;
-      c.fillRect(Math.round(this.hoverX), L.seg[0], 1, L.app[1] - L.seg[0]);
+      c.fillRect(Math.round(this.hoverX), L.seg[0], 1, (L.ledger ?? L.app)[1] - L.seg[0]);
     }
     c.restore();
     this.requestVisibleEvents(d);
@@ -411,6 +430,7 @@ export class Timeline {
       ["Input", L.input],
       ["Focused app", L.app],
     ];
+    if (L.ledger) labels.push(["Ledger", L.ledger]);
     c.fillStyle = P.muted;
     c.textBaseline = "middle";
     (c as CanvasRenderingContext2D & { fontStretch?: string }).fontStretch = "condensed";
@@ -657,6 +677,21 @@ export class Timeline {
         c.fillText(label, vx, (y0 + y1) / 2 + 0.5);
         c.restore();
       }
+    }
+  }
+
+  /** Signal stretches: hatched in an outline when rejected, an empty outline when evidence only. */
+  private drawLedger(c: CanvasRenderingContext2D, L: Layout, P: Palette, d: TimelineData) {
+    if (!L.ledger || !d.ledger) return;
+    const [y0, y1] = L.ledger;
+    for (const m of d.ledger) {
+      const xa = Math.round(this.x(m.start));
+      const xb = Math.max(xa + 2, Math.round(this.x(m.end)));
+      if (xb < L.plotX || xa > L.plotX + L.plotW) continue;
+      if (m.rejects) this.hatch(c, xa, y0, xb - xa, y1 - y0, P.ink);
+      c.strokeStyle = m.rejects ? P.ink : P.amber;
+      c.lineWidth = 1;
+      c.strokeRect(xa + 0.5, y0 + 0.5, xb - xa - 1, y1 - y0 - 1);
     }
   }
 

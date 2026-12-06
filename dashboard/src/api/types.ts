@@ -287,3 +287,94 @@ export interface ApiError {
   error: string;
   message: string;
 }
+
+/** One thing the ledger saw in a session, with the numbers behind it. */
+export interface LedgerSignal {
+  kind: string;
+  /** True when time was rejected for it; otherwise it is evidence only. */
+  rejects: boolean;
+  seconds: number;
+  /** `[start, end]` in seconds of session time. */
+  spans: [number, number][];
+  spans_truncated: boolean;
+  evidence: Record<string, unknown>;
+}
+
+/** Where one session stands in the ledger (`GET /v1/ledger/sessions`). */
+export interface SessionLedger {
+  session_id: string;
+  device_id: string;
+  started_at: string;
+  accepted_seconds: number;
+  adjusted_seconds: number;
+  /** Accepted plus adjustments: what the session counts for. */
+  payable_seconds: number;
+  rejected_seconds: number;
+  rejected_by_reason: Record<string, number>;
+  pending_seconds: number;
+  assessed_at: string | null;
+  deleted_at: string | null;
+  signals: LedgerSignal[];
+}
+
+export interface LedgerEntry {
+  id: number;
+  seq: number;
+  created_at: string;
+  kind: "assessment" | "adjustment" | "deletion" | string;
+  rule_version: number;
+  accepted_delta_seconds: number;
+  actor: string | null;
+  reason: string | null;
+}
+
+export interface SessionLedgerDetail extends SessionLedger {
+  /** Newest first. */
+  entry_list: LedgerEntry[];
+}
+
+/** One device's sums over its sessions (`GET /v1/ledger/devices`). */
+export interface DeviceLedger {
+  device_id: string;
+  /** null when the device no longer exists. */
+  name: string | null;
+  sessions: number;
+  accepted_seconds: number;
+  adjusted_seconds: number;
+  payable_seconds: number;
+  rejected_seconds: number;
+  pending_seconds: number;
+  sessions_with_rejections: number;
+}
+
+export interface LedgerList<T> {
+  items: T[];
+  /** True when the server has more than one view loads. */
+  truncated: boolean;
+}
+
+/** What a deletion covers, counted when it was asked for. */
+export interface DeletionFound {
+  sessions: number;
+  segments: number;
+  stored_bytes: number;
+  uploads_in_progress: number;
+  ledger_payable_seconds: number;
+}
+
+export interface Deletion {
+  id: number;
+  scope: "session" | "device";
+  dry_run: boolean;
+  state: "preview" | "pending" | "sweeping" | "completed" | string;
+  found: DeletionFound;
+}
+
+export interface DeletionRequest {
+  scope: "session" | "device";
+  session_id?: string;
+  device_id?: string;
+  actor: string;
+  reason: string;
+  dry_run: boolean;
+}

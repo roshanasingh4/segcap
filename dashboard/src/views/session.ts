@@ -1,8 +1,10 @@
-import { HNS_PER_SEC, type ClientEvent, type Hns, type SessionDetail, type Watermark } from "../api/types";
+import { HNS_PER_SEC, type ClientEvent, type Hns, type SessionDetail, type SessionLedgerDetail, type Watermark } from "../api/types";
+import { openDeleteDialog } from "../components/deleteDialog";
 import { DemoPlayer, HlsPlayer, type Player } from "../components/player";
 import { Timeline } from "../components/timeline";
 import { h, replace } from "../dom";
 import { formatAgo, formatBytes, formatDateTime, formatEventTime, formatPercent } from "../lib/format";
+import { formatSpan, ledgerMarks, signalLabel, signalSentence } from "../lib/ledger";
 import { CELL_STYLES, countSegments, eventLabel, eventSegment, eventsIssues, markers, segmentsEnd, videoExpired } from "../lib/segments";
 import { buildMediaMap, formatClock, formatDuration, formatTimecode, liveElapsed, normalizeSegments, resolveSeek, type MediaMap } from "../lib/time";
 import { processedLine, watermarkFromSegments, watermarkTime } from "../lib/watermark";
@@ -92,6 +94,8 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
   const muteBtn = h("button", { class: "key quiet", type: "button", hidden: true }, "Mute");
   const fullBtn = h("button", { class: "key quiet", type: "button" }, "Full screen");
   const facts = h("aside", { class: "facts", "aria-label": "Session facts" });
+  const ledgerPanel = h("section", { class: "ledger-panel", "aria-label": "Ledger" });
+  let ledger: SessionLedgerDetail | null = null;
   const titleEl = h("h1", { class: "title" });
   const metaEl = h("div", { class: "session-meta" });
 
@@ -217,6 +221,7 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
         ),
         facts,
         timeline.el,
+        ledgerPanel,
       ),
     );
   };
@@ -254,7 +259,9 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
       processed: { t: watermarkTime(w, segments), label: processedLine(w, lastIndex(d, w)) },
       fps: d.meta.fps,
       segmentTarget: d.meta.segment_target_hns,
+      ledger: ledger ? ledgerMarks(ledger.signals) : [],
     });
+    renderLedger(d);
 
     if (!started) {
       started = true;
@@ -262,6 +269,88 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
       seek(Math.min(t, map.playableEnd));
     }
     renderFacts(d, segments, w);
+  };
+
+  const renderLedger = (d: SessionDetail) => {
+    const l = ledger;
+    const remove = ctx.api.demo
+      ? null
+      : h(
+          "button",
+          {
+            class: "key quiet",
+            type: "button",
+            onclick: () => openDeleteDialog(ctx.api, { scope: "session", id: d.meta.session_id, name: `on ${d.meta.device_name}, started ${formatDateTime(d.meta.started_at)}` }),
+          },
+          "Delete session",
+        );
+    if (!l) {
+      replace(
+        ledgerPanel,
+        h("h2", null, "Ledger"),
+        h("p", { class: "muted" }, "Not assessed yet. A session enters the ledger once its first segments are verified, usually within two minutes."),
+        remove ? h("div", { class: "ledger-actions" }, remove) : null,
+      );
+      return;
+    }
+    const reasons = Object.entries(l.rejected_by_reason).sort((a, b) => b[1] - a[1]);
+    const span = (a: number, b: number) =>
+      h("button", { class: "key quiet span-key tc", type: "button", onclick: () => seek(Math.round(a * SEC)), "aria-label": `Go to ${formatClock(a * SEC)}` }, `${formatClock(a * SEC)} to ${formatClock(b * SEC)}`);
+    const MAX_SPANS = 6;
+    replace(
+      ledgerPanel,
+      h("h2", null, "Ledger"),
+      h(
+        "dl",
+        { class: "ledger-sums" },
+        fact("Accepted", formatSpan(l.payable_seconds), "num"),
+        l.adjusted_seconds ? fact("Of which adjusted by hand", formatSpan(l.adjusted_seconds), "num") : null,
+        fact("Not accepted", reasons.length ? reasons.map(([k, v]) => `${signalLabel(k)} ${formatSpan(v)}`).join(", ") : "Nothing", "num"),
+        fact("Pending", l.pending_seconds > 0 ? `${formatSpan(l.pending_seconds)} uploaded, not final yet` : "Nothing", "num"),
+        l.assessed_at ? fact("Assessed", formatAgo(l.assessed_at)) : null,
+      ),
+      l.signals.length
+        ? h(
+            "ul",
+            { class: "signals" },
+            l.signals.map((g) =>
+              h(
+                "li",
+                { class: "signal" },
+                h("span", { class: `sw ${g.rejects ? "sw-rejected" : "sw-evidence"}`, "aria-hidden": "true" }),
+                h(
+                  "div",
+                  null,
+                  h("h3", { class: "signal-name" }, signalLabel(g.kind), g.rejects ? null : h("span", { class: "muted" }, " (evidence only)")),
+                  h("p", null, signalSentence(g)),
+                  g.spans.length
+                    ? h("p", { class: "signal-spans" }, g.spans.slice(0, MAX_SPANS).map(([a, b]) => span(a, b)), g.spans.length > MAX_SPANS || g.spans_truncated ? h("span", { class: "muted small" }, "and more, marked on the timeline") : null)
+                    : null,
+                ),
+              ),
+            ),
+          )
+        : h("p", { class: "muted" }, l.deleted_at ? "This session's data was deleted; its totals are kept." : "No signals. Every assessed second was accepted."),
+      l.entry_list.length
+        ? h(
+            "ol",
+            { class: "entries", "aria-label": "Ledger entries, newest first" },
+            l.entry_list.slice(0, 5).map((e) =>
+              h(
+                "li",
+                null,
+                h("span", { class: "num muted" }, formatDateTime(e.created_at)),
+                " ",
+                e.kind === "adjustment" ? "Adjusted by hand" : e.kind === "deletion" ? "Data deleted" : "Assessed",
+                e.kind === "deletion" ? "" : `: ${e.accepted_delta_seconds >= 0 ? "+" : ""}${formatSpan(e.accepted_delta_seconds)}`,
+                e.actor ? h("span", { class: "muted" }, ` by ${e.actor}${e.reason ? `, "${e.reason}"` : ""}`) : null,
+              ),
+            ),
+          )
+        : null,
+      h("p", { class: "muted small" }, "A signal is a measurement with its numbers, for a person to weigh. It does not say why something happened."),
+      remove ? h("div", { class: "ledger-actions" }, remove) : null,
+    );
   };
 
   const renderFacts = (d: SessionDetail, segments: ReturnType<typeof normalizeSegments>, w: Watermark) => {
@@ -365,12 +454,14 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
       try {
         // The watermark is an extra: if it cannot be had (an older server,
         // a hiccup), it is worked out from the segment list instead.
-        const [d, served] = await Promise.all([ctx.api.getSession(id), ctx.api.getWatermark(id).catch(() => null)]);
+        // The ledger is an extra too: without it the panel says so.
+        const [d, served, l] = await Promise.all([ctx.api.getSession(id), ctx.api.getWatermark(id).catch(() => null), ctx.api.getSessionLedger(id).catch(() => null)]);
         if (disposed) return;
+        ledger = l;
         const w = served ?? watermarkFromSegments(d, d.segments, d.state === "recording" ? null : (d.segment_count ?? null));
         if (!timeline) build(d);
         // Skip the redraw when nothing changed, except to advance a live tail.
-        const sig = sessionSignature(d, w);
+        const sig = `${sessionSignature(d, w)}|${l?.assessed_at ?? ""}|${l?.entry_list.length ?? 0}|${l?.payable_seconds ?? ""}`;
         if (sig === signature && d.state !== "recording") return;
         signature = sig;
         update(d, w);

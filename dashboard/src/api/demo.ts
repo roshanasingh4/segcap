@@ -13,7 +13,13 @@ import { toDetail, toDevice, toSummary, type Api } from "./client";
 import {
   HNS_PER_SEC,
   type ClientEvent,
+  type Deletion,
+  type DeviceLedger,
   type DeviceList,
+  type LedgerList,
+  type LedgerSignal,
+  type SessionLedger,
+  type SessionLedgerDetail,
   type Hns,
   type InputEvent,
   type SegmentRow,
@@ -424,6 +430,77 @@ export class DemoApi implements Api {
       this.schedules.set(id, sched);
     }
     return eventsFor(s, seg, sched);
+  }
+
+  private ledgerOf(s: DemoSession, now: number): SessionLedgerDetail {
+    const segs = segmentsFor(s, now).filter((x) => x.state === "verified");
+    const total = segs.reduce((a, x) => a + x.duration_hns, 0) / HNS_PER_SEC;
+    // A sample: one idle stretch in every session long enough to hold it,
+    // and a short burst of injected input in the second device's.
+    const signals: LedgerSignal[] = [];
+    const rejected: Record<string, number> = {};
+    if (total > 900) {
+      const a = Math.round(total * 0.4);
+      rejected.idle = 184;
+      signals.push({ kind: "idle", rejects: true, seconds: 184, spans: [[a, a + 184]], spans_truncated: false, evidence: { stretches: 1, longest_seconds: 184, allowed_seconds: 120 } });
+    }
+    if (s.deviceId === DEVICE_COLOR && total > 300) {
+      rejected.injected = 60;
+      signals.push({ kind: "injected", rejects: true, seconds: 60, spans: [[120, 180]], spans_truncated: false, evidence: { injected_events: 48, of_events: 52, windows: 1 } });
+    }
+    const rejectedTotal = Object.values(rejected).reduce((a, v) => a + v, 0);
+    const accepted = Math.max(0, Math.round(total - rejectedTotal));
+    return {
+      session_id: s.meta.session_id,
+      device_id: s.deviceId,
+      started_at: s.meta.started_at,
+      accepted_seconds: accepted,
+      adjusted_seconds: 0,
+      payable_seconds: accepted,
+      rejected_seconds: rejectedTotal,
+      rejected_by_reason: rejected,
+      pending_seconds: s.state === "recording" ? 8 : 0,
+      assessed_at: new Date(now - 40_000).toISOString(),
+      deleted_at: null,
+      signals,
+      entry_list: [{ id: 1, seq: 1, created_at: new Date(now - 40_000).toISOString(), kind: "assessment", rule_version: 1, accepted_delta_seconds: accepted, actor: null, reason: null }],
+    };
+  }
+
+  async listLedgerSessions(deviceId?: string): Promise<LedgerList<SessionLedger>> {
+    await delay(100);
+    const now = Date.now();
+    const items = this.sessions()
+      .filter((s) => !deviceId || s.deviceId === deviceId)
+      .map((s) => this.ledgerOf(s, now));
+    return { items, truncated: false };
+  }
+
+  async listLedgerDevices(): Promise<LedgerList<DeviceLedger>> {
+    await delay(100);
+    const now = Date.now();
+    const by = new Map<string, DeviceLedger>();
+    for (const s of this.sessions()) {
+      const l = this.ledgerOf(s, now);
+      const d = by.get(s.deviceId) ?? { device_id: s.deviceId, name: s.meta.device_name, sessions: 0, accepted_seconds: 0, adjusted_seconds: 0, payable_seconds: 0, rejected_seconds: 0, pending_seconds: 0, sessions_with_rejections: 0 };
+      d.sessions += 1;
+      d.accepted_seconds += l.accepted_seconds;
+      d.payable_seconds += l.payable_seconds;
+      d.rejected_seconds += l.rejected_seconds;
+      d.pending_seconds += l.pending_seconds;
+      if (l.rejected_seconds > 0) d.sessions_with_rejections += 1;
+      by.set(s.deviceId, d);
+    }
+    return { items: [...by.values()], truncated: false };
+  }
+
+  async getSessionLedger(id: string): Promise<SessionLedgerDetail | null> {
+    await delay(80);
+    return this.ledgerOf(this.find(id), Date.now());
+  }
+
+  async requestDeletion(): Promise<Deletion> {
+    throw new Error("Sample data cannot be deleted.");
   }
 
   async listDevices(): Promise<DeviceList> {
