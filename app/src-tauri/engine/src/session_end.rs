@@ -38,6 +38,18 @@
 //! on the disk waits again. If that does not work the user is told; the
 //! intent to record stands, and the next launch tries again.
 //!
+//! When the end is called off while the seal is still running, the
+//! driver waits for the seal on the window's thread, for at most
+//! [`SEAL_TIMEOUT`] and a second, before it starts anything again. A new
+//! question from Windows in that time is answered only after the wait
+//! (the window looks busy to Windows meanwhile, and the shutdown screen
+//! offers to end it). This is kept on purpose: done on another thread,
+//! the end of that wait would race with the new question over the exit
+//! gate and could open it again under a seal that has just begun. It
+//! only happens when a seal is still running after the question's own
+//! wait ([`SessionEndLimits::query_wait`]), which takes a seal that is
+//! held up (a stuck device, a disk that does not answer).
+//!
 //! Windows answers the question with "it ends now" or "called off". If
 //! neither arrives within [`SessionEndLimits::answer_wait`], the end
 //! counts as called off, so that recording is not refused for the rest
@@ -262,7 +274,9 @@ impl SessionEnd {
             return;
         }
         // A seal cannot be taken back: it is let finish, then what it
-        // ended is started again.
+        // ended is started again. Waited for on this thread, which
+        // holds up the window's messages meanwhile: see the module
+        // documentation for why.
         let done = self.wait(SEAL_TIMEOUT + Duration::from_secs(1));
         self.gate.end_session_end();
         let sealed = self.sealed.take();

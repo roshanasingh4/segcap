@@ -282,6 +282,11 @@ A hidden top-level window receives `WM_QUERYENDSESSION` and
    recovery, exactly as after a power loss.
 
 If the shutdown is called off, recording starts again in a new session.
+If the seal is still running at that moment, the hidden window's thread
+waits for it (at most 16 s) before starting anything, and a new shutdown
+asked for in that time is answered after the wait. That keeps the exit
+gate from being opened again under a seal that has just begun; it only
+happens with a seal that is held up.
 If Windows never answers its own question, the end counts as called off
 after 45 s. The intent to record is kept through a shutdown, so with the
 consent above the next launch goes on recording. The same two messages
