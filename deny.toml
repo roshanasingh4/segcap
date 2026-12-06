@@ -36,18 +36,6 @@ version = 2
 yanked = "deny"
 unmaintained = "all"
 ignore = [
-    # SQLite before 3.54 can return stale page-cache bytes when it opens a
-    # database together with a crafted -wal file of another page size.
-    # The only SQLite database is the recorder's journal, which it creates
-    # itself in the user's own data directory: whoever can plant a crafted
-    # -wal file there already runs as that user. The fix is rusqlite 0.41
-    # (libsqlite3-sys 0.39). Cargo allows one `links = "sqlite3"` crate per
-    # lockfile, and sqlx 0.8 pins libsqlite3-sys 0.30 through its optional
-    # SQLite driver; sqlx 0.9 exists (0.9.1 accepts libsqlite3-sys up to
-    # 0.40, which resolves to 0.39.1 next to rusqlite 0.41). What remains
-    # is moving server/ to sqlx 0.9: about 36 dynamic SQL strings that need
-    # its audit wrapper, and 4 borrow errors. Remove this entry with it.
-    { id = "RUSTSEC-2026-0459", reason = "journal is written only by the recorder in the user's own data directory; fix needs server/ on sqlx 0.9" },
     # chrono is unmaintained, with no safe upgrade. It is used for
     # timestamps in the server and through sqlx's chrono feature; moving
     # to jiff or time is a change of its own.
