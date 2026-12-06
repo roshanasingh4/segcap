@@ -30,6 +30,8 @@ pub struct Api {
     pub http: reqwest::Client,
     pub base: String,
     pub token: String,
+    /// The server's database, for waits on what the API does not show.
+    pub db: sqlx::PgPool,
 }
 
 impl Api {
@@ -42,6 +44,7 @@ impl Api {
                 .unwrap(),
             base: srv.base_url.clone(),
             token: token.to_owned(),
+            db: srv.state.db.clone(),
         }
     }
 
@@ -384,7 +387,33 @@ pub async fn record(
         );
         dev.upload(&data, &info, &events).await;
         wait_state(dev, sid, index, "verified").await;
+        wait_verifier_done(dev, sid, index).await;
     }
+}
+
+/// Wait until the verification job of a segment is over. The segment is
+/// `verified` from the commit of the verdict on; the job then deletes the
+/// uploaded originals and stale copies (`server/src/verify.rs`, step 5),
+/// so storage settles only when the job's row is gone.
+pub async fn wait_verifier_done(api: &Api, sid: SessionId, index: u32) {
+    for _ in 0..200 {
+        let left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs
+              WHERE kind = $1 AND payload->>'session_id' = $2
+                AND (payload->>'index')::int = $3",
+        )
+        .bind(segcap_server::jobs::KIND_VERIFY_SEGMENT)
+        .bind(sid.to_string())
+        .bind(index as i32)
+        .fetch_one(&api.db)
+        .await
+        .unwrap();
+        if left == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the verification job of segment {index} never ended");
 }
 
 /// End a session that holds `segments` segments.
