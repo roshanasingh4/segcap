@@ -226,6 +226,28 @@ async fn enrolling_again_with_the_installation_secret_keeps_the_device() {
         .await;
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
     assert_eq!(new.post("/v1/heartbeat", json!({})).await.0, 204);
+
+    // Once the device's rows are gone the conflict is over, though the
+    // deletion is still sweeping: the same secret makes a new device.
+    let deletion = d["id"].as_i64().unwrap();
+    segcap_server::deletion::rows_step(&srv.state, deletion)
+        .await
+        .unwrap();
+    let state: String = sqlx::query_scalar("SELECT state FROM deletions WHERE id = $1")
+        .bind(deletion)
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(state, "sweeping");
+    let (st, v) = enroll
+        .post(
+            "/v1/devices",
+            json!({"name": "DESK", "os_version": "11", "installation_secret": secret}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    assert_eq!(v["reenrolled"], false, "{v}");
+    assert_ne!(v["device_id"].as_str().unwrap(), id, "{v}");
     srv.stop().await;
 }
 

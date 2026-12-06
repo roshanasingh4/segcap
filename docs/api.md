@@ -78,11 +78,15 @@ working at once. The device keeps its sessions, its remote
 configuration (a kill switch included), its ledger and its enrolment
 time. Without a secret, or with another one, an enrolment is a new
 device, as before. From the moment a deletion of the device's data is
-requested (not a dry run) until it is done, the answer is
-`409 conflict`; an enrolment that races the deletion's lock-out of the
-device waits for it and then answers `409` too, so it never hands out a
-token that works for a device being deleted. Once the deletion is done
-the device is gone, and the same secret enrols a new device.
+requested (not a dry run) until the device's rows are removed (the end
+of the deletion's first step, when its state becomes `sweeping`), the
+answer is `409 conflict`; an enrolment that races the deletion's
+lock-out of the device waits for it and then answers `409` too, so it
+never hands out a token that works for a device being deleted. Once
+the rows are removed the device is gone: the same secret then enrols a
+new device (`201`, a new `device_id`), also while the deleted
+sessions' objects are still being swept, which touches only those
+sessions' keys.
 
 Whoever holds the enrolment key and an installation's secret can take
 over that device id (the old token stops working), so the secret is
@@ -104,7 +108,7 @@ the client, when it is done:
    same device, new token) as success, and replace the stored device id
    and token with the answer.
 4. On `409 conflict`, do not retry until an administrator says the
-   deletion is done.
+   device's data is deleted; enrolling then makes a new device.
 
 ### `PUT /v1/sessions/{session_id}`
 Idempotent register. Body: `SessionMeta` (see `crates/segcap-core/src/model.rs`).
