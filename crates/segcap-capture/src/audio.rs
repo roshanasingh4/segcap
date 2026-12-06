@@ -634,15 +634,18 @@ impl AudioWriter {
     }
 
     /// No audio is flowing, or the timeline fell behind: extend it with
-    /// silence towards `t`, by one bounded step at most. Returns how far
-    /// the timeline still is from `t` afterwards (zero or less: there).
-    pub fn catch_up_step(&mut self, t: Hns) -> Hns {
+    /// silence towards `t`, by one bounded step at most. Returns how many
+    /// whole frames the timeline still lacks to reach `t` afterwards (zero:
+    /// there). Counted in frames, not as a time: a timeline that holds
+    /// every frame up to `t` sits up to a fraction of a frame before it,
+    /// and that is not behind.
+    pub fn catch_up_step(&mut self, t: Hns) -> u64 {
         let step = hns_to_frames(AUDIO_CATCH_UP_STEP, OUT_RATE);
         let n = self.timeline.fill_toward(t, step);
         if n > 0 {
             self.push_silence(n);
         }
-        self.timeline.gap_to(t)
+        self.timeline.frames_short_of(t)
     }
 
     /// Pad to the stop instant, unless that is further away than a final

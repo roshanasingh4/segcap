@@ -1569,7 +1569,10 @@ fn field_allowed(
         ("redaction_started", "continued") => v.is_boolean(),
         ("video_gap", "dropped_frames") => v.is_u64(),
         ("video_gap", "cause") => {
-            matches!(v.as_str(), Some("writer_backpressure" | "capture_stalled"))
+            matches!(
+                v.as_str(),
+                Some("writer_backpressure" | "capture_stalled" | "encoder_dropped")
+            )
         }
         ("display_geometry", "monitor_rect" | "content_rect") => keep_rect(v, dropped),
         (
@@ -3712,6 +3715,11 @@ mod tests {
             (
                 r#"{"t_hns":1,"type":"video_gap","start_hns":1,"duration_hns":5,"dropped_frames":2,"cause":"capture_stalled"}"#,
                 r#""type":"video_gap","cause":"capture_stalled","dropped_frames":2,"duration_hns":5,"start_hns":1"#,
+                0,
+            ),
+            (
+                r#"{"t_hns":1,"type":"video_gap","start_hns":1,"duration_hns":5,"dropped_frames":2,"cause":"encoder_dropped"}"#,
+                r#""type":"video_gap","cause":"encoder_dropped","dropped_frames":2,"duration_hns":5,"start_hns":1"#,
                 0,
             ),
             (

@@ -7,7 +7,10 @@ is in [api.md](api.md).
 ## What a session contains
 
 - One monitor, as H.264 video at a constant frame rate, upright, at the
-  monitor's native size (even dimensions). Monitors larger than 4096x2304
+  monitor's native size (even dimensions). Every frame slot gets a frame;
+  a screen that did not change repeats the previous one. A slot that
+  ends up without a frame of its own is a hole and is declared (see "Gaps
+  in the video"). Monitors larger than 4096x2304
   are scaled down to fit (aspect preserved); an explicit output size
   overrides this.
 - An AAC audio track with the system's default output device (WASAPI
@@ -132,7 +135,8 @@ the time went into:
 
 After a blocked call the video loop resynchronises to the clock, counts
 the frames it could not take as skipped, forces a keyframe and declares
-the time without video as a `video_gap` (`cause`: `capture_stalled`).
+the time without video as a `video_gap` (`cause`: `capture_stalled`), as
+it declares every slot it passed over.
 `RecorderStats::loop_stalls` counts these. A frame is stamped with the
 slot that is due when it was fetched, not the one that was due before
 the calls that fetched it: if the display check or the capture call
@@ -144,17 +148,39 @@ the monitor list is briefly empty.
 
 ## Gaps in the video
 
-A recording can have holes in its video while the session continues:
+The video is paced by the session clock: frame slot `n` is at
+`n / fps` seconds, and each slot gets a frame. When nothing new was
+captured for a slot (Windows.Graphics.Capture delivers nothing while the
+screen does not change) the slot repeats the previous frame; that is not
+a hole. A slot that has no frame of its own in the file is one, and a
+recording can have such holes while the session continues:
 
+- the capture loop did not get to the slot: it woke late (a busy or
+  throttled CPU, a slow conversion or encoder call), a call into the
+  system blocked, the graphics device was rebuilt (`cause`:
+  `capture_stalled`). The loop never makes up missed slots in a burst;
+- the encoder was given the frame and did not return it: a hardware
+  encoder that does not ask for input in time has its oldest queued frame
+  dropped (at most three wait), an encoder can skip a frame under rate
+  control, and output that cannot be written is dropped (`cause`:
+  `encoder_dropped`);
 - the disk could not keep up. Video is dropped in whole GOPs and resumes
   at a keyframe as soon as the writer has room (`cause`:
   `writer_backpressure`). Only a writer that accepts nothing for 60
-  seconds ends the session (`segmenter_stall`);
-- the capture loop was blocked (`cause`: `capture_stalled`).
+  seconds ends the session (`segmenter_stall`).
 
-Each hole is a `video_gap` event, in the input event stream and as a
-session event, with its start, its duration and the number of frame slots
-lost (the session event also names the cause). In the files it appears like this:
+Every hole is declared, however short: one missed slot at 60 fps (17 ms)
+is a `video_gap` like a hole of minutes. The recorder finds them on the
+frames that reach the segment writer, by their slots, so a hole is
+declared whatever caused it. A hole at the very start counts too: when
+the session's first frame is not for the first slot paced, the slots
+before it are declared. Each hole is a `video_gap` event, in the input
+event stream and as a session event, with its start (the time of the
+first slot without a frame), its duration and the number of frame slots
+lost (the session event also names the cause). The event is stamped
+with the time of the frame that ends the hole. Short holes are logged
+at most once a minute, with the number not logged; each one is still an
+event. In the files a hole appears like this:
 
 - up to 2 seconds without a frame: the last frame before the hole is
   shown for that long. Nothing else changes;

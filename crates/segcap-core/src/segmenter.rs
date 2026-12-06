@@ -15,8 +15,12 @@
 //!   sample (this rule and the stall rule below) changes nothing, so the
 //!   caller may log it and keep pushing.
 //! - Video must be constant frame rate (CFR) and must not stop: the capture
-//!   side repeats the last frame when the screen is static. Audio is only
-//!   written together with video, so while video stalls audio piles up.
+//!   side repeats the last frame when the screen is static. A frame that
+//!   comes more than one frame interval after the one before is held over
+//!   the slots in between (the sample lasts until the next one); the
+//!   capture side declares every such hole with a `video_gap` event. Audio
+//!   is only written together with video, so while video stalls audio
+//!   piles up.
 //! - A video sample more than [`MAX_VIDEO_HOLD`] after the previous one is
 //!   a gap (the capture side dropped video under back-pressure, or its loop
 //!   was blocked). No sample is stretched over a gap: the open segment is
@@ -162,7 +166,8 @@ pub const MAX_AUDIO_LEAD: Hns = 2 * HNS_PER_SEC;
 /// arrives later than this after its predecessor is on the far side of a
 /// gap: the open segment is sealed and a new one starts at the next
 /// keyframe. A few skipped frame slots (a busy machine) stay well below
-/// this and only make one frame last longer.
+/// this and only make one frame last longer; the capture side declares
+/// them all the same, each with a `video_gap` event.
 pub const MAX_VIDEO_HOLD: Hns = 2 * HNS_PER_SEC;
 
 /// Longest fragment this segmenter writes: the safety valve cuts once the

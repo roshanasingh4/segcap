@@ -18,6 +18,9 @@ clap.workspace = true
 segcap-core.workspace = true
 crossbeam-channel = "0.5"
 
+[dev-dependencies]
+tempfile.workspace = true
+
 # Free space of the data volume on development hosts (src/host/disk.rs).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -1664,13 +1664,16 @@ them as `unknown`.)
   track holds silence. `device` is a tag derived from the device id
   (`ep-` and eight hex digits): the same device gets the same tag, and
   the device's name is never recorded.
-- `video_gap`: video is missing from `start_hns` for `duration_hns`,
-  because the disk could not keep up and whole GOPs were dropped, or
-  because the capture loop was held up inside a system call. It resumes
-  with a keyframe at the event's `t_hns`. When the hole is longer than 2
-  seconds the segment ends before it and the next segment starts after
-  it, so consecutive segments of a session are not always contiguous:
-  use each segment's `start_hns`. See [capture.md](capture.md).
+- `video_gap`: video is missing from `start_hns` for `duration_hns`:
+  `dropped_frames` frame slots have no frame of their own, and the frame
+  before them is shown meanwhile. Every such hole is declared, down to a
+  single slot: the capture loop was late or held up, the encoder dropped
+  frames it was given, or the disk could not keep up and whole GOPs were
+  dropped. Video resumes at the event's `t_hns` (with a keyframe after
+  dropped GOPs). When the hole is longer than 2 seconds the segment ends
+  before it and the next segment starts after it, so consecutive
+  segments of a session are not always contiguous: use each segment's
+  `start_hns`. See [capture.md](capture.md).
 
 #### Session event kinds written by the capture client
 
@@ -1682,7 +1685,7 @@ event (`kind` plus a `detail` object):
 | `recorder_stopped` | `reason`, `restartable`, `message`, `segments`. Written once per session, when it ends. |
 | `recorder_error` | `source`, `error`, `reason`. Only for non-restartable failures. |
 | `display_geometry` | the same object as the `display_geometry` input event |
-| `video_gap` | `start_hns`, `duration_hns`, `dropped_frames`, `cause` (`writer_backpressure` or `capture_stalled`) |
+| `video_gap` | `start_hns`, `duration_hns`, `dropped_frames`, `cause` (`capture_stalled`, `encoder_dropped` or `writer_backpressure`) |
 | `trailing_input_events` | `after_segment` (index of the session's last segment, or `null`), `part`, `parts`, `events` (input events, each as a line of an events file), `omitted` (on the last part: how many events are in no part, because they did not fit or the journal refused a part; if the last part itself was refused, an event with the same `part`, empty `events` and `omitted` stands in for it). Input events that were still waiting when the session ended with no open segment: it ended between a video gap and the next keyframe. See below. |
 | `session_continues` | `previous_session_id`, `reason`, `at`. Written by the tray app on a session it started on its own after the previous one was interrupted; `reason` is that session's stop reason. |
 | `gpu_converter_fallback` | `error`, `encoder`, `encoder_rebuilt` |

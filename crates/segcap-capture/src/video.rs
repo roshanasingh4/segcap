@@ -32,8 +32,14 @@
 //! machine was awake, the pacer is resynchronised, the slots that passed
 //! are counted as skipped, and the next frame is a forced keyframe.
 //! Whenever more than two seconds lie between two submitted frames, for
-//! this or any other reason, the hole is declared with a `video_gap` event
-//! and the segmenter starts a new segment after it.
+//! this or any other reason, the segmenter starts a new segment after the
+//! hole.
+//!
+//! Every slot without a frame of its own in the file is declared with a
+//! `video_gap` event, however short the hole: a slot the loop woke too late
+//! for, a frame the encoder took and never returned, GOPs dropped for a
+//! slow disk. The holes are found on the frames that reach the segmenter
+//! (`holes::VideoHoles`), so none is missed whatever caused it.
 //!
 //! GPU conversion falls back to the CPU path at runtime: if the D3D11 video
 //! processor fails for a reason other than device loss, the converter is
@@ -51,6 +57,7 @@ use crate::geometry::{
     clamp_output_size, content_rect, default_bitrate, default_output_size, software_limit,
     software_limit_notice, topology_change, Rotation, TopologyChange,
 };
+use crate::holes::{Hole, Outbox, VideoHoles};
 use crate::pacing::{decide, keyframe_due, FramePacer, SlotAction, Tick};
 use crate::redact_win::RedactionShared;
 use crate::redaction::{VideoGate, VIDEO_RESUME_GRACE};
@@ -60,7 +67,8 @@ use crate::stall::{
 };
 use crate::stats::Counters;
 use crate::stop::{
-    reason_of, retry_rebuild, stop_err, RecoveryBudget, StopReason, REBUILD_RETRY_EVERY,
+    reason_of, retry_rebuild, stop_err, LogThrottle, RecoveryBudget, StopReason,
+    REBUILD_RETRY_EVERY,
 };
 use crate::winerr::is_device_lost;
 use crate::EncoderInfo;
@@ -314,9 +322,10 @@ struct Session {
     /// Slot of the last frame submitted to the current encoder; `None`
     /// after a (re)build, which forces the next frame to be an IDR.
     last_slot: Option<u64>,
-    /// Slot and presentation time of the last frame handed to an encoder,
-    /// across rebuilds: what a hole in the video is measured from.
-    last_submitted: Option<(u64, Hns)>,
+    /// Presentation time of the last frame handed to an encoder, across
+    /// rebuilds: what a hole of more than `MAX_VIDEO_HOLD` is measured
+    /// from.
+    last_submitted: Option<Hns>,
     last_pts: Option<i64>,
     /// Submission instants of frames still inside the encoder.
     submitted: crate::latency::SubmitTracker,
@@ -334,7 +343,20 @@ struct Session {
     blacked: bool,
     /// Content size and rotation of the newest capture frame.
     frame_shape: Option<(u32, u32, Rotation)>,
+    /// Finds the slots that reach the file without a frame of their own.
+    holes: VideoHoles,
+    /// Short holes are logged at most once a minute; each one is still
+    /// declared.
+    hole_log: LogThrottle,
+    /// When the session's video began, for `hole_log`.
+    started: Instant,
+    /// Declarations of holes that found the channel full; sent with the
+    /// next chance, never dropped for a moment without room.
+    unsent: Outbox<SinkMsg>,
 }
+
+/// How often a short hole in the video is logged.
+const HOLE_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The recorded monitor must be missing in this many consecutive checks
 /// before the session ends: a mode change can make it vanish for a moment.
@@ -392,8 +414,14 @@ impl VideoThread {
             redaction,
             blacked: false,
             frame_shape: None,
+            holes: VideoHoles::new(fixed.fps, 0),
+            hole_log: LogThrottle::new(HOLE_LOG_INTERVAL),
+            started: Instant::now(),
+            unsent: Outbox::default(),
         };
         if let Err(e) = self.capture_loop(stack, &fixed, &mut session) {
+            // Holes declared before the end go ahead of the stop.
+            self.finish_declarations(&mut session);
             let reason = reason_of(&e);
             let msg = format!("{e:#}");
             if reason.restartable() {
@@ -559,15 +587,35 @@ impl VideoThread {
 
     /// Record a hole in the video: the counter, the event (stamped at the
     /// resume time so the stream stays in time order) and the journal.
-    fn declare_gap(&self, start: Hns, duration: Hns, dropped_frames: u32, cause: &'static str) {
-        self.counters.video_gaps.fetch_add(1, Relaxed);
-        tracing::warn!(
-            cause,
-            lasted_ms = duration / segcap_core::model::HNS_PER_MS,
+    fn declare_gap(&self, session: &mut Session, hole: Hole) {
+        let Hole {
+            start,
+            duration,
             dropped_frames,
-            t_ms = start / segcap_core::model::HNS_PER_MS,
-            "video gap"
-        );
+            cause,
+        } = hole;
+        self.counters.video_gaps.fetch_add(1, Relaxed);
+        let lasted_ms = duration / segcap_core::model::HNS_PER_MS;
+        let t_ms = start / segcap_core::model::HNS_PER_MS;
+        if duration > MAX_VIDEO_HOLD {
+            tracing::warn!(
+                cause = cause.as_str(),
+                lasted_ms,
+                dropped_frames,
+                t_ms,
+                "video gap; resuming with a keyframe in a new segment"
+            );
+        } else if let Some(suppressed) = session.hole_log.check(session.started.elapsed()) {
+            // Each one is declared; the log says so once a minute.
+            tracing::warn!(
+                cause = cause.as_str(),
+                lasted_ms,
+                dropped_frames,
+                t_ms,
+                suppressed,
+                "video gap (frame slots without a frame of their own; declared as video_gap)"
+            );
+        }
         let event = InputEvent {
             t_hns: start + duration,
             kind: InputEventKind::VideoGap {
@@ -576,26 +624,52 @@ impl VideoThread {
                 dropped_frames,
             },
         };
-        if !gate::offer(&self.tx, SinkMsg::Event(event)) {
-            self.counters.input_events_dropped.fetch_add(1, Relaxed);
+        session.unsent.push(SinkMsg::Event(event));
+        session.unsent.push(SinkMsg::Notice {
+            kind: "video_gap",
+            detail: serde_json::json!({
+                "start_hns": start,
+                "duration_hns": duration,
+                "dropped_frames": dropped_frames,
+                "cause": cause.as_str(),
+            }),
+        });
+        self.send_declarations(session);
+    }
+
+    /// Queue the waiting declarations of holes as far as the channel has
+    /// room, without waiting.
+    fn send_declarations(&self, session: &mut Session) {
+        let lost = session.unsent.lost();
+        session.unsent.flush(|m| match self.tx.try_send(m) {
+            Ok(()) => None,
+            Err(crossbeam_channel::TrySendError::Full(m)) => Some(m),
+            // The segmenter is gone; nothing will be written any more.
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => None,
+        });
+        if session.unsent.lost() > lost {
+            self.counters
+                .input_events_dropped
+                .fetch_add(session.unsent.lost() - lost, Relaxed);
         }
-        gate::offer(
-            &self.tx,
-            SinkMsg::Notice {
-                kind: "video_gap",
-                detail: serde_json::json!({
-                    "start_hns": start,
-                    "duration_hns": duration,
-                    "dropped_frames": dropped_frames,
-                    "cause": cause,
-                }),
-            },
-        );
+    }
+
+    /// At the end of the session: the declarations still waiting are
+    /// worth a short wait each, as the last frames were.
+    fn finish_declarations(&self, session: &mut Session) {
+        session.unsent.flush(|m| {
+            if gate::send_within(&self.tx, m, Duration::from_millis(250)).is_err() {
+                self.counters.input_events_dropped.fetch_add(1, Relaxed);
+            }
+            None
+        });
     }
 
     fn capture_loop(&self, mut stack: Stack, fixed: &Fixed, session: &mut Session) -> Result<()> {
         let clock = session.clock;
         let mut pacer = FramePacer::new(session.fps, clock.now());
+        // The first frame is expected for the first slot paced.
+        session.holes = VideoHoles::new(session.fps, pacer.next_slot());
         let mut last: Option<VideoFrame> = None;
         let mut budget = RecoveryBudget::device_recovery();
         let started = Instant::now();
@@ -757,6 +831,7 @@ impl VideoThread {
                 tracing::warn!(error = %format!("{e:#}"), encoder = %stack.encoder.info().name, "draining the video encoder failed; the last frames may be missing");
             }
         }
+        self.finish_declarations(session);
         // Release the encoder (a hardware encoder session is a scarce
         // resource), the capture session and the device now, not whenever
         // the thread happens to be joined.
@@ -892,6 +967,20 @@ impl VideoThread {
             }
         };
         let vf = match decide(arrived, last.is_some()) {
+            // The slot before was black and nothing new may be shown yet
+            // (the foreground is being looked at again): it repeats the
+            // black frame, so the slot has a frame of its own.
+            SlotAction::Wait if session.blacked => {
+                self.counters.frames_redacted.fetch_add(1, Relaxed);
+                match stack.converter.black(&stack.d3d, session.frame_shape) {
+                    Ok(v) => v,
+                    Err(e) if stack.converter.is_gpu() && !is_device_lost(&e) => {
+                        self.fall_back_to_cpu(stack, session, e)?;
+                        stack.converter.black(&stack.d3d, session.frame_shape)?
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             SlotAction::Wait => return Ok(()),
             SlotAction::EncodeNew { dropped } => {
                 self.counters
@@ -994,31 +1083,21 @@ impl VideoThread {
         // has room again after video was dropped under back-pressure.
         // More than the segmenter holds a frame for since the last one: a
         // hole. The frame after it must be a keyframe (the segmenter starts
-        // a new segment there), and the hole is declared.
+        // a new segment there). The hole itself, like every shorter one,
+        // is declared when the frame after it is delivered (`deliver`).
         let hole = session
             .last_submitted
-            .filter(|(_, pts)| tick.pts - pts > MAX_VIDEO_HOLD);
+            .is_some_and(|pts| tick.pts - pts > MAX_VIDEO_HOLD);
         let force = keyframe_due(session.last_slot, tick.slot, session.fps)
-            || hole.is_some()
+            || hole
             || session
                 .throttle
                 .take_keyframe_request(&session.sink, clock.now());
         session.submitted.submit(tick.pts, Instant::now());
         let outs = stack.encoder.encode(vf, tick.pts, tick.duration, force)?;
+        session.holes.submitted(tick.slot);
         session.last_slot = Some(tick.slot);
-        session.last_submitted = Some((tick.slot, tick.pts));
-        if let Some((slot, pts)) = hole {
-            // From the end of the last frame before it to this frame.
-            let start = pts + tick.duration;
-            let missed = (tick.slot - slot).saturating_sub(1).min(u32::MAX as u64) as u32;
-            tracing::warn!(
-                start_hns = start,
-                duration_ms = (tick.pts - start) / segcap_core::model::HNS_PER_MS,
-                missed_slots = missed,
-                "no video was produced for a while; resuming with a keyframe in a new segment"
-            );
-            self.declare_gap(start, tick.pts - start, missed, "capture_stalled");
-        }
+        session.last_submitted = Some(tick.pts);
         for o in outs {
             self.deliver(o, &stack.encoder, session)?;
         }
@@ -1031,6 +1110,9 @@ impl VideoThread {
         encoder: &VideoEncoder,
         session: &mut Session,
     ) -> Result<()> {
+        if !session.unsent.is_empty() {
+            self.send_declarations(session);
+        }
         if let Some(latency) = session.submitted.complete(out.pts, Instant::now()) {
             self.counters
                 .encode_latency
@@ -1138,8 +1220,13 @@ impl VideoThread {
             data: au.data,
         };
         let now = session.clock.now();
+        let pts = out.pts;
         match session.throttle.deliver(&mut session.sink, sample, now)? {
-            Delivery::Sent => {}
+            Delivery::Sent => {
+                if let Some(hole) = session.holes.delivered(pts, false) {
+                    self.declare_gap(session, hole);
+                }
+            }
             Delivery::Dropped => {
                 let n = self
                     .counters
@@ -1152,13 +1239,12 @@ impl VideoThread {
                     );
                 }
             }
-            Delivery::Resumed(gap) => {
-                self.declare_gap(
-                    gap.start,
-                    gap.duration,
-                    gap.dropped_frames,
-                    "writer_backpressure",
-                );
+            // The hole runs from the last frame written to this keyframe;
+            // it is measured on the slots, like every other one.
+            Delivery::Resumed(_) => {
+                if let Some(hole) = session.holes.delivered(pts, true) {
+                    self.declare_gap(session, hole);
+                }
             }
         }
         Ok(())

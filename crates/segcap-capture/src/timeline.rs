@@ -136,6 +136,15 @@ impl AudioTimeline {
         n
     }
 
+    /// Whole frames the timeline still lacks to reach session time `t`
+    /// (zero once it is there). Unlike [`AudioTimeline::gap_to`] this
+    /// counts in frames: a timeline that holds every whole frame up to `t`
+    /// is not behind it, although its position (rounded down to a frame)
+    /// can lie a fraction of a frame before `t`.
+    pub fn frames_short_of(&self, t: Hns) -> u64 {
+        hns_to_frames(t.max(0), self.rate).saturating_sub(self.written)
+    }
+
     /// Silence frames needed so the timeline reaches session time `t`
     /// (zero if it is already there). Updates the written-frame count.
     pub fn fill_to(&mut self, t: Hns) -> u64 {
@@ -297,6 +306,36 @@ mod tests {
         assert_eq!(p.silence_before, 48_000);
         // Hours of backlog cost one step per call, whatever the distance.
         assert_eq!(t.fill_toward(i64::MAX, step), step);
+    }
+
+    #[test]
+    fn a_timeline_filled_up_to_a_time_is_not_behind_it() {
+        // The audio loop fills silence up to the clock and then asks
+        // whether it is still behind. Its position is rounded down to a
+        // whole frame, so it usually lies a fraction of a frame before
+        // the clock: that is not "behind".
+        let mut t = AudioTimeline::new(R, AudioTimeline::DEFAULT_TOLERANCE);
+        let (mut fractional, mut widest) = (0, 0);
+        for k in 1..2000i64 {
+            // Clock readings 10 ms apart plus some jitter, in HNS.
+            let now = k * 100_003 + (k * 37) % 1_000;
+            t.fill_toward(now, 48_000);
+            assert_eq!(t.frames_short_of(now), 0, "at {now}");
+            if t.gap_to(now) > 0 {
+                fractional += 1;
+            }
+            widest = widest.max(t.gap_to(now));
+        }
+        // The position read in HNS is indeed short of the clock most of
+        // the time, by less than a frame; that is what made a filled
+        // timeline look behind.
+        assert!(fractional > 1000, "{fractional}");
+        assert!(widest <= frames_to_hns(1, R) + 1, "{widest}");
+        // A timeline that really is behind says by how many frames.
+        let ahead = t.position() + 3 * HNS_PER_SEC;
+        assert_eq!(t.fill_toward(ahead, 48_000), 48_000);
+        assert_eq!(t.frames_short_of(ahead), 2 * 48_000);
+        assert_eq!(t.frames_short_of(0), 0);
     }
 
     #[test]

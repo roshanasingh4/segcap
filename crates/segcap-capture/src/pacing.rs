@@ -12,9 +12,10 @@
 //! - the loop woke up late by more than a slot (encoder too slow): skip the
 //!   missed slots instead of bursting, so latency stays bounded. The muxer
 //!   derives the previous sample's duration from the next dts, so a skipped
-//!   slot simply makes one frame last longer. A pause of more than two
-//!   seconds is a gap instead: the capture loop declares it (`video_gap`)
-//!   and the segmenter starts a new segment after it.
+//!   slot makes the frame before it last longer. Every skipped slot is a
+//!   hole all the same and is declared with a `video_gap` event, however
+//!   short (see `holes`). After a pause of more than two seconds the
+//!   segmenter also starts a new segment.
 
 use segcap_core::model::{Hns, HNS_PER_SEC};
 
@@ -71,6 +72,11 @@ impl FramePacer {
         } else {
             n
         }
+    }
+
+    /// The next slot to be paced.
+    pub fn next_slot(&self) -> u64 {
+        self.next_slot
     }
 
     /// Session time at which the next slot is due.
