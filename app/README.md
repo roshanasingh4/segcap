@@ -740,7 +740,13 @@ Windows build for this change:
   the window while idle after a recording was sealed for it; the new
   version resumes with the consent on. The NSIS installer closes the app
   through the Restart Manager in some cases, which arrives as the same
-  session-end messages; that path has not been run.
+  session-end messages with `ENDSESSION_CLOSEAPP`: expected is that the
+  recording is sealed, the app exits by itself within a few seconds (the
+  installer does not have to kill it), and the new version resumes with
+  the consent on. That path has not been run, and neither has a
+  shutdown during which the seal hangs: the "Saving the last seconds of
+  the recording." reason should leave the shutdown screen after at most
+  10 seconds.
 - **Proxies.** With a manual proxy in Windows settings, with a setup
   script, with WPAD, and with `HTTPS_PROXY` set: enrolling and uploading
   work, and requests to object storage take the proxy the script gives
