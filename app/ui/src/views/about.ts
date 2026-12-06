@@ -27,7 +27,9 @@ function blocker(s: Status): string | null {
 export function aboutSection(app: App): { el: HTMLElement; update(s: Status): void; destroy(): void } {
   const version = h("dd", { class: "tc about-version" });
   const channel = h("dd");
-  const state = h("dd", { role: "status", "aria-live": "polite" });
+  // The live region sits inside the dd: a dd may not take another role.
+  const state = h("span", { role: "status", "aria-live": "polite" });
+  const stateDd = h("dd", null, state);
   const check = h("button", { class: "key", type: "button" }, "Check for updates");
   const offer = h("div", { class: "update-offer", hidden: true });
   const actions = h("div", { class: "form-actions" }, check);
@@ -35,7 +37,7 @@ export function aboutSection(app: App): { el: HTMLElement; update(s: Status): vo
     "section",
     { class: "about", "aria-labelledby": "about-title" },
     h("h2", { id: "about-title", class: "about-title" }, "About"),
-    h("dl", { class: "about-facts" }, h("dt", null, "Version"), version, h("dt", null, "Channel"), channel, h("dt", null, "Updates"), state),
+    h("dl", { class: "about-facts" }, h("dt", null, "Version"), version, h("dt", null, "Channel"), channel, h("dt", null, "Updates"), stateDd),
     offer,
     actions,
   );
@@ -72,7 +74,7 @@ export function aboutSection(app: App): { el: HTMLElement; update(s: Status): vo
     state.textContent = line;
     // Things that went wrong or were refused get the cue edge; a held or
     // halted rollout is the publisher's choice and stays plain.
-    state.classList.toggle("about-cue", u.enabled && u.phase === "idle" && (u.outcome?.kind === "failed" || u.outcome?.kind === "refused"));
+    stateDd.classList.toggle("about-cue", u.enabled && u.phase === "idle" && (u.outcome?.kind === "failed" || u.outcome?.kind === "refused"));
 
     actions.hidden = !u.enabled;
     check.disabled = u.phase !== "idle" && u.phase !== "ready";

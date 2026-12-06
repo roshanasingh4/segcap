@@ -342,7 +342,7 @@ main:focus {
   white-space: nowrap;
 }
 .state-recording {
-  color: var(--tally);
+  color: var(--tally-text);
   font-weight: 600;
 }
 
@@ -394,7 +394,7 @@ main:focus {
 }
 
 .error-line {
-  color: var(--tally);
+  color: var(--tally-text);
   font-weight: 560;
   max-width: 64ch;
 }
@@ -604,7 +604,7 @@ th.c-duration {
   flex: 1;
 }
 .transport .live {
-  color: var(--tally);
+  color: var(--tally-text);
   border-color: var(--tally);
 }
 .transport-status {
@@ -980,7 +980,9 @@ th.c-duration {
   }
 }
 
-.row-offline .meter-row {
+/* The meter is dimmed, its label and value are not: dimmed text would
+   fall under 4.5:1 contrast. */
+.row-offline .meter-row .meter {
   opacity: 0.55;
 }
 

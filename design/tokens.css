@@ -24,6 +24,8 @@
   --cobalt-soft: rgb(35 80 200 / 0.12);
   --amber-soft: rgb(184 110 0 / 0.12);
   --tally-soft: rgb(212 42 32 / 0.1);
+  /* Tally red for text: the lamp red is under 4.5:1 on the rack. */
+  --tally-text: #b32118;
   --on-cobalt: #ffffff;
   --focus: var(--cobalt);
 
@@ -81,9 +83,10 @@
     --rule: rgb(220 226 234 / 0.13);
     --rule-strong: rgb(220 226 234 / 0.26);
     --hatch: rgb(220 226 234 / 0.3);
-    --cobalt-soft: rgb(127 162 247 / 0.16);
+    --cobalt-soft: rgb(127 162 247 / 0.12);
     --amber-soft: rgb(240 176 60 / 0.14);
     --tally-soft: rgb(255 90 78 / 0.14);
+    --tally-text: #ff5a4e;
     --on-cobalt: #10172a;
 
     --app-1: #34426a;

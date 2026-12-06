@@ -361,7 +361,7 @@ kbd {
 }
 .on-air .rec-key {
   border-color: var(--tally);
-  color: var(--tally);
+  color: var(--tally-text);
 }
 .on-air .rec-lamp {
   border: 0;
@@ -586,7 +586,7 @@ textarea.field {
   color: var(--ink-muted);
 }
 .form-error {
-  color: var(--tally);
+  color: var(--tally-text);
   font-weight: 560;
   margin-bottom: var(--space-3);
 }

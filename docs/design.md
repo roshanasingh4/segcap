@@ -96,7 +96,13 @@ exactly on the first draft, which means it is a default, not a choice:
 | Tally red | `#D42A20` | `#FF5A4E` | Recording now. Nothing else. |
 
 Support tones are derived, not new hues: muted text is Silkscreen at 64%,
-rules at 14%, hatch at 30%. Focused-app bands use six low-chroma tints
+rules at 14%, hatch at 30%. Red text (the "Recording" state, the Stop key
+while on air, error lines) uses `--tally-text`: in light mode `#B32118`,
+a darker tally, because the lamp red reaches only 4.1:1 on the rack; in
+dark mode the lamp red itself. Soft fills (`--cobalt-soft` and friends)
+are the hue at 10 to 14%, so that the hue as text on them keeps 4.5:1.
+Every page of both interfaces is checked for WCAG 2 AA contrast in both
+schemes (`tests/a11y`, see `docs/testing.md`). Focused-app bands use six low-chroma tints
 derived from cobalt and amber rotated around the wheel at equal lightness,
 so app names stay legible in black or white text and never compete with the
 segment states.

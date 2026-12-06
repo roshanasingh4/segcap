@@ -309,7 +309,7 @@ export function recorderView(app: App): View {
     transport.classList.toggle("on-air", recording);
     // The accessible name always contains the visible label.
     recLabel.textContent = recording || resuming ? "Stop" : s.state === "starting" ? "Starting" : s.state === "stopping" ? "Stopping" : "Record";
-    recKey.setAttribute("aria-label", recording ? "Stop recording" : resuming ? "Stop: do not restart the recording" : s.state === "stopping" ? "Stopping: press to keep the recording from restarting" : s.state === "starting" ? "Starting the recording" : "Start recording");
+    recKey.setAttribute("aria-label", recording ? "Stop recording" : resuming ? "Stop: do not restart the recording" : s.state === "stopping" ? "Stopping: press to keep the recording from restarting" : s.state === "starting" ? "Starting the recording" : "Record");
     sub.textContent = recording
       ? `Writing segment ${s.current_segment ?? 0}. Closing this window keeps recording in the tray.`
       : resuming

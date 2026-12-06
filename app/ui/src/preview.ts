@@ -4,7 +4,8 @@
  * screenshots. Like MockEngine it starts unenrolled with no history.
  * Query flags: `demo=1` starts enrolled with two past sessions,
  * `recording=<seconds>` starts already recording (implies demo),
- * `recovery=1` shows a crash recovery report, `files=1` shows segments
+ * `recovery=1` shows a crash recovery report (implies demo: the report
+ * names a past session), `files=1` shows segments
  * with missing and returned files, `paused=1` starts with input
  * logging paused, `hotkey=0` simulates a shortcut another app holds,
  * `update=ready|required|downloading|held|halted|failed|local` sets what the
@@ -77,7 +78,7 @@ export class PreviewBackend implements Backend {
 
   constructor(q: URLSearchParams) {
     const rec = Number(q.get("recording"));
-    if (q.get("demo") === "1" || rec > 0) {
+    if (q.get("demo") === "1" || rec > 0 || q.get("recovery") === "1") {
       this.enrolled = true;
       this.settings.server_url = "https://capture.example.com";
     } else {

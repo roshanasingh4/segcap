@@ -88,8 +88,8 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
 
   const status = h("p", { class: "transport-status", role: "status", "aria-live": "polite" });
   const playBtn = h("button", { class: "key primary play", type: "button" }, "Play");
-  const backBtn = h("button", { class: "key", type: "button", "aria-label": "Back 5 seconds" }, "Back 5 s");
-  const fwdBtn = h("button", { class: "key", type: "button", "aria-label": "Forward 5 seconds" }, "Forward 5 s");
+  const backBtn = h("button", { class: "key", type: "button" }, "Back 5 s");
+  const fwdBtn = h("button", { class: "key", type: "button" }, "Forward 5 s");
   const liveBtn = h("button", { class: "key live", type: "button", hidden: true }, "Go to live edge");
   const muteBtn = h("button", { class: "key quiet", type: "button", hidden: true }, "Mute");
   const fullBtn = h("button", { class: "key quiet", type: "button" }, "Full screen");
@@ -295,7 +295,7 @@ export function mountSession(root: HTMLElement, ctx: Ctx, id: string, params: UR
     }
     const reasons = Object.entries(l.rejected_by_reason).sort((a, b) => b[1] - a[1]);
     const span = (a: number, b: number) =>
-      h("button", { class: "key quiet span-key tc", type: "button", onclick: () => seek(Math.round(a * SEC)), "aria-label": `Go to ${formatClock(a * SEC)}` }, `${formatClock(a * SEC)} to ${formatClock(b * SEC)}`);
+      h("button", { class: "key quiet span-key tc", type: "button", onclick: () => seek(Math.round(a * SEC)), "aria-label": `${formatClock(a * SEC)} to ${formatClock(b * SEC)}, go to ${formatClock(a * SEC)}` }, `${formatClock(a * SEC)} to ${formatClock(b * SEC)}`);
     const MAX_SPANS = 6;
     replace(
       ledgerPanel,
