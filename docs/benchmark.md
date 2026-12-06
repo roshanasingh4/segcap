@@ -196,3 +196,27 @@ What it does not tell you:
 The promise "segcap does not slow down your editing machine" can only be
 checked on that kind of machine. Run the commands at the top of this page on
 it and keep the `bench.md` files.
+
+## Is the benchmark a gate?
+
+No, and that is a decision, not a placeholder. In `capture-windows` the
+benchmark step keeps `continue-on-error`:
+
+- A number never fails it, here or later: a hosted runner is a shared
+  virtual machine without a GPU, so its figures are the software-encoder
+  worst case at 1024x768 and move between identical runs. A threshold
+  would fail at random or be too loose to mean anything.
+- Whether it runs at all depends on a window of ours taking the
+  foreground on the runner (otherwise the recorder writes black frames and
+  the benchmark refuses to report, exit code 3). That is the same
+  condition as for the redaction step, and outside the code's control.
+- A failed run is not silent: the step after it puts a `NOT CHECKED`
+  warning on the run and in the job summary, saying that nothing about
+  recording overhead was measured.
+
+Once the step has passed on ten consecutive runs on main,
+`continue-on-error` goes, so that a benchmark that stops working (crashes,
+refuses to sample) fails the job. The figures themselves stay
+informational; the numbers that matter come from a real editing machine
+(the commands at the top of this page).
+
