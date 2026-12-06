@@ -96,6 +96,15 @@ pub fn title_read(copied: usize, capacity: usize) -> TitleRead {
     }
 }
 
+/// Whether the file name a process reports for its executable may be a
+/// short ("8.3") one, `1PASSW~1.EXE`, that has to be looked up in the
+/// file system before a rule can be applied to it. Short names always
+/// contain a tilde, and hardly any other name does, so the lookup (which
+/// can be slow on a network drive) is made for these alone.
+pub fn may_be_short_name(file_name: &str) -> bool {
+    file_name.contains('~')
+}
+
 /// Keys tracked as held down; more than a keyboard can report at once.
 const MAX_HELD_KEYS: usize = 64;
 
@@ -107,6 +116,13 @@ pub enum Foreground<'a> {
     None,
     /// There is a foreground window and its application cannot be named.
     Unknown,
+    /// There is a foreground window and its application is still being
+    /// found out: the frame of a Store application whose content window
+    /// does not exist yet, or an executable whose long name is being
+    /// looked up. Like [`Foreground::None`], nothing is shown and nothing
+    /// is called a redaction for [`NO_FOREGROUND_GRACE`]; after that it is
+    /// [`Foreground::Unknown`], whatever the rules are.
+    Unresolved,
     /// The input desktop is not the one the recorder runs on: a UAC
     /// prompt, Ctrl+Alt+Del or the lock screen.
     SecureDesktop,
@@ -118,8 +134,8 @@ pub enum Foreground<'a> {
 pub enum VideoGate {
     /// Encode the captured frame.
     Show,
-    /// There is no foreground window for a moment (see
-    /// [`NO_FOREGROUND_GRACE`]): encode again what the previous slot
+    /// There is no foreground window for a moment, or one that cannot be
+    /// judged yet (see [`NO_FOREGROUND_GRACE`]): encode again what the previous slot
     /// showed and keep the newest captured frame for when a look at the
     /// foreground has found it clear.
     Hold,
@@ -531,8 +547,13 @@ impl Redactor {
         self.observed = true;
         let since = self.no_foreground_since.take();
         self.holding = false;
+        if foreground == Foreground::Unresolved {
+            // Keys go to a window nobody has judged: until it is, the
+            // focus counts as unknown, whatever was answered meanwhile.
+            self.focus.invalidate(t, false);
+        }
         self.app = match foreground {
-            Foreground::None => {
+            Foreground::None | Foreground::Unresolved => {
                 let since = since.unwrap_or(t);
                 self.no_foreground_since = Some(since);
                 if first || t - since >= NO_FOREGROUND_GRACE {
@@ -1084,6 +1105,92 @@ mod tests {
         r.observe_foreground(550 * MS, Foreground::None, false, &mut out);
         assert_eq!(kinds(&out), vec![started(RedactionReason::UnknownApp)]);
         assert_eq!(r.video_gate(), VideoGate::Black { fresh_after: None });
+    }
+
+    /// The frame of a Store application before its content exists, or an
+    /// executable whose long name is not known yet: nothing of it is
+    /// shown, and when it stays that way it is an unknown window, with
+    /// a blocklist as with an allow list.
+    #[test]
+    fn a_window_that_cannot_be_judged_yet_is_held_and_then_unknown() {
+        for allow_only in [false, true] {
+            let mut rules = RedactionRules::default();
+            if allow_only {
+                rules.allow_only = true;
+                // Naming the frame host does not help.
+                rules.allowlist = vec![
+                    AppRule::parse("Resolve.exe"),
+                    AppRule::parse("ApplicationFrameHost.exe"),
+                ];
+            }
+            let mut r = Redactor::new(rules, true, true);
+            let mut out = Vec::new();
+            r.observe_foreground(0, editor(), true, &mut out);
+            let q = r.focus_begin(0).unwrap();
+            r.focus_answer(q, 10 * MS, Some(false), &mut out);
+            assert_eq!(r.video_gate(), VideoGate::Show);
+            assert_eq!(r.key(20 * MS, 0x41, true, &mut out), InputVerdict::Record);
+            assert_eq!(r.key(30 * MS, 0x41, false, &mut out), InputVerdict::Record);
+            out.clear();
+
+            r.observe_foreground(100 * MS, Foreground::Unresolved, true, &mut out);
+            assert_eq!(r.video_gate(), VideoGate::Hold);
+            assert!(!r.screen_redacted());
+            assert!(out.is_empty());
+            // An answer about the focus that arrives now is about a
+            // window nobody has judged: a key is not recorded on it.
+            if let Ok(q) = r.focus_begin(110 * MS) {
+                r.focus_answer(q, 120 * MS, Some(false), &mut out);
+            }
+            r.observe_foreground(130 * MS, Foreground::Unresolved, false, &mut out);
+            assert_eq!(r.key(140 * MS, 0x42, true, &mut out), InputVerdict::Redact);
+            assert_eq!(kinds(&out), vec![started(RedactionReason::UnknownFocus)]);
+            out.clear();
+
+            r.observe_foreground(299 * MS, Foreground::Unresolved, false, &mut out);
+            assert_eq!(r.video_gate(), VideoGate::Hold);
+            r.observe_foreground(300 * MS, Foreground::Unresolved, false, &mut out);
+            assert_eq!(r.video_gate(), VideoGate::Black { fresh_after: None });
+            assert!(r.screen_redacted());
+            // (Before these two comes the count of the key left out.)
+            assert_eq!(
+                kinds(&out)[1..],
+                [
+                    ended(RedactionReason::UnknownFocus),
+                    started(RedactionReason::UnknownApp)
+                ],
+                "allow_only: {allow_only}"
+            );
+        }
+
+        // Resolved in time: shown again, and never called a redaction.
+        let mut r = clear_redactor(true);
+        let mut out = Vec::new();
+        r.observe_foreground(100 * MS, Foreground::Unresolved, true, &mut out);
+        r.observe_foreground(150 * MS, editor(), false, &mut out);
+        assert_eq!(r.video_gate(), VideoGate::Show);
+        assert!(out.is_empty());
+        // Nothing in front and then a window that cannot be judged are
+        // one wait, not two.
+        r.observe_foreground(200 * MS, Foreground::None, true, &mut out);
+        r.observe_foreground(350 * MS, Foreground::Unresolved, true, &mut out);
+        assert_eq!(r.video_gate(), VideoGate::Hold);
+        r.observe_foreground(400 * MS, Foreground::Unresolved, false, &mut out);
+        assert_eq!(kinds(&out), vec![started(RedactionReason::UnknownApp)]);
+        // The very first look: nothing was shown before, nothing is now.
+        let mut r = Redactor::new(RedactionRules::default(), true, true);
+        let mut out = Vec::new();
+        r.observe_foreground(0, Foreground::Unresolved, true, &mut out);
+        assert_eq!(kinds(&out), vec![started(RedactionReason::UnknownApp)]);
+    }
+
+    #[test]
+    fn only_a_name_with_a_tilde_is_looked_up_as_a_short_name() {
+        assert!(may_be_short_name("1PASSW~1.EXE"));
+        assert!(may_be_short_name("PROGRA~2.exe"));
+        assert!(!may_be_short_name("1Password.exe"));
+        assert!(!may_be_short_name("Resolve.exe"));
+        assert!(!may_be_short_name(""));
     }
 
     #[test]
@@ -1895,7 +2002,12 @@ mod tests {
                         (observed, blocked) = (true, true);
                     }
                     11 => {
-                        r.observe_foreground(t, Foreground::None, true, &mut out);
+                        let seen = if rng.next(2) == 0 {
+                            Foreground::None
+                        } else {
+                            Foreground::Unresolved
+                        };
+                        r.observe_foreground(t, seen, true, &mut out);
                         let since = *nothing_since.get_or_insert(t);
                         if !observed || t - since >= NO_FOREGROUND_GRACE {
                             blocked = true;

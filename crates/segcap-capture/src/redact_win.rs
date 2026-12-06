@@ -9,11 +9,17 @@
 //!   `FindWindowExW` (by class only) and `InternalGetWindowText` read
 //!   window manager state and never send a message to the window, so a
 //!   hung application cannot hold them up;
-//! - the executable name is read once per (window, process) with
-//!   `QueryFullProcessImageNameW`, and made a long name with
-//!   `GetLongPathNameW` (a file system query, also once);
+//! - the executable path is read once per (window, process) with
+//!   `QueryFullProcessImageNameW`;
 //! - the input desktop is only looked at when there is no foreground
 //!   window.
+//!
+//! A file name that may be a short ("8.3") one is made a long name with
+//! `GetLongPathNameW`. That is a file system query and can take as long
+//! as a network drive takes, so it is made on the focus probe thread
+//! with the lock released, and only for a name with a tilde in it. Until
+//! the answer is there the window counts as not yet judged
+//! ([`Foreground::Unresolved`]).
 //!
 //! The one question that needs a call into another process, "is the
 //! keyboard focus in a password field", is asked through UI Automation on
@@ -28,8 +34,8 @@
 use crate::clock::SessionClock;
 use crate::gate::SinkMsg;
 use crate::redaction::{
-    title_read, AudioGate, Foreground, InputVerdict, Redactor, TitleRead, VideoGate, FOCUS_SETTLE,
-    TITLE_BUFFER_START,
+    may_be_short_name, title_read, AudioGate, Foreground, InputVerdict, Redactor, TitleRead,
+    VideoGate, FOCUS_SETTLE, TITLE_BUFFER_START,
 };
 use crate::stats::{redaction_code, Counters};
 use crate::winerr::ComGuard;
@@ -77,15 +83,14 @@ const ES_PASSWORD: u32 = 0x0020;
 /// one count per second.
 const MAX_UNSENT_EVENTS: usize = 4096;
 
-/// The file name of a process's executable; empty when it cannot be read
-/// (a protected system process, or the process has just exited).
-///
-/// The name is the one on disk. A program started through its short
-/// ("8.3") path reports that path, `1PASSW~1.EXE`; it is turned into the
-/// long one first, so that a rule for `1Password.exe` matches it.
-pub fn exe_name(pid: u32) -> String {
-    // SAFETY: the handle is closed below; the buffer lengths are passed
-    // in and out; the path is null terminated by the call that wrote it.
+/// The path of a process's executable as the process reports it; empty
+/// when it cannot be read (a protected system process, or the process has
+/// just exited). Does not touch the file system. A program started
+/// through its short ("8.3") path reports that path: see
+/// [`long_file_name`].
+fn image_path(pid: u32) -> String {
+    // SAFETY: the handle is closed below; the buffer length is passed in
+    // and the length written comes back.
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             // Limited query access is granted for almost every process,
@@ -97,29 +102,41 @@ pub fn exe_name(pid: u32) -> String {
             // at all. See the `input_blind` event.)
             return String::new();
         };
-        // One more than is passed in, so the terminator always fits.
-        let mut buf = [0u16; 1025];
-        let mut len = (buf.len() - 1) as u32;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
         let r =
             QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
         let _ = CloseHandle(h);
         if r.is_err() {
             return String::new();
         }
-        let len = (len as usize).min(buf.len() - 1);
-        buf[len] = 0;
-        let mut long = [0u16; 1024];
-        let n = GetLongPathNameW(PCWSTR(buf.as_ptr()), Some(&mut long)) as usize;
-        // Zero: the file cannot be looked at (no access to a folder on
-        // the way). More than fits: not a path a rule could name either.
-        // In both cases the path as the process reports it is used.
-        let path = if n > 0 && n < long.len() {
-            String::from_utf16_lossy(&long[..n])
-        } else {
-            String::from_utf16_lossy(&buf[..len])
-        };
-        path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string()
+        String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())])
     }
+}
+
+/// The last component of a path.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// The long file name of the file at `path`, `1Password.exe` for
+/// `C:\PROGRA~1\1PASSW~1.EXE`, so that a rule for the program matches it.
+/// `None` when the file cannot be looked at (no access to a folder on the
+/// way, or it is gone).
+///
+/// A file system query: it can block for as long as the drive takes to
+/// answer. Never call it with the state lock held.
+fn long_file_name(path: &str) -> Option<String> {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut long = [0u16; 1024];
+    // SAFETY: `wide` is null terminated; the buffer length is passed.
+    let n = unsafe { GetLongPathNameW(PCWSTR(wide.as_ptr()), Some(&mut long)) } as usize;
+    // Zero: failed. More than fits: not a path a rule could name either.
+    if n == 0 || n >= long.len() {
+        return None;
+    }
+    let long = String::from_utf16_lossy(&long[..n]);
+    Some(file_name(&long).to_string())
 }
 
 /// The process id of the packaged application shown in the frame window
@@ -300,6 +317,22 @@ struct Exe {
     /// The process the name belongs to: `pid`, or for a window of the
     /// frame host the packaged application shown in it.
     app_pid: u32,
+    /// `name` may be a short ("8.3") name: the path to ask the file
+    /// system about, which the focus probe thread does.
+    short_path: Option<String>,
+}
+
+impl Exe {
+    /// The frame of a packaged application whose content window has not
+    /// been found (yet).
+    fn empty_frame(&self) -> bool {
+        self.app_pid == self.pid && is_app_frame_host(&self.name)
+    }
+
+    /// The window cannot be judged by the rules yet.
+    fn unresolved(&self) -> bool {
+        self.short_path.is_some() || self.empty_frame()
+    }
 }
 
 struct State {
@@ -316,6 +349,9 @@ struct State {
     title_buf: Vec<u16>,
     last_hwnd: isize,
     last_pid: u32,
+    /// The foreground window cannot be judged yet (see
+    /// [`Foreground::Unresolved`]).
+    pending: bool,
     /// The control that had the keyboard focus at the last look.
     last_focus: isize,
     own_desktop: Option<String>,
@@ -333,12 +369,15 @@ enum Seen {
     None,
     Secure,
     Unknown,
+    /// A window whose application is still being found out.
+    Unresolved,
     Window,
 }
 
 impl State {
-    /// The executable name for the foreground window `hwnd` of process
-    /// `pid`, from the cache or looked up. False when it cannot be read.
+    /// The executable for the foreground window `hwnd` of process `pid`,
+    /// from the cache or looked up, in `exe`. False when it cannot be
+    /// read.
     fn find_exe(&mut self, hwnd: HWND, pid: u32) -> bool {
         let key = hwnd.0 as isize;
         let known = self
@@ -347,44 +386,63 @@ impl State {
             .is_some_and(|e| e.hwnd == key && e.pid == pid);
         // A frame whose application could not be found yet is asked
         // about again: its window appears a moment after the frame.
-        let unresolved_host = known
-            && self
-                .exe
-                .as_ref()
-                .is_some_and(|e| e.app_pid == pid && is_app_frame_host(&e.name));
-        if known && !unresolved_host {
+        let empty_frame = known && self.exe.as_ref().is_some_and(Exe::empty_frame);
+        if known && !empty_frame {
             return true;
         }
-        let mut name = if unresolved_host {
+        let mut path = if empty_frame {
             self.exe.take().map(|e| e.name).unwrap_or_default()
         } else {
-            exe_name(pid)
+            image_path(pid)
         };
-        if name.is_empty() {
+        if path.is_empty() {
             self.exe = None;
             return false;
         }
         let mut app_pid = pid;
-        if is_app_frame_host(&name) {
+        if is_app_frame_host(file_name(&path)) {
             // The frame host shows the windows of packaged applications.
-            // A rule should name the application, so look for it. Until
-            // it is found the window is judged as the host's, which an
-            // allow list never accepts (see `RedactionRules::verdict`).
+            // A rule names the application, so look for it. Until it is
+            // found the window is not judged at all (`Exe::unresolved`).
             if let Some(hosted) = hosted_pid(hwnd, pid) {
-                let hosted_name = exe_name(hosted);
-                if !hosted_name.is_empty() {
-                    name = hosted_name;
+                let hosted_path = image_path(hosted);
+                if !hosted_path.is_empty() {
+                    path = hosted_path;
                     app_pid = hosted;
                 }
             }
         }
+        let name = file_name(&path).to_string();
+        let short_path = may_be_short_name(&name).then_some(path);
         self.exe = Some(Exe {
             hwnd: key,
             pid,
             name,
             app_pid,
+            short_path,
         });
         true
+    }
+
+    /// The path the focus probe thread should look up, and the window it
+    /// is for.
+    fn short_name_wanted(&self) -> Option<(isize, u32, String)> {
+        let e = self.exe.as_ref()?;
+        Some((e.hwnd, e.pid, e.short_path.clone()?))
+    }
+
+    /// The answer to [`State::short_name_wanted`]. Without one the name
+    /// stays as the process reported it.
+    fn short_name_answered(&mut self, hwnd: isize, pid: u32, path: &str, long: Option<String>) {
+        let Some(e) = self.exe.as_mut() else { return };
+        if e.hwnd != hwnd || e.pid != pid || e.short_path.as_deref() != Some(path) {
+            // Another window by now.
+            return;
+        }
+        e.short_path = None;
+        if let Some(long) = long.filter(|l| !l.is_empty()) {
+            e.name = long;
+        }
     }
 
     /// Look at the foreground window. Leaves its executable in `exe` and
@@ -419,6 +477,14 @@ impl State {
         if !self.find_exe(hwnd, pid) {
             return (Seen::Unknown, key, pid);
         }
+        if self.exe.as_ref().is_some_and(Exe::unresolved) {
+            // Nothing about it is used until it is known what it is.
+            self.title.clear();
+            self.owner_title.clear();
+            self.has_owner = false;
+            self.title_cut = false;
+            return (Seen::Unresolved, key, pid);
+        }
         self.title_cut = read_title(hwnd, &mut self.title_buf, &mut self.title);
         self.has_owner = false;
         if let Some(owner) = root_owner(hwnd, pid) {
@@ -439,6 +505,7 @@ impl State {
         let foreground = match (seen, exe) {
             (Seen::None, _) => Foreground::None,
             (Seen::Secure, _) => Foreground::SecureDesktop,
+            (Seen::Unresolved, _) => Foreground::Unresolved,
             (Seen::Window, Some(exe)) => Foreground::Window(WindowInfo {
                 exe,
                 title: &self.title,
@@ -447,6 +514,7 @@ impl State {
             }),
             (Seen::Unknown, _) | (Seen::Window, None) => Foreground::Unknown,
         };
+        self.pending = foreground == Foreground::Unresolved;
         self.redactor
             .observe_foreground(t, foreground, changed, &mut self.out);
         // Another control of the same window has the focus: what was
@@ -512,6 +580,7 @@ impl RedactionShared {
                 title_buf: Vec::new(),
                 last_hwnd: 0,
                 last_pid: 0,
+                pending: false,
                 last_focus: 0,
                 own_desktop: None,
                 last_t: 0,
@@ -592,6 +661,11 @@ impl RedactionShared {
                     redacted,
                     ..Default::default()
                 };
+            }
+            if st.pending {
+                // Not judged yet: nothing about it is passed on. To the
+                // caller this is the moment between two windows.
+                return ForegroundSnapshot::default();
             }
             ForegroundSnapshot {
                 hwnd: st.last_hwnd,
@@ -756,6 +830,15 @@ pub fn run_focus_probe(shared: Arc<RedactionShared>, kicked: Receiver<()>, stop:
         }
         if stop.load(Relaxed) {
             break;
+        }
+        // A name that may be a short one: ask the file system, with the
+        // lock released, and look at the window again with the answer.
+        if let Some((hwnd, pid, path)) = shared.with(|st, _| st.short_name_wanted()) {
+            let long = long_file_name(&path);
+            shared.with(|st, t| {
+                st.short_name_answered(hwnd, pid, &path, long);
+                shared.observed(st, t);
+            });
         }
         let begin = shared.with(|st, t| {
             st.redactor
