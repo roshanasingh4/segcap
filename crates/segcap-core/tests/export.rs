@@ -2464,14 +2464,22 @@ fn readme_python_example_runs() {
     let code = readme.split("```python\n").nth(1).unwrap();
     let code = code.split("```").next().unwrap();
     assert_eq!(code.lines().count(), 15);
-    let python = std::process::Command::new("python3")
+    // Windows can have a `python3` that is only the app installer's
+    // placeholder: it starts, prints nothing useful and exits 9009. Only a
+    // `python3` that answers `--version` counts as Python here.
+    let usable = std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|v| v.status.success());
+    if !usable {
+        eprintln!("note: no usable python3 on PATH, skipping the README example");
+        return;
+    }
+    let done = std::process::Command::new("python3")
         .args(["-I", "-c", code])
         .current_dir(&out)
-        .output();
-    let Ok(done) = python else {
-        eprintln!("note: python3 not on PATH, skipping the README example");
-        return;
-    };
+        .output()
+        .unwrap();
     assert!(done.status.success(), "{done:?}");
     // The click at 1 s: frame 30 starts on that tick, so 29 is before it.
     // Python's print ends lines with CRLF on Windows.
