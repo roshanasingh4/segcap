@@ -325,21 +325,31 @@ impl Intent {
     /// The intent stands, and is protected from [`Self::idle`] from now
     /// on, before the recorder goes idle. Nothing is held when there is
     /// no intent: the user's stop may have come first.
-    pub fn hold(&self, now: i64) {
+    ///
+    /// `running`: the recorder is recording or waiting to restart. Only
+    /// then does the hold confirm the intent (`confirmed_at = now`). A
+    /// seal of an idle recorder, or of a wish kept for a resume that
+    /// failed, says nothing new about it: such an intent keeps its age,
+    /// and grows too old to resume ([`MAX_INTENT_AGE_SECS`]) however many
+    /// shutdowns come in between.
+    pub fn hold(&self, now: i64, running: bool) {
         let mut state = self.state();
         if !state.record.recording {
             return;
         }
         // A resume that failed before stays the reason: what this seal
         // holds is that same wish.
-        if state.held != Hold::ResumeFailed {
-            state.held = Hold::Seal;
+        if state.held == Hold::ResumeFailed {
+            return;
         }
-        let next = IntentRecord {
-            confirmed_at: now,
-            ..state.record.clone()
-        };
-        self.set(&mut state, next);
+        state.held = Hold::Seal;
+        if running {
+            let next = IntentRecord {
+                confirmed_at: now,
+                ..state.record.clone()
+            };
+            self.set(&mut state, next);
+        }
     }
 
     /// The app is not on its way out any more: an intent that a seal
@@ -538,7 +548,7 @@ mod tests {
         intent.started(NOW);
         // Sealed for an install: idle, but the intent stands, also when
         // the monitor looks.
-        intent.hold(NOW + 10);
+        intent.hold(NOW + 10, true);
         intent.idle();
         assert!(intent.recording());
         assert!(Intent::load(dir.path()).recording(), "and it is on disk");
@@ -555,13 +565,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let intent = Intent::load(dir.path());
         intent.started(NOW);
-        intent.hold(NOW);
+        intent.hold(NOW, true);
         // Stop, pressed while the app seals for an install or a shutdown.
         intent.cleared();
         assert!(!intent.recording());
         assert!(!Intent::load(dir.path()).recording());
         // A hold that comes after it holds nothing: there is no intent.
-        intent.hold(NOW);
+        intent.hold(NOW, true);
         assert!(!intent.recording());
         assert!(!Intent::load(dir.path()).recording());
     }
@@ -571,7 +581,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let intent = Intent::load(dir.path());
         intent.started(NOW);
-        intent.hold(NOW);
+        intent.hold(NOW, true);
         intent.idle();
         assert!(intent.recording(), "held: the app is on its way out");
         // The app stays after all and nothing records.
@@ -661,7 +671,7 @@ mod tests {
         // The user's stop still ends a held intent.
         let next = Intent::load(dir.path());
         next.started(NOW);
-        next.hold(NOW);
+        next.hold(NOW, true);
         next.resume_failed();
         next.cleared();
         assert!(!Intent::load(dir.path()).recording());
@@ -679,7 +689,7 @@ mod tests {
         assert_eq!(launch.at_launch(true, NOW + 60), LaunchDecision::Resume);
         launch.resume_failed();
         // A shutdown is asked for and called off; nothing records.
-        launch.hold(NOW + 100);
+        launch.hold(NOW + 100, true);
         launch.released();
         launch.called_off_idle();
         launch.idle();
@@ -689,7 +699,7 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         let intent = Intent::load(other.path());
         intent.started(NOW);
-        intent.hold(NOW);
+        intent.hold(NOW, true);
         intent.called_off_idle();
         assert!(!intent.recording());
     }
@@ -699,6 +709,35 @@ mod tests {
         assert!(resume_again(true).contains("tries again"));
         assert!(!resume_again(false).contains("tries again"));
         assert!(resume_again(false).contains("Press Record"));
+    }
+
+    #[test]
+    fn a_wish_kept_for_a_failed_resume_still_grows_old() {
+        let dir = tempfile::tempdir().unwrap();
+        Intent::load(dir.path()).started(NOW);
+        let launch = Intent::load(dir.path());
+        assert_eq!(launch.at_launch(true, NOW + 60), LaunchDecision::Resume);
+        launch.resume_failed();
+        // Ten days later a shutdown seals: nothing records, and the
+        // seal does not make the wish young again.
+        let day = 86_400;
+        launch.hold(NOW + 10 * day, false);
+        launch.hold(NOW + 10 * day, true);
+        assert_eq!(Intent::load(dir.path()).state().record.confirmed_at, NOW);
+        let next = Intent::load(dir.path());
+        assert_eq!(
+            next.at_launch(true, NOW + 10 * day + 60),
+            LaunchDecision::Stay(NoResume::TooOld)
+        );
+        // A seal of an idle recorder does not confirm either; one of a
+        // running recording does.
+        let other = tempfile::tempdir().unwrap();
+        let intent = Intent::load(other.path());
+        intent.started(NOW);
+        intent.hold(NOW + day, false);
+        assert_eq!(intent.state().record.confirmed_at, NOW);
+        intent.hold(NOW + 2 * day, true);
+        assert_eq!(intent.state().record.confirmed_at, NOW + 2 * day);
     }
 
     #[test]

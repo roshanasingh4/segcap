@@ -3028,7 +3028,8 @@ impl Engine for RealEngine {
     fn stop_for(&self, _leaving: Leaving) -> EngineResult<()> {
         // Before the recorder goes idle, so the monitor does not take an
         // idle recorder for a recording that ended on its own.
-        self.inner.intent.hold(unix_now());
+        let running = lock(&self.inner.rec).state != RecorderState::Idle;
+        self.inner.intent.hold(unix_now(), running);
         self.stop_now(true)
     }
 
