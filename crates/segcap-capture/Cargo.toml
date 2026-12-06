@@ -28,12 +28,14 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.61"
 windows = { version = "0.61", features = [
+    "ApplicationModel",
     "Foundation",
     "Foundation_Metadata",
     "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
+    "Management_Deployment",
     "Networking",
     "Networking_Connectivity",
     "Wdk_System_SystemServices",

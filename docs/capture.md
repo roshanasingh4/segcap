@@ -400,10 +400,10 @@ front:
   `EVENT_OBJECT_SHOW`) as soon as it has its id. The frame is shown some
   tens of milliseconds before it is in front (30 to 80 ms on the
   runner), and the lookup made then is not held up by the application's
-  start. Between frames it reads the manifests of every package
-  registered for this user (the list the system keeps in the user's
-  registry hive; resource packages left aside), one at a time and at
-  background priority, so that the manifest of an application started
+  start. Between frames it reads the manifests of every main package
+  registered for this user, the system's own applications included (as
+  the package manager lists them), one at a time and at background
+  priority, so that the manifest of an application started
   later is already in memory: one run on the runner read the Settings
   manifest from a cold disk in 186 ms. The manifests it reads are kept
   with the others; what it named for the frame is kept for that frame

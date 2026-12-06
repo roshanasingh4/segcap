@@ -39,7 +39,8 @@
 //! a frame is in front: once at the start, and for every frame the frame
 //! host creates or shows (`EVENT_OBJECT_CREATE`, `EVENT_OBJECT_SHOW`) as
 //! soon as it has its AppUserModelID; between frames it reads the manifests
-//! of all the packages registered for this user, one at a time at
+//! of all the main packages registered for this user (as the package
+//! manager lists them), one at a time at
 //! background priority, so that even a frame that is shown and brought to
 //! the front at the same moment finds its manifest in memory. It fills the
 //! manifests the identify
@@ -100,10 +101,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::BOOL;
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+use windows::Management::Deployment::{PackageManager, PackageTypes};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, HWND,
-    LPARAM, PROPERTYKEY, RECT,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, PROPERTYKEY, RECT,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Storage::FileSystem::GetLongPathNameW;
@@ -112,9 +113,6 @@ use windows::Win32::Storage::Packaging::Appx::{
 };
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToString};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
-};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
     DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, HDESK, UOI_NAME,
@@ -349,45 +347,26 @@ fn package_path(full_name: &str) -> Option<String> {
     }
 }
 
-/// The full names of the packages registered for this user, as the
-/// system keeps them in the user's registry hive. Only used to know which
-/// manifests to read ahead of time, never to name a window: empty when it
-/// cannot be read.
+/// The full names of the main packages registered for this user (the
+/// system's own applications, such as Settings, included), from the
+/// package manager. Only used to know which manifests to read ahead of
+/// time, never to name a window: empty when it cannot be asked.
 fn registered_packages() -> Vec<String> {
-    let path = w!("Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages");
-    let mut key = HKEY::default();
-    // SAFETY: the key is closed below; the name buffer and its length go
-    // together.
-    unsafe {
-        if RegOpenKeyExW(HKEY_CURRENT_USER, path, None, KEY_READ, &mut key) != ERROR_SUCCESS {
-            return Vec::new();
-        }
-        let mut names = Vec::new();
-        let mut buf = [0u16; 512];
-        for index in 0..8192u32 {
-            let mut len = buf.len() as u32;
-            let r = RegEnumKeyExW(
-                key,
-                index,
-                Some(PWSTR(buf.as_mut_ptr())),
-                &mut len,
-                None,
-                None,
-                None,
-                None,
-            );
-            if r == ERROR_NO_MORE_ITEMS {
-                break;
-            }
-            if r == ERROR_SUCCESS {
-                names.push(String::from_utf16_lossy(
-                    &buf[..(len as usize).min(buf.len())],
-                ));
-            }
-        }
-        let _ = RegCloseKey(key);
-        names
-    }
+    let found = (|| -> windows::core::Result<Vec<String>> {
+        let manager = PackageManager::new()?;
+        // An empty user id: the user this process runs as.
+        let packages = manager
+            .FindPackagesByUserSecurityIdWithPackageTypes(&HSTRING::new(), PackageTypes::Main)?;
+        Ok(packages
+            .into_iter()
+            .filter_map(|p| Some(p.Id().ok()?.FullName().ok()?.to_string()))
+            .collect())
+    })();
+    found
+        .inspect_err(|e| {
+            tracing::debug!(hresult = format_args!("{:#010X}", e.code().0 as u32), "the packages registered for this user could not be listed; manifests are read when a frame is shown")
+        })
+        .unwrap_or_default()
 }
 
 /// Read the manifest of the package `full_name` ahead of time into the
