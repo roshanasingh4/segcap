@@ -9,7 +9,7 @@ npm ci
 npm run dev        # http://localhost:5173, proxies /v1 to 127.0.0.1:8080
 npm run build      # typecheck + build to dist/
 npm run typecheck
-npm test           # vitest: time mapping, density bucketing, segment states
+npm test           # vitest: API client, time mapping, density, segments, ledger, watermark
 ```
 
 Open `?demo=1` to use the in-repo sample dataset (`src/api/demo.ts`) with no
