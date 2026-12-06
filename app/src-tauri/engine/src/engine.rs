@@ -1028,18 +1028,66 @@ pub fn repair_settings(s: &mut Settings) -> Vec<&'static str> {
         s.pause_hotkey = d.pause_hotkey.clone();
         reset.push("pause shortcut");
     }
-    if s.redaction.validate().is_err() {
-        // Back to the built-in list of programs that are never recorded,
-        // which is the safe side of a list that cannot be read.
-        s.redaction = d.redaction.clone();
+    // The redaction rules are never reset: see `repair_redaction`.
+    if repair_redaction(s).is_some() {
         reset.push("programs that are not recorded");
     }
-    // Whatever the checks above do not know about yet.
+    // Whatever the checks above do not know about yet. The redaction
+    // rules are kept: defaults would record more than the file asked for.
+    let rules = std::mem::take(&mut s.redaction);
     if validate_settings(s).is_err() {
         *s = d;
         reset.push("all other settings");
     }
+    s.redaction = rules;
     reset
+}
+
+/// Makes the redaction rules usable without ever recording more than they
+/// asked for: a rule that cannot be used is dropped, every other rule is
+/// kept, and "record only the listed programs" stays on even if its list
+/// ends up empty (nothing is recorded then, until the list is filled in).
+/// Returns one sentence for the user when anything was dropped.
+///
+/// Called on its own before [`repair_settings`] by a caller that wants
+/// that sentence; `repair_settings` does the same repair if it was not.
+pub fn repair_redaction(s: &mut Settings) -> Option<String> {
+    let (rules, dropped) = std::mem::take(&mut s.redaction).repaired();
+    s.redaction = rules;
+    if dropped.is_empty() {
+        return None;
+    }
+    // What was dropped can be anything a file may hold.
+    let shown: Vec<String> = dropped
+        .iter()
+        .take(5)
+        .map(|line| {
+            let clean: String = line
+                .chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .take(60)
+                .collect();
+            format!("\"{clean}\"")
+        })
+        .collect();
+    let more = match dropped.len() - shown.len() {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let mut text = format!(
+        "The settings file had entries in the lists of programs that cannot be used ({}{more}). They were left out; every other entry still applies.",
+        shown.join(", ")
+    );
+    if s.redaction.allow_only && s.redaction.allowlist.is_empty() {
+        text.push_str(" The list of programs to record is now empty, so nothing is recorded until you add a program in Settings.");
+    }
+    Some(text)
+}
+
+/// The built-in list of programs that are never recorded, for the
+/// settings window's "restore" control.
+pub fn builtin_blocklist() -> Vec<segcap_core::redaction::AppRule> {
+    segcap_core::redaction::default_blocklist()
 }
 
 #[cfg(test)]
@@ -1060,14 +1108,59 @@ mod tests {
             Err(EngineFailure::Invalid(why)) => assert!(why.contains("file name"), "{why}"),
             other => panic!("an empty rule was accepted: {other:?}"),
         }
-        // A file that cannot be used falls back to the built-in list,
-        // never to an empty one, and says so.
+        // A file with a rule that cannot be used loses that rule and
+        // nothing else: the other rules stay, and so does "record only
+        // the listed programs". (Falling back to the defaults here would
+        // turn that mode off and record everything.)
         s.redaction.allow_only = true;
+        s.redaction.allowlist = vec![AppRule::app("Resolve.exe"), AppRule::app("*")];
+        s.redaction.blocklist.push(AppRule::app("Vault.exe"));
+        let mut direct = s.clone();
+        let notice = repair_redaction(&mut direct).expect("a notice");
+        assert!(
+            notice.contains("\"\"") && notice.contains("\"*\""),
+            "{notice}"
+        );
+        assert!(!notice.contains("nothing is recorded"), "{notice}");
         assert_eq!(
             repair_settings(&mut s),
             vec!["programs that are not recorded"]
         );
-        assert_eq!(s.redaction, RedactionRules::default());
+        assert_eq!(s.redaction, direct.redaction);
+        assert!(s.redaction.allow_only);
+        assert_eq!(s.redaction.allowlist, vec![AppRule::app("Resolve.exe")]);
+        let mut expected = RedactionRules::default().blocklist;
+        expected.push(AppRule::app("Vault.exe"));
+        assert_eq!(s.redaction.blocklist, expected);
+        assert!(validate_settings(&s).is_ok());
+        assert!(repair_settings(&mut s).is_empty());
+
+        // The only allowed program was the unusable one: the mode stays
+        // on with an empty list, nothing is recorded, and the notice
+        // says so. Other broken settings do not change that.
+        s.redaction.allowlist = vec![AppRule::app("")];
+        s.fps = 7;
+        let notice = repair_redaction(&mut s.clone()).expect("a notice");
+        assert!(notice.contains("nothing is recorded"), "{notice}");
+        assert_eq!(
+            repair_settings(&mut s),
+            vec!["frame rate", "programs that are not recorded"]
+        );
+        assert!(s.redaction.allow_only);
+        assert!(s.redaction.allowlist.is_empty());
+        assert_eq!(s.redaction.blocklist, expected);
+        assert_eq!(s.fps, Settings::default().fps);
+        assert_eq!(
+            s.redaction
+                .verdict(Some(&segcap_core::redaction::WindowInfo::new(
+                    "notepad.exe",
+                    "x"
+                ))),
+            Some(RedactionReason::NotAllowedApp)
+        );
+        // Saving such settings from the window is still refused, with
+        // the sentence that says what to do.
+        assert!(validate_settings(&s).is_err());
 
         // Settings written before the rules existed get the built-in list.
         let old: Settings = serde_json::from_str(r#"{"fps": 24}"#).unwrap();

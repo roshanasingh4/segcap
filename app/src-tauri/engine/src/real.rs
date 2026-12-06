@@ -33,10 +33,10 @@
 
 use crate::binding;
 use crate::engine::{
-    normalize_server_url, now_rfc3339, repair_settings, validate_settings, BacklogAtRisk,
-    CaptureMethod, EncoderPreference, Engine, EngineError, EngineEvent, EngineFailure,
-    EngineResult, Enrollment, EventSink, RecentSession, RecorderState, RecoveryReport,
-    SegmentSealed, SegmentTile, Settings, Status,
+    normalize_server_url, now_rfc3339, repair_redaction, repair_settings, validate_settings,
+    BacklogAtRisk, CaptureMethod, EncoderPreference, Engine, EngineError, EngineEvent,
+    EngineFailure, EngineResult, Enrollment, EventSink, RecentSession, RecorderState,
+    RecoveryReport, SegmentSealed, SegmentTile, Settings, Status,
 };
 use crate::restart::{self, Clocks, PendingRestart, RestartBudget, RestartPolicy};
 use crate::shell::{ExitGate, Leaving, StartPermit};
@@ -809,6 +809,7 @@ impl RealEngine {
         let (mut settings, settings_warning) = store::load_settings(&parts.config_dir);
         let mut notices: Vec<String> = settings_warning.into_iter().collect();
         // The file can be edited by hand: nothing invalid gets past here.
+        notices.extend(repair_redaction(&mut settings));
         let repaired = repair_settings(&mut settings);
         if !repaired.is_empty() {
             notices.push(format!(

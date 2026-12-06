@@ -184,6 +184,12 @@ fn get_settings(state: State<'_, AppState>) -> Settings {
     state.engine.settings()
 }
 
+/// The built-in list of programs that are never recorded.
+#[tauri::command]
+fn builtin_blocklist() -> serde_json::Value {
+    serde_json::json!(engine::builtin_blocklist())
+}
+
 /// Saves settings. A new pause shortcut is registered first; the old one is
 /// released only after the new one works and the settings are stored, so a
 /// failure at any step leaves the previous shortcut working.
@@ -650,6 +656,7 @@ pub fn run() {
             stop_recording,
             set_input_logging,
             get_settings,
+            builtin_blocklist,
             save_settings,
             enroll,
             list_recent_sessions,

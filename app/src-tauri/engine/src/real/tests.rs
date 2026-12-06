@@ -938,10 +938,15 @@ fn redaction_rules_reach_the_recorder_at_start_and_while_recording() {
     let mut s = e.settings();
     s.redaction.blocklist.push(AppRule::app("  Notepad.exe "));
     s.redaction.blocklist.push(AppRule::app("notepad.exe"));
+    // A path, as pasted from a file manager, is the same program again.
+    s.redaction
+        .blocklist
+        .push(AppRule::app("C:\\Program Files\\Notepad\\NOTEPAD.exe"));
     s.redaction.allow_only = true;
     s.redaction.allowlist = vec![AppRule::window("code.exe", "segcap")];
     let saved = e.save_settings(s, false).unwrap();
-    // Stored tidy: trimmed, and the repeat dropped.
+    // Stored tidy: trimmed, a path reduced to its file name, and the
+    // repeats dropped.
     assert_eq!(
         saved.redaction.blocklist.len(),
         RedactionRules::default().blocklist.len() + 1
@@ -962,9 +967,7 @@ fn redaction_rules_reach_the_recorder_at_start_and_while_recording() {
 
     // Rules that cannot be used are refused whole; the old ones stay.
     let mut bad = e.settings();
-    bad.redaction
-        .blocklist
-        .push(AppRule::app("C:\\Program Files\\x.exe"));
+    bad.redaction.blocklist.push(AppRule::app("*"));
     assert!(matches!(
         e.save_settings(bad, false),
         Err(EngineFailure::Invalid(_))
