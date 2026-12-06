@@ -1151,7 +1151,7 @@ Context (recorded regardless of input logging; they carry no user input):
 | `input_restored` | none |
 | `audio_endpoint` | `state` (`opened`, `lost`, `restored`, `unavailable`), optional `device`, optional `format` |
 | `video_gap` | `start_hns`, `duration_hns`, `dropped_frames` |
-| `redaction_started`, `redaction_ended` | `reason` (`password_field`, `blocked_app`, `not_allowed_app`, `secure_desktop`, `unknown_app`, `unknown_focus`), `scope` (`keys` or `all`) |
+| `redaction_started`, `redaction_ended` | `reason` (`password_field`, `blocked_app`, `not_allowed_app`, `secure_desktop`, `unknown_app`, `unknown_focus`), `scope` (`keys` or `all`), optional `continued` (`true`) |
 | `input_redacted` | `start_hns`, `duration_hns`, `keys`, `pointer` |
 
 A reader must accept event types it does not know and skip them: new
@@ -1190,6 +1190,14 @@ them as `unknown`.)
   written even while input logging is paused, because they say why the
   video is black; those of scope `keys` are not. A reader should treat
   a `reason` or `scope` it does not know as scope `all`.
+  A redaction that is open when a segment starts is announced again as
+  that segment's first event: a `redaction_started` with the same
+  `reason` and `scope`, `continued: true`, and the segment's start as
+  its time. It does not begin a new redaction; it lets a reader that
+  lost the segment with the real start see that this one begins inside
+  a redaction. `continued` is left out when it is false.
+  A `key` release whose press was recorded is written even inside a
+  redaction, so no recorded key stays down across one.
 - `input_redacted`: between `start_hns` and `start_hns + duration_hns`
   (at most about a second) `keys` key presses and `pointer` mouse button
   presses and wheel steps were not recorded. Like `video_gap` it is

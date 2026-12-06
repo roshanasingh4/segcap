@@ -76,6 +76,14 @@ recorder does while it has no answer is the fail-closed part:
 - The release of a key follows its press: the last character of a
   password does not show up as a key release after the focus has moved
   on, and a Shift that was recorded going down is recorded coming up.
+  That holds in every situation on this page: a key whose press is in
+  the recording gets its release recorded even if a password field or a
+  blocked program has come in between (its auto-repeats there are not
+  recorded), so the recording never leaves a key down. A release whose
+  press the recorder has no record of is dropped.
+- A modifier key (Shift, Ctrl, Alt, the Windows key) whose press was
+  left out is not reported as held on the keys that are recorded
+  afterwards, for as long as it stays down.
 
 The cost of this is visible in a recording: the first key or two typed
 within about a tenth of a second of a click, Tab or Enter are often
@@ -96,8 +104,26 @@ msedge.exe: [InPrivate]
 - A line names a program by the file name of its executable. Letter
   case does not matter, `.exe` can be left off, and `*` stands for any
   run of characters.
+- A full path can be pasted, with or without the quotes that "Copy as
+  path" adds. It is reduced to the file name, and the field shows the
+  rule that way as soon as it is left:
+  `"C:\Program Files\1Password\app\8\1Password.exe"` becomes
+  `1Password.exe`. A rule is never stored in a form that cannot match.
 - Text after a colon restricts the rule to windows whose title contains
   that text (letter case does not matter, `*` is allowed).
+- A rule with title text is applied on the safe side when the title is
+  not known: a window of that program whose title is empty or cannot be
+  read is left out. (A title is read whole, however long it is.)
+- A dialog is judged by the window it belongs to as well as by its own
+  title: "Save As", opened from an InPrivate window, is left out with
+  it.
+- Applications from the Microsoft Store run inside a window of
+  `ApplicationFrameHost.exe`. The recorder looks up the application
+  behind that window, so a rule names the application itself, for
+  example `CalculatorApp.exe`.
+
+"Add the built-in programs back" puts the entries of the built-in list
+that are missing back at the end of the list and keeps everything else.
 
 While a window that matches a rule is the foreground window:
 
@@ -135,6 +161,12 @@ in the events is `not_allowed_app`). The never-recorded list still
 applies on top. The mode cannot be switched on with an empty list,
 because nothing would be recorded.
 
+In this mode doubt goes the other way round: an entry with title text
+does not allow a window whose title is not known, and
+`ApplicationFrameHost.exe` on the list allows nothing, because that one
+program shows the windows of every Store application. List the
+application itself.
+
 ### When it takes effect
 
 The video thread looks at the foreground window once for every frame,
@@ -152,14 +184,21 @@ encodes anything. So:
   screen does not change for a quarter of a second, the newest frame
   is taken to be what the screen shows. Keys, mouse and audio stay
   left out for exactly as long as the video is black, and the
-  `redaction_ended` event marks that point.
+  `redaction_ended` event marks that point: it carries the time of the
+  first frame that shows the screen again, so no such frame lies
+  inside the redaction.
 - Before the recorder has looked at the foreground for the first time,
   nothing is clear: a session that starts with a blocked program in
   front starts black.
 - The audio thread and the input hooks look at the foreground
   themselves as well, so they do not depend on the video thread. Audio
-  stays silent for a tenth of a second after a redaction ended, so that
-  sound captured during it and read just after is not let through.
+  is judged by when it was captured, not by when the recorder gets
+  round to reading it: everything captured before the end of a
+  redaction, and for a tenth of a second after it, is silent, however
+  late it is read.
+- The pointer's position is part of what is left out. Nothing about it
+  is written before the first look at the foreground or during a
+  redaction of everything.
 
 A change to the lists in Settings applies at once, also to a recording
 that is running: a program that was just added goes black with the next
@@ -183,9 +222,13 @@ on, which is checked when there is no foreground window.
   like a blocked one, with the reason `unknown_app`.
 - **No foreground window.** While one window is being activated there
   is, for a moment, no foreground window at all. That is not news about
-  what is on the screen, so the last verdict stands for 200 ms. After
-  that, "nothing in front" is treated as unknown and left out
+  what is on the screen, so no redaction is started for 200 ms. Nothing
+  new is shown in that time either: the video repeats the last frame it
+  showed until a window is in front and has been judged. After 200 ms
+  "nothing in front" is treated as unknown and left out
   (`unknown_app`).
+- **No title for the window in front.** See "Programs that are never
+  recorded": a rule that depends on the title leaves the window out.
 - **No answer about the focus.** See "Password fields": keys are left
   out (`unknown_focus`).
 
@@ -200,7 +243,15 @@ Three kinds of event, described field by field in
 
 None of them contains a program name, a window title, a key code or a
 pointer position. At most one redaction is open at a time; one that
-blacks the video replaces one that only leaves out keys. In an exported
+blacks the video replaces one that only leaves out keys.
+
+A recording is cut into segments, and a segment can be lost. So that
+each one says by itself whether it begins inside a redaction, a
+redaction that is still open when a segment starts is announced again
+as that segment's first event (`redaction_started` with
+`continued: true`). The start and the end of a redaction are also the
+last events the recorder gives up when it cannot write fast enough:
+they are held and offered again until they are written. In an exported
 dataset every redaction is an episode of kind `redacted`, is listed in
 the manifest, and no action is derived from it.
 
@@ -213,9 +264,11 @@ the tray tooltip.
 
 - **In the app:** Settings, "Never recorded". Stored with the other
   settings as `redaction` (`blocklist`, `allow_only`, `allowlist`).
-  A settings file from before this existed gets the built-in list. A
-  settings file whose rules cannot be used falls back to the built-in
-  list, and the app says that it did.
+  A settings file from before this existed gets the built-in list. In
+  a settings file that was edited by hand, a rule that cannot be used
+  is dropped and the app says which; every other rule stays, and so
+  does "record only listed programs", even if its list is left empty
+  by this (nothing is recorded then, until a program is added).
 - **`segcap-rec record`:** `--block RULE` adds a rule to the built-in
   list, `--allow RULE` switches to recording only the named programs.
   Both can be repeated; a rule is written `program.exe` or
@@ -250,6 +303,30 @@ These are real. Read them before relying on the feature.
   a mix of every program. It cannot be separated: sound from a blocked
   program is recorded while that program is not in front, and sound
   from other programs is silenced while it is.
+- **A rule names a file name, nothing more.** A copy of a program
+  under another name, or a portable build whose executable is called
+  something else, is another program to the recorder and needs its own
+  rule. The recorder does not look at publishers, signatures or
+  folders. (A program started through its short "8.3" path is known by
+  its long name.)
+- **Store applications are named a moment after their window
+  appears.** Until the application behind an `ApplicationFrameHost.exe`
+  window can be found (while it starts, typically well under a
+  second), the window is judged as the host's. In "record only listed
+  programs" mode it is left out for that moment. Otherwise a rule that
+  names the application does not apply yet; a rule with title text
+  does, because the title is the window's own. An application that
+  shows its window without a frame of that kind is not affected.
+- **A dialog that another program shows is judged on its own.** The
+  owner's title is only used when owner and dialog belong to the same
+  program. A file picker that Windows runs in a process of its own for
+  a private browser window carries neither the browser's name nor its
+  title.
+- **Windows without a title.** For a program that has a rule with
+  title text, a window with an empty title is left out, since an empty
+  title is also what a title that cannot be read looks like. Such a
+  program's menus and popups are judged by the window that owns them
+  when they have an owner; one that has none and no title is black.
 - **Private browser windows are recognised by their title only.** Edge
   and Firefox name them in the window title. Chrome's Incognito windows
   carry no such mark and cannot be told from normal ones; put
@@ -276,9 +353,19 @@ These are real. Read them before relying on the feature.
   text is on the screen and in the recording.
 - **A focus that moves without any signal is noticed late.** When a
   program moves the focus into a password field by itself and Windows
-  does not report the move, the recorder finds out at its next
-  question, up to a fifth of a second later. Keys typed in that time
-  are recorded.
+  does not report the move, the recorder finds out from the answer to
+  its next question. The questions are a fifth of a second apart, and
+  an answer takes as long as the program takes to give it, up to 0.4 s
+  each. A question that was already under way when the focus moved
+  still describes the old place. So the delay is the rest of that
+  question, the pause, and the next question: about a fifth of a second
+  with a program that answers at once, and at most about one second
+  with a slow one (an answer is never trusted for longer than that).
+  Keys typed in that time are recorded.
+- **The release of a held key is recorded during a redaction.** A key
+  that went down in the clear and comes up while a password field or a
+  blocked program has the focus has its release recorded, with its
+  time. Which key it is was already in the recording.
 - **Programs that answer slowly lose keys.** While an application does
   not answer the focus question, keys typed into it are counted, not
   recorded. In an application that never answers, no key is recorded.
@@ -310,8 +397,17 @@ These are real. Read them before relying on the feature.
   runner by `scripts/ci-redaction.ps1`: a window types into a plain
   text box, a password box and under a blocked title, and the script
   checks the events and the pixels. That step reports without failing
-  the build, because a hosted runner does not always let a window take
-  the foreground.
+  the build for now, because a hosted runner does not always let a
+  window take the foreground. What it could not check on a run it says
+  as a "NOT CHECKED" warning on that run, so a pass that checked
+  nothing does not look like one that did.
+- The ordinary capture check, `scripts/ci-capture.ps1`, puts a window
+  of its own in front and fails when more than a tenth of the frames
+  it recorded are black, so that it cannot pass on a recording of
+  nothing. `segcap-bench` refuses to report numbers from a run that
+  was mostly black for the same reason.
 - Not covered by any automated check: the silent audio (runners have
-  no audio device), the secure desktop, and how individual third-party
-  programs report their password fields.
+  no audio device), the secure desktop, Store applications, dialogs
+  and their owners, short path names, and how individual third-party
+  programs report their password fields. These need a look on a real
+  Windows machine.

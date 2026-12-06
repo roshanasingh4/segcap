@@ -821,13 +821,21 @@ described in [privacy.md](privacy.md). In an export it looks like this:
   `reason` and a `scope`. At most one redaction is open at a time. A
   session that ends inside one has no `redaction_ended`. Neither event
   names an application or a window.
+- A `redaction_started` with `continued: true` is not a new redaction.
+  The recorder writes one as the first event of every segment that
+  starts inside a redaction, so that what follows a lost segment is
+  still known to be redacted. The exporter counts it as part of the
+  span that is already open; if the segment with the real start was
+  lost, the span begins at the first such event that survived.
 - With `scope` `keys` (a password field has the keyboard focus, or the
-  recorder could not tell whether one has), key events are missing.
-  Video, audio, mouse events and window titles are as usual.
+  recorder could not tell whether one has), key events are missing,
+  except the release of a key whose press is in the recording. Video,
+  audio, mouse events and window titles are as usual.
 - With `scope` `all` (a blocked application, an application that is not
   on the allow list, the secure desktop, or a foreground window the
   recorder could not identify), the frames are black, the audio is
-  silent, there are no key or mouse events, and the one `focus_change`
+  silent, there are no key or mouse events (again except the release
+  of a key that was recorded going down), and the one `focus_change`
   event of the span has `[redacted]` as `app` and `title`. The video
   timeline is not cut: a clip runs through the span, and frame indices
   count the black frames like any others.
@@ -898,7 +906,7 @@ content through and keeps only what it knows to be harmless:
 - Within a kept event, only the fields the recorder writes for that type
   survive, and only with a value of the right kind: integers for `x`,
   `y`, `delta`, `vk`, `scan` and `pid`, booleans for `down`,
-  `horizontal`, `enabled` and `injected`, one of five words for
+  `horizontal`, `enabled`, `injected` and `continued`, one of five words for
   `button`, the four boolean flags inside `modifiers`, and strings for
   `app` and `title`. Everything else is dropped and counted in
   `redaction.fields_dropped_unknown`.

@@ -133,7 +133,9 @@ The context events say what the recorder knew about the circumstances:
 - `audio_endpoint`: the sound device behind the audio track changed.
 - `redaction_started`, `redaction_ended`: between the two the recorder
   left something out on purpose; `reason` says why and `scope` what
-  (see "Redacted while recording").
+  (see "Redacted while recording"). One with `continued: true` repeats
+  a redaction that was already open at that point and does not begin
+  another.
 - `input_redacted`: how many key presses (`keys`) and mouse button
   presses and wheel steps (`pointer`) were not recorded between
   `start_hns` and `start_hns + duration_hns`.
