@@ -91,6 +91,9 @@ pub struct Metrics {
     storage_removed: Mutex<BTreeMap<String, (u64, u64)>>,
     storage_runs_ok: AtomicU64,
     storage_runs_failed: AtomicU64,
+    /// Error code -> requests refused by remote configuration. Keys are
+    /// [`crate::remote_config::REFUSAL_CODES`]: a closed set.
+    config_refusals: Mutex<BTreeMap<&'static str, u64>>,
 }
 
 impl Metrics {
@@ -150,6 +153,16 @@ impl Metrics {
 
     pub fn stale_copies_deleted(&self, n: u64) {
         self.stale_copies_deleted.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// A new session or upload was refused by the kill switch or the
+    /// device's remote configuration.
+    pub fn config_refusal(&self, code: crate::error::ErrorCode) {
+        let mut m = self
+            .config_refusals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *m.entry(code.as_str()).or_default() += 1;
     }
 
     /// A run of the storage job ended in this process.
@@ -328,6 +341,40 @@ pub async fn render(state: &AppState) -> sqlx::Result<String> {
         m.storage_runs_ok.load(Ordering::Relaxed),
         m.storage_runs_failed.load(Ordering::Relaxed)
     );
+    let (killed_all, killed_devices): (bool, i64) = sqlx::query_as(
+        "SELECT COALESCE(bool_or(device_id IS NULL AND COALESCE((config->>'killed')::BOOLEAN, false)),
+                         false),
+                count(*) FILTER (WHERE device_id IS NOT NULL
+                                   AND COALESCE((config->>'killed')::BOOLEAN, false))
+           FROM remote_config",
+    )
+    .fetch_one(&state.db)
+    .await?;
+    let _ = writeln!(
+        out,
+        "# HELP segcap_config_kill_switch_all 1 while the kill switch is on for all devices.\n\
+         # TYPE segcap_config_kill_switch_all gauge\n\
+         segcap_config_kill_switch_all {}\n\
+         # HELP segcap_config_kill_switch_devices Devices whose own configuration has the kill switch on.\n\
+         # TYPE segcap_config_kill_switch_devices gauge\n\
+         segcap_config_kill_switch_devices {killed_devices}\n\
+         # HELP segcap_config_refusals_total New sessions and uploads refused by the kill switch or remote configuration in this process, by error code.\n\
+         # TYPE segcap_config_refusals_total counter",
+        u8::from(killed_all)
+    );
+    let refusals = m
+        .config_refusals
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    for code in crate::remote_config::REFUSAL_CODES {
+        let _ = writeln!(
+            out,
+            "segcap_config_refusals_total{{code=\"{}\"}} {}",
+            code.as_str(),
+            refusals.get(code.as_str()).copied().unwrap_or(0)
+        );
+    }
     let _ = writeln!(
         out,
         "# HELP segcap_http_requests_total API requests answered, by method, route and status.\n\

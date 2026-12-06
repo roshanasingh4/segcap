@@ -1,6 +1,7 @@
 use super::{check_owner, parse_index, parse_session_id, Json, Path};
 use crate::auth::DeviceAuth;
 use crate::error::{ApiError, ApiResult};
+use crate::remote_config::{self, Action};
 use crate::storage::segment_key;
 use crate::AppState;
 use axum::extract::State;
@@ -59,6 +60,9 @@ pub async fn register(
             created: false,
         }));
     }
+    // A new session: the kill switch and the device's remote
+    // configuration decide first.
+    remote_config::enforce(&state, auth.device_id, Action::NewSession).await?;
     let recent: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM sessions
           WHERE device_id = $1 AND created_at > now() - interval '24 hours'",

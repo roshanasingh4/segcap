@@ -23,6 +23,18 @@ pub enum ErrorCode {
     LimitExceeded,
     /// Overloaded or too slow: the concurrency cap or request deadline (503).
     Unavailable,
+    /// The kill switch is on for this device, or for all devices (403).
+    DeviceDisabled,
+    /// The device's remote configuration does not allow capture: no new
+    /// session is registered (403).
+    CaptureNotAllowed,
+    /// The device's remote configuration does not allow uploads (403).
+    UploadNotAllowed,
+    /// The client reported a version below the configured minimum (403).
+    ClientTooOld,
+    /// The session was deleted by an administrator; nothing more is
+    /// accepted for it (403).
+    SessionDeleted,
     Internal,
 }
 
@@ -40,6 +52,11 @@ impl ErrorCode {
             Self::RateLimited => "rate_limited",
             Self::LimitExceeded => "limit_exceeded",
             Self::Unavailable => "unavailable",
+            Self::DeviceDisabled => "device_disabled",
+            Self::CaptureNotAllowed => "capture_not_allowed",
+            Self::UploadNotAllowed => "upload_not_allowed",
+            Self::ClientTooOld => "client_too_old",
+            Self::SessionDeleted => "session_deleted",
             Self::Internal => "internal",
         }
     }
@@ -47,7 +64,15 @@ impl ErrorCode {
     fn default_status(self) -> StatusCode {
         match self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::Forbidden => StatusCode::FORBIDDEN,
+            // Refusals a recorder must show are all 403: every client,
+            // old or new, stops sending for the session and keeps its
+            // files; a new one reads the code for the reason.
+            Self::Forbidden
+            | Self::DeviceDisabled
+            | Self::CaptureNotAllowed
+            | Self::UploadNotAllowed
+            | Self::ClientTooOld
+            | Self::SessionDeleted => StatusCode::FORBIDDEN,
             Self::NotFound | Self::UploadExpired => StatusCode::NOT_FOUND,
             Self::Conflict | Self::ChecksumMismatch => StatusCode::CONFLICT,
             Self::Gone => StatusCode::GONE,
@@ -122,6 +147,12 @@ impl ApiError {
             status: StatusCode::TOO_MANY_REQUESTS,
             ..Self::new(ErrorCode::LimitExceeded, msg)
         }
+    }
+    pub fn session_deleted() -> Self {
+        Self::new(
+            ErrorCode::SessionDeleted,
+            "this session was deleted on the server; nothing more is accepted for it",
+        )
     }
     pub fn unavailable(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::Unavailable, msg)

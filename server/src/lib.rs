@@ -14,6 +14,7 @@ pub mod metrics;
 pub mod mp4scan;
 pub mod playlist;
 pub mod ratelimit;
+pub mod remote_config;
 pub mod storage;
 #[cfg(feature = "testing")]
 pub mod testing;

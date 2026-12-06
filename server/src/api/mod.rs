@@ -1,5 +1,6 @@
 //! HTTP routes. The contract is `docs/api.md`.
 
+pub mod config;
 mod devices;
 pub mod read;
 mod sessions;
@@ -143,6 +144,14 @@ pub fn router(state: AppState) -> Router {
     let v1 = Router::new()
         .route("/devices", post(devices::enroll).get(read::list_devices))
         .route("/heartbeat", post(devices::heartbeat))
+        .route("/config", get(config::device_config))
+        .route("/admin/config", get(config::list))
+        .route("/admin/config/default", put(config::put_default))
+        .route(
+            "/admin/config/devices/{device_id}",
+            get(config::get_device).put(config::put_device),
+        )
+        .route("/admin/config/audit", get(config::audit))
         .route("/sessions", get(read::list_sessions))
         .route(
             "/sessions/{session_id}",
@@ -204,10 +213,11 @@ pub fn router(state: AppState) -> Router {
         ));
 
     // The dashboard may be hosted elsewhere; it authenticates with a bearer
-    // token (no cookies), so a permissive origin policy is safe.
+    // token (no cookies), so a permissive origin policy is safe. POST and
+    // PUT are for its admin actions, which carry the admin token.
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::any())
-        .allow_methods([Method::GET, Method::OPTIONS])
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::OPTIONS])
         // Range: players fetch fragments of the media route by byte range.
         .allow_headers([
             header::AUTHORIZATION,

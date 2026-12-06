@@ -6,6 +6,7 @@ use crate::AppState;
 use axum::extract::{ConnectInfo, FromRequestParts, State};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use uuid::Uuid;
@@ -120,6 +121,12 @@ pub struct Heartbeat {
     /// still within the grace period before they are given up.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub waiting_for_files: u64,
+    /// The tag of the remote configuration the client holds (`""` if
+    /// it holds none). A heartbeat that carries it is answered `200`
+    /// with the current tag and, if the tag differs, the configuration.
+    /// Not stored.
+    #[serde(default, skip_serializing)]
+    pub config_etag: Option<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -168,7 +175,7 @@ pub async fn heartbeat(
     auth: DeviceAuth,
     State(state): State<AppState>,
     Json(mut hb): Json<Heartbeat>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Response> {
     hb.parked.truncate(MAX_PARKED);
     hb.refused.truncate(MAX_REFUSED);
     hb.events_lost.truncate(MAX_REFUSED);
@@ -209,5 +216,14 @@ pub async fn heartbeat(
         .await?;
     }
     tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    // A client that knows about remote configuration says which one it
+    // holds and gets the answer here, without a second request. Clients
+    // that send no tag get the `204` they always got.
+    match &hb.config_etag {
+        Some(etag) => {
+            let answer = super::config::for_heartbeat(&state, auth.device_id, etag).await?;
+            Ok(Json(answer).into_response())
+        }
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
 }

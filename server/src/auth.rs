@@ -1,9 +1,13 @@
 //! Bearer-token authentication.
 //!
-//! Three kinds of token:
+//! Four kinds of token:
 //! - the enrollment key (`SEGCAP_ENROLL_KEY`), only for `POST /v1/devices`;
 //! - device tokens, issued at enrollment and stored only as SHA-256 hashes;
-//! - the viewer token (`SEGCAP_VIEWER_TOKEN`), read-only routes.
+//! - the viewer token (`SEGCAP_VIEWER_TOKEN`), read-only routes;
+//! - the admin token (`SEGCAP_ADMIN_TOKEN`, optional), the routes under
+//!   `/v1/admin`: remote configuration and the kill switch, ledger
+//!   adjustments and deletion. It opens nothing else: an admin reads
+//!   with the viewer token like everybody.
 //!
 //! Device tokens are write-scoped: a device writes only to sessions it
 //! created and reads only the status of its own segments.
@@ -125,6 +129,27 @@ impl FromRequestParts<AppState> for ViewerAuth {
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         match bearer(parts) {
             Some(t) if secret_eq(t, &state.config.viewer_token) => Ok(Self),
+            _ => Err(ApiError::unauthorized()),
+        }
+    }
+}
+
+/// Request authenticated with the admin token. Without
+/// `SEGCAP_ADMIN_TOKEN` on the server every admin request is refused
+/// (`403`), whatever it carries.
+pub struct AdminAuth;
+
+impl FromRequestParts<AppState> for AdminAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let Some(expected) = &state.config.admin_token else {
+            return Err(ApiError::forbidden(
+                "admin routes are disabled: SEGCAP_ADMIN_TOKEN is not set on the server",
+            ));
+        };
+        match bearer(parts) {
+            Some(t) if secret_eq(t, expected) => Ok(Self),
             _ => Err(ApiError::unauthorized()),
         }
     }

@@ -20,6 +20,15 @@ Every `/v1` request carries `Authorization: Bearer <token>`.
   what the dashboard uses. Recordings and input events are sensitive, so no
   device token can read another device's data.
 
+- **Admin token** (`SEGCAP_ADMIN_TOKEN`, optional): the routes under
+  `/v1/admin` only: remote configuration and the kill switch, ledger
+  adjustments, deletion. It is not a viewer token: an administrator
+  reads with the viewer token like everybody. Without
+  `SEGCAP_ADMIN_TOKEN` on the server every admin route answers
+  `403 forbidden`. There is one admin token, so the `actor` an admin
+  request names is a declared name, not an authenticated identity; the
+  audit trails record it as given.
+
 The client never sees storage credentials. All object access goes through
 short-lived presigned URLs (default 15 minutes).
 
@@ -31,6 +40,22 @@ not JSON (proxy errors, storage PUT failures).
 Codes: `unauthorized`, `forbidden`, `not_found`, `conflict`, `invalid`, `upload_expired`,
 `checksum_mismatch`, `internal`, and `gone` (`410`: a file that existed and
 was deleted after its retention window; see `docs/storage.md`).
+
+Five codes tell a recorder that the server will not take what it sends
+until someone changes something on the server. All are `403`, so that a
+client of any age stops sending for the session and keeps its files (see
+"Parked sessions and refused segments"); a client that knows the codes
+shows the reason:
+
+| Code | Meaning | Refused |
+|---|---|---|
+| `device_disabled` | the kill switch is on for this device or for all devices | new sessions, upload starts |
+| `capture_not_allowed` | the device's remote configuration has `capture_allowed: false` | new sessions |
+| `upload_not_allowed` | the device's remote configuration has `upload_allowed: false` | upload starts |
+| `client_too_old` | the device's last heartbeat reported an `app_version` below `min_client_version` | new sessions |
+| `session_deleted` | an administrator deleted the session (or the device's data) | everything about that session, for good |
+
+See "Remote configuration and the kill switch" and "Deletion".
 
 ## Endpoints
 
@@ -337,7 +362,8 @@ Body:
                   "sealed_size": 18044, "file_returned": false}],
  "lost_files_kept": [{"session_id": "uuid", "index": 9}]}
 ```
-→ `204`
+→ `204`, or `200` with the remote configuration when the body carries
+`config_etag` (see "Remote configuration and the kill switch").
 
 `last_sealed_index`, `sealed_hns`, `parked`, `refused`,
 `waiting_for_files`, `events_lost` and `lost_files_kept` are optional.
@@ -358,6 +384,126 @@ lists lost segments whose file is back on the device after the server
 recorded the loss. See "Files that are not there".
 A heartbeat that names a session also keeps that session from being
 flagged `stale`.
+
+### Remote configuration and the kill switch
+
+The server holds a configuration for all devices (the default) and,
+optionally, one per device. Both are sets of optional fields; what a
+device is served is its own value where it has one, else the default's,
+else the built-in value:
+
+| Field | Built-in | Meaning | Enforced by |
+|---|---|---|---|
+| `capture_allowed` | `true` | the device may record | server: no new session (`capture_not_allowed`). Client: stop or do not start capture |
+| `upload_allowed` | `true` | the device may upload | server: no upload start (`upload_not_allowed`). Client: keep files, do not upload |
+| `killed` | `false` | the kill switch | server: no new session and no upload start (`device_disabled`). Client: stop capture and uploads, say why |
+| `apps` | `{"mode": "any", "list": []}` | `allow`: only the listed apps may be in the foreground; `block`: the listed apps may not. Names are process names as in `focus_change` events (`chrome.exe`), compared without regard to case | server: the ledger does not accept time with a refused app in the foreground (`docs/ledger.md`). Client: pause capture while such an app is in the foreground |
+| `max_bitrate_kbps` | `null` (no cap) | highest video bitrate to encode at | client only; the server stores and serves it |
+| `min_client_version` | `null` | lowest client version that may record, dotted numbers | server: no new session from a device whose last heartbeat reported a lower `app_version` (`client_too_old`); a device that reported none is not refused. Client: tell the user to update |
+
+Server-side enforcement does not depend on the client fetching
+anything: the routes refuse from the moment the change is stored. It
+covers new sessions (`PUT /v1/sessions/{id}` for an id the server does
+not have) and upload starts (`POST .../uploads`, resumes included). It
+does not refuse: registering a session the server already has, state
+changes, client events, heartbeats, status reads, and
+`POST .../complete` for an upload whose bytes are already in storage.
+What a device sent before the switch stays and is verified.
+
+#### `GET /v1/config` (device token)
+
+→ `200` with header `ETag: "<tag>"` and body
+```json
+{"config_etag": "\"cfg-3-1-9f2c41aa07b2\"",
+ "config": {"capture_allowed": true, "upload_allowed": true, "killed": false,
+            "killed_for_all": false,
+            "apps": {"mode": "block", "list": ["steam.exe"]},
+            "max_bitrate_kbps": 8000, "min_client_version": "0.2.0",
+            "default_version": 3, "device_version": 1}}
+```
+`config_etag` is the `ETag` value, quotes included. With
+`If-None-Match: <tag>` the answer is `304` with no body while nothing
+changed. `default_version` and `device_version` are the versions of the
+two stored documents (0: none stored); `killed_for_all` says the kill
+switch comes from the default.
+
+#### In the heartbeat
+
+A heartbeat whose body carries `"config_etag": "<the tag the client
+holds, or \"\" for none>"` is answered `200`:
+```json
+{"config_etag": "<current tag>", "config": { ... } }
+```
+`config` is `null` when the client's tag is current. A heartbeat
+without `config_etag` is answered `204` as before, so clients that
+predate this are not affected. The reference recorder sends a heartbeat
+every few seconds, so a change reaches it within one heartbeat interval
+without polling `GET /v1/config`.
+
+#### Client contract
+
+A client that implements remote configuration must:
+
+1. Fetch the configuration at start (`GET /v1/config`) and send
+   `config_etag` in every heartbeat; apply a new configuration as soon as
+   one arrives.
+2. Keep the last configuration it was served across restarts and apply
+   it while the server cannot be reached. With none ever served, the
+   built-in values apply.
+3. Treat `killed`, `capture_allowed: false` and the five error codes
+   above as "stop and say why", never as a reason to delete anything:
+   files stay on the device.
+4. Ignore fields it does not know.
+
+**Status of the reference client.** The recorder is **not yet wired**
+to any of this: it does not fetch or apply a configuration, does not
+send `config_etag`, does not pause capture for a refused app and does
+not cap its bitrate. Until it is, the server-side refusals are what
+stop a device: the uploader parks the session on any `403` (files stay
+on the device, and the session shows in the heartbeat's `parked` list
+and in the dashboard). `apps` is enforced after the fact by the ledger,
+and `max_bitrate_kbps` by nothing.
+
+#### Admin routes (admin token)
+
+- `GET /v1/admin/config?limit=<1..1000, default 100>&after=<device id>` →
+  `{"default": Stored | null, "default_effective": {...}, "devices":
+  [Stored], "next_after"}`: the default document and the per-device
+  documents, by device id. `Stored` is `{"scope": "default" | "<device
+  id>", "device_id", "version", "config", "updated_at"}`.
+- `GET /v1/admin/config/devices/{device_id}` → `{"device_id", "stored":
+  Stored | null, "effective": {...}, "config_etag"}`.
+- `PUT /v1/admin/config/default` and
+  `PUT /v1/admin/config/devices/{device_id}`, body
+  ```json
+  {"config": {"killed": true}, "actor": "maria", "reason": "replayed uploads, see ledger",
+   "expected_version": 4}
+  ```
+  → `200 Stored`. `config` replaces the scope's document as a whole;
+  fields left out are inherited. `{}` clears the scope. `actor` (1 to
+  128 characters) and `reason` (1 to 1000) are required. A field the
+  server does not know is `400 invalid`, so a misspelt `killed` cannot
+  look like a change that took. `expected_version` is optional: if given
+  and the stored version differs (0 for a scope never written), the
+  answer is `409 conflict`. A device document can be written before the
+  device enrolls.
+- `GET /v1/admin/config/audit?scope=<default | device id>&before=<id>&limit=<n>`
+  → `{"entries": [{"id", "created_at", "scope", "device_id", "version",
+  "action": "set" | "clear", "actor", "reason", "before", "after"}],
+  "next_before"}`, newest first. Every change writes one row in the
+  transaction that stores it; the server never updates or deletes them.
+
+The kill switch is the `killed` field: `PUT /v1/admin/config/default`
+with `{"config": {"killed": true, ...}}` switches every device off (a
+device document with `"killed": false` exempts that device), and
+`PUT /v1/admin/config/devices/{id}` with `{"config": {"killed": true}}`
+one device. Remember that the body replaces the document: send the
+fields that should stay.
+
+Metrics: `segcap_config_kill_switch_all` (1 while the default has the
+switch on), `segcap_config_kill_switch_devices` (devices whose own
+document has it on), `segcap_config_refusals_total{code}` (requests
+refused, by the four codes above).
 
 ### Read routes (viewer token only)
 - `GET /v1/sessions?limit=50` → `{"sessions": [SessionSummary]}`

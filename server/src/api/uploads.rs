@@ -16,6 +16,7 @@ use crate::auth::DeviceAuth;
 use crate::config::Limits;
 use crate::error::{ApiError, ApiResult};
 use crate::jobs::{enqueue_verify, VerifyPayload};
+use crate::remote_config::{self, Action};
 use crate::storage::{events_key, segment_key, CompleteError};
 use crate::verify::{MAX_SEGMENT_DURATION_HNS, MAX_START_HNS};
 use crate::AppState;
@@ -216,6 +217,9 @@ pub async fn start(
     req.info.sha256.make_ascii_lowercase();
     req.events_sha256.make_ascii_lowercase();
     check_owner(&state.db, session, auth.device_id).await?;
+    // The kill switch and `upload_allowed`: no upload starts or resumes.
+    // `complete` is not refused: its bytes are already in storage.
+    remote_config::enforce(&state, auth.device_id, Action::NewUpload).await?;
     check_index_quota(&state.db, &state, session, index).await?;
 
     // Optimistic: a concurrent start for the same segment makes one of the

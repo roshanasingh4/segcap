@@ -41,6 +41,7 @@ use uuid::Uuid;
 
 pub const ENROLL_KEY: &str = "test-enroll-key-0123456789";
 pub const VIEWER_TOKEN: &str = "test-viewer-token-0123456789";
+pub const ADMIN_TOKEN: &str = "test-admin-token-0123456789";
 const S3_ACCESS_KEY: &str = "segcap-test-access";
 const S3_SECRET_KEY: &str = "segcap-test-secret";
 const BUCKET: &str = "segcap-test";
@@ -56,6 +57,8 @@ pub struct TestOptions {
     /// The storage job's settings. The default turns the periodic job
     /// off; tests run it themselves (see [`crate::lifecycle`]).
     pub storage: StorageConfig,
+    /// The admin token; `None` runs the server without one.
+    pub admin_token: Option<String>,
 }
 
 impl Default for TestOptions {
@@ -71,6 +74,7 @@ impl Default for TestOptions {
                 mode: StorageJobMode::Off,
                 ..StorageConfig::default()
             },
+            admin_token: Some(ADMIN_TOKEN.into()),
         }
     }
 }
@@ -325,6 +329,7 @@ impl TestServer {
             },
             enroll_key: ENROLL_KEY.into(),
             viewer_token: VIEWER_TOKEN.into(),
+            admin_token: opts.admin_token,
             bind: listener.local_addr()?,
             public_url: Some(base_url.clone()),
             verify_workers: opts.verify_workers,

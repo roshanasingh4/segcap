@@ -229,6 +229,7 @@ See the "Limits" table in `docs/api.md` for the responses.
 | `SEGCAP_REQUEST_TIMEOUT_SECS` | 30 | per request; `503` when exceeded |
 | `SEGCAP_STALE_AFTER_SECS` | 600 | a `recording` session with no heartbeat and no change for this long is flagged `stale` (10 to 31536000); nothing is closed automatically |
 | `SEGCAP_METRICS_TOKEN` | unset | a second bearer token accepted by `/metrics` only, so the scraper does not hold the viewer token |
+| `SEGCAP_ADMIN_TOKEN` | unset | bearer token for the routes under `/v1/admin` (remote configuration and the kill switch, ledger adjustments, deletion). At least 16 characters, different from the other three. Unset: those routes answer `403`. It does not open the read routes |
 
 The storage job (stale multipart uploads, orphaned objects, retention)
 and the cost estimate have their own settings, all optional:

@@ -11,6 +11,10 @@ pub struct Config {
     pub s3: S3Config,
     pub enroll_key: String,
     pub viewer_token: String,
+    /// Token for the admin routes (`SEGCAP_ADMIN_TOKEN`): remote
+    /// configuration and the kill switch, ledger adjustments, deletion.
+    /// `None`: those routes refuse every request.
+    pub admin_token: Option<String>,
     pub bind: SocketAddr,
     /// Base URL clients use to reach this server, e.g. `https://segcap.example.com`.
     /// Used for links in API responses. Optional.
@@ -449,6 +453,20 @@ impl Config {
             )? as usize,
         };
 
+        let admin_token = opt("SEGCAP_ADMIN_TOKEN");
+        if let Some(t) = &admin_token {
+            if t.len() < MIN_SECRET_LEN {
+                bail!("SEGCAP_ADMIN_TOKEN must be at least {MIN_SECRET_LEN} characters");
+            }
+            // The admin token must not be a token that something with
+            // fewer rights already holds.
+            if *t == enroll_key || *t == viewer_token {
+                bail!(
+                    "SEGCAP_ADMIN_TOKEN must differ from the enrollment key and the viewer token"
+                );
+            }
+        }
+
         let stale_after =
             Duration::from_secs(num("SEGCAP_STALE_AFTER_SECS", 600, 10..=31_536_000)?);
         let metrics_token = opt("SEGCAP_METRICS_TOKEN");
@@ -458,6 +476,9 @@ impl Config {
             }
             if *t == enroll_key {
                 bail!("SEGCAP_METRICS_TOKEN and SEGCAP_ENROLL_KEY must differ");
+            }
+            if admin_token.as_ref() == Some(t) {
+                bail!("SEGCAP_METRICS_TOKEN and SEGCAP_ADMIN_TOKEN must differ");
             }
         }
 
@@ -573,6 +594,7 @@ impl Config {
             },
             enroll_key,
             viewer_token,
+            admin_token,
             bind,
             public_url: opt("SEGCAP_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_owned()),
             verify_workers,
@@ -642,6 +664,28 @@ mod tests {
             m.insert(k, v);
             assert!(load(&m).is_err(), "{k}={v} should be rejected");
         }
+    }
+
+    #[test]
+    fn the_admin_token_is_optional_and_its_own_secret() {
+        assert!(load(&base()).unwrap().admin_token.is_none());
+        let mut m = base();
+        m.insert("SEGCAP_ADMIN_TOKEN", "admin-token-0123456789");
+        let c = load(&m).unwrap();
+        assert_eq!(c.admin_token.as_deref(), Some("admin-token-0123456789"));
+        assert!(!format!("{c:?}").contains("admin-token"));
+        for v in ["short", "viewer-token-0123456789", "enroll-key-0123456789"] {
+            let mut m = base();
+            m.insert("SEGCAP_ADMIN_TOKEN", v);
+            assert!(
+                load(&m).is_err(),
+                "SEGCAP_ADMIN_TOKEN={v} should be rejected"
+            );
+        }
+        let mut m = base();
+        m.insert("SEGCAP_ADMIN_TOKEN", "admin-token-0123456789");
+        m.insert("SEGCAP_METRICS_TOKEN", "admin-token-0123456789");
+        assert!(load(&m).is_err());
     }
 
     #[test]
