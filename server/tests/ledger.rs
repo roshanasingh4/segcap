@@ -1207,27 +1207,35 @@ async fn turning_a_period_into_entry_ids_reads_one_entry_per_bound() {
     let at = |share: i32| first + span * share / 100;
     // The statement is prepared, so after a few runs Postgres may plan it
     // without looking at the bounds (a generic plan): both kinds of plan
-    // must probe.
+    // must probe. EXPLAIN of the statement with its parameters bound
+    // would always plan for the values, so it is prepared here and run
+    // with EXPLAIN EXECUTE, under each plan_cache_mode.
     let (from, to) = (at(1), at(50));
+    let mut conn = db.acquire().await.unwrap().detach();
+    sqlx::raw_sql(&format!(
+        "PREPARE period_ids(timestamptz, timestamptz) AS {PERIOD_IDS_SQL}"
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
     for (mode, from, to) in [
         ("force_custom_plan", at(1), at(50)),
         ("force_custom_plan", at(50), at(99)),
         ("force_generic_plan", at(1), at(50)),
         ("force_generic_plan", at(50), at(99)),
     ] {
-        let mut tx = db.begin().await.unwrap();
-        sqlx::query(&format!("SET LOCAL plan_cache_mode = {mode}"))
-            .execute(&mut *tx)
+        sqlx::raw_sql(&format!("SET plan_cache_mode = {mode}"))
+            .execute(&mut conn)
             .await
             .unwrap();
-        let plan: serde_json::Value =
-            sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {PERIOD_IDS_SQL}"))
-                .bind(from)
-                .bind(to)
-                .fetch_one(&mut *tx)
-                .await
-                .unwrap();
-        tx.rollback().await.unwrap();
+        let plan: serde_json::Value = sqlx::query_scalar(&format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE period_ids('{}', '{}')",
+            from.to_rfc3339(),
+            to.to_rfc3339()
+        ))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
         let mut nodes = Vec::new();
         plan_nodes(&plan[0]["Plan"], &mut nodes);
         let reads: Vec<&&serde_json::Value> = nodes
@@ -1235,6 +1243,16 @@ async fn turning_a_period_into_entry_ids_reads_one_entry_per_bound() {
             .filter(|n| n["Relation Name"] == "ledger_entries")
             .collect();
         assert_eq!(reads.len(), 2, "{mode}: {plan:#}");
+        // A generic plan compares with the parameters, a custom one with
+        // the values: the mode took effect.
+        for n in &reads {
+            let cond = format!("{} {}", n["Index Cond"], n["Filter"]);
+            assert_eq!(
+                cond.contains("< $"),
+                mode == "force_generic_plan",
+                "{mode}: {cond}"
+            );
+        }
         for n in reads {
             let rows = n["Actual Rows"].as_f64().unwrap() * n["Actual Loops"].as_f64().unwrap();
             let removed = n["Rows Removed by Filter"].as_f64().unwrap_or(0.0);
@@ -1244,6 +1262,7 @@ async fn turning_a_period_into_entry_ids_reads_one_entry_per_bound() {
             );
         }
     }
+    sqlx::Connection::close(conn).await.unwrap();
     // And it answers what the old query answered.
     let (a, b): (i64, i64) = sqlx::query_as(PERIOD_IDS_SQL)
         .bind(from)
