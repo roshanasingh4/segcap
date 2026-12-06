@@ -374,7 +374,7 @@ never assessed and goes with the recording. The dry run shows it as
 | `final_assessment` | Meaning |
 |---|---|
 | `done` | everything that was final is on the ledger |
-| `failed` | the assessment failed (a configuration document it cannot read, the database); the deletion went ahead without it. An assessment that only gave up waiting for a lock, or ran out of time, is tried again with its step instead |
+| `failed` | the assessment failed (a configuration document it cannot read, the database); the deletion went ahead without it. An assessment that only gave up waiting for a lock, ran out of time or was cancelled is tried again with its step instead, and is recorded as `failed` only after 120 such tries in a row |
 | `incomplete` | it ran three times and each time more of the session had become final (the device was still uploading); `final_segments_not_assessed` says how many final segments it did not get to |
 | `not_run` | the rows were removed without a final assessment (only a direct call of the row deletion does this) |
 

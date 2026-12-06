@@ -1482,6 +1482,64 @@ async fn steps_stopped_at_their_limit_do_not_pile_up_connections() {
     srv.stop().await;
 }
 
+/// Let go of `holder` once the final assessment, waiting for the row it
+/// holds, has given up on it: before the row deletion that follows waits
+/// as long. `false` when the assessment was never seen waiting.
+fn release_once_the_assessment_gives_up(
+    srv: &TestServer,
+    holder: sqlx::Transaction<'static, sqlx::Postgres>,
+) -> tokio::task::JoinHandle<bool> {
+    let db = srv.state.db.clone();
+    tokio::spawn(async move {
+        let mut holder = holder;
+        let held_by: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+        // Waiting for the holder, not for anything else that writes
+        // facts (the verifier of the session's last segment) for a
+        // moment.
+        let assessing = "SELECT count(*) FROM pg_stat_activity
+                          WHERE datname = current_database() AND wait_event_type = 'Lock'
+                            AND query ILIKE '%segment_facts%'
+                            AND $1 = ANY (pg_blocking_pids(pid))";
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut seen = false;
+        while std::time::Instant::now() < deadline {
+            let n: i64 = sqlx::query_scalar(assessing)
+                .bind(held_by)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            if n > 0 {
+                seen = true;
+            } else if seen {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        holder.commit().await.unwrap();
+        seen
+    })
+}
+
+async fn give_ups(srv: &TestServer, id: i64) -> i32 {
+    sqlx::query_scalar("SELECT assessment_give_ups FROM deletions WHERE id = $1")
+        .bind(id)
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap()
+}
+
+async fn final_assessment(srv: &TestServer) -> String {
+    sqlx::query_scalar(
+        "SELECT detail->>'final_assessment' FROM ledger_entries WHERE kind = 'deletion'",
+    )
+    .fetch_one(&srv.state.db)
+    .await
+    .unwrap()
+}
+
 /// A final assessment that gives up waiting for a lock has not failed:
 /// the step fails and is tried again, and the deletion entry does not
 /// record a failed assessment.
@@ -1496,27 +1554,9 @@ async fn a_final_assessment_that_gives_up_waiting_is_tried_again_not_recorded_as
         return;
     };
     let (id, holder) = deletion_held_up(&srv).await;
-    // Let go of the row once the assessment has given up on it, before
-    // the row deletion that follows it waits as long: on the old code
-    // the deletion then went ahead and recorded a failed assessment.
-    let db = srv.state.db.clone();
-    let release = tokio::spawn(async move {
-        let assessing = "SELECT count(*) FROM pg_stat_activity
-                          WHERE datname = current_database() AND wait_event_type = 'Lock'
-                            AND query ILIKE '%segment_facts%'";
-        let mut seen = false;
-        for _ in 0..400 {
-            let n: i64 = sqlx::query_scalar(assessing).fetch_one(&db).await.unwrap();
-            if n > 0 {
-                seen = true;
-            } else if seen {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        holder.commit().await.unwrap();
-        seen
-    });
+    // On the old code the row deletion got the row once it was let go
+    // and recorded a failed assessment.
+    let release = release_once_the_assessment_gives_up(&srv, holder);
     assert!(deletion::run_one(&srv.state).await.unwrap());
     assert!(release.await.unwrap(), "the assessment never waited");
     let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
@@ -1525,20 +1565,51 @@ async fn a_final_assessment_that_gives_up_waiting_is_tried_again_not_recorded_as
         d["last_error"]
             .as_str()
             .unwrap_or("")
-            .contains("gave up waiting"),
+            .contains("cancelled or gave up waiting"),
         "{d}"
     );
+    assert_eq!(give_ups(&srv, id).await, 1);
     due_now(&srv, id).await;
     assert!(deletion::run_one(&srv.state).await.unwrap());
     let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
     assert_eq!(d["state"], "sweeping", "{d}");
-    let assessed: String = sqlx::query_scalar(
-        "SELECT detail->>'final_assessment' FROM ledger_entries WHERE kind = 'deletion'",
-    )
-    .fetch_one(&srv.state.db)
+    assert_eq!(final_assessment(&srv).await, "done");
+    assert_eq!(give_ups(&srv, id).await, 0);
+    srv.stop().await;
+}
+
+/// A requested deletion always completes: once the final assessment has
+/// given up as often as allowed, the session is deleted without it and
+/// the deletion entry records `failed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_final_assessment_that_keeps_giving_up_lets_the_deletion_go_ahead() {
+    let Some(srv) = TestServer::start_with(TestOptions {
+        deletion_lock_wait: Duration::from_millis(500),
+        deletion_assessment_give_ups: 3,
+        ..Default::default()
+    })
     .await
-    .unwrap();
-    assert_eq!(assessed, "done");
+    else {
+        return;
+    };
+    let (id, holder) = deletion_held_up(&srv).await;
+    for n in 1..=2 {
+        assert!(deletion::run_one(&srv.state).await.unwrap());
+        let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
+        assert_eq!(d["state"], "pending", "{d}");
+        assert_eq!(give_ups(&srv, id).await, n);
+        due_now(&srv, id).await;
+    }
+    // The third give-up is the last allowed: the rows go anyway, once
+    // the row is free.
+    let release = release_once_the_assessment_gives_up(&srv, holder);
+    assert!(deletion::run_one(&srv.state).await.unwrap());
+    assert!(release.await.unwrap(), "the assessment never waited");
+    let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
+    assert_eq!(d["state"], "sweeping", "{d}");
+    assert_eq!(d["removed"]["sessions"], 1, "{d}");
+    assert_eq!(final_assessment(&srv).await, "failed");
+    assert_eq!(give_ups(&srv, id).await, 0);
     srv.stop().await;
 }
 

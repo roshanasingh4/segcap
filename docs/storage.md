@@ -646,10 +646,21 @@ repeats, at most one connection waits for the lock at a time
 (`a_step_held_up_by_a_lock_gives_up_and_leaves_nothing_waiting`). The
 ten minutes also cap a single legitimate statement: a step whose
 statement needs longer fails and is tried again in the same way. When
-it is the final assessment before a deletion that gives up waiting or
-runs out of time, that is not recorded as a `failed` assessment: the
-step fails, and the assessment runs again with it
+the final assessment before a deletion gives up waiting, runs out of
+time, is cancelled (an operator's `pg_cancel_backend` looks the same)
+or finds no connection free, that is not recorded as a `failed`
+assessment: the step fails, and the assessment runs again with it
 (`a_final_assessment_that_gives_up_waiting_is_tried_again_not_recorded_as_failed`).
+A requested deletion still completes: after 120 such tries in a row
+for one session (one to three hours while a lock is held), the session
+is deleted without the assessment and its deletion entry records
+`failed`, because no assessment before the deletion finished
+(`incomplete` is for one that finished but could not catch up). The
+count is kept in `deletions.assessment_give_ups` and starts again at 0
+with each session removed
+(`a_final_assessment_that_keeps_giving_up_lets_the_deletion_go_ahead`).
+A lock that the row deletion itself needs still holds the deletion up
+until it is let go.
 One
 step runs for at most an hour: a step that does not end for any other
 reason (a storage call that never answers) is stopped there and tried

@@ -71,6 +71,8 @@ pub struct TestOptions {
     pub deletion_lock_wait: Duration,
     /// How long one statement of a deletion step may run.
     pub deletion_statement_timeout: Duration,
+    /// How often in a row a deletion's final assessment may give up.
+    pub deletion_assessment_give_ups: u32,
 }
 
 impl Default for TestOptions {
@@ -96,6 +98,7 @@ impl Default for TestOptions {
             deletion_step_limit: crate::deletion::STEP_LIMIT,
             deletion_lock_wait: crate::deletion::LOCK_WAIT,
             deletion_statement_timeout: crate::deletion::STATEMENT_TIMEOUT,
+            deletion_assessment_give_ups: crate::deletion::ASSESSMENT_GIVE_UPS,
         }
     }
 }
@@ -408,6 +411,7 @@ impl TestServer {
             deletion_step_limit: opts.deletion_step_limit,
             deletion_lock_wait: opts.deletion_lock_wait,
             deletion_statement_timeout: opts.deletion_statement_timeout,
+            deletion_assessment_give_ups: opts.deletion_assessment_give_ups,
         };
         let state = AppState::new(config, db, opts.prober);
         state

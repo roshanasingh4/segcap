@@ -202,6 +202,8 @@ never closed (only input without the `injected` flag does, see
 
 Migration `0012_device_installation` adds two nullable columns and a
 partial unique index on `devices` (empty at that point): milliseconds.
+Migration `0013_deletion_give_ups` adds a column with a constant
+default to `deletions`: no rewrite, milliseconds.
 
 ## 3. Secrets
 

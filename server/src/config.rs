@@ -50,6 +50,10 @@ pub struct Config {
     /// How long one statement of a deletion step may run
     /// ([`crate::deletion::STATEMENT_TIMEOUT`]).
     pub deletion_statement_timeout: Duration,
+    /// How often in a row a deletion's final assessment may give up
+    /// waiting before the session is deleted without it
+    /// ([`crate::deletion::ASSESSMENT_GIVE_UPS`]).
+    pub deletion_assessment_give_ups: u32,
 }
 
 /// What the storage job may do (`SEGCAP_STORAGE_JOB`).
@@ -666,6 +670,7 @@ impl Config {
             deletion_step_limit: crate::deletion::STEP_LIMIT,
             deletion_lock_wait: crate::deletion::LOCK_WAIT,
             deletion_statement_timeout: crate::deletion::STATEMENT_TIMEOUT,
+            deletion_assessment_give_ups: crate::deletion::ASSESSMENT_GIVE_UPS,
             database_url: req("DATABASE_URL")?,
             s3: S3Config {
                 endpoint: opt("S3_ENDPOINT"),

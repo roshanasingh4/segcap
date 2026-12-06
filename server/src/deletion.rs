@@ -62,6 +62,14 @@ pub const LOCK_WAIT: Duration = Duration::from_secs(60);
 /// [`STEP_LIMIT`], so that a step stopped at its limit gives its
 /// connection back within this time at the latest.
 pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(600);
+/// How often in a row the final assessment of a session may give up
+/// waiting (see `gave_up_waiting`) before the session is deleted
+/// without it (`Config::deletion_assessment_give_ups`). Each try takes
+/// at least [`RETRY_AFTER`] plus up to a [`LOCK_WAIT`], so 120 tries
+/// keep at it for one to three hours when a lock is held, longer when
+/// statements run out of time. Past it the deletion entry records
+/// `failed`: no assessment before the deletion finished.
+pub const ASSESSMENT_GIVE_UPS: u32 = 120;
 /// Connections one step may use at once.
 const STEP_CONNECTIONS: u32 = 4;
 /// Allowance for clocks, on top of what [`sweep_wait`] derives.
@@ -464,7 +472,8 @@ async fn delete_rows(
     sqlx::query(
         "UPDATE deletions SET removed = jsonb_set(jsonb_set(removed,
                 '{sessions}', to_jsonb(COALESCE((removed->>'sessions')::bigint, 0) + 1)),
-                '{segments}', to_jsonb(COALESCE((removed->>'segments')::bigint, 0) + $2))
+                '{segments}', to_jsonb(COALESCE((removed->>'segments')::bigint, 0) + $2)),
+                assessment_give_ups = 0
           WHERE id = $1",
     )
     .bind(deletion)
@@ -514,16 +523,39 @@ async fn delete_rows(
     Ok(Rows::Deleted)
 }
 
-/// Whether Postgres ended a statement of `e` at a lock wait
-/// (`lock_timeout`, 55P03) or a statement timeout (57014): the limits
-/// [`step_pool`] sets.
+/// Whether `e` says the work did not get its turn rather than that it
+/// failed: Postgres ended a statement at a lock wait (`lock_timeout`,
+/// 55P03) or cancelled it (57014: the statement timeout [`step_pool`]
+/// sets, or an operator's `pg_cancel_backend`), or no connection of the
+/// step's pool became free in time.
 fn gave_up_waiting(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| {
-        c.downcast_ref::<sqlx::Error>()
-            .and_then(|e| e.as_database_error())
+    e.chain().any(|c| match c.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::PoolTimedOut) => true,
+        Some(e) => e
+            .as_database_error()
             .and_then(|d| d.code())
-            .is_some_and(|code| code == "55P03" || code == "57014")
+            .is_some_and(|code| code == "55P03" || code == "57014"),
+        None => false,
     })
+}
+
+/// The error of a step whose final assessment gave up waiting (see
+/// [`gave_up_waiting`]); [`run_one`] counts it towards
+/// [`ASSESSMENT_GIVE_UPS`].
+#[derive(Debug)]
+struct AssessmentGaveUp {
+    session: Uuid,
+}
+
+impl std::fmt::Display for AssessmentGaveUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the last assessment of session {} before its deletion was cancelled or gave up \
+             waiting; it is tried again",
+            self.session
+        )
+    }
 }
 
 /// Assess what is final of `session`, then remove its rows.
@@ -534,23 +566,29 @@ async fn delete_session(
     actor: &str,
     reason: &str,
 ) -> anyhow::Result<()> {
+    let gave_up_before: i32 =
+        sqlx::query_scalar("SELECT assessment_give_ups FROM deletions WHERE id = $1")
+            .bind(deletion)
+            .fetch_one(&state.db)
+            .await?;
     let mut assessed = Final::Done;
     for attempt in 0.. {
         if assessed == Final::Done {
             if let Err(e) = crate::ledger::assess_finally(state, session).await {
-                // Postgres ended a statement at the step's lock wait or
-                // statement timeout: the assessment did not fail, it did
-                // not get its turn. The step fails and is tried again.
-                if gave_up_waiting(&e) {
-                    return Err(e.context(format!(
-                        "the last assessment of session {session} before its deletion \
-                         gave up waiting; it is tried again"
-                    )));
+                // The assessment did not fail, it did not get its turn:
+                // the step fails and is tried again. But a requested
+                // deletion always completes: past the limit it goes
+                // ahead as after a failed assessment.
+                let cap = state.config.deletion_assessment_give_ups;
+                if gave_up_waiting(&e) && i64::from(gave_up_before) + 1 < i64::from(cap) {
+                    return Err(e.context(AssessmentGaveUp { session }));
                 }
                 // A deletion someone asked for is not held up by the
                 // ledger: it goes ahead, and the entry says so.
                 tracing::warn!(%session, deletion, error = %format!("{e:#}"),
-                    "the last assessment before a deletion failed; deleting without it");
+                    gave_up_before,
+                    "the last assessment before a deletion failed, or gave up too often; \
+                     deleting without it");
                 assessed = Final::Failed;
             }
         }
@@ -954,6 +992,10 @@ pub async fn run_one(state: &AppState) -> anyhow::Result<bool> {
         Ok(()) => (None, 0.0),
         Err(e) => (Some(format!("{e:#}")), RETRY_AFTER.as_secs_f64()),
     };
+    let gave_up = result
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.downcast_ref::<AssessmentGaveUp>().is_some());
     if let Some(e) = &error {
         tracing::warn!(deletion = job.id, error = %e, "deletion step failed; it is tried again");
     } else {
@@ -967,13 +1009,15 @@ pub async fn run_one(state: &AppState) -> anyhow::Result<bool> {
         "UPDATE deletions
             SET lease_until = NULL, lease_token = NULL,
                 last_error = COALESCE($3, last_error),
-                not_before = GREATEST(not_before, now() + make_interval(secs => $4))
+                not_before = GREATEST(not_before, now() + make_interval(secs => $4)),
+                assessment_give_ups = assessment_give_ups + $5::int
           WHERE id = $1 AND lease_token = $2",
     )
     .bind(job.id)
     .bind(job.lease_token)
     .bind(error)
     .bind(retry)
+    .bind(i32::from(gave_up))
     .execute(&state.db)
     .await?;
     Ok(true)
@@ -1016,5 +1060,29 @@ async fn work_loop(state: AppState, shutdown: CancellationToken) {
             _ = shutdown.cancelled() => return,
             _ = tokio::time::sleep(POLL) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_free_connection_is_giving_up_not_failing() {
+        let e = anyhow::Error::new(sqlx::Error::PoolTimedOut).context("assessing");
+        assert!(gave_up_waiting(&e));
+        let e = anyhow::Error::new(sqlx::Error::RowNotFound).context("assessing");
+        assert!(!gave_up_waiting(&e));
+        let e = anyhow::anyhow!("a configuration document it cannot read");
+        assert!(!gave_up_waiting(&e));
+    }
+
+    #[test]
+    fn a_give_up_is_found_under_its_context() {
+        let e = anyhow::Error::new(sqlx::Error::PoolTimedOut).context(AssessmentGaveUp {
+            session: Uuid::nil(),
+        });
+        assert!(e.downcast_ref::<AssessmentGaveUp>().is_some());
+        assert!(format!("{e:#}").contains("cancelled or gave up waiting"));
     }
 }
