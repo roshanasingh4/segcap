@@ -29,9 +29,13 @@
 # same classifier must see Settings in it, or the result would prove
 # nothing.
 #
-# The first recording also ends with no window in front on purpose, and
-# any stretch of 300 ms or more without a foreground window must have the
-# recorder judge the windows on the screen.
+# The first recording also ends with no window in front on purpose, for
+# 300 ms or more: the run fails if that stretch does not happen, if the
+# recorder does not judge the windows on the screen during it, or if its
+# verdict is not clear (only ordinary windows are on the screen), and a
+# blackout during it counts against the same limit as any switch. Any
+# other stretch of 300 ms or more without a foreground window must have
+# the recorder judge the windows on the screen as well.
 #
 # Next to the recording, a probe in this script reads the foreground
 # window every millisecond and logs each change (class, process), so a
@@ -341,20 +345,30 @@ try {
             Mark "hidden-icons" "skipped: no 'show hidden icons' button on the taskbar"
         }
     }
-    $lastAction = Now
     # No window in front for longer than the grace, made on purpose, so
     # that judging the windows on the screen is exercised whatever the
-    # shell's flyouts did. After the last switch: if Windows puts its
-    # desktop window in front instead, that window has no program name
-    # and is rightly black, which is not a switching blackout.
+    # shell's flyouts did. Only ordinary windows are on the screen, so the
+    # verdict must be clear, and the switch to no window and back is held
+    # to the same blackout limit as every other switch. If this step does
+    # not leave the foreground empty (the base window cannot take the
+    # front, or Windows puts some window in front instead), the check
+    # below fails: the path must be exercised on every run.
+    $noFg = $null
     if (Front-Base) {
         Mark "no-foreground" "start"
+        $noFgFrom = Now
+        $noFgWall = [DateTimeOffset]::UtcNow
         [SegcapSwitch.Base]::Blank()
         Start-Sleep -Milliseconds 1200
         $fg = [SegcapSwitch.Native]::GetForegroundWindow()
-        Mark "no-foreground" $(if ($fg -eq [IntPtr]::Zero) { "nothing in front" } else { "in front: $([SegcapSwitch.Native]::ClassOf($fg))" })
+        $noFgWhat = if ($fg -eq [IntPtr]::Zero) { "nothing in front" } else { "in front: $([SegcapSwitch.Native]::ClassOf($fg))" }
+        Mark "no-foreground" $noFgWhat
+        $noFg = [pscustomobject]@{ from = $noFgFrom; wall = $noFgWall; what = $noFgWhat }
+    } else {
+        Mark "no-foreground" "skipped: the base window could not take the front"
     }
     [void](Front-Base)
+    $lastAction = Now
     if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force; throw "the recorder did not stop" }
 } finally {
     foreach ($n in $notepads) { try { if (-not $n.HasExited) { Stop-Process -Id $n.Id -Force -ErrorAction SilentlyContinue } } catch { } }
@@ -409,7 +423,7 @@ Get-Content -LiteralPath "$Out\logs\record.log" -ErrorAction SilentlyContinue | 
 $from = $firstAction - $sessionZero
 $to = $lastAction - $sessionZero
 $blackouts = @($spans | Where-Object { $_.reason -eq "unknown_app" -and $_.scope -eq "all" -and $_.start_ms -ge $from -and $_.start_ms -le $to })
-$inFront = @($script:actions | Where-Object { $_.what -like "in front*" })
+$inFront = @($script:actions | Where-Object { $_.what -like "in front*" -and $_.name -ne "no-foreground" })
 Summary "### Window switching (built-in list, $Fps fps)"
 Summary "- programs brought to the front: $(@($inFront | ForEach-Object { $_.name } | Select-Object -Unique) -join ', ')"
 foreach ($a in @($script:actions | Where-Object { $_.what -like "skipped*" -or $_.what -like "no window*" })) { Summary "- $($a.name): $($a.what)" }
@@ -433,13 +447,43 @@ for ($i = 0; $i -lt $changes.Count; $i++) {
     $end = if ($i + 1 -lt $changes.Count) { $changes[$i + 1].Ms } else { $sessionEnd }
     if ($changes[$i].Ms -ge $sessionZero -and $end - $changes[$i].Ms -ge 300) { $empty.Add($end - $changes[$i].Ms) }
 }
-$judged = @(Get-Content -LiteralPath "$Out\logs\record.log" -ErrorAction SilentlyContinue | Where-Object { $_ -match "judged the windows on the screen" })
-if ($empty.Count -gt 0) {
-    Summary ("- no foreground window for 300 ms or more: {0} time(s), the longest {1:n0} ms; the windows on the screen were judged {2} time(s)" -f $empty.Count, ($empty | Measure-Object -Maximum).Maximum, $judged.Count)
-    if ($judged.Count -eq 0) { throw "there was no foreground window for 300 ms or more, and the recorder never judged the windows on the screen" }
-} else {
-    Summary "- no foreground window for 300 ms or more: never on this machine, so judging the windows on the screen was not exercised (judged $($judged.Count) time(s))"
+# The recorder's log is written with colours; the escapes are dropped
+# before its fields are read.
+$judged = @(Get-Content -LiteralPath "$Out\logs\record.log" -ErrorAction SilentlyContinue |
+    ForEach-Object { $_ -replace "$([char]27)\[[0-9;]*m", "" } |
+    Where-Object { $_ -match "judged the windows on the screen" })
+$longest = if ($empty.Count -gt 0) { ($empty | Measure-Object -Maximum).Maximum } else { 0 }
+Summary ("- no foreground window for 300 ms or more: {0} time(s), the longest {1:n0} ms; the windows on the screen were judged {2} time(s)" -f $empty.Count, $longest, $judged.Count)
+if ($empty.Count -gt 0 -and $judged.Count -eq 0) { throw "there was no foreground window for 300 ms or more, and the recorder never judged the windows on the screen" }
+
+# The forced stretch itself: it must have happened, lasted 300 ms or
+# more, and been judged clear while it lasted.
+if (-not $noFg) { throw "the no-foreground step did not run (the base window could not take the front), so judging the windows on the screen was not exercised" }
+if ($noFg.what -ne "nothing in front") { throw "the no-foreground step left a window in front ($($noFg.what)), so judging the windows on the screen was not exercised" }
+$forced = $null
+for ($i = 0; $i -lt $changes.Count; $i++) {
+    if ($changes[$i].Hwnd -ne 0 -or $changes[$i].Ms -lt $noFg.from) { continue }
+    $end = if ($i + 1 -lt $changes.Count) { $changes[$i + 1].Ms } else { $sessionEnd }
+    if ($end - $changes[$i].Ms -ge 300) { $forced = [pscustomobject]@{ from = $changes[$i].Ms; to = $end }; break }
 }
+if (-not $forced) { throw "the no-foreground step left no stretch of 300 ms or more without a foreground window, so judging the windows on the screen was not exercised" }
+# Log lines carry the wall clock; the probe's clock is mapped onto it
+# from the moment the step started. A little slack on both sides for the
+# two clocks' resolution and the recorder's next look.
+$wallFrom = $noFg.wall.AddMilliseconds($forced.from - $noFg.from - 50)
+$wallTo = $noFg.wall.AddMilliseconds($forced.to - $noFg.from + 250)
+$forcedJudged = @($judged | Where-Object {
+        if ($_ -match '^\s*(\S+)') {
+            $at = [DateTimeOffset]::MinValue
+            if ([DateTimeOffset]::TryParse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$at)) {
+                $at -ge $wallFrom -and $at -le $wallTo
+            }
+        }
+    })
+$notClear = @($forcedJudged | Where-Object { $_ -notmatch 'verdict="clear"' })
+Summary ("- forced stretch without a foreground window: {0:n0} ms, judged {1} time(s), {2} verdict(s) other than clear" -f ($forced.to - $forced.from), $forcedJudged.Count, $notClear.Count)
+if ($forcedJudged.Count -eq 0) { throw ("there was no foreground window for {0:n0} ms on purpose, and the recorder did not judge the windows on the screen meanwhile" -f ($forced.to - $forced.from)) }
+if ($notClear.Count -gt 0) { throw "only ordinary windows were on the screen with no foreground window, and the recorder's verdict was not clear: $($notClear -join ' | ')" }
 "switching checks passed"
 
 # Records Settings over a plain red window, with SystemSettings.exe on
