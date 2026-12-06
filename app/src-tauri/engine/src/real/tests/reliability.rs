@@ -1135,7 +1135,10 @@ fn pausing_uploads_holds_them_keeps_recording_and_survives_a_restart() {
     h.session().seal();
     e.stop_recording().unwrap();
     assert_eq!(e.status().state, RecorderState::Idle);
-    assert_eq!(e.status().backlog_segments, 2);
+    // The uploader counts the backlog on its own pass over the journal.
+    wait_for("both segments are counted as waiting", || {
+        e.status().backlog_segments == 2
+    });
 
     // The pause is a setting: the next launch starts paused.
     e.shutdown();
