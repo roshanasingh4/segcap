@@ -39,9 +39,14 @@
 //! a frame is in front: once at the start, and for every frame the frame
 //! host creates or shows (`EVENT_OBJECT_CREATE`, `EVENT_OBJECT_SHOW`) as
 //! soon as it has its AppUserModelID. It fills the manifests the identify
-//! thread reads from ([`crate::store_app`]) and decides nothing: the frame
-//! in front is still named only by the lookup made for it, from its own
-//! AppUserModelID and the packages registered at that moment.
+//! thread reads from, and keeps what the lookup named for that frame and
+//! that AppUserModelID for two seconds ([`crate::store_app`]). The frame
+//! host shows a frame some tens of milliseconds before it is in front, and
+//! a lookup made then does not wait for the package service while that
+//! is busy starting the application. The identify thread reads the
+//! frame's AppUserModelID again when the frame is in front and uses the
+//! answer only for the same frame and the same id; otherwise it looks the
+//! package up itself, as before.
 //!
 //! While there is no foreground window for longer than
 //! [`crate::redaction::NO_FOREGROUND_GRACE`] (the shell takes about half a
@@ -78,7 +83,7 @@ use crate::redaction::{
     OnScreenVerdict, Redactor, TitleRead, VideoGate, FOCUS_SETTLE, TITLE_BUFFER_START,
 };
 use crate::stats::{redaction_code, Counters};
-use crate::store_app::{ManifestCache, ManifestLookup, ManifestUse, ReadAhead};
+use crate::store_app::{FrameAnswers, ManifestCache, ManifestLookup, ManifestUse, ReadAhead};
 use crate::winerr::ComGuard;
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use segcap_core::model::{Hns, InputEvent, InputEventKind, HNS_PER_MS};
@@ -325,6 +330,14 @@ fn family_packages(family: &str) -> Vec<(String, String)> {
 fn manifests() -> &'static ManifestCache {
     static KNOWN: OnceLock<ManifestCache> = OnceLock::new();
     KNOWN.get_or_init(ManifestCache::new)
+}
+
+/// What lookups made ahead of time named for frames (see
+/// [`FrameAnswers`]): filled by the read-ahead thread, used by the
+/// identify thread.
+fn frame_answers() -> &'static Mutex<FrameAnswers<isize>> {
+    static ANSWERS: OnceLock<Mutex<FrameAnswers<isize>>> = OnceLock::new();
+    ANSWERS.get_or_init(Default::default)
 }
 
 /// How the lookup of one packaged application went: the answer, and for
@@ -1382,17 +1395,20 @@ unsafe extern "system" fn frame_event_proc(
 /// What it takes to name a Store application from its package, done before
 /// one comes to the front: on a hosted runner the first lookup in a fresh
 /// process took 25 to 108 ms, and once 445 ms, which is longer than the
-/// grace before an unidentified window is blacked out. Most of it is paid
+/// grace before an unidentified window is blacked out. Part of it is paid
 /// once per process (loading the shell's property store and the package
-/// APIs, which may start the system's package service) or once per
-/// package (reading its manifest from the disk).
+/// APIs), part once per package (reading its manifest from the disk), and
+/// the query for the family's packages (1 to 25 ms measured, the longer
+/// times while the system was starting that application) every time.
 ///
 /// At the start: the property store and the package query are used once,
 /// and the packages of the frames that exist are read. Then every frame
 /// the frame host creates or shows is read as soon as it has its
 /// AppUserModelID, which is usually before it is in front. What is read
-/// goes into the same [`ManifestCache`] the identify thread uses; nothing
-/// here decides anything about a window (see [`crate::store_app`]).
+/// goes into the same [`ManifestCache`] the identify thread uses, and what
+/// it named for the frame into [`FrameAnswers`]; the identify thread
+/// decides, with the frame's AppUserModelID read when it is in front (see
+/// [`crate::store_app`]).
 fn run_read_ahead(stop: Arc<AtomicBool>) {
     let _com = ComGuard::mta();
     let started = Instant::now();
@@ -1462,6 +1478,8 @@ fn run_read_ahead(stop: Arc<AtomicBool>) {
                     frames = seen.frames,
                     named = seen.named,
                     manifests_read = seen.manifests_read,
+                    packages_us = seen.packages_us,
+                    manifest_us = seen.manifest_us,
                     took_us = seen.took_us,
                     "a Store application's package read ahead"
                 );
@@ -1481,6 +1499,10 @@ struct FramesSeen {
     named: u32,
     /// Manifests read from the disk for them.
     manifests_read: u32,
+    /// Time the package queries took, in microseconds.
+    packages_us: u64,
+    /// Time reading and parsing manifests took, in microseconds.
+    manifest_us: u64,
     took_us: u64,
 }
 
@@ -1491,14 +1513,22 @@ fn look_at_frames(ahead: &mut ReadAhead<isize>) -> FramesSeen {
     let mut seen = FramesSeen::default();
     for frame in ahead.due() {
         let id = window_app_id(HWND(frame as *mut _));
-        if ahead.looked(frame, id.as_deref(), Instant::now()) {
-            let lookup = id
-                .map(|id| packaged_executable(&id, ManifestUse::ReadAhead))
-                .unwrap_or_default();
-            seen.frames += 1;
-            seen.named += u32::from(lookup.manifest.exe.is_some());
-            seen.manifests_read += lookup.manifest.read;
+        if !ahead.looked(frame, id.as_deref(), Instant::now()) {
+            // No id yet: looked at again.
+            continue;
         }
+        let Some(id) = id else { continue };
+        let queried = Instant::now();
+        let lookup = packaged_executable(&id, ManifestUse::ReadAhead);
+        frame_answers()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .put(frame, &id, lookup.manifest.exe.as_deref(), queried);
+        seen.frames += 1;
+        seen.named += u32::from(lookup.manifest.exe.is_some());
+        seen.manifests_read += lookup.manifest.read;
+        seen.packages_us += lookup.packages_us;
+        seen.manifest_us += lookup.manifest.read_us;
     }
     seen.took_us = started.elapsed().as_micros() as u64;
     seen
@@ -1552,16 +1582,31 @@ fn run_identify(shared: Arc<RedactionShared>, kicked: Receiver<()>, stop: Arc<At
         let id = window_app_id(HWND(hwnd as *mut _));
         let app_id_us = asked.elapsed().as_micros() as u64;
         let has_id = id.is_some();
-        let lookup = id
-            .map(|id| packaged_executable(&id, ManifestUse::Decide))
-            .unwrap_or_default();
-        let exe = lookup.manifest.exe;
+        // Looked up for this frame with this id a moment ago, when the
+        // frame was shown: that answer, if it is fresh.
+        let ahead = id.as_deref().and_then(|id| {
+            frame_answers()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(hwnd, id, Instant::now())
+        });
+        let read_ahead = ahead.is_some();
+        let (exe, lookup) = match ahead {
+            Some(exe) => (Some(exe), PackageLookup::default()),
+            None => {
+                let mut lookup = id
+                    .map(|id| packaged_executable(&id, ManifestUse::Decide))
+                    .unwrap_or_default();
+                (lookup.manifest.exe.take(), lookup)
+            }
+        };
         let named = exe.is_some();
         if retrying.is_none() || named {
             tracing::debug!(
                 has_app_id = has_id,
                 named,
                 took_us = asked.elapsed().as_micros() as u64,
+                read_ahead,
                 app_id_us,
                 packages = lookup.packages,
                 packages_us = lookup.packages_us,

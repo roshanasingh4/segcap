@@ -349,7 +349,20 @@ These are real. Read them before relying on the feature.
   window once that exists: until then the last frame is repeated for
   200 ms, then the video is black with the reason `unknown_app`. The same holds for a frame that never gets content the
   recorder can find. This errs towards leaving out; it cannot show a
-  blocked application under the host's name.
+  blocked application under the host's name. The lookup is made ahead
+  of time (when the frame host creates or shows a frame, usually some
+  tens of milliseconds before it is in front), so that the answer is
+  ready when the frame comes to the front. The answer is used only for
+  the same frame with the same AppUserModelID, read again when the frame
+  is in front, and only for two seconds; otherwise the frame is looked
+  up then, as before. So the list of the family's packages that names a
+  frame may be up to two seconds old: an update of the application that
+  finishes in those two seconds can have the frame judged by the older
+  package's executable until the application's own window is in the
+  frame, and then its process decides. Otherwise the decision is the
+  same as without the read-ahead, and it still errs towards leaving out:
+  a read ahead that fails is not remembered, and a frame that cannot be
+  named is black after the grace.
 - **A dialog that another program shows is judged on its own.** The
   owner's title is only used when owner and dialog belong to the same
   program. A file picker that Windows runs in a process of its own for

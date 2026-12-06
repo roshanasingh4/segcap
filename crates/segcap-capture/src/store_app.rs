@@ -8,6 +8,9 @@
 //! lookup in a process pays for loading the shell's property store and the
 //! package APIs and for reading the manifest from a cold disk, which on a
 //! hosted runner was measured at up to 445 ms: longer than the grace.
+//! Asking the package service which packages a family has took 1 to 25 ms
+//! even with the manifest in memory, the longer times while the system
+//! was starting the very application whose frame had come to the front.
 //!
 //! So the manifests are read before a frame is in front, whenever that can
 //! be done:
@@ -21,11 +24,16 @@
 //!   yet: each is looked at until its AppUserModelID is there (for at most
 //!   [`READ_AHEAD_WAIT`]), and its package is then read once for that id.
 //!
-//! None of this decides anything. The window in front is still named only
-//! by the lookup made for it, from its own AppUserModelID read at that
-//! moment and the family's packages registered at that moment; what was
-//! read ahead only makes the manifest part of that lookup a lookup in
-//! memory. A frame that cannot be named is unresolved, as before.
+//! - [`FrameAnswers`] keeps what such a lookup named for a frame, for the
+//!   AppUserModelID the frame had then, for [`FRAME_ANSWER_FRESH`].
+//!
+//! The rules are not changed by any of this. The frame in front is named
+//! by the same lookup as before (its AppUserModelID, the family's packages
+//! registered, the newest package's manifest), made for the same frame
+//! with the same AppUserModelID, only up to [`FRAME_ANSWER_FRESH`] earlier.
+//! The AppUserModelID is always read again when the frame is in front. A
+//! frame that cannot be named is unresolved, as before, and once the
+//! application's own window is in the frame its process decides.
 
 use crate::redaction::{choose_package_executable, manifest_executable};
 use std::collections::HashMap;
@@ -41,10 +49,6 @@ pub const MANIFEST_RETRY_AFTER: Duration = Duration::from_secs(5);
 /// A frame that was shown without an AppUserModelID is looked at again for
 /// this long: the frame host sets the id right after it shows the frame.
 pub const READ_AHEAD_WAIT: Duration = Duration::from_secs(2);
-
-/// Frames remembered as read ahead before the list is started afresh. A
-/// frame forgotten this way is at worst read ahead once more, from memory.
-const READ_AHEAD_REMEMBERED: usize = 256;
 
 /// Who wants a package's manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,20 +173,20 @@ impl ManifestCache {
 }
 
 /// Frames to read the packages of ahead of time: shown, but perhaps not
-/// in front yet. `K` identifies a window (its handle).
+/// in front yet. `K` identifies a window (its handle). A frame that is
+/// created and then shown is looked up once; one shown again later (the
+/// frame host reuses frames) is looked up again, so that what is kept for
+/// it in [`FrameAnswers`] is fresh.
 #[derive(Debug)]
 pub struct ReadAhead<K> {
     /// Frames to look at, and when each was first shown.
     waiting: Vec<(K, Instant)>,
-    /// The AppUserModelID each frame was read ahead for.
-    done: HashMap<K, String>,
 }
 
 impl<K> Default for ReadAhead<K> {
     fn default() -> Self {
         Self {
             waiting: Vec::new(),
-            done: HashMap::new(),
         }
     }
 }
@@ -211,29 +215,93 @@ impl<K: Copy + Eq + Hash> ReadAhead<K> {
     }
 
     /// What a look at `frame` at `now` found: its AppUserModelID, or none
-    /// yet. True when its package is to be read ahead now: it has an id
-    /// that it was not read ahead for already. A frame without an id is
-    /// looked at again until [`READ_AHEAD_WAIT`] after it was shown.
+    /// yet. True when its package is to be read ahead now: it has an id.
+    /// A frame without an id is looked at again until [`READ_AHEAD_WAIT`]
+    /// after it was shown.
     pub fn looked(&mut self, frame: K, app_id: Option<&str>, now: Instant) -> bool {
         let Some(at) = self.waiting.iter().position(|(k, _)| *k == frame) else {
             return false;
         };
-        let Some(id) = app_id.filter(|id| !id.is_empty()) else {
+        if app_id.is_none_or(str::is_empty) {
             let since = self.waiting[at].1;
             if now.saturating_duration_since(since) >= READ_AHEAD_WAIT {
                 self.waiting.swap_remove(at);
             }
             return false;
-        };
+        }
         self.waiting.swap_remove(at);
-        if self.done.get(&frame).is_some_and(|d| d == id) {
-            return false;
-        }
-        if self.done.len() >= READ_AHEAD_REMEMBERED {
-            self.done.clear();
-        }
-        self.done.insert(frame, id.to_string());
         true
+    }
+}
+
+/// A frame's package lookup made ahead of time is used for the frame in
+/// front for this long after the packages were queried. The frame host
+/// shows a frame some tens of milliseconds before it brings it to the
+/// front (50 to 70 ms on a hosted runner); a frame that comes to the front
+/// later than this is looked up afresh.
+pub const FRAME_ANSWER_FRESH: Duration = Duration::from_secs(2);
+
+/// Frames with an answer kept at most; older answers are dropped first.
+const FRAME_ANSWERS_KEPT: usize = 64;
+
+/// The executables that lookups made ahead of time named for frames, each
+/// for the AppUserModelID the frame had then. `K` identifies a window (its
+/// handle).
+///
+/// The lookup a window waits for has two parts that can be slow while the
+/// system starts an application: asking the package service which
+/// packages the family has, and reading their manifests. Made when the
+/// frame is shown it is the same lookup, made a moment earlier, before the
+/// application's start keeps the package service busy. Only an answer
+/// that named an executable is kept, only for the same frame with the
+/// same AppUserModelID, and only for [`FRAME_ANSWER_FRESH`].
+#[derive(Debug)]
+pub struct FrameAnswers<K> {
+    answers: HashMap<K, (String, String, Instant)>,
+}
+
+impl<K> Default for FrameAnswers<K> {
+    fn default() -> Self {
+        Self {
+            answers: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Copy + Eq + Hash> FrameAnswers<K> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A lookup for `frame` with `app_id`, whose packages were queried at
+    /// `at`, named `exe` (or nothing: then nothing is kept for it, and an
+    /// older answer for the frame is dropped).
+    pub fn put(&mut self, frame: K, app_id: &str, exe: Option<&str>, at: Instant) {
+        let Some(exe) = exe.filter(|e| !e.is_empty()) else {
+            self.answers.remove(&frame);
+            return;
+        };
+        if self.answers.len() >= FRAME_ANSWERS_KEPT && !self.answers.contains_key(&frame) {
+            let oldest = self
+                .answers
+                .iter()
+                .min_by_key(|(_, (_, _, at))| *at)
+                .map(|(k, _)| *k);
+            if let Some(k) = oldest {
+                self.answers.remove(&k);
+            }
+        }
+        self.answers
+            .insert(frame, (app_id.to_string(), exe.to_string(), at));
+    }
+
+    /// The executable named ahead of time for `frame`, if it was named for
+    /// this very `app_id` and not longer than [`FRAME_ANSWER_FRESH`] before
+    /// `now`.
+    pub fn get(&self, frame: K, app_id: &str, now: Instant) -> Option<String> {
+        let (id, exe, at) = self.answers.get(&frame)?;
+        (id == app_id && now.saturating_duration_since(*at) < FRAME_ANSWER_FRESH)
+            .then(|| exe.clone())
     }
 }
 
@@ -436,20 +504,17 @@ mod tests {
         let mut ahead = ReadAhead::new();
         let t0 = Instant::now();
         ahead.shown(1, t0);
-        // Shown again (created, then shown): one entry.
+        // Created, then shown: one entry.
         ahead.shown(1, t0);
         assert_eq!(ahead.due(), vec![1]);
         assert!(!ahead.looked(1, None, t0 + Duration::from_millis(10)));
         assert!(ahead.is_waiting(), "no id yet: looked at again");
         assert!(ahead.looked(1, Some("Contoso.Notes_8wekyb3d8bbwe!App"), t0));
         assert!(!ahead.is_waiting());
-        // Shown again with the same id: nothing to read.
-        ahead.shown(1, t0);
-        assert!(!ahead.looked(1, Some("Contoso.Notes_8wekyb3d8bbwe!App"), t0));
-        // The frame host reused the frame for another application.
+        // Shown again later (a reused frame): looked up again.
         ahead.shown(1, t0);
         assert!(ahead.looked(1, Some("Contoso.Mail_8wekyb3d8bbwe!App"), t0));
-        // A frame that was never shown is not read ahead.
+        // A frame that was not shown is not read ahead.
         assert!(!ahead.looked(2, Some("Contoso.Mail_8wekyb3d8bbwe!App"), t0));
     }
 
@@ -465,13 +530,49 @@ mod tests {
     }
 
     #[test]
-    fn the_list_of_frames_read_ahead_stays_bounded() {
-        let mut ahead = ReadAhead::new();
+    fn a_frame_answer_counts_only_for_the_same_frame_and_id_while_fresh() {
+        let mut answers = FrameAnswers::new();
         let t0 = Instant::now();
-        for frame in 0..(READ_AHEAD_REMEMBERED * 3) {
-            ahead.shown(frame, t0);
-            assert!(ahead.looked(frame, Some("Contoso.Notes_8wekyb3d8bbwe!App"), t0));
+        let notes = "Contoso.Notes_8wekyb3d8bbwe!App";
+        let mail = "Contoso.Mail_8wekyb3d8bbwe!App";
+        answers.put(1, notes, Some("Notes.exe"), t0);
+        assert_eq!(answers.get(1, notes, t0).as_deref(), Some("Notes.exe"));
+        let late = t0 + FRAME_ANSWER_FRESH;
+        assert_eq!(
+            answers
+                .get(1, notes, late - Duration::from_millis(1))
+                .as_deref(),
+            Some("Notes.exe")
+        );
+        // Too old: looked up afresh.
+        assert_eq!(answers.get(1, notes, late), None);
+        // The frame shows another application now.
+        assert_eq!(answers.get(1, mail, t0), None);
+        // Another frame.
+        assert_eq!(answers.get(2, notes, t0), None);
+        // A lookup that named nothing drops what was there.
+        answers.put(1, notes, None, t0);
+        assert_eq!(answers.get(1, notes, t0), None);
+        answers.put(1, notes, Some(""), t0);
+        assert_eq!(answers.get(1, notes, t0), None);
+    }
+
+    #[test]
+    fn frame_answers_stay_bounded_and_drop_the_oldest() {
+        let mut answers = FrameAnswers::new();
+        let t0 = Instant::now();
+        let id = "Contoso.Notes_8wekyb3d8bbwe!App";
+        for frame in 0..(FRAME_ANSWERS_KEPT * 2) {
+            answers.put(
+                frame,
+                id,
+                Some("Notes.exe"),
+                t0 + Duration::from_millis(frame as u64),
+            );
         }
-        assert!(ahead.done.len() <= READ_AHEAD_REMEMBERED);
+        assert_eq!(answers.answers.len(), FRAME_ANSWERS_KEPT);
+        let now = t0 + Duration::from_millis(FRAME_ANSWERS_KEPT as u64 * 2);
+        assert_eq!(answers.get(0, id, now), None);
+        assert!(answers.get(FRAME_ANSWERS_KEPT * 2 - 1, id, now).is_some());
     }
 }
