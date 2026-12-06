@@ -1427,10 +1427,11 @@ async fn a_step_held_up_by_a_lock_gives_up_and_leaves_nothing_waiting() {
     srv.stop().await;
 }
 
-/// A step stopped at its limit while a statement waits for a lock gives
-/// its connection back once that statement reaches its statement
-/// timeout: repeated attempts do not pile up connections that wait for
-/// the same lock.
+/// A step stopped at its limit while a statement waits for a lock does
+/// not leave that statement waiting: repeated attempts do not pile up
+/// connections that wait for the same lock. The stopped step's
+/// connections are ended; the statement timeout set here is the bound
+/// should that fail.
 #[tokio::test(flavor = "multi_thread")]
 async fn steps_stopped_at_their_limit_do_not_pile_up_connections() {
     let limit = Duration::from_secs(1);
@@ -1465,9 +1466,11 @@ async fn steps_stopped_at_their_limit_do_not_pile_up_connections() {
         most = most.max(waiting_for_a_lock(&srv).await);
         due_now(&srv, id).await;
     }
-    // A waiting statement is at most 2 s old, and attempts start at least
-    // the 1 s limit apart: statements of at most three attempts can be
-    // waiting at once, however many attempts there are.
+    // The stopped steps' backends are ended, but the end of a backend
+    // is not instant. Even should they outlive it, a waiting statement
+    // is at most 2 s old and attempts start at least the 1 s limit
+    // apart: statements of at most three attempts can be waiting at
+    // once, however many attempts there are.
     assert!(most <= 3, "{most} connections waited for the lock at once");
     // And once the last one's statement timeout is over, none.
     let deadline = std::time::Instant::now() + statement_timeout + Duration::from_secs(3);
@@ -1663,9 +1666,18 @@ async fn assessments_stopped_at_the_step_limit_as_often_as_allowed_let_the_delet
         due_now(&srv, id).await;
     }
     // The row deletion needs the row too; with it free, the assessment
-    // would now finish, but it is not started again.
+    // would now finish, but it is not started again. This step does the
+    // rows and the first sweep, which may take longer than 1 s on a
+    // loaded machine: it runs without the tight limit.
     holder.commit().await.unwrap();
-    assert!(deletion::run_one(&srv.state).await.unwrap());
+    let relaxed = segcap_server::AppState {
+        config: std::sync::Arc::new(segcap_server::config::Config {
+            deletion_step_limit: Duration::from_secs(60),
+            ..(*srv.state.config).clone()
+        }),
+        ..srv.state.clone()
+    };
+    assert!(deletion::run_one(&relaxed).await.unwrap());
     let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
     assert_eq!(d["state"], "sweeping", "{d}");
     assert_eq!(final_assessment(&srv).await, "failed");
@@ -1705,6 +1717,69 @@ async fn a_final_assessment_that_keeps_giving_up_lets_the_deletion_go_ahead() {
     assert_eq!(d["removed"]["sessions"], 1, "{d}");
     assert_eq!(final_assessment(&srv).await, "failed");
     assert_eq!(give_ups(&srv, id).await, 0);
+    srv.stop().await;
+}
+
+/// A renewal that waits for the deletion's row while the step's own
+/// transaction holds it does not stop the step: the step goes on,
+/// commits, and the renewal then gets the row. (When the renewal was
+/// awaited in the step's place, the step was not polled while it waited
+/// and the two waited for each other for good.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_waiting_for_the_step_does_not_hold_the_step_up() {
+    let Some(srv) = TestServer::start_with(TestOptions {
+        // A renewal every 100 ms.
+        deletion_lease: Duration::from_millis(300),
+        deletion_lock_wait: Duration::from_secs(30),
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let admin = Api::new(&srv, ADMIN_TOKEN);
+    let (_, token) = enroll_earlier(&srv, "A").await;
+    let dev = Api::new(&srv, &token);
+    let sid = SessionId::new();
+    record(&dev, sid, ago(5), 16, 0, &[Input::Human]).await;
+    // Assessed already: the final assessment has nothing to append.
+    ledger::run_until_idle(&srv.state).await.unwrap();
+    let (st, d) = ask(&admin, session_request(sid, false)).await;
+    assert_eq!(st, 202, "{d}");
+    let id = d["id"].as_i64().unwrap();
+    // Hold the lock every ledger append takes. The row deletion's
+    // transaction updates the deletion's row and then waits here to
+    // append its entry.
+    let mut holder = srv.state.db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(ledger::ENTRY_LOCK)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let state = srv.state.clone();
+    let step = tokio::spawn(async move { deletion::run_one(&state).await.unwrap() });
+    // Until a renewal waits for the row the step holds.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let renewal: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE datname = current_database() AND wait_event_type = 'Lock'
+                AND query ILIKE '%lease_until%'",
+        )
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+        if renewal > 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no renewal waited");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    holder.commit().await.unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(20), step).await;
+    assert!(matches!(done, Ok(Ok(true))), "the step did not finish");
+    let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
+    assert_eq!(d["state"], "sweeping", "{d}");
     srv.stop().await;
 }
 

@@ -949,36 +949,47 @@ async fn work(state: &AppState, job: &Job) -> anyhow::Result<()> {
 /// longer than [`STATEMENT_TIMEOUT`]. The lease renewals and the release
 /// stay on the server's pool, out of reach of anything the step waits
 /// for. Needs a direct connection or a pooler in session mode, as the
-/// guarded deletes do.
-fn step_pool(state: &AppState) -> sqlx::PgPool {
+/// guarded deletes do. Also returns the backend ids of the connections
+/// it opened, for [`work_renewing`] to end them should the step be
+/// dropped.
+fn step_pool(state: &AppState) -> (sqlx::PgPool, Arc<Mutex<Vec<i32>>>) {
     let ms = |d: Duration| d.as_millis().clamp(1, i32::MAX as u128).to_string();
     let lock = ms(state.config.deletion_lock_wait);
     let options = (*state.db.connect_options()).clone();
     let name = step_application_name(options.get_application_name());
     let statement = ms(state.config.deletion_statement_timeout);
-    PgPoolOptions::new()
+    let backends = Arc::new(Mutex::new(Vec::new()));
+    let seen = backends.clone();
+    let pool = PgPoolOptions::new()
         .max_connections(STEP_CONNECTIONS)
         .min_connections(0)
         .acquire_timeout(Duration::from_secs(30))
         // Set on the session rather than as startup options, which some
-        // poolers refuse.
+        // poolers refuse. A transaction left open and idle (its step
+        // dropped between two statements) is ended by Postgres after
+        // the statement timeout at the latest.
         .after_connect(move |conn, _| {
             let (lock, statement, name) = (lock.clone(), statement.clone(), name.clone());
+            let seen = seen.clone();
             Box::pin(async move {
-                sqlx::query(
-                    "SELECT set_config('lock_timeout', $1, false),
+                let (pid,): (i32,) = sqlx::query_as(
+                    "SELECT pg_backend_pid() FROM (SELECT
+                            set_config('lock_timeout', $1, false),
                             set_config('statement_timeout', $2, false),
-                            set_config('application_name', $3, false)",
+                            set_config('idle_in_transaction_session_timeout', $2, false),
+                            set_config('application_name', $3, false)) AS s",
                 )
                 .bind(lock)
                 .bind(statement)
                 .bind(name)
-                .execute(conn)
+                .fetch_one(conn)
                 .await?;
+                seen.lock().unwrap_or_else(|p| p.into_inner()).push(pid);
                 Ok(())
             })
         })
-        .connect_lazy_with(options)
+        .connect_lazy_with(options);
+    (pool, backends)
 }
 
 /// Do the job's next step while renewing its lease on a timer, a third of
@@ -986,24 +997,37 @@ fn step_pool(state: &AppState) -> sqlx::PgPool {
 /// assessment, or one storage listing, may take longer than the lease.
 /// The step itself also renews before it deletes anything ([`keep`]).
 /// When a renewal finds the lease is someone else's, or the step runs
-/// past its limit, the step is dropped where it stands (an open
-/// transaction rolls back once its statement has ended, which
-/// [`step_pool`] bounds) and the step ends with an error: tried again
-/// later, by whoever holds the lease then.
+/// past its limit, the step is dropped where it stands and ends with an
+/// error: tried again later, by whoever holds the lease then. Its
+/// connections are then ended (`pg_terminate_backend`), so that nothing
+/// it began, a transaction or a statement waiting for a lock, outlives
+/// it holding locks.
 async fn work_renewing(state: &AppState, job: &Job) -> anyhow::Result<()> {
-    let pool = step_pool(state);
+    let (pool, backends) = step_pool(state);
     let on_step = AppState {
         db: pool.clone(),
         ..state.clone()
     };
-    let result = renewing(state, &on_step, job).await;
-    // Closing waits for a dropped step's connection to come back, at
-    // most until its statement ends; nothing needs to wait for that.
+    let (result, finished) = renewing(state, &on_step, job).await;
+    if !finished {
+        let pids = std::mem::take(&mut *backends.lock().unwrap_or_else(|p| p.into_inner()));
+        if let Err(e) =
+            sqlx::query("SELECT pg_terminate_backend(pid) FROM unnest($1::int[]) AS pid")
+                .bind(&pids)
+                .execute(&state.db)
+                .await
+        {
+            tracing::warn!(deletion = job.id, error = %e,
+                "ending a stopped step's connections failed; their own timeouts end them");
+        }
+    }
     tokio::spawn(async move { pool.close().await });
     result
 }
 
-async fn renewing(state: &AppState, on_step: &AppState, job: &Job) -> anyhow::Result<()> {
+/// The step, beside the timer that renews its lease. `false`: the step
+/// was dropped before it finished.
+async fn renewing(state: &AppState, on_step: &AppState, job: &Job) -> (anyhow::Result<()>, bool) {
     let held = Held {
         id: job.id,
         token: job.lease_token,
@@ -1016,36 +1040,61 @@ async fn renewing(state: &AppState, on_step: &AppState, job: &Job) -> anyhow::Re
         ASSESSING.scope(assessing.clone(), work(on_step, job)),
     );
     tokio::pin!(step);
-    let mut ticker = tokio::time::interval(every);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ticker.tick().await; // the first tick is immediate
-    loop {
-        tokio::select! {
-            r = &mut step => {
-                return r.unwrap_or_else(|_| {
-                    let e = anyhow::anyhow!(
-                        "the step ran longer than {limit:?} and was stopped; it is tried again"
-                    );
-                    // Stopped in a final assessment: that assessment did
-                    // not get done in time, which counts like a give-up.
-                    let session = *assessing.lock().unwrap_or_else(|p| p.into_inner());
-                    Err(match session {
-                        Some(session) => e.context(AssessmentGaveUp { session }),
-                        None => e,
-                    })
-                })
+    // The renewals run in a task of their own. A renewal can wait for
+    // the deletion's row while the step's own transaction holds it; were
+    // it awaited here, the step would not be polled meanwhile and would
+    // never let go.
+    let (lost_tx, mut lost) = tokio::sync::oneshot::channel::<()>();
+    let renewer = tokio::spawn({
+        let state = state.clone();
+        async move {
+            let mut ticker = tokio::time::interval(every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // the first tick is immediate
+            loop {
+                ticker.tick().await;
+                match renew(&state, &held).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = lost_tx.send(());
+                        return;
+                    }
+                    // Tried again at the next tick; `keep` decides
+                    // before anything is deleted.
+                    Err(e) => {
+                        tracing::warn!(deletion = held.id, error = %e, "lease renewal failed")
+                    }
+                }
             }
-            _ = ticker.tick() => match renew(state, &held).await {
-                Ok(true) => {}
-                Ok(false) => anyhow::bail!(
-                    "the lease on deletion {} was lost; another worker has it", job.id
-                ),
-                // Tried again at the next tick; `keep` decides before
-                // anything is deleted.
-                Err(e) => tracing::warn!(deletion = job.id, error = %e, "lease renewal failed"),
-            },
         }
-    }
+    });
+    let out = tokio::select! {
+        r = &mut step => match r {
+            Ok(r) => (r, true),
+            Err(_) => {
+                let e = anyhow::anyhow!(
+                    "the step ran longer than {limit:?} and was stopped; it is tried again"
+                );
+                // Stopped in a final assessment: that assessment did not
+                // get done in time, which counts like a give-up.
+                let session = *assessing.lock().unwrap_or_else(|p| p.into_inner());
+                let e = match session {
+                    Some(session) => e.context(AssessmentGaveUp { session }),
+                    None => e,
+                };
+                (Err(e), false)
+            }
+        },
+        Ok(()) = &mut lost => (
+            Err(anyhow::anyhow!(
+                "the lease on deletion {} was lost; another worker has it",
+                job.id
+            )),
+            false,
+        ),
+    };
+    renewer.abort();
+    out
 }
 
 /// Take one due deletion and do its next step. `false`: none was due.

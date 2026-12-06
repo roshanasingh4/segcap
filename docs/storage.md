@@ -633,7 +633,11 @@ for as long as a step runs, and once more before each session and
 before each batch of objects. A step that takes longer than the lease
 (the final assessment of a long recording, a slow listing) and a
 deletion of any size therefore stay with the worker that is doing them
-(`a_step_that_takes_longer_than_the_lease_keeps_its_deletion`).
+(`a_step_that_takes_longer_than_the_lease_keeps_its_deletion`). The
+renewals run beside the step, not in its place: a renewal that waits
+for the deletion's row while the step's own transaction holds it does
+not keep the step from finishing that transaction
+(`a_renewal_waiting_for_the_step_does_not_hold_the_step_up`).
 
 A step runs on connections of its own (at most four), on which Postgres
 ends a statement that waits longer than a minute for a lock or runs
@@ -678,10 +682,14 @@ step runs for at most an hour: a step that does not end for any other
 reason (a storage call that never answers) is stopped there and tried
 again in the same way
 (`a_step_that_hangs_is_stopped_at_the_step_limit_and_tried_again`).
-Stopping a step does not end a statement it was waiting on; that
-statement's connection comes back once its own limit is reached, so
-stopped steps do not pile up connections
-(`steps_stopped_at_their_limit_do_not_pile_up_connections`). When a
+A step that is stopped (at its limit, or because its lease was lost)
+has its connections ended (`pg_terminate_backend`): a statement it was
+waiting on and a transaction it had open end with it and let go of
+their locks, so stopped steps do not pile up connections
+(`steps_stopped_at_their_limit_do_not_pile_up_connections`). Should
+that fail, the step's own timeouts end them: a waiting statement at
+the statement timeout, a transaction left idle at the same ten minutes
+(`idle_in_transaction_session_timeout`). When a
 worker dies, its lease runs
 out and another worker starts where the row says the first one was:
 sessions whose rows are gone are skipped, sweeps list and delete what
