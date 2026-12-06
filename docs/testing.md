@@ -226,8 +226,12 @@ an artifact):
 ```sh
 rustup component add llvm-tools-preview
 cargo install --locked cargo-llvm-cov
-CI=true TEST_DATABASE_URL=postgres://segcap:segcap@localhost/segcap cargo llvm-cov --workspace --summary-only
+CI=true TEST_DATABASE_URL=postgres://segcap:segcap@localhost/segcap \
+  cargo llvm-cov --workspace --exclude segcap-e2e --summary-only
 ```
+
+`segcap-e2e` is left out: it is exercised by the end-to-end scenarios,
+not by `cargo test`.
 
 ## Nightly
 

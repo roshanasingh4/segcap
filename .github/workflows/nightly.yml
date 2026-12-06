@@ -177,7 +177,9 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://segcap:segcap@localhost:5432/segcap
         run: |
-          cargo llvm-cov --workspace --lcov --output-path "$RUNNER_TEMP/lcov.info"
+          # segcap-e2e is a test helper exercised by the end-to-end job,
+          # not by cargo test: left out so it does not read as untested code.
+          cargo llvm-cov --workspace --exclude segcap-e2e --lcov --output-path "$RUNNER_TEMP/lcov.info"
           {
             echo "### Line coverage (report only)"
             echo
