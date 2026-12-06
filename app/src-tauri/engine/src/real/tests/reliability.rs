@@ -1063,6 +1063,70 @@ fn a_shutdown_that_is_called_off_goes_on_recording() {
     assert_eq!(h.fake.starts(), 2);
 }
 
+/// What the recorder of the current session was given: the rules in its
+/// configuration, which are in force before its first frame, and the
+/// rules it was told when it went live.
+fn rules_of_the_session(h: &Harness) -> (RedactionRules, Vec<RedactionRules>) {
+    let configured = h.fake.config.lock().unwrap().clone().unwrap().redaction;
+    let told = h.session().redaction_rules.lock().unwrap().clone();
+    (configured, told)
+}
+
+#[test]
+fn a_recording_resumed_at_launch_leaves_out_what_the_rules_say_from_its_first_frame() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = h.engine();
+    let mut s = e.settings();
+    s.redaction.blocklist.push(AppRule::app("notepad.exe"));
+    s.redaction.allow_only = true;
+    s.redaction.allowlist = vec![AppRule::window("code.exe", "segcap")];
+    let rules = e.save_settings(s, false).unwrap().redaction;
+    assert_ne!(rules, RedactionRules::default());
+    e.start_recording().unwrap();
+    h.session().seal();
+    let first = h.session().id;
+
+    // The power fails. The recording that the next launch starts on its
+    // own is configured with the saved rules, like one the user starts.
+    let e = h.relaunch(e);
+    assert!(matches!(e.resume_on_launch(), Ok(true)));
+    assert_eq!(e.status().state, RecorderState::Recording);
+    assert_ne!(h.session().id, first);
+    let (configured, told) = rules_of_the_session(&h);
+    assert_eq!(configured, rules, "in force before the first frame");
+    assert_eq!(told, [rules], "and said again when it went live");
+}
+
+#[test]
+fn a_recording_resumed_after_a_called_off_shutdown_has_the_current_rules_from_its_first_frame() {
+    let h = Harness::new();
+    let e = Arc::new(h.engine());
+    let mut s = e.settings();
+    s.redaction.blocklist.push(AppRule::app("notepad.exe"));
+    let rules = e.save_settings(s, false).unwrap().redaction;
+    e.start_recording().unwrap();
+    let first = h.session().id;
+    let (mut end, _reported) = session_end(&h, &e, SessionEndLimits::default());
+    let block = FakeBlock::default();
+    end.query(&block);
+    assert_eq!(e.status().state, RecorderState::Idle);
+
+    // The list changes while nothing records: the session that follows
+    // starts with the new list, not the one the sealed session had.
+    let mut s = e.settings();
+    s.redaction.blocklist.push(AppRule::app("winword.exe"));
+    let changed = e.save_settings(s, false).unwrap().redaction;
+    assert_ne!(changed, rules);
+
+    end.end(false, &block);
+    assert_eq!(e.status().state, RecorderState::Recording);
+    assert_ne!(h.session().id, first, "in a new session");
+    let (configured, told) = rules_of_the_session(&h);
+    assert_eq!(configured, changed, "in force before the first frame");
+    assert_eq!(told, [changed], "and said again when it went live");
+}
+
 #[test]
 fn a_called_off_shutdown_does_not_start_what_the_user_had_stopped() {
     let h = Harness::new();
