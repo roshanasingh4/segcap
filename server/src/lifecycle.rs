@@ -617,17 +617,24 @@ pub struct Deployment {
     /// When the storage migration ran: the offer time of segments that
     /// were inside a watermark before then.
     pub created_at: DateTime<Utc>,
+    /// This database has already bound a bucket that had no marker on
+    /// the word of `SEGCAP_STORAGE_ADOPT_BUCKET`. It does not do that a
+    /// second time: see [`binding_of`].
+    pub unmarked_adopted: bool,
 }
 
 pub async fn deployment(db: impl sqlx::PgExecutor<'_>) -> sqlx::Result<Deployment> {
-    let (id, enforce_seq, created_at) =
-        sqlx::query_as("SELECT deployment_id, enforce_seq, created_at FROM storage_deployment")
-            .fetch_one(db)
-            .await?;
+    let (id, enforce_seq, created_at, unmarked_adopted) = sqlx::query_as(
+        "SELECT deployment_id, enforce_seq, created_at, unmarked_adopted_at IS NOT NULL
+           FROM storage_deployment",
+    )
+    .fetch_one(db)
+    .await?;
     Ok(Deployment {
         id,
         enforce_seq,
         created_at,
+        unmarked_adopted,
     })
 }
 
@@ -700,8 +707,14 @@ async fn binding_of(
     // it must name this database and the marker state it replaces. A
     // setting left over from an earlier adoption names a state the
     // marker is no longer in, and confirms nothing.
+    //
+    // "No marker" is the one state a bucket can be in twice: a marker
+    // that is deleted after the adoption reads as absent again. So the
+    // database remembers that it adopted an unmarked bucket, and a
+    // setting that names "no marker" confirms nothing after that.
     if let Some(adopt) = adopt {
-        return if adopt.deployment_id == dep.id && adopt.replacing == found {
+        let spent = found == MarkerState::Absent && dep.unmarked_adopted;
+        return if adopt.deployment_id == dep.id && adopt.replacing == found && !spent {
             Binding::Adoptable
         } else {
             Binding::Refused(Refusal::AdoptMismatch)
@@ -931,7 +944,16 @@ async fn run(
                 );
             }
             match write_marker(state, &mut lock.conn, replacing).await {
-                Ok(()) => stats.binding = Binding::Bound.as_str().to_owned(),
+                Ok(()) => {
+                    stats.binding = Binding::Bound.as_str().to_owned();
+                    if replacing == Some(MarkerState::Absent) {
+                        // After the marker is written: a failed write
+                        // must not use the setting up.
+                        sqlx::query("UPDATE storage_deployment SET unmarked_adopted_at = now()")
+                            .execute(&mut lock.conn)
+                            .await?;
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "the deployment marker could not be written");
                     refusal = Some(Refusal::MarkerUnreadable);

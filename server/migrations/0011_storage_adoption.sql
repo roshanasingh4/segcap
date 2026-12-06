@@ -1,0 +1,12 @@
+-- An adoption that replaces "no marker" works once per database.
+--
+-- `SEGCAP_STORAGE_ADOPT_BUCKET=<deployment id>/none` binds a bucket that
+-- carries no marker. A marker written by an adoption can never read as
+-- the state the adoption named again, except for this state: a marker
+-- that is deleted later reads as `none` once more, and a setting left in
+-- place would adopt the bucket a second time. The database therefore
+-- remembers that it has adopted an unmarked bucket, and refuses to do so
+-- again until an operator clears this column by hand.
+--
+-- One row, one nullable column: no rewrite and no lock worth naming.
+ALTER TABLE storage_deployment ADD COLUMN unmarked_adopted_at TIMESTAMPTZ;

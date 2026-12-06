@@ -2135,6 +2135,38 @@ async fn an_adoption_setting_left_in_place_adopts_only_once() {
     assert_eq!(bucket(&srv).await.len(), 1);
 }
 
+/// "No marker" is the one state a bucket can be in twice. A marker that
+/// is deleted after the adoption must not let the leftover setting adopt
+/// the bucket again.
+#[tokio::test]
+async fn an_adoption_of_an_unmarked_bucket_is_not_repeated_when_the_marker_is_deleted() {
+    let Some(srv) = unbound_server().await else {
+        return;
+    };
+    let id = deployment_id(&srv).await;
+    let orphan = segment_key(SessionId(Uuid::new_v4()), 0);
+    put(&srv, &orphan, b"orphan").await;
+    let setting = adopting(&srv, id, MarkerState::Absent);
+    let r = due_run(&srv, &setting).await;
+    assert_eq!(r.mode, Mode::Enforce);
+    assert_eq!(r.stats.binding, "bound");
+    assert_eq!(marker(&srv).await.unwrap().deployment_id, id);
+
+    // The marker goes away; the bucket reads as "no marker" again, and
+    // the setting is still there.
+    srv.state.storage.try_delete(MARKER_KEY).await.unwrap();
+    age_bucket(&srv, ANCIENT).await;
+    for _ in 0..2 {
+        let r = due_run(&srv, &setting).await;
+        assert_eq!(r.mode, Mode::DryRun);
+        assert!(r.stats.refused_by(Refusal::AdoptMismatch), "{:?}", r.stats);
+        assert_eq!(r.stats.marker, "none");
+        assert_eq!(r.stats.removed_total(), 0);
+        assert_eq!(marker(&srv).await, None);
+        assert_eq!(bucket(&srv).await, vec![orphan.clone()]);
+    }
+}
+
 #[tokio::test]
 async fn a_dry_run_reports_a_leftover_adoption_setting_too() {
     let Some(srv) = server().await else { return };
