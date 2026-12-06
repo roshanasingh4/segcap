@@ -385,6 +385,34 @@ front:
   - A frame without an id is judged by its content window when that
     appears, as before. Short 8.3 file names are expanded on the same
     thread.
+- **The lookup is made before the frame is in front.** The first lookup
+  in a recorder process was the slow one: on the runner 25 to 108 ms,
+  and once 445 ms, which left Settings black for 266 ms after the grace.
+  Part of that is paid once per process (the shell's property store and
+  the package APIs), part once per package (its manifest from a cold
+  disk), and part on every lookup: the query for the family's packages
+  took 1 to 25 ms even with the manifest in memory, the longer times
+  while the system was starting the very application whose frame had
+  just come to the front. So a third thread (`segcap-read-ahead`) uses
+  the property store and the package query once when the recording
+  starts, looks up the frames that exist, and then looks up every frame
+  that the frame host creates or shows (`EVENT_OBJECT_CREATE`,
+  `EVENT_OBJECT_SHOW`) as soon as it has its id. The frame is shown some
+  tens of milliseconds before it is in front (30 to 80 ms on the
+  runner), and the lookup made then is not held up by the application's
+  start. Between frames it reads the manifests of every package
+  registered for this user (the list the system keeps in the user's
+  registry hive; resource packages left aside), one at a time and at
+  background priority, so that the manifest of an application started
+  later is already in memory: one run on the runner read the Settings
+  manifest from a cold disk in 186 ms. The manifests it reads are kept
+  with the others; what it named for the frame is kept for that frame
+  and that id for two seconds.
+  When the frame comes to the front the identify thread reads its id
+  again and uses that answer only for the same frame with the same id;
+  otherwise it looks the package up itself, as before. A read ahead
+  that fails is not remembered, and once the content window exists its
+  process decides, as before.
 - **With no foreground window, what is on the screen decides.** Once
   the grace is over and there is still no foreground window, the rules
   are applied to every top-level window that is visible, not minimised

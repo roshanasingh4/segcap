@@ -17,8 +17,10 @@
 //!
 //! - [`ManifestCache`] keeps what each package's manifest says about each
 //!   application, per package full name (which includes the version, so it
-//!   never goes stale). A read made ahead of time fills it exactly like a
-//!   read a window waits for; only a read made ahead that fails is not
+//!   never goes stale). A manifest read ahead of time, for a frame that
+//!   was shown or for every package registered when the recording starts
+//!   ([`ManifestCache::remember_package`]), fills it exactly like a read a
+//!   window waits for; only a read made ahead that fails is not
 //!   remembered, so that it never holds up the lookup a window waits for.
 //! - [`ReadAhead`] keeps track of frames that were shown but not in front
 //!   yet: each is looked at until its AppUserModelID is there (for at most
@@ -35,8 +37,8 @@
 //! frame that cannot be named is unresolved, as before, and once the
 //! application's own window is in the frame its process decides.
 
-use crate::redaction::{choose_package_executable, manifest_executable};
-use std::collections::HashMap;
+use crate::redaction::{choose_package_executable, manifest_applications, manifest_executable};
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -90,8 +92,15 @@ pub struct ManifestLookup {
 /// up; the lock is never held while a manifest is read.
 #[derive(Debug, Default)]
 pub struct ManifestCache {
+    known: Mutex<Known>,
+}
+
+#[derive(Debug, Default)]
+struct Known {
     /// By (package full name, application id in lower case).
-    known: Mutex<HashMap<(String, String), ManifestAnswer>>,
+    answers: HashMap<(String, String), ManifestAnswer>,
+    /// Packages whose manifest was read.
+    packages: HashSet<String>,
 }
 
 impl ManifestCache {
@@ -99,19 +108,37 @@ impl ManifestCache {
         Self::default()
     }
 
+    fn known(&self) -> std::sync::MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn get(&self, key: &(String, String)) -> Option<ManifestAnswer> {
-        self.known
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(key)
-            .cloned()
+        self.known().answers.get(key).cloned()
     }
 
     fn put(&self, key: (String, String), answer: ManifestAnswer) {
-        self.known
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(key, answer);
+        self.known().answers.insert(key, answer);
+    }
+
+    /// Remember what the manifest `xml` of the package `full_name` says
+    /// about every application in it (see [`manifest_applications`]), the
+    /// same answers [`ManifestCache::executable`] would read from it. An
+    /// answer read before is kept; one that failed is replaced.
+    pub fn remember_package(&self, full_name: &str, xml: &str) {
+        let apps = manifest_applications(xml);
+        let mut known = self.known();
+        known.packages.insert(full_name.to_string());
+        for (id, exe) in apps {
+            let key = (full_name.to_string(), id.to_ascii_lowercase());
+            if !matches!(known.answers.get(&key), Some(ManifestAnswer::Read(_))) {
+                known.answers.insert(key, ManifestAnswer::Read(exe));
+            }
+        }
+    }
+
+    /// Whether the manifest of the package `full_name` was read already.
+    pub fn package_known(&self, full_name: &str) -> bool {
+        self.known().packages.contains(full_name)
     }
 
     /// The executable of the application `app` (the part after `!` of an
@@ -148,7 +175,10 @@ impl ManifestCache {
                 _ => {
                     let started = Instant::now();
                     let xml = read(folder);
-                    let exe = xml.as_deref().map(|xml| manifest_executable(xml, app));
+                    let exe = xml.as_deref().map(|xml| {
+                        self.remember_package(full_name, xml);
+                        manifest_executable(xml, app)
+                    });
                     out.read += 1;
                     out.read_us += started.elapsed().as_micros() as u64;
                     match exe {
@@ -232,6 +262,15 @@ impl<K: Copy + Eq + Hash> ReadAhead<K> {
         self.waiting.swap_remove(at);
         true
     }
+}
+
+/// Whether the package full name
+/// (`Name_Version_Architecture_ResourceId_PublisherId`) is that of a
+/// resource package (language, scale), which has no applications: its
+/// manifest is not worth reading ahead. A name of another form is not.
+pub fn is_resource_package(full_name: &str) -> bool {
+    let parts: Vec<&str> = full_name.split('_').collect();
+    parts.len() == 5 && !parts[3].is_empty()
 }
 
 /// A frame's package lookup made ahead of time is used for the frame in
@@ -574,5 +613,65 @@ mod tests {
         let now = t0 + Duration::from_millis(FRAME_ANSWERS_KEPT as u64 * 2);
         assert_eq!(answers.get(0, id, now), None);
         assert!(answers.get(FRAME_ANSWERS_KEPT * 2 - 1, id, now).is_some());
+    }
+
+    #[test]
+    fn a_package_read_ahead_answers_every_application_in_it() {
+        let cache = ManifestCache::new();
+        let xml = "<Package><Applications>\
+            <Application Id=\"App\" Executable=\"Notes.exe\"/>\
+            <Application Id=\"Sync\" Executable=\"sync\\NotesSync.exe\"/>\
+            <Application Id=\"Widget\"/>\
+            </Applications></Package>";
+        assert!(!cache.package_known(NEW));
+        cache.remember_package(NEW, xml);
+        assert!(cache.package_known(NEW));
+        let pk = packages(&[(NEW, "C:\\new")]);
+        for (app, exe) in [
+            ("App", Some("Notes.exe")),
+            ("sync", Some("NotesSync.exe")),
+            ("Widget", None),
+        ] {
+            let r = cache.executable(&pk, app, ManifestUse::Decide, Instant::now(), |_| {
+                panic!("read again although the package was read ahead")
+            });
+            assert_eq!((r.exe.as_deref(), r.read), (exe, 0), "{app}");
+            // The same answer as from the manifest itself.
+            assert_eq!(r.exe, manifest_executable(xml, app));
+        }
+        // An application the manifest does not have is looked for in it.
+        let disk = Disk::new(&[("C:\\new", xml.to_string())]);
+        let r = cache.executable(&pk, "Other", ManifestUse::Decide, Instant::now(), |f| {
+            disk.read(f)
+        });
+        assert_eq!((r.exe, r.read), (None, 1));
+    }
+
+    #[test]
+    fn a_lookup_remembers_the_other_applications_of_the_package() {
+        let cache = ManifestCache::new();
+        let xml = "<Applications><Application Id=\"App\" Executable=\"Notes.exe\"/>\
+            <Application Id=\"Sync\" Executable=\"NotesSync.exe\"/></Applications>";
+        let disk = Disk::new(&[("C:\\new", xml.to_string())]);
+        let pk = packages(&[(NEW, "C:\\new")]);
+        let r = cache.executable(&pk, "App", ManifestUse::Decide, Instant::now(), |f| {
+            disk.read(f)
+        });
+        assert_eq!(r.exe.as_deref(), Some("Notes.exe"));
+        assert!(cache.package_known(NEW));
+        let r = cache.executable(&pk, "Sync", ManifestUse::Decide, Instant::now(), |f| {
+            disk.read(f)
+        });
+        assert_eq!((r.exe.as_deref(), r.read), (Some("NotesSync.exe"), 0));
+    }
+
+    #[test]
+    fn resource_packages_are_told_apart_by_their_name() {
+        assert!(is_resource_package(
+            "Contoso.Notes_2.1.0.0_neutral_split.scale-125_8wekyb3d8bbwe"
+        ));
+        assert!(!is_resource_package(NEW));
+        assert!(!is_resource_package("Contoso.Notes_8wekyb3d8bbwe"));
+        assert!(!is_resource_package(""));
     }
 }

@@ -38,7 +38,11 @@
 //! from the disk. So a third thread (`segcap-read-ahead`) does that before
 //! a frame is in front: once at the start, and for every frame the frame
 //! host creates or shows (`EVENT_OBJECT_CREATE`, `EVENT_OBJECT_SHOW`) as
-//! soon as it has its AppUserModelID. It fills the manifests the identify
+//! soon as it has its AppUserModelID; between frames it reads the manifests
+//! of all the packages registered for this user, one at a time at
+//! background priority, so that even a frame that is shown and brought to
+//! the front at the same moment finds its manifest in memory. It fills the
+//! manifests the identify
 //! thread reads from, and keeps what the lookup named for that frame and
 //! that AppUserModelID for two seconds ([`crate::store_app`]). The frame
 //! host shows a frame some tens of milliseconds before it is in front, and
@@ -83,7 +87,9 @@ use crate::redaction::{
     OnScreenVerdict, Redactor, TitleRead, VideoGate, FOCUS_SETTLE, TITLE_BUFFER_START,
 };
 use crate::stats::{redaction_code, Counters};
-use crate::store_app::{FrameAnswers, ManifestCache, ManifestLookup, ManifestUse, ReadAhead};
+use crate::store_app::{
+    is_resource_package, FrameAnswers, ManifestCache, ManifestLookup, ManifestUse, ReadAhead,
+};
 use crate::winerr::ComGuard;
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use segcap_core::model::{Hns, InputEvent, InputEventKind, HNS_PER_MS};
@@ -96,7 +102,8 @@ use std::time::{Duration, Instant};
 use windows::core::BOOL;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, PROPERTYKEY, RECT,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, HWND,
+    LPARAM, PROPERTYKEY, RECT,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Storage::FileSystem::GetLongPathNameW;
@@ -105,13 +112,17 @@ use windows::Win32::Storage::Packaging::Appx::{
 };
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToString};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
     DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, HDESK, UOI_NAME,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThread, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    SetThreadPriority, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, SetWinEventHook, UnhookWinEvent,
@@ -302,26 +313,103 @@ fn family_packages(family: &str) -> Vec<(String, String)> {
         {
             return Vec::new();
         }
-        let mut packages = Vec::new();
-        for name in names.iter().take(count as usize) {
-            let Ok(full_name) = name.to_string() else {
-                continue;
-            };
-            let mut plen = 0u32;
-            let _ = GetPackagePathByFullName(PCWSTR(name.0), &mut plen, None);
-            if plen == 0 {
-                continue;
+        names
+            .iter()
+            .take(count as usize)
+            .filter_map(|name| {
+                let full_name = name.to_string().ok()?;
+                let path = package_path(&full_name)?;
+                Some((full_name, path))
+            })
+            .collect()
+    }
+}
+
+/// The install folder of the package with this full name.
+fn package_path(full_name: &str) -> Option<String> {
+    let name = wide(full_name);
+    let mut len = 0u32;
+    // SAFETY: the size first, then a buffer of that size.
+    unsafe {
+        let _ = GetPackagePathByFullName(PCWSTR(name.as_ptr()), &mut len, None);
+        if len == 0 {
+            return None;
+        }
+        let mut path = vec![0u16; len as usize];
+        if GetPackagePathByFullName(
+            PCWSTR(name.as_ptr()),
+            &mut len,
+            Some(PWSTR(path.as_mut_ptr())),
+        ) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let n = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+        Some(String::from_utf16_lossy(&path[..n]))
+    }
+}
+
+/// The full names of the packages registered for this user, as the
+/// system keeps them in the user's registry hive. Only used to know which
+/// manifests to read ahead of time, never to name a window: empty when it
+/// cannot be read.
+fn registered_packages() -> Vec<String> {
+    let path = w!("Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages");
+    let mut key = HKEY::default();
+    // SAFETY: the key is closed below; the name buffer and its length go
+    // together.
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, path, None, KEY_READ, &mut key) != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        let mut names = Vec::new();
+        let mut buf = [0u16; 512];
+        for index in 0..8192u32 {
+            let mut len = buf.len() as u32;
+            let r = RegEnumKeyExW(
+                key,
+                index,
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            );
+            if r == ERROR_NO_MORE_ITEMS {
+                break;
             }
-            let mut path = vec![0u16; plen as usize];
-            if GetPackagePathByFullName(PCWSTR(name.0), &mut plen, Some(PWSTR(path.as_mut_ptr())))
-                == ERROR_SUCCESS
-            {
-                let n = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-                packages.push((full_name, String::from_utf16_lossy(&path[..n])));
+            if r == ERROR_SUCCESS {
+                names.push(String::from_utf16_lossy(
+                    &buf[..(len as usize).min(buf.len())],
+                ));
             }
         }
-        packages
+        let _ = RegCloseKey(key);
+        names
     }
+}
+
+/// Read the manifest of the package `full_name` ahead of time into the
+/// manifests the lookups use, unless it was read already. True when it
+/// was read now. The thread reads it at background priority (for the CPU
+/// and the disk): nothing waits for it.
+fn read_package_ahead(full_name: &str) -> Option<bool> {
+    if manifests().package_known(full_name) {
+        return Some(false);
+    }
+    let folder = package_path(full_name)?;
+    // SAFETY: changes the priority of the calling thread only, and is
+    // undone below.
+    let background =
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }.is_ok();
+    let xml = std::fs::read_to_string(std::path::Path::new(&folder).join("AppxManifest.xml"));
+    if background {
+        // SAFETY: as above.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+    }
+    manifests().remember_package(full_name, &xml.ok()?);
+    Some(true)
 }
 
 /// The manifests read so far, by this process's sessions together: a
@@ -1449,13 +1537,25 @@ fn run_read_ahead(stop: Arc<AtomicBool>) {
         )
     };
     if hook.is_invalid() {
-        tracing::debug!("SetWinEventHook(EVENT_OBJECT_CREATE..SHOW) failed; Store application packages are read when they come to the front");
-        return;
+        tracing::debug!("SetWinEventHook(EVENT_OBJECT_CREATE..SHOW) failed; a Store application's frame is looked up when it comes to the front");
     }
+    // Then the manifests of every package registered for this user, one
+    // at a time between frames, so that a Store application started later
+    // in the recording is named from memory even when its frame comes to
+    // the front at the same moment it is shown.
+    let read_started = Instant::now();
+    let mut to_read: Vec<String> = registered_packages()
+        .into_iter()
+        .filter(|name| !is_resource_package(name))
+        .collect();
+    let listed = to_read.len();
+    let (mut read, mut failures) = (0u32, 0u32);
     let mut msg = MSG::default();
     while !stop.load(Relaxed) {
         let wait = if ahead.is_waiting() {
             IDENTIFY_RETRY
+        } else if !to_read.is_empty() {
+            Duration::ZERO
         } else {
             IDENTIFY_IDLE
         };
@@ -1484,10 +1584,27 @@ fn run_read_ahead(stop: Arc<AtomicBool>) {
                     "a Store application's package read ahead"
                 );
             }
+        } else if let Some(name) = to_read.pop() {
+            match read_package_ahead(&name) {
+                Some(true) => read += 1,
+                Some(false) => {}
+                None => failures += 1,
+            }
+            if to_read.is_empty() {
+                tracing::debug!(
+                    packages = listed,
+                    manifests_read = read,
+                    failures,
+                    took_us = read_started.elapsed().as_micros() as u64,
+                    "Store application manifests read ahead"
+                );
+            }
         }
     }
-    // SAFETY: installed above on this thread, removed once.
-    let _ = unsafe { UnhookWinEvent(hook) };
+    if !hook.is_invalid() {
+        // SAFETY: installed above on this thread, removed once.
+        let _ = unsafe { UnhookWinEvent(hook) };
+    }
 }
 
 /// What [`look_at_frames`] did.
@@ -1706,6 +1823,24 @@ mod tests {
         assert_eq!((none.packages, none.manifest.exe), (0, None));
         let bad = packaged_executable("not an application id", ManifestUse::Decide);
         assert_eq!((bad.packages, bad.manifest.exe), (0, None));
+    }
+
+    #[test]
+    fn registered_packages_are_read_ahead_once() {
+        let candidates: Vec<String> = registered_packages()
+            .into_iter()
+            .filter(|n| !is_resource_package(n) && package_path(n).is_some())
+            .collect();
+        if candidates.is_empty() {
+            // A system without packages for this user: nothing to read.
+            return;
+        }
+        let read = candidates
+            .iter()
+            .find(|n| read_package_ahead(n).is_some())
+            .expect("the manifest of a registered package can be read");
+        assert!(manifests().package_known(read));
+        assert_eq!(read_package_ahead(read), Some(false), "read once");
     }
 
     #[test]

@@ -418,7 +418,7 @@ $spans | ForEach-Object { "{0,8:n0} ms   {1,-15} {2,-4} {3,7:n0} ms   during {4}
 $stats = $summary.summary.stats
 "recorder: $($stats.frames_redacted) black frames in $($stats.redaction_spans) redactions"
 "== the recorder's own log of redactions and identification"
-Get-Content -LiteralPath "$Out\logs\record.log" -ErrorAction SilentlyContinue | Where-Object { $_ -match "redaction (started|ended)|named from its package|lookup warmed up|package read ahead|judged the windows on the screen" }
+Get-Content -LiteralPath "$Out\logs\record.log" -ErrorAction SilentlyContinue | Where-Object { $_ -match "redaction (started|ended)|named from its package|lookup warmed up|read ahead|judged the windows on the screen" }
 
 $from = $firstAction - $sessionZero
 $to = $lastAction - $sessionZero
@@ -519,7 +519,7 @@ function Record-Settings([string]$label, [bool]$block, [int]$starts) {
     $runs | ForEach-Object { "{0,8} ms   {1,-18} {2}" -f ($_.ms - $zero), $_.name, $_.what }
     "== redactions"
     $events | Where-Object { $_.type -like "redaction_*" } | ForEach-Object { "{0,8:n0} ms   {1,-18} {2,-15} {3}" -f ($_.t_hns / 1e4), $_.type, $_.reason, $_.scope }
-    Get-Content -LiteralPath "$Out\logs\$label.log" -ErrorAction SilentlyContinue | Where-Object { $_ -match "named from its package|lookup warmed up|package read ahead" }
+    Get-Content -LiteralPath "$Out\logs\$label.log" -ErrorAction SilentlyContinue | Where-Object { $_ -match "named from its package|lookup warmed up|read ahead" }
 
     if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { throw "ffmpeg is needed to look at the frames" }
     $w = 16; $hgt = 12; $cell = $w * $hgt

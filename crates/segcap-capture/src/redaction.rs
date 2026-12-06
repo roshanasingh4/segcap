@@ -132,50 +132,75 @@ pub fn split_app_user_model_id(id: &str) -> Option<(&str, &str)> {
 /// application be judged from the moment its frame exists, before the
 /// application has put anything into it.
 pub fn manifest_executable(xml: &str, app_id: &str) -> Option<String> {
+    application_tags(xml).find_map(|tag| {
+        let id = xml_attribute(tag, "Id")?;
+        id.eq_ignore_ascii_case(app_id).then(|| tag_executable(tag))
+    })?
+}
+
+/// Every application of the package manifest `xml` with what
+/// [`manifest_executable`] gives for it, in the order of the manifest: for
+/// each id the first application with it is the one that counts, as it
+/// is for [`manifest_executable`].
+pub fn manifest_applications(xml: &str) -> Vec<(String, Option<String>)> {
+    application_tags(xml)
+        .filter_map(|tag| Some((xml_attribute(tag, "Id")?, tag_executable(tag))))
+        .collect()
+}
+
+/// The attributes of every `Application` start tag in `xml`, any namespace
+/// prefix, outside comments and CDATA sections.
+fn application_tags(xml: &str) -> impl Iterator<Item = &str> {
     let mut rest = xml;
-    while let Some(at) = rest.find("<") {
-        rest = &rest[at + 1..];
-        // Comments and CDATA sections are not markup: an `Application`
-        // that was commented out does not count.
-        let skipped =
-            [("!--", "-->"), ("![CDATA[", "]]>")]
-                .into_iter()
-                .find_map(|(open, close)| {
-                    let inner = rest.strip_prefix(open)?;
-                    Some(
-                        inner
-                            .find(close)
-                            .map_or("", |end| &inner[end + close.len()..]),
-                    )
-                });
-        if let Some(after) = skipped {
-            rest = after;
-            continue;
+    std::iter::from_fn(move || {
+        while let Some(at) = rest.find("<") {
+            rest = &rest[at + 1..];
+            // Comments and CDATA sections are not markup: an `Application`
+            // that was commented out does not count.
+            let skipped =
+                [("!--", "-->"), ("![CDATA[", "]]>")]
+                    .into_iter()
+                    .find_map(|(open, close)| {
+                        let inner = rest.strip_prefix(open)?;
+                        Some(
+                            inner
+                                .find(close)
+                                .map_or("", |end| &inner[end + close.len()..]),
+                        )
+                    });
+            if let Some(after) = skipped {
+                rest = after;
+                continue;
+            }
+            // The element name, with any namespace prefix.
+            let name_len = rest
+                .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                .unwrap_or(rest.len());
+            let name = &rest[..name_len];
+            let local = name.rsplit(':').next().unwrap_or(name);
+            if local != "Application" {
+                continue;
+            }
+            let tag = &rest[name_len..];
+            return Some(&tag[..tag_end(tag)]);
         }
-        // The element name, with any namespace prefix.
-        let name_len = rest
-            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
-            .unwrap_or(rest.len());
-        let name = &rest[..name_len];
-        let local = name.rsplit(':').next().unwrap_or(name);
-        if local != "Application" {
-            continue;
-        }
-        let tag = &rest[name_len..];
-        let tag = &tag[..tag_end(tag)];
-        let attr = |wanted: &str| {
-            xml_attributes(tag)
-                .find(|(k, _)| *k == wanted)
-                .map(|(_, v)| v)
-        };
-        if attr("Id").is_some_and(|id| id.eq_ignore_ascii_case(app_id)) {
-            let exe = attr("Executable")?;
-            let exe = xml_unescape(&exe);
-            let file = exe.rsplit(['\\', '/']).next().unwrap_or(&exe).trim();
-            return (!file.is_empty()).then(|| file.to_string());
-        }
-    }
-    None
+        None
+    })
+}
+
+/// The first value of the attribute `wanted` in a start tag, not yet
+/// unescaped.
+fn xml_attribute(tag: &str, wanted: &str) -> Option<String> {
+    xml_attributes(tag)
+        .find(|(k, _)| *k == wanted)
+        .map(|(_, v)| v)
+}
+
+/// The file name of the `Executable` of an `Application` start tag.
+fn tag_executable(tag: &str) -> Option<String> {
+    let exe = xml_unescape(&xml_attribute(tag, "Executable")?);
+    let file = exe.rsplit(['\\', '/']).next().unwrap_or(&exe).trim();
+    (!file.is_empty()).then(|| file.to_string())
 }
 
 /// The version in a package full name
@@ -1303,6 +1328,35 @@ mod tests {
         // A comment that never ends hides the rest.
         let open = r#"<!-- <Application Id="App" Executable="Old.exe"/>"#;
         assert_eq!(manifest_executable(open, "App"), None);
+    }
+
+    /// Every application of a manifest, each with the executable
+    /// `manifest_executable` names for it.
+    #[test]
+    fn every_application_of_a_manifest_is_listed_as_manifest_executable_names_it() {
+        let xml = r#"<Package><Applications>
+  <!-- <Application Id="Hidden" Executable="Hidden.exe"/> -->
+  <uap:Application Id="App" Executable="bin\Notes.exe" EntryPoint="Windows.FullTrustApplication"/>
+  <Application Id="Widget" EntryPoint="Notes.Widget"/>
+  <Application Id="Quote" Executable="A&amp;B.exe"/>
+  <Application Id="app" Executable="Second.exe"/>
+</Applications></Package>"#;
+        let apps = manifest_applications(xml);
+        let ids: Vec<&str> = apps.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["App", "Widget", "Quote", "app"]);
+        assert_eq!(apps[0].1.as_deref(), Some("Notes.exe"));
+        assert_eq!(apps[1].1, None);
+        assert_eq!(apps[2].1.as_deref(), Some("A&B.exe"));
+        // The first application with an id counts, without regard to case.
+        for (id, _) in &apps {
+            let first = apps
+                .iter()
+                .find(|(i, _)| i.eq_ignore_ascii_case(id))
+                .and_then(|(_, e)| e.clone());
+            assert_eq!(manifest_executable(xml, id), first, "{id}");
+        }
+        assert_eq!(manifest_executable(xml, "Hidden"), None);
+        assert!(manifest_applications("").is_empty());
     }
 
     #[test]
