@@ -1792,3 +1792,31 @@ async fn the_catch_up_walk_is_bounded_and_keeps_its_place() {
     assert_eq!(queued().await, before);
     srv.stop().await;
 }
+
+/// A closed ledger with no deletion entry to say what its last
+/// assessment missed (not expected: every deletion writes one) stays
+/// closed to adjustments.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_ledger_without_a_deletion_entry_takes_no_adjustment() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let sid = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO ledger_sessions (session_id, device_id, started_at, deleted_at)
+         VALUES ($1, $2, now(), now())",
+    )
+    .bind(sid)
+    .bind(uuid::Uuid::new_v4())
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
+    let (st, v) = Api::new(&srv, ADMIN_TOKEN)
+        .post(
+            &format!("/v1/admin/ledger/sessions/{sid}/adjustments"),
+            json!({"delta_seconds": 5, "actor": "maria", "reason": "x", "idempotency_key": "k"}),
+        )
+        .await;
+    assert_eq!(st, 409, "{v}");
+    srv.stop().await;
+}
