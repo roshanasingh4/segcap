@@ -99,10 +99,58 @@ pub struct Job {
 /// those commit at once and their jobs then no longer rank, so the claim
 /// goes on, after a short pause that doubles each time
 /// ([`contention_pause`]), however slow the machine and however many
-/// workers claim at once. It gives up only when its candidates have stayed
+/// workers claim at once. A class whose candidates all stay out of reach
+/// for a [`CLASS_TURN`] gives the next class a turn, so a held live row
+/// does not keep a worker from the backfill, and the classes take turns
+/// until a job is claimed, both are empty, or the candidates have stayed
 /// out of reach for [`CLAIM_PATIENCE`]: rows held by a transaction that
 /// does not end, which no claim can take.
 pub async fn claim(db: &sqlx::PgPool) -> sqlx::Result<Option<Job>> {
+    claim_until(db, &CancellationToken::new()).await
+}
+
+/// [`claim`], giving up at once (`None`) when `shutdown` is cancelled, so
+/// that a held row never delays a shutdown.
+pub async fn claim_until(
+    db: &sqlx::PgPool,
+    shutdown: &CancellationToken,
+) -> sqlx::Result<Option<Job>> {
+    let deadline = tokio::time::Instant::now() + CLAIM_PATIENCE;
+    loop {
+        let mut contended = false;
+        for priority in [PRIORITY_LIVE, PRIORITY_BACKFILL] {
+            let turn_end = (tokio::time::Instant::now() + CLASS_TURN).min(deadline);
+            match claim_class(db, priority, turn_end, shutdown).await? {
+                Turn::Claimed(job) => return Ok(Some(job)),
+                Turn::Empty => {}
+                Turn::Contended => contended = true,
+                Turn::Shutdown => return Ok(None),
+            }
+        }
+        if !contended || tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+    }
+}
+
+enum Turn {
+    Claimed(Job),
+    /// Nothing claimable in the class.
+    Empty,
+    /// Candidates were there until the turn ended, and every round lost
+    /// them to other claims.
+    Contended,
+    Shutdown,
+}
+
+/// Rounds on one priority class until a job is claimed, the class has no
+/// candidates, or `turn_end` passes.
+async fn claim_class(
+    db: &sqlx::PgPool,
+    priority: i16,
+    turn_end: tokio::time::Instant,
+    shutdown: &CancellationToken,
+) -> sqlx::Result<Turn> {
     #[derive(sqlx::FromRow)]
     struct Claimed {
         candidates: i64,
@@ -114,58 +162,65 @@ pub async fn claim(db: &sqlx::PgPool) -> sqlx::Result<Option<Job>> {
         retries: Option<i32>,
         lock_token: Option<Uuid>,
     }
-    for priority in [PRIORITY_LIVE, PRIORITY_BACKFILL] {
-        // Each round either claims a job, finds the class empty, or lost
-        // every candidate to claims running at this instant (see above).
-        let since = tokio::time::Instant::now();
-        for lost in 0u32.. {
-            let c: Claimed = sqlx::query_as(CLAIM_SQL)
-                .bind(Uuid::new_v4())
-                .bind(LEASE.as_secs_f64())
-                .bind(priority)
-                .fetch_one(db)
-                .await?;
-            if let (
-                Some(id),
-                Some(kind),
-                Some(payload),
-                Some(attempts),
-                Some(max_attempts),
-                Some(retries),
-                Some(lock_token),
-            ) = (
-                c.id,
-                c.kind,
-                c.payload,
-                c.attempts,
-                c.max_attempts,
-                c.retries,
-                c.lock_token,
-            ) {
-                return Ok(Some(Job {
-                    id,
-                    kind,
-                    payload,
-                    attempts,
-                    max_attempts,
-                    retries,
-                    lock_token,
-                }));
-            }
-            if c.candidates == 0 || since.elapsed() >= CLAIM_PATIENCE {
-                break;
-            }
-            tokio::time::sleep(contention_pause(lost)).await;
+    let mut lost = 0u32;
+    loop {
+        if shutdown.is_cancelled() {
+            return Ok(Turn::Shutdown);
         }
+        let c: Claimed = sqlx::query_as(CLAIM_SQL)
+            .bind(Uuid::new_v4())
+            .bind(LEASE.as_secs_f64())
+            .bind(priority)
+            .fetch_one(db)
+            .await?;
+        if let (
+            Some(id),
+            Some(kind),
+            Some(payload),
+            Some(attempts),
+            Some(max_attempts),
+            Some(retries),
+            Some(lock_token),
+        ) = (
+            c.id,
+            c.kind,
+            c.payload,
+            c.attempts,
+            c.max_attempts,
+            c.retries,
+            c.lock_token,
+        ) {
+            return Ok(Turn::Claimed(Job {
+                id,
+                kind,
+                payload,
+                attempts,
+                max_attempts,
+                retries,
+                lock_token,
+            }));
+        }
+        if c.candidates == 0 {
+            return Ok(Turn::Empty);
+        }
+        if tokio::time::Instant::now() >= turn_end {
+            return Ok(Turn::Contended);
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return Ok(Turn::Shutdown),
+            _ = tokio::time::sleep(contention_pause(lost)) => {}
+        }
+        lost = lost.saturating_add(1);
     }
-    Ok(None)
 }
 
-/// How long one [`claim`] keeps at a priority class whose candidates are
-/// all taken by other claims, round after round. Concurrent claims commit
-/// in milliseconds; only a row held by a transaction that does not end
-/// keeps a claim out this long.
+/// How long one [`claim`] keeps at it while candidates are there but every
+/// round loses them. Concurrent claims commit in milliseconds; only a row
+/// held by a transaction that does not end keeps a claim out this long.
 pub const CLAIM_PATIENCE: Duration = Duration::from_secs(10);
+/// How long a class whose candidates all stay out of reach keeps the
+/// claim before the next class gets a turn.
+pub const CLASS_TURN: Duration = Duration::from_millis(250);
 /// The longest pause between two rounds of a contended claim.
 pub const MAX_CONTENTION_PAUSE: Duration = Duration::from_millis(100);
 
@@ -431,7 +486,7 @@ pub async fn run_one(state: &AppState) -> anyhow::Result<bool> {
 /// [`run_one`], but on `shutdown` the running job is cancelled and handed
 /// back without counting as a crash.
 async fn run_one_until(state: &AppState, shutdown: &CancellationToken) -> anyhow::Result<bool> {
-    let Some(job) = claim(&state.db).await? else {
+    let Some(job) = claim_until(&state.db, shutdown).await? else {
         return Ok(false);
     };
     // Run on its own task so a panic is contained and observable.

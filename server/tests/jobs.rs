@@ -105,6 +105,80 @@ async fn a_claim_that_loses_to_a_claim_in_flight_waits_for_it_instead_of_giving_
     assert_ne!(job.id, head);
 }
 
+/// A claim that waits out a held row stops at once when the server shuts
+/// down: it is no reason to keep a shutdown waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_claim_stops_when_the_server_shuts_down() {
+    let Some(srv) = no_workers().await else {
+        return;
+    };
+    let db = &srv.state.db;
+    sqlx::query("INSERT INTO jobs (kind, payload) VALUES ('test_noop', '{}')")
+        .execute(db)
+        .await
+        .unwrap();
+    let mut held = db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM jobs FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let claimer = {
+        let (db, shutdown) = (db.clone(), shutdown.clone());
+        tokio::spawn(async move { jobs::claim_until(&db, &shutdown).await.unwrap() })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!claimer.is_finished(), "the claim gave up on a held row");
+    shutdown.cancel();
+    // Well before the claim's patience would have run out.
+    let got = tokio::time::timeout(jobs::CLAIM_PATIENCE / 4, claimer)
+        .await
+        .expect("the claim kept the shutdown waiting")
+        .unwrap();
+    assert!(got.is_none());
+    held.rollback().await.unwrap();
+}
+
+/// Every live candidate held by a transaction that does not end: the
+/// worker takes a backfill job after a short turn instead of waiting out
+/// the whole patience on the live class.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_live_job_does_not_keep_a_claim_from_the_backfill() {
+    let Some(srv) = no_workers().await else {
+        return;
+    };
+    let db = &srv.state.db;
+    let live: i64 = sqlx::query_scalar(
+        "INSERT INTO jobs (kind, payload, priority) VALUES ('test_noop', '{}', $1) RETURNING id",
+    )
+    .bind(jobs::PRIORITY_LIVE)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let backfill: i64 = sqlx::query_scalar(
+        "INSERT INTO jobs (kind, payload, priority) VALUES ('test_noop', '{}', $1) RETURNING id",
+    )
+    .bind(jobs::PRIORITY_BACKFILL)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let mut held = db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM jobs WHERE id = $1 FOR UPDATE")
+        .bind(live)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let job = tokio::time::timeout(jobs::CLAIM_PATIENCE / 4, jobs::claim(db))
+        .await
+        .expect("the claim waited out its patience on the held live job")
+        .unwrap()
+        .expect("the backfill job was claimable");
+    assert_eq!(job.id, backfill);
+    held.rollback().await.unwrap();
+    // Once the row is free, the live job is next.
+    assert_eq!(jobs::claim(db).await.unwrap().unwrap().id, live);
+}
+
 /// Many workers claiming at once, all from one group (jobs without a
 /// device rank one candidate per round, so nearly every round is lost to
 /// another claimer): every job is claimed exactly once, and a claimer
