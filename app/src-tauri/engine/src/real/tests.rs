@@ -3117,6 +3117,29 @@ fn a_given_up_install_does_not_resume_a_recording_the_user_stopped() {
 }
 
 #[test]
+fn a_resume_that_is_refused_with_nothing_recording_is_reported() {
+    let h = Harness::new();
+    let e = h.engine();
+    let sealed = Sealed {
+        idle: true,
+        ended_recording: true,
+    };
+    // While the install ran, the data folder was changed: recording waits
+    // for a restart of the app. The engine refuses the start as busy, and
+    // nothing records.
+    let mut s = e.settings();
+    s.data_dir = h.sibling("elsewhere").to_string_lossy().into_owned();
+    e.save_settings(s, false).unwrap();
+    match resume_after_install(&e, &h.gate, sealed) {
+        Err(EngineFailure::Busy(m)) => assert!(m.contains("Restart segcap"), "{m}"),
+        other => panic!("expected the refusal to be reported, got {other:?}"),
+    }
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert_eq!(h.fake.starts(), 0);
+    assert!(h.gate.wait_for_starts(Duration::ZERO));
+}
+
+#[test]
 fn a_pending_restart_does_not_start_once_the_gate_is_closed() {
     let h = Harness::new();
     let e = h.engine();

@@ -554,6 +554,10 @@ pub fn seal_before_install<E: Engine + ?Sized>(engine: &Arc<E>, timeout: Duratio
 /// come to rest (it is not known what a start would meet), or when the
 /// app is quitting by now. The recording is a new session, started like
 /// one by the user and through the same gate.
+///
+/// An error means the recording did not start and nothing is recording:
+/// tell the user. A start that is refused because a recording is already
+/// running or starting is not one.
 pub fn resume_after_install<E: Engine + ?Sized>(
     engine: &E,
     gate: &Arc<ExitGate>,
@@ -563,7 +567,19 @@ pub fn resume_after_install<E: Engine + ?Sized>(
         return Ok(false);
     }
     match gate.enter_start() {
-        Ok(_permit) => engine.start_recording().map(|()| true),
+        Ok(_permit) => match engine.start_recording() {
+            Ok(()) => Ok(true),
+            // Busy has two meanings. Someone else started a recording in
+            // the meantime (the user, from the window): it is recording,
+            // which is what was wanted. Or the start was refused although
+            // nothing records (the data folder or the server was changed
+            // and waits for a restart of the app): that is a recording
+            // the user loses, and they are told.
+            Err(EngineFailure::Busy(_)) if engine.status().state != RecorderState::Idle => {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        },
         // Quitting, or the next install has begun: either seals for itself.
         Err(_) => Ok(false),
     }
@@ -1116,6 +1132,28 @@ mod tests {
             ));
             assert_eq!(engine.status().state, RecorderState::Idle);
         }
+        assert!(gate.wait_for_starts(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_resume_that_finds_a_recording_running_is_no_failure() {
+        let gate = Arc::new(ExitGate::default());
+        let engine = demo_engine();
+        let sealed = Sealed {
+            idle: true,
+            ended_recording: true,
+        };
+        // The user started one from the window before the resume got to
+        // it: the engine answers busy, and a recording is running.
+        engine.start_recording().unwrap();
+        let session = engine.status().session_id;
+        assert!(matches!(
+            resume_after_install(&engine, &gate, sealed),
+            Ok(false)
+        ));
+        let st = engine.status();
+        assert_eq!(st.state, RecorderState::Recording);
+        assert_eq!(st.session_id, session);
         assert!(gate.wait_for_starts(Duration::ZERO));
     }
 

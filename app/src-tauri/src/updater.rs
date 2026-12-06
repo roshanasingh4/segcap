@@ -490,9 +490,12 @@ fn install_now(app: &AppHandle) -> CmdResult<()> {
     // under `exit`: a quit asked for meanwhile seals this one too.
     if !torn_down {
         match resume_after_install(&*state.engine, &state.gate, sealed) {
+            // Started again, or nothing to start again, or the user
+            // started one in the meantime.
             Ok(_) => {}
-            // The user started one in the meantime: it is recording.
-            Err(segcap_app_engine::engine::EngineFailure::Busy(_)) => {}
+            // Nothing records although something did before the install:
+            // also when the start was refused as busy (the data folder
+            // or the server was changed and waits for a restart).
             Err(e) => {
                 let _ = app.emit(
                     "error",
