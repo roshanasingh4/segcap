@@ -2473,6 +2473,7 @@ fn readme_python_example_runs() {
         .is_ok_and(|v| v.status.success());
     if !usable {
         eprintln!("note: no usable python3 on PATH, skipping the README example");
+        ci_note("skipped: no usable python3 on PATH");
         return;
     }
     let done = std::process::Command::new("python3")
@@ -2491,6 +2492,23 @@ fn readme_python_example_runs() {
          frame before it: frame 29 of video/clip_0000.mp4, on screen from 0.9667 s\n\
          that is 0.9667 s into the clip file\n"
     );
+    ci_note("ran with python3 and printed the expected lines");
+}
+
+/// Says in the CI run's summary whether the README's Python example ran
+/// on Windows: the test passes either way, and its own output is only
+/// shown when it fails.
+fn ci_note(what: &str) {
+    if !cfg!(windows) || std::env::var_os("CI").is_none() {
+        return;
+    }
+    let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") else {
+        return;
+    };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(summary) {
+        let _ = writeln!(f, "- export README Python example (Windows): {what}");
+    }
 }
 
 #[test]
