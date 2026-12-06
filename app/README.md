@@ -236,7 +236,7 @@ the config folder, written when it changes:
 | Stop (window, tray), or Quit | cleared, whenever pressed and whatever it is answered |
 | Sealed before an update is installed | kept |
 | Sealed because Windows ends the session | kept |
-| Update given up or shutdown called off, and the seal had ended nothing | cleared |
+| Update given up or shutdown called off, the seal had ended nothing, and nothing records | cleared, unless it was kept for a resume that failed before: then kept |
 | A resume that fails (at launch, or after an update given up or a shutdown called off) | kept |
 | Waiting to restart (after sleep, a full disk) | kept |
 | Ended on its own for good (error, restart budget used up) | cleared |

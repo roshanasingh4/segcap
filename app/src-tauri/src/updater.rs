@@ -507,7 +507,10 @@ fn install_now(app: &AppHandle) -> CmdResult<()> {
                     segcap_app_engine::engine::EngineError {
                         code: "install".into(),
                         message: format!(
-                            "The recording that was stopped for the update could not be started again: {e} Press Record to start."
+                            "The recording that was stopped for the update could not be started again: {e} {}",
+                            segcap_app_engine::intent::resume_again(
+                                state.engine.settings().startup.resume_recording
+                            )
                         ),
                     },
                 );

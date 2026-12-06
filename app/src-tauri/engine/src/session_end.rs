@@ -287,7 +287,8 @@ impl SessionEnd {
                     match resume_after_install(&*self.engine, &self.gate, sealed) {
                     Ok(resumed) => SessionEndEvent::CalledOff { resumed },
                     Err(e) => SessionEndEvent::ResumeFailed(format!(
-                        "Windows did not shut down after all, and recording could not be started again: {e} Press Record to start."
+                        "Windows did not shut down after all, and recording could not be started again: {e} {}",
+                        crate::intent::resume_again(self.engine.settings().startup.resume_recording)
                     )),
                 }
                 }

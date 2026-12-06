@@ -1561,10 +1561,43 @@ fn a_called_off_shutdown_that_cannot_resume_says_so_and_keeps_the_intent() {
     end.end(false, false, &block);
     let reported = reported.lock().unwrap().clone();
     assert!(
-        matches!(&reported[..], [SessionEndEvent::ResumeFailed(m)] if m.contains("Press Record")),
+        matches!(&reported[..], [SessionEndEvent::ResumeFailed(m)]
+            if m.contains("Press Record") && m.contains("tries again the next time it starts")),
         "{reported:?}"
     );
     assert_eq!(h.gate.leaving(), None);
+    assert!(h.intent_on_disk());
+    e.tick_now();
+    assert!(h.intent_on_disk());
+    drop(end);
+    *h.fake.refuse.lock().unwrap() = None;
+    let e = h.relaunch(Arc::into_inner(e).unwrap());
+    assert!(matches!(e.resume_on_launch(), Ok(true)));
+    assert_eq!(e.status().state, RecorderState::Recording);
+}
+
+#[test]
+fn a_called_off_shutdown_after_a_failed_resume_keeps_the_intent() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    // The launch's resume fails: the user is told segcap tries again.
+    *h.fake.refuse.lock().unwrap() = Some("no monitor is attached".into());
+    let e = Arc::new(h.relaunch(e));
+    assert!(e.resume_on_launch().is_err());
+    assert!(h.intent_on_disk());
+    // Later a shutdown is asked for and called off, with nothing
+    // recording: the seal ended nothing, and what the user was told
+    // still holds.
+    let (mut end, reported) = session_end(&h, &e, SessionEndLimits::default());
+    let block = FakeBlock::default();
+    end.query(&block);
+    end.end(false, false, &block);
+    assert_eq!(
+        *reported.lock().unwrap(),
+        vec![SessionEndEvent::CalledOff { resumed: false }]
+    );
     assert!(h.intent_on_disk());
     e.tick_now();
     assert!(h.intent_on_disk());

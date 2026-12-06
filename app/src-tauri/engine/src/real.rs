@@ -465,9 +465,6 @@ enum StoppedBy {
 const RESUMED_ON_LAUNCH: &str =
     "Recording resumed when segcap started: it was running when segcap last ended.";
 
-/// Said when a resume at launch failed: the intent stands.
-const RESUME_AGAIN: &str = "Press Record to start, or segcap tries again the next time it starts.";
-
 /// The runtime the uploader runs on. Its worker threads (HTTP, TLS) run
 /// at low CPU priority, lowered once each, the first time it goes idle:
 /// the workers never call the journal. Its blocking threads are left at
@@ -3084,9 +3081,10 @@ impl Engine for RealEngine {
             // launch tries again.
             inner.intent.resume_failed();
         } else if idle {
-            // Nothing records and nothing waits to: the user was told,
-            // and is the one to start again. The next launch does not.
-            inner.intent.cleared();
+            // Nothing records and nothing waits to. What this seal held
+            // is over: the user was told, and is the one to start again.
+            // A wish held for a resume that failed earlier stands.
+            inner.intent.called_off_idle();
         } else {
             inner.intent.released();
         }
@@ -3149,12 +3147,12 @@ impl Engine for RealEngine {
                     Some(waiting) => Ok(waiting),
                     None => {
                         inner.intent.resume_failed();
-                        failed(format!("Recording was not resumed. {message} {RESUME_AGAIN}"))
+                        failed(format!("Recording was not resumed. {message} {}", intent::resume_again(true)))
                     }
                 },
                 Err(e) => {
                     inner.intent.resume_failed();
-                    failed(format!("Recording was not resumed. {e} {RESUME_AGAIN}"))
+                    failed(format!("Recording was not resumed. {e} {}", intent::resume_again(true)))
                 }
             },
         }

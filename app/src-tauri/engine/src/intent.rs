@@ -26,7 +26,7 @@
 //!   through it;
 //! - if the app then does not leave after all (the install is given up,
 //!   the shutdown called off) and the seal had ended no recording, the
-//!   intent is over;
+//!   intent is over, unless it is held for a resume that failed before;
 //! - a resume that fails (at launch, or after an install given up or a
 //!   shutdown called off) keeps it, and keeps it held: the app could not
 //!   start the recording, the user did not decide against it. The user
@@ -73,6 +73,21 @@ pub const MAX_INTENT_AGE_SECS: i64 = 7 * 86_400;
 
 /// How often a running recording confirms the intent on disk.
 pub const CONFIRM_EVERY_SECS: i64 = 3600;
+
+/// The end of the sentence when a resume failed and the intent stands.
+pub const RESUME_AGAIN: &str =
+    "Press Record to start, or segcap tries again the next time it starts.";
+
+/// What to tell the user to do after a resume failed. `consent`: the
+/// user agreed to resuming at launch ([`StartupSettings::resume_recording`]);
+/// without it the next launch does not try again, whatever the intent.
+pub fn resume_again(consent: bool) -> &'static str {
+    if consent {
+        RESUME_AGAIN
+    } else {
+        "Press Record to start."
+    }
+}
 
 /// What the user chose about launches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,13 +193,26 @@ pub fn after_launch(record: &IntentRecord, decision: LaunchDecision, now: i64) -
     }
 }
 
+/// Why the intent stands although the recorder may be idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// Not held: a recorder at rest ends the intent.
+    No,
+    /// The launch decided to resume and the start is on its way.
+    Launch,
+    /// The recording was sealed for an install or the end of the
+    /// session ([`Intent::hold`]).
+    Seal,
+    /// A resume failed ([`Intent::resume_failed`]): the next launch
+    /// tries again.
+    ResumeFailed,
+}
+
 #[derive(Debug)]
 struct State {
     record: IntentRecord,
-    /// The recorder may be idle although the intent stands: the launch
-    /// decided to resume and the start is on its way, or the recording
-    /// was sealed for an install or the end of the session.
-    held: bool,
+    /// Whether, and why, the intent stands while the recorder is idle.
+    held: Hold,
     /// The launch has decided; it decides once.
     launched: bool,
 }
@@ -209,7 +237,7 @@ impl Intent {
             path,
             state: Mutex::new(State {
                 record,
-                held: false,
+                held: Hold::No,
                 launched: false,
             }),
         }
@@ -253,7 +281,11 @@ impl Intent {
         }
         let decision = launch_decision(&state.record, consent, now);
         let next = after_launch(&state.record, decision, now);
-        state.held = decision == LaunchDecision::Resume;
+        state.held = if decision == LaunchDecision::Resume {
+            Hold::Launch
+        } else {
+            Hold::No
+        };
         self.set(&mut state, next);
         decision
     }
@@ -261,7 +293,7 @@ impl Intent {
     /// A recording the user asked for is running. `now` in Unix seconds.
     pub fn started(&self, now: i64) {
         let mut state = self.state();
-        state.held = false;
+        state.held = Hold::No;
         let next = IntentRecord {
             recording: true,
             confirmed_at: now,
@@ -298,7 +330,11 @@ impl Intent {
         if !state.record.recording {
             return;
         }
-        state.held = true;
+        // A resume that failed before stays the reason: what this seal
+        // holds is that same wish.
+        if state.held != Hold::ResumeFailed {
+            state.held = Hold::Seal;
+        }
         let next = IntentRecord {
             confirmed_at: now,
             ..state.record.clone()
@@ -306,17 +342,39 @@ impl Intent {
         self.set(&mut state, next);
     }
 
-    /// The app is not on its way out any more: an intent that stands is
-    /// again one that a recorder at rest ends ([`Self::idle`]).
+    /// The app is not on its way out any more: an intent that a seal
+    /// held is again one that a recorder at rest ends ([`Self::idle`]).
+    /// A hold for a failed resume stays.
     pub fn released(&self) {
-        self.state().held = false;
+        let mut state = self.state();
+        if state.held == Hold::Seal {
+            state.held = Hold::No;
+        }
+    }
+
+    /// The app is not on its way out any more and nothing records: the
+    /// seal had ended nothing that could be started again. An intent
+    /// that the seal held (or that nothing held) is over; one held for a
+    /// failed resume stands, and the next launch tries again.
+    pub fn called_off_idle(&self) {
+        let mut state = self.state();
+        if matches!(state.held, Hold::ResumeFailed | Hold::Launch) {
+            return;
+        }
+        state.held = Hold::No;
+        let next = IntentRecord {
+            recording: false,
+            confirmed_at: 0,
+            resumes: state.record.resumes.clone(),
+        };
+        self.set(&mut state, next);
     }
 
     /// The user's own stop, or their quit: the intent is over, held or
     /// not.
     pub fn cleared(&self) {
         let mut state = self.state();
-        state.held = false;
+        state.held = Hold::No;
         let next = IntentRecord {
             recording: false,
             confirmed_at: 0,
@@ -330,7 +388,7 @@ impl Intent {
     /// ended for good on its own, and the intent with it.
     pub fn idle(&self) {
         let mut state = self.state();
-        if state.held || !state.record.recording {
+        if state.held != Hold::No || !state.record.recording {
             return;
         }
         let next = IntentRecord {
@@ -351,7 +409,7 @@ impl Intent {
     pub fn resume_failed(&self) {
         let mut state = self.state();
         if state.record.recording {
-            state.held = true;
+            state.held = Hold::ResumeFailed;
         }
     }
 }
@@ -611,6 +669,36 @@ mod tests {
         next.resume_failed();
         next.idle();
         assert!(!next.recording());
+    }
+
+    #[test]
+    fn a_called_off_seal_does_not_end_an_intent_whose_resume_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        Intent::load(dir.path()).started(NOW);
+        let launch = Intent::load(dir.path());
+        assert_eq!(launch.at_launch(true, NOW + 60), LaunchDecision::Resume);
+        launch.resume_failed();
+        // A shutdown is asked for and called off; nothing records.
+        launch.hold(NOW + 100);
+        launch.released();
+        launch.called_off_idle();
+        launch.idle();
+        assert!(launch.recording());
+        assert!(Intent::load(dir.path()).recording());
+        // A seal's own hold ends when nothing records after it.
+        let other = tempfile::tempdir().unwrap();
+        let intent = Intent::load(other.path());
+        intent.started(NOW);
+        intent.hold(NOW);
+        intent.called_off_idle();
+        assert!(!intent.recording());
+    }
+
+    #[test]
+    fn trying_again_is_only_promised_with_consent() {
+        assert!(resume_again(true).contains("tries again"));
+        assert!(!resume_again(false).contains("tries again"));
+        assert!(resume_again(false).contains("Press Record"));
     }
 
     #[test]
