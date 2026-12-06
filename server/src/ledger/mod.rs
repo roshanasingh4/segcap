@@ -23,7 +23,7 @@
 //! [`MAX_STORED_FACTS_BYTES`]), they are read [`FACTS_CHUNK`] segments at
 //! a time, and the rules keep a bounded state between chunks
 //! ([`rules::Assessor`]). What is held for the whole session is one
-//! small row per segment ([`Light`]).
+//! small row per segment (`Light`).
 
 pub mod facts;
 pub mod intervals;

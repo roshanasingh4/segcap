@@ -678,7 +678,7 @@ async fn ids_for_period(
 /// so a range of ids that ends at an entry that exists is complete for
 /// good. A time range is turned into a range of ids once no append
 /// that began before `to` can still be in flight: `to` must lie a
-/// margin in the past, and [`ids_for_period`] waits for the append lock
+/// margin in the past, and `ids_for_period` waits for the append lock
 /// in a transaction of its own. The sums then run without any lock an
 /// append waits for, under [`TOTALS_SUM_TIMEOUT`]: a slow read never
 /// holds up the ledger.

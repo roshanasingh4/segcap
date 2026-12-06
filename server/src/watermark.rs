@@ -539,7 +539,7 @@ impl Drop for LongPollGuard<'_> {
 
 /// One per server process: forwards [`CHANNEL`] notifications to the
 /// process's waiting requests. Holds one pool connection. Reconnects by
-/// itself; while it is down, waiters fall back to [`RECHECK_EVERY`].
+/// itself; while it is down, waiters fall back to `RECHECK_EVERY`.
 pub fn spawn_listener(state: &AppState, shutdown: CancellationToken) -> JoinHandle<()> {
     let state = state.clone();
     tokio::spawn(async move {

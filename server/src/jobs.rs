@@ -12,7 +12,7 @@
 //!   never give up; the delay grows to [`MAX_BACKOFF_SECS`] and stays there.
 //! - `attempts`: claims that ended without any outcome, because the worker
 //!   panicked, the process died, the lease ran out, or the job hit
-//!   [`JOB_TIMEOUT`]. It is incremented at claim and reset whenever the job
+//!   `JOB_TIMEOUT`. It is incremented at claim and reset whenever the job
 //!   returns. A job that keeps killing or hanging its worker reaches
 //!   `max_attempts`, is no longer claimed, and is buried by
 //!   [`bury_crashed`]; for verification that is a definite `malformed`

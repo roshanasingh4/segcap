@@ -489,7 +489,7 @@ struct PlaylistDbRow {
 
 /// Most fragments one playlist response lists. At the recorder's default
 /// of one fragment per second that is almost 14 hours; a longer session
-/// continues at `?from=<index>` (see [`playlist`]).
+/// continues at `?from=<index>` (see [`playlist`](fn@playlist)).
 pub const MAX_PLAYLIST_FRAGMENTS: usize = 50_000;
 
 /// Segment rows read per round trip while assembling a playlist.

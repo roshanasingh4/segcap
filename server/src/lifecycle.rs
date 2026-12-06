@@ -619,7 +619,7 @@ pub struct Deployment {
     pub created_at: DateTime<Utc>,
     /// This database has already bound a bucket that had no marker on
     /// the word of `SEGCAP_STORAGE_ADOPT_BUCKET`. It does not do that a
-    /// second time: see [`binding_of`].
+    /// second time: see `binding_of`.
     pub unmarked_adopted: bool,
 }
 

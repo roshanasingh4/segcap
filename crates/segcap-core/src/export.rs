@@ -128,7 +128,7 @@ const MAX_EVENTS_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Events that may wait in memory for a later segment before the segment
 /// that would exceed it is refused as `malformed_events`. An event waits
 /// only while a later segment could still bring an older one, which the
-/// per-segment time bound in [`load_events`] limits to about two segments.
+/// per-segment time bound in `load_events` limits to about two segments.
 pub const MAX_HELD_EVENTS: usize = 400_000;
 /// Event times outside this range make a sidecar `malformed_events`. The
 /// range is 2^53 HNS either side of the session start, about 28 years:

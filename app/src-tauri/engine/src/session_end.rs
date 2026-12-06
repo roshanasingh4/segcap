@@ -40,7 +40,7 @@
 //!
 //! When the end is called off while the seal is still running, the
 //! driver waits for the seal on the window's thread, for at most
-//! [`SEAL_TIMEOUT`] and a second, before it starts anything again. A new
+//! `SEAL_TIMEOUT` and a second, before it starts anything again. A new
 //! question from Windows in that time is answered only after the wait
 //! (the window looks busy to Windows meanwhile, and the shutdown screen
 //! offers to end it). This is kept on purpose: done on another thread,

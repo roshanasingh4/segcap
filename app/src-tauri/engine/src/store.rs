@@ -179,7 +179,7 @@ impl TokenStore for KeyringTokenStore {
 
 /// Token in a file readable by its owner only (0600). This is the fallback
 /// for platforms other than Windows, where segcap only runs for development
-/// and CI; release builds on Windows use [`KeyringTokenStore`]. The file
+/// and CI; release builds on Windows use `KeyringTokenStore`. The file
 /// holds one JSON object: `{ "server_url": ..., "token": ... }`.
 pub struct FileTokenStore {
     path: PathBuf,
