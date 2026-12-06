@@ -430,6 +430,24 @@ pub fn tray_tooltip(status: &Status) -> String {
                 "segcap: not recording, enroll this device again".into()
             }
         }
+        // Uploads are held (paused, a metered connection, battery): say
+        // that they wait and why, never that they upload.
+        RecorderState::Idle
+            if status.backlog_segments > 0
+                && status.enrolled
+                && status.uploads.waiting.is_some() =>
+        {
+            let why = match status.uploads.waiting {
+                Some(crate::uploads::UploadWait::Paused) => "uploads are paused",
+                Some(crate::uploads::UploadWait::Metered) => "the connection is metered",
+                Some(crate::uploads::UploadWait::Battery) => "on battery",
+                _ => "uploads wait",
+            };
+            format!(
+                "segcap: stopped, {} segments waiting, {why}",
+                status.backlog_segments
+            )
+        }
         // Enrolled but not getting through: do not claim progress.
         RecorderState::Idle
             if status.backlog_segments > 0 && status.enrolled && status.upload_error.is_some() =>
@@ -810,6 +828,28 @@ mod tests {
         assert_eq!(tray_tooltip(&st), format!("{plain}, leaving out keys"));
         // Nothing is redacted when nothing records.
         st.state = RecorderState::Idle;
+        assert_eq!(tray_tooltip(&st), "segcap: not recording");
+    }
+
+    #[test]
+    fn tray_says_why_uploads_wait() {
+        use crate::uploads::UploadWait;
+        let mut st = Status::idle(&Settings::default());
+        st.enrolled = true;
+        st.backlog_segments = 2;
+        for (wait, why) in [
+            (UploadWait::Paused, "uploads are paused"),
+            (UploadWait::Metered, "the connection is metered"),
+            (UploadWait::Battery, "on battery"),
+        ] {
+            st.uploads.waiting = Some(wait);
+            assert_eq!(
+                tray_tooltip(&st),
+                format!("segcap: stopped, 2 segments waiting, {why}")
+            );
+        }
+        // With nothing to upload there is nothing to say about it.
+        st.backlog_segments = 0;
         assert_eq!(tray_tooltip(&st), "segcap: not recording");
     }
 
