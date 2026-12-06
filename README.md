@@ -2,8 +2,11 @@
 
 segcap records a Windows PC's screen, sound and input for hours at a
 time and gets every second of it to a server, intact or accounted for.
-The recorder captures one monitor at its native size (up to 4096x2304,
-so 4K included) at 60 fps by default, encodes H.264 and AAC, and cuts
+The recorder captures one monitor at its native size, reduced only to
+fit 4096x2304 and the H.264 level 5.2 rate (3840x2160 at 60 fps fits),
+at 30 fps by default in the tray app (15, 24, 30 or 60 can be chosen;
+with only a software encoder it limits itself to 1080p30), encodes
+H.264 and AAC, and cuts
 the stream into fragmented MP4 segments of about 4 seconds. A SQLite
 journal records every segment's state, so after a crash or power loss
 the unsealed tail is salvaged to its last whole fragment or marked lost,
@@ -18,8 +21,8 @@ nothing needs any more and applies retention, and `segcap-sim export`
 packages a session as a training dataset.
 
 **Status.** The server, the uploader, the segmenter, journal and crash
-recovery and the dashboard and recorder UI logic are tested in CI on
-Linux and Windows. The end-to-end and chaos scenarios run on Linux for
+recovery and the recorder engine are tested in CI on Linux and Windows;
+the dashboard and recorder UI unit tests run on Linux. The end-to-end and chaos scenarios run on Linux for
 every change and nightly on Windows with the real recorder; native
 capture also runs on a hosted Windows runner with the software encoder
 for every change. Still needing a real Windows machine: recording overhead
