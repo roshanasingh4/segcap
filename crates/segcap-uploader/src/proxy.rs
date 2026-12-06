@@ -191,6 +191,10 @@ pub struct ProxyPlan {
     /// Lookups started from the per-request choice because nothing was
     /// known ([`ProxyPlan::route_known`]): one at a time per host.
     auto_refreshing: Mutex<std::collections::HashSet<String>>,
+    /// Lookups started by [`prepare`], one per host while it runs:
+    /// requests that come meanwhile wait on it instead of starting
+    /// (and parking) another blocking thread each.
+    auto_preparing: Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
     unsupported: Vec<Unsupported>,
 }
 
@@ -407,6 +411,7 @@ impl ProxyPlan {
             auto_cache: Mutex::new(HashMap::new()),
             auto_asking: Mutex::new(HashMap::new()),
             auto_refreshing: Mutex::new(std::collections::HashSet::new()),
+            auto_preparing: Mutex::new(HashMap::new()),
             unsupported,
         }
     }
@@ -628,7 +633,10 @@ fn auto_key(url: &Url) -> String {
 /// Waits at most [`PREPARE_TIMEOUT`]. A lookup that takes longer goes on
 /// in the background and its answer is kept for later requests; this
 /// one goes out routed by what is known (as if the lookup had failed:
-/// the manual proxy, or none).
+/// the manual proxy, or none), and so do the requests after it, without
+/// waiting, until the lookup answers or [`AUTO_FAILED_TTL`] has passed.
+/// There is never more than one lookup per host from here: requests that
+/// come while one runs wait on that one.
 pub async fn prepare(url: &Url) {
     prepare_with(current(), url, PREPARE_TIMEOUT).await;
 }
@@ -641,13 +649,64 @@ async fn prepare_with(plan: Arc<ProxyPlan>, url: &Url, timeout: Duration) {
     if !plan.needs_lookup(url) {
         return;
     }
-    let url = url.clone();
+    let key = auto_key(url);
+    let mut done = plan.lookup_for_prepare(&key, url);
     // A lookup that panics, a runtime that is shutting down, or one that
     // takes too long: the request goes out routed by what is known.
-    let lookup = tokio::task::spawn_blocking(move || {
-        plan.route(&url);
-    });
-    let _ = tokio::time::timeout(timeout, lookup).await;
+    let answered = tokio::time::timeout(timeout, done.wait_for(|done| *done)).await;
+    if answered.is_err() {
+        // Too long: until the lookup answers, the host is taken as one
+        // whose lookup failed, so the requests after this one do not
+        // each wait the full time too.
+        plan.auto_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_insert_with(|| (Instant::now(), AutoRoute::Failed));
+    }
+}
+
+impl ProxyPlan {
+    /// The lookup [`prepare`] waits on for `key`: the one under way, or
+    /// a new one on a blocking thread. The receiver turns true when it
+    /// has answered.
+    fn lookup_for_prepare(
+        self: &Arc<Self>,
+        key: &str,
+        url: &Url,
+    ) -> tokio::sync::watch::Receiver<bool> {
+        let mut preparing = self
+            .auto_preparing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(running) = preparing.get(key) {
+            return running.clone();
+        }
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        preparing.insert(key.to_string(), rx.clone());
+        drop(preparing);
+        /// Takes the lookup off the list when it is over, also when it
+        /// never ran (a runtime that is shutting down drops it).
+        struct Over(Arc<ProxyPlan>, String);
+        impl Drop for Over {
+            fn drop(&mut self) {
+                self.0
+                    .auto_preparing
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.1);
+            }
+        }
+        let over = Over(self.clone(), key.to_string());
+        let plan = self.clone();
+        let url = url.clone();
+        drop(tokio::task::spawn_blocking(move || {
+            let _over = over;
+            plan.route(&url);
+            let _ = tx.send(true);
+        }));
+        rx
+    }
 }
 
 static CURRENT: RwLock<Option<Arc<ProxyPlan>>> = RwLock::new(None);
@@ -1124,13 +1183,80 @@ mod tests {
             *open.lock().unwrap() = true;
             cv.notify_all();
         }
+        // (Meanwhile the host counts as one whose lookup failed.)
         let deadline = Instant::now() + Duration::from_secs(10);
-        while plan.needs_lookup(&target) {
+        while plan.route_known(&target).1 != Source::AutoConfig {
             assert!(Instant::now() < deadline, "the answer never arrived");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(plan.route_known(&target).1, Source::AutoConfig);
+        assert!(!plan.needs_lookup(&target));
         assert!(PREPARE_TIMEOUT <= Duration::from_secs(15));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lookup_that_hangs_is_waited_for_once_and_not_started_again() {
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let gate = release.clone();
+        let asked = Arc::new(AtomicU32::new(0));
+        let counter = asked.clone();
+        let plan = Arc::new(pac_and_manual(Arc::new(move |_: &str| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let (open, cv) = &*gate;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            AutoAnswer::Proxy("pac.corp:8080".into())
+        })));
+        let timeout = Duration::from_millis(300);
+        // Requests that arrive together share the one lookup.
+        let began = Instant::now();
+        let waits: Vec<_> = (0..8)
+            .map(|i| {
+                let plan = plan.clone();
+                tokio::spawn(async move {
+                    let target = url(&format!("https://storage.example/part/{i}"));
+                    prepare_with(plan, &target, timeout).await;
+                })
+            })
+            .collect();
+        for w in waits {
+            w.await.unwrap();
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+        // The requests after the timeout do not wait, and start nothing.
+        for i in 0..20 {
+            let target = url(&format!("https://storage.example/later/{i}"));
+            let at = Instant::now();
+            prepare_with(plan.clone(), &target, timeout).await;
+            assert!(
+                at.elapsed() < Duration::from_millis(100),
+                "{:?}",
+                at.elapsed()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "one lookup for the host");
+        assert_eq!(plan.auto_preparing.lock().unwrap().len(), 1);
+        // The lookup answers: it is used, and its place is free again.
+        {
+            let (open, cv) = &*release;
+            *open.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let target = url("https://storage.example/part/0");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while plan.route_known(&target).1 != Source::AutoConfig
+            || !plan.auto_preparing.lock().unwrap().is_empty()
+        {
+            assert!(Instant::now() < deadline, "the answer never arrived");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     #[test]
