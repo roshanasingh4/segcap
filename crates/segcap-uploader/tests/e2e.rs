@@ -3386,6 +3386,75 @@ async fn a_revoked_token_keeps_the_backlog_until_the_device_is_enrolled_again() 
     task.await.unwrap().unwrap();
 }
 
+/// A pause that comes in the middle of a part ends that transfer at
+/// once: no more bytes go out while paused. When uploads are let go
+/// again the parts journaled before the pause are not sent again; only
+/// the part that was cut off and the ones after it are.
+#[tokio::test]
+async fn a_pause_in_the_middle_of_a_part_stops_the_transfer_and_keeps_the_parts_done() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let token = token(&srv).await;
+    let fx = Fixture::new();
+    // About 12 MB: three 5 MiB parts.
+    let (info, data) = fx.seal(0, 100_000);
+    assert!(info.size_bytes > 10 * MIB, "{}", info.size_bytes);
+    // Slow enough that the pause finds a part under way: 2 MiB/s, about
+    // six seconds for the segment.
+    let (stop, task, handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
+        cfg.bandwidth_limit_bytes_per_sec = Some(2 * MIB);
+    });
+    let parts = || fx.journal.parts(fx.session, 0).unwrap();
+    wait_for("the first part journaled", || !parts().is_empty()).await;
+    handle.set_limits(UploadLimits {
+        paused: true,
+        bytes_per_sec: 2 * MIB,
+    });
+    let done_at_pause = parts();
+    assert!(
+        done_at_pause.len() < 3,
+        "every part was done before the pause: {done_at_pause:?}"
+    );
+
+    // The transfer under way ends: what was sent stops growing. (The
+    // count is published every half second.)
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let paused_at = handle.stats().borrow().bytes_uploaded;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(handle.stats().borrow().bytes_uploaded, paused_at);
+    assert!(paused_at < data.len() as u64, "{paused_at}");
+    assert_ne!(fx.state(0), SegmentState::Verified);
+    assert!(handle.stats().borrow().paused);
+    // A part can finish in the moment the pause is taken; none is lost.
+    let kept = parts();
+    for done in &done_at_pause {
+        assert!(kept.contains(done), "{done:?} not in {kept:?}");
+    }
+
+    // Let go: the segment is finished, and the parts journaled when the
+    // pause came went over the wire once.
+    handle.set_limits(UploadLimits::default());
+    wait_for("the segment verified after a pause mid-part", || {
+        fx.state(0) == SegmentState::Verified
+    })
+    .await;
+    // Published every half second.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let after = handle.stats().borrow().bytes_uploaded - paused_at;
+    let kept_bytes: u64 = kept.iter().map(|p| p.size).sum();
+    let events = std::fs::metadata(fx.session_dir.join(events_file_name(0)))
+        .unwrap()
+        .len();
+    assert!(
+        after <= data.len() as u64 - kept_bytes + events,
+        "sent {after} after the pause; {kept_bytes} of {} were done",
+        data.len()
+    );
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
 /// Paused uploads send no segment bytes, keep the server informed, and
 /// pick up where they were when they are let go again. A cap set while
 /// running takes hold without a restart.
