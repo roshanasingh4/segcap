@@ -89,22 +89,25 @@ Recorder overhead (`segcap-bench`):
 | 4K60, hardware encoder, synthetic UI load | pending (Windows run) | pending (Windows run) | pending (Windows run) | pending (Windows run) | pending (Windows run) |
 | 1024x768 at 30 fps, software encoder (CI runner, no GPU) | pending (Windows run) | pending (Windows run) | not available | pending (Windows run) | pending (Windows run) |
 
-Server ingest (`scripts/e2e/segcap_e2e.py load`, release build, two
-server instances on one Postgres, the store a local directory, all on one
-Linux machine with 4 virtual CPUs and 15 GB of memory; segments of 2 s at
-640x360, about 230 KB each):
+Server ingest (`scripts/e2e/segcap_e2e.py load`, measured at commit
+`a8a43dc`, release build, two server instances on one Postgres, the
+store a local directory, all on one Linux machine with 4 virtual CPUs and
+15 GB of memory; segments of 2 s at 640x360, about 230 KB each):
 
 | Load | Segments verified | Throughput | Upload to verified, p50 / p95 | Slowest API request, p95 | Server memory, peak |
 | --- | --- | --- | --- | --- | --- |
 | 8 devices, 3 sessions each, 5 segments each | 120 of 120 | 46 segments/s | 0.41 s / 0.59 s | 26 ms (start upload) | 22 MB per instance |
 | 32 devices, 4 sessions each, 6 segments each | 768 of 768 | 51 segments/s (12 MB/s) | 1.9 s / 3.3 s | 78 ms (complete upload) | 25 MB per instance |
 
-No request failed in either run. These say that nothing breaks under
-concurrency and how the pieces behave relative to each other, not what a
-deployment can carry: the uploads, the store, both servers, Postgres and
-the load generator shared four CPUs. The server's API answers stayed fast;
-the time to verified grew with the queue, because verification reads and
-checks every byte (2 workers per instance here).
+No request failed in either run. The figures vary from run to run on
+the same machine, the latencies most, since they depend on what else the
+machine is doing; rerun the command for numbers of your own. These say
+that nothing breaks under concurrency and how the pieces behave relative
+to each other, not what a deployment can carry: the uploads, the store,
+both servers, Postgres and the load generator shared four CPUs. The
+server's API answers stayed fast; the time to verified grew with the
+queue, because verification reads and checks every byte (2 workers per
+instance here).
 
 ## Scale
 
