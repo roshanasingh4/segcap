@@ -29,7 +29,7 @@ export interface RecoveryReport {
 }
 
 /** Why uploads wait although there is a server. Mirrors engine/src/uploads.rs. */
-export type UploadWait = "needs_enrollment";
+export type UploadWait = "needs_enrollment" | "paused" | "metered" | "battery";
 
 export interface UploadsStatus {
   waiting: UploadWait | null;
@@ -39,6 +39,27 @@ export interface UploadsStatus {
   needs_enrollment: boolean;
   /** Sessions the server refuses for this device; their segments stay on this PC. */
   refused_sessions: number;
+  /** The user paused uploads. */
+  paused: boolean;
+  /** The cap in force, in bytes per second; 0 is none. */
+  limit_bytes_per_sec: number;
+  /** Windows says the connection is metered. */
+  metered: boolean;
+  /** The PC runs on battery. */
+  on_battery: boolean;
+}
+
+/** What to do on a metered connection. */
+export type MeteredPolicy = "pause" | "limit" | "allow";
+
+/** Mirrors engine/src/uploads.rs. Limits are in kbit/s. */
+export interface UploadSettings {
+  paused: boolean;
+  /** 0 is no limit. */
+  limit_kbps: number;
+  metered: MeteredPolicy;
+  metered_limit_kbps: number;
+  on_battery: boolean;
 }
 
 /** Which disk limit holds the recording back. Mirrors engine/src/disk.rs. */
@@ -162,6 +183,7 @@ export interface Settings {
   data_dir: string;
   storage: StorageSettings;
   startup: StartupSettings;
+  uploads: UploadSettings;
   input_logging: boolean;
   record_window_titles: boolean;
   pause_hotkey: string;
@@ -273,6 +295,8 @@ export interface Commands {
   start_recording: { args: undefined; result: Status };
   stop_recording: { args: undefined; result: Status };
   set_input_logging: { args: { enabled: boolean }; result: Status };
+  /** Pause or resume uploads; recording is not affected. Persisted. */
+  set_uploads_paused: { args: { paused: boolean }; result: Status };
   /** Called once when the page has loaded: errors raised while no window was open. */
   take_missed_errors: { args: undefined; result: EngineError[] };
   get_settings: { args: undefined; result: Settings };

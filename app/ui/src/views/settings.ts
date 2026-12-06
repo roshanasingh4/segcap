@@ -1,7 +1,8 @@
 import { h } from "../dom";
 import { abandonConfirmation, backlogAtRisk, type App, type View } from "../main";
+import { mbitText, mbitToKbps } from "../notes";
 import { normalizeRuleText, rulesFromText, rulesToText, withBuiltIn } from "../redaction";
-import type { AppRule, CaptureMethod, EncoderPreference, Settings } from "../types";
+import type { AppRule, CaptureMethod, EncoderPreference, MeteredPolicy, Settings } from "../types";
 import { aboutSection } from "./about";
 
 let uid = 0;
@@ -159,6 +160,18 @@ export function settingsView(app: App): View {
       "If a recording was running when Windows shut down, segcap was updated or the PC lost power, recording starts again the next time segcap starts. Stop and Quit end a recording for good.",
     );
 
+    const limit = h("input", { class: "field", type: "text", inputMode: "decimal", autocomplete: "off", value: mbitText(s.uploads.limit_kbps) });
+    const metered = select<MeteredPolicy>(
+      [
+        ["pause", "Wait for an unmetered connection"],
+        ["limit", "Upload with the metered limit"],
+        ["allow", "Upload as on any connection"],
+      ],
+      s.uploads.metered,
+    );
+    const meteredLimit = h("input", { class: "field", type: "text", inputMode: "decimal", autocomplete: "off", value: mbitText(s.uploads.metered_limit_kbps) });
+    const onBattery = toggle("Upload on battery", s.uploads.on_battery, "When off, uploads wait for mains power. Recording is not affected.");
+
     const server = h(
       "div",
       { class: "server" },
@@ -204,6 +217,15 @@ export function settingsView(app: App): View {
         h("div", { class: "pair-fields" }, field("Keep free, GB", minFree), field("Backlog limit, GB", quota)),
         h("p", { class: "help" }, "Recording is held, with everything recorded kept, while the disk has less than this free or more than the limit waits to upload. It starts again on its own when there is room. A backlog limit of 0 means no limit."),
       ),
+      h(
+        "fieldset",
+        null,
+        h("legend", null, "Uploads"),
+        field("Upload limit, Mbit/s", limit, "For all uploads together. 0 means no limit. Recording is not affected; segments wait on this PC until they are uploaded."),
+        h("div", { class: "pair-fields" }, field("On a metered connection", metered), field("Metered limit, Mbit/s", meteredLimit)),
+        h("p", { class: "help" }, "Windows marks mobile hotspots and capped plans as metered. The metered limit is used when uploads continue with a limit."),
+        onBattery.row,
+      ),
       h("fieldset", null, h("legend", null, "Startup"), autostart.row, resume.row),
       confirm,
       error,
@@ -230,6 +252,14 @@ export function settingsView(app: App): View {
         (minFreeGb === null ? minFree : quota).focus();
         return;
       }
+      const limitKbps = mbitToKbps(limit.value);
+      const meteredKbps = mbitToKbps(meteredLimit.value);
+      if (limitKbps === null || meteredKbps === null) {
+        error.textContent = "Enter the upload limits in Mbit/s, for example 2.5.";
+        error.hidden = false;
+        (limitKbps === null ? limit : meteredLimit).focus();
+        return;
+      }
       save.disabled = true;
       const next: Settings = {
         ...s,
@@ -251,6 +281,8 @@ export function settingsView(app: App): View {
         },
         storage: { min_free_gb: minFreeGb, backlog_quota_gb: quotaGb },
         startup: { autostart: autostart.input.checked, resume_recording: resume.input.checked },
+        // Paused is not a setting on this page: it is switched in the main window.
+        uploads: { ...s.uploads, limit_kbps: limitKbps, metered: metered.value as MeteredPolicy, metered_limit_kbps: meteredKbps, on_battery: onBattery.input.checked },
       };
       try {
         s = await app.backend.invoke("save_settings", confirmed ? { settings: next, confirmAbandonBacklog: true } : { settings: next });

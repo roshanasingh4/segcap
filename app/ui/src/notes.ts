@@ -26,6 +26,32 @@ export function uploadsNote(s: Pick<Status, "enrolled" | "uploads">): { text: st
   return null;
 }
 
+/**
+ * Said while uploads run slower than the user's own limit because the
+ * connection is metered, or null. The user's own limit is their choice
+ * and is not repeated back to them.
+ */
+export function meteredCapNote(s: Pick<Status, "enrolled" | "uploads">): string | null {
+  const u = s.uploads;
+  if (!s.enrolled || u.waiting || !u.metered || !u.limit_bytes_per_sec) return null;
+  return `Metered connection: uploads are limited to ${mbitText((u.limit_bytes_per_sec * 8) / 1000)} Mbit/s.`;
+}
+
+/** kbit/s as the Mbit/s figure shown in a field: 1500 is "1.5". */
+export function mbitText(kbps: number): string {
+  return String(Math.round(kbps) / 1000);
+}
+
+/**
+ * The Mbit/s a user typed, in kbit/s, or null when it is not a number
+ * of at most three decimals (the engine counts in whole kbit/s).
+ */
+export function mbitToKbps(text: string): number | null {
+  const t = text.trim().replace(",", ".");
+  if (!/^\d+(\.\d{1,3})?$/.test(t)) return null;
+  return Math.round(Number(t) * 1000);
+}
+
 /** Said when the recorder window itself can end up in the recording, or null. */
 export function selfCaptureNote(s: Pick<Status, "self_capture">): string | null {
   switch (s.self_capture) {

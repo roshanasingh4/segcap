@@ -1,7 +1,7 @@
 import { h, replace } from "../dom";
 import { bytes, plural, rate, timecode } from "../format";
 import type { App, View } from "../main";
-import { resumingLine, selfCaptureNote, uploadsNote } from "../notes";
+import { meteredCapNote, resumingLine, selfCaptureNote, uploadsNote } from "../notes";
 import { isBusy, transportCommand, transportNotice } from "../transport";
 import { inputLoggingLine } from "../redaction";
 import type { RedactionReason, SegmentState, Status } from "../types";
@@ -105,6 +105,21 @@ export function recorderView(app: App): View {
   const upError = h("p", { class: "priv-warn", hidden: true });
   // Why uploads wait, when it is something the user can act on.
   const upNote = h("p", { class: "priv-warn", hidden: true });
+  // Uploads can be paused without touching the recording.
+  const upPause = h("button", { class: "link", type: "button" });
+  const upCap = h("span");
+  const upControl = h("p", { class: "help", hidden: true }, upCap, upPause);
+  upPause.addEventListener("click", async () => {
+    upPause.disabled = true;
+    try {
+      app.status = await app.backend.invoke("set_uploads_paused", { paused: !app.status.uploads.paused });
+      update(app.status);
+    } catch (e) {
+      app.fail(e);
+    } finally {
+      upPause.disabled = false;
+    }
+  });
   // Segments whose files are not where they were sealed. Each row shows
   // only while there is something to say.
   const fileRow = (label: string) => {
@@ -135,6 +150,7 @@ export function recorderView(app: App): View {
     h("dl", { class: "pairs" }, backlogLabel, h("dd", null, backlog, upRate), waiting.dt, waiting.dd, noEvents.dt, noEvents.dd, keptFiles.dt, keptFiles.dd),
     upNote,
     upError,
+    upControl,
   );
 
   /* Input logging */
@@ -340,6 +356,11 @@ export function recorderView(app: App): View {
     const note = uploadsNote(s);
     upNote.hidden = !note;
     if (note) replace(upNote, `${note.text} `, note.enroll ? h("button", { class: "link", type: "button", onclick: () => app.go("enroll") }, "Enroll again") : null);
+    // Nothing to pause without a server, or while the server refuses the device.
+    upControl.hidden = !s.enrolled || s.uploads.needs_enrollment;
+    const cap = meteredCapNote(s);
+    upCap.textContent = cap ? `${cap} ` : "";
+    upPause.textContent = s.uploads.paused ? "Resume uploads" : "Pause uploads";
     upError.hidden = !(s.enrolled && s.upload_error);
     if (s.enrolled && s.upload_error) upError.textContent = `Uploads are not getting through and will be retried: ${s.upload_error}`;
 

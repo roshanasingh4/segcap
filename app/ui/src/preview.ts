@@ -33,6 +33,7 @@ export class PreviewBackend implements Backend {
     data_dir: "C:\\Users\\editor\\AppData\\Local\\segcap-data",
     storage: { min_free_gb: 5, backlog_quota_gb: 50 },
     startup: { autostart: false, resume_recording: false },
+    uploads: { paused: false, limit_kbps: 0, metered: "pause", metered_limit_kbps: 1000, on_battery: false },
     input_logging: true,
     record_window_titles: true,
     pause_hotkey: "Ctrl+Shift+F9",
@@ -180,7 +181,7 @@ export class PreviewBackend implements Backend {
       if (this.tiles.length > 12) this.tiles.shift();
       this.emit("segment_sealed", { index, duration_hns: 4 * HNS, size_bytes: size, recovered: false });
     }
-    const q = this.queue[0];
+    const q = this.settings.uploads.paused ? undefined : this.queue[0];
     if (q) {
       const chunk = 400_000 + this.rand() * 600_000;
       q.sent = Math.min(q.size, q.sent + chunk);
@@ -220,7 +221,16 @@ export class PreviewBackend implements Backend {
       uploaded_bytes: 0,
       verified_segments: 0,
       upload_error: null,
-      uploads: { waiting: null, message: null, needs_enrollment: false, refused_sessions: 0 },
+      uploads: {
+        waiting: this.settings.uploads.paused ? "paused" : null,
+        message: this.settings.uploads.paused ? "Uploads are paused. Recordings stay on this PC until uploads are resumed." : null,
+        needs_enrollment: false,
+        refused_sessions: 0,
+        paused: this.settings.uploads.paused,
+        limit_bytes_per_sec: (this.settings.uploads.limit_kbps * 1000) / 8,
+        metered: false,
+        on_battery: false,
+      },
       waiting_for_files_segments: this.files ? 2 : 0,
       events_lost_segments: this.files ? 3 : 0,
       events_files_returned: this.files ? 1 : 0,
@@ -279,6 +289,9 @@ export class PreviewBackend implements Backend {
       case "set_input_logging":
         this.settings.input_logging = Boolean(a?.enabled);
         return this.status();
+      case "set_uploads_paused":
+        this.settings.uploads.paused = Boolean(a?.paused);
+        return this.status();
       case "take_missed_errors":
         return [];
       case "get_settings":
@@ -292,6 +305,8 @@ export class PreviewBackend implements Backend {
         if (!/^([a-z]:\\|\\\\|\/)/i.test(s.data_dir.trim())) throw { code: "invalid", message: "Enter the data folder as a full path, for example C:\\Users\\you\\AppData\\Local\\segcap-data." };
         if (!Number.isInteger(s.storage.min_free_gb) || s.storage.min_free_gb < 1 || s.storage.min_free_gb > 1024) throw { code: "invalid", message: "Keep between 1 and 1024 GB of the disk free." };
         if (!Number.isInteger(s.storage.backlog_quota_gb) || s.storage.backlog_quota_gb < 0 || s.storage.backlog_quota_gb > 16384) throw { code: "invalid", message: "Set the backlog limit between 1 and 16384 GB, or 0 for no limit." };
+        if (s.uploads.limit_kbps !== 0 && (s.uploads.limit_kbps < 64 || s.uploads.limit_kbps > 100_000_000)) throw { code: "invalid", message: "Set the upload limit to at least 0.064 Mbit/s, or 0 for no limit." };
+        if (s.uploads.metered_limit_kbps < 64 || s.uploads.metered_limit_kbps > 100_000_000) throw { code: "invalid", message: "Set the limit for metered connections to at least 0.064 Mbit/s." };
         if (!s.pause_hotkey.trim()) throw { code: "invalid", message: "Set a shortcut for pausing input logging, for example Ctrl+Shift+F9." };
         if (s.redaction.allow_only && !s.redaction.allowlist.length) throw { code: "invalid", message: "Add at least one program to record, or turn off recording only listed programs: with an empty list nothing would be recorded." };
         if (s.pause_hotkey !== this.settings.pause_hotkey) this.hotkeyOk = true;
