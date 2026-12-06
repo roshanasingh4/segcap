@@ -194,6 +194,18 @@ impl StatusPusher {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Somebody new is listening who has seen nothing (a window that was
+    /// just created): the next push delivers the status even if it equals
+    /// the one delivered last. Follow it with a [`push`](Self::push).
+    ///
+    /// A delivery under way at this moment is no problem either way. It
+    /// noted what it delivers before delivering it, so either it is
+    /// forgotten here and delivered again by the push that follows, or it
+    /// is delivered after this call, when the new listener is there.
+    pub fn new_listener(&self) {
+        self.state().last = None;
+    }
+
     /// Asks for the current status to be delivered. `read` takes it,
     /// `deliver` hands it on. Either runs on this thread, or the request
     /// is left to the thread that is delivering at this moment, which
@@ -871,6 +883,24 @@ mod tests {
         // A pending restart is said instead of anything about uploads.
         st.restart_required = Some("Restart segcap to record into D:\\segcap-2.".into());
         assert_eq!(tray_tooltip(&st), "segcap: restart needed before recording");
+    }
+
+    #[test]
+    fn a_new_listener_is_sent_the_status_the_others_already_have() {
+        let pusher = StatusPusher::default();
+        let delivered = Mutex::new(Vec::new());
+        let push = |status: &'static str| {
+            pusher.push(|| status, |s| delivered.lock().unwrap().push(*s));
+        };
+        push("redacting");
+        push("redacting");
+        assert_eq!(*delivered.lock().unwrap(), ["redacting"]);
+        // A window is created and its page listens: it has seen nothing,
+        // so it is sent what is true now, once.
+        pusher.new_listener();
+        push("redacting");
+        push("redacting");
+        assert_eq!(*delivered.lock().unwrap(), ["redacting", "redacting"]);
     }
 
     #[test]

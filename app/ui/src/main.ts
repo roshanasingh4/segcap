@@ -163,7 +163,9 @@ async function boot() {
 
   // The window only exists while it is open; the recorder runs without
   // it. What went wrong meanwhile is shown now (the bar holds one message:
-  // the newest).
+  // the newest). The call also has the current status sent as a `status`
+  // event, now that this page listens: one sent between the first read
+  // above and the listener would otherwise be missed.
   try {
     for (const e of await backend.invoke("take_missed_errors")) app.fail(e);
   } catch (e) {

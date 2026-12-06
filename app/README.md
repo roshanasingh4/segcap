@@ -362,6 +362,13 @@ new window is left out of recordings before it is shown.
 - Errors raised while no window listens are kept (the newest eight,
   `shell::MissedErrors`) and handed over when the next window calls
   `take_missed_errors` after attaching its listeners.
+- The same call sends the new window the current status, even if it
+  equals the one sent last (`StatusPusher::new_listener`). The page
+  also reads the status once when it loads; a status sent between that
+  read and its listener would otherwise be missed until the next
+  change. What is being left out of the recording right now
+  (`Status.redaction`) reaches a window opened in the middle of it this
+  way.
 - A launch with `--autostart` creates no window at all.
 - The window opens at its default position each time; the position is
   not kept across a close.
@@ -398,7 +405,7 @@ on the JS side (Tauri converts them). Errors reject with
 | `stop_recording` | | `Status` | Seals the open segment; uploads continue |
 | `set_input_logging` | `{ enabled }` | `Status` | Video keeps recording |
 | `set_uploads_paused` | `{ paused }` | `Status` | Recording is not affected; persisted |
-| `take_missed_errors` | | `EngineError[]` | Called once by a new window after it listens: errors raised while no window was open |
+| `take_missed_errors` | | `EngineError[]` | Called once by a new window after it listens: errors raised while no window was open. Also sends the current status as a `status` event |
 | `get_settings` | | `Settings` | |
 | `save_settings` | `{ settings, confirmAbandonBacklog? }` | `Settings` | Validates, registers a changed pause shortcut, writes or removes the Run value when `startup.autostart` changed, persists; keeps `server_url` |
 | `enroll` | `{ serverUrl, enrollKey, confirmAbandonBacklog? }` | `Enrollment` | `POST /v1/devices`; the key is not stored; one at a time |

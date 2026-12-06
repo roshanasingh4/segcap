@@ -346,10 +346,23 @@ fn report_error(app: &AppHandle, error: engine::EngineError) {
 }
 
 /// The window's page has loaded and listens: hands over the errors raised
-/// while no window was open.
+/// while no window was open, and sends it the current status.
+///
+/// The page read the status once before it listened. A status sent in
+/// between reached nobody, and would not be sent again while nothing
+/// changes (`StatusPusher` sends no status twice). So the status is
+/// pushed afresh here, through the same ordered path as every other
+/// push: the new window shows what is true now, including what is being
+/// left out of the recording at this moment.
 #[tauri::command]
-fn take_missed_errors(state: State<'_, AppState>) -> Vec<engine::EngineError> {
-    state.missed.window_loaded()
+async fn take_missed_errors(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<Vec<engine::EngineError>> {
+    let missed = state.missed.window_loaded();
+    state.pushed.new_listener();
+    push_status(&app);
+    Ok(missed)
 }
 
 fn raise(window: &tauri::WebviewWindow) {
