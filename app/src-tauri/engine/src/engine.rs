@@ -13,6 +13,7 @@
 
 use crate::disk::{StorageSettings, StorageStatus};
 use crate::uploads::UploadsStatus;
+pub use segcap_capture::host::window::{exclude_from_capture, SelfCapture};
 use segcap_core::model::{Hns, SegmentIndex, SegmentState, SessionState, HNS_PER_SEC};
 use segcap_core::redaction::{RedactionReason, RedactionRules};
 use serde::{Deserialize, Serialize};
@@ -130,6 +131,10 @@ pub struct Status {
     /// Whether the pause shortcut is registered with the OS. Filled in by the
     /// app layer, which owns the shortcut.
     pub hotkey_registered: bool,
+    /// Whether the recorder window is left out of recordings. Filled in by
+    /// the app layer, which owns the window. `unsupported` until a window
+    /// exists.
+    pub self_capture: SelfCapture,
 }
 
 impl Status {
@@ -169,6 +174,7 @@ impl Status {
             recovery: None,
             simulated: false,
             hotkey_registered: false,
+            self_capture: SelfCapture::Unsupported,
         }
     }
 }
@@ -819,6 +825,7 @@ impl Engine for MockEngine {
             recovery: s.recovery.clone(),
             simulated: true,
             hotkey_registered: false,
+            self_capture: SelfCapture::Unsupported,
         }
     }
 

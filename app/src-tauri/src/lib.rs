@@ -8,7 +8,7 @@
 
 use segcap_app_engine::engine::{
     self, BacklogAtRisk, Engine, EngineEvent, EngineFailure, Enrollment, EventSink, MockEngine,
-    MockOptions, RecentSession, RecorderState, Settings, Status,
+    MockOptions, RecentSession, RecorderState, SelfCapture, Settings, Status,
 };
 use segcap_app_engine::real::RealEngine;
 use segcap_app_engine::shell::{
@@ -44,6 +44,9 @@ struct AppState {
     /// Every status the window and the tray are sent goes through here:
     /// one at a time, read when it is sent, and not twice in a row.
     pushed: StatusPusher,
+    /// Whether the window is left out of recordings: the answer for the
+    /// window that exists now, set each time one is created.
+    self_capture: Mutex<SelfCapture>,
 }
 
 impl AppState {
@@ -51,6 +54,7 @@ impl AppState {
     fn status(&self) -> Status {
         let mut status = self.engine.status();
         status.hotkey_registered = self.hotkey.lock().unwrap().is_some();
+        status.self_capture = *self.self_capture.lock().unwrap();
         status
     }
 }
@@ -294,6 +298,20 @@ fn open_dashboard(
 /* ------------------------------------------------------------------ */
 /* Window, tray, hotkey                                                */
 /* ------------------------------------------------------------------ */
+
+/// Leaves `window` out of every screen capture, where this Windows can
+/// (see `segcap_capture::host::window`), and remembers the answer for the
+/// status. Called for each window right after it is created, before the
+/// user can start a recording from it.
+fn keep_out_of_recordings(app: &AppHandle, window: &tauri::WebviewWindow) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let outcome = match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => engine::exclude_from_capture(h.hwnd.get()),
+        // No Win32 window: not Windows, where nothing is captured.
+        _ => SelfCapture::Unsupported,
+    };
+    *app.state::<AppState>().self_capture.lock().unwrap() = outcome;
+}
 
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(MAIN) {
@@ -626,7 +644,11 @@ pub fn run() {
                 gate,
                 exit: Mutex::new(()),
                 pushed: StatusPusher::default(),
+                self_capture: Mutex::new(SelfCapture::Unsupported),
             });
+            if let Some(window) = app.get_webview_window(MAIN) {
+                keep_out_of_recordings(&handle, &window);
+            }
             app.manage(updater::Updates::new(
                 &app.package_info().version.to_string(),
             ));
