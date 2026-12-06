@@ -210,6 +210,41 @@ pub async fn serve(
 /// Close the database pool: idle connections now, the others as they
 /// are given back, waiting at most a few seconds for those. For the end
 /// of a shutdown, after [`serve`] has returned.
+/// Run a background worker and start it again if it panics.
+///
+/// A worker is one long loop. A panic in it (a bug, or a panic inside a
+/// library it calls) would otherwise end the task silently while the
+/// server keeps answering: the queue it drains would only grow. Here the
+/// panic is logged, and after `pause` the loop starts afresh. The task
+/// ends when the worker returns, which it does on shutdown.
+pub fn supervised<F, Fut>(
+    name: &'static str,
+    shutdown: CancellationToken,
+    pause: Duration,
+    worker: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn(CancellationToken) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        loop {
+            let run = tokio::spawn(worker(shutdown.clone()));
+            match run.await {
+                Ok(()) => return,
+                Err(e) if e.is_panic() => {
+                    tracing::error!(worker = name, error = %e, "a worker panicked; starting it again");
+                }
+                Err(_) => return,
+            }
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(pause) => {}
+            }
+        }
+    })
+}
+
 pub async fn close_db(db: &PgPool) {
     if tokio::time::timeout(POOL_CLOSE_TIMEOUT, db.close())
         .await
@@ -260,5 +295,46 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = term => {},
+    }
+}
+
+#[cfg(test)]
+mod supervision_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn a_worker_that_panics_is_started_again() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let seen = runs.clone();
+        let task = supervised(
+            "test",
+            CancellationToken::new(),
+            Duration::from_millis(1),
+            move |_| {
+                let runs = seen.clone();
+                async move {
+                    if runs.fetch_add(1, Ordering::SeqCst) < 2 {
+                        panic!("on purpose");
+                    }
+                }
+            },
+        );
+        task.await.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_worker_is_not_restarted_after_shutdown() {
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let seen = runs.clone();
+        let task = supervised("test", shutdown, Duration::from_secs(3600), move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async { panic!("on purpose") }
+        });
+        task.await.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 }

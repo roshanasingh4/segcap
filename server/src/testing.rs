@@ -63,6 +63,8 @@ pub struct TestOptions {
     /// recording sessions without waiting; tests run
     /// [`crate::ledger::run_until_idle`] themselves.
     pub ledger: crate::ledger::LedgerConfig,
+    /// How long a deletion worker's lease lasts between renewals.
+    pub deletion_lease: Duration,
 }
 
 impl Default for TestOptions {
@@ -84,6 +86,7 @@ impl Default for TestOptions {
                 assess_interval: Duration::ZERO,
                 ..Default::default()
             },
+            deletion_lease: crate::deletion::LEASE,
         }
     }
 }
@@ -353,6 +356,7 @@ impl TestServer {
             ledger: opts.ledger,
             // Tests run [`crate::deletion::run_until_idle`] themselves.
             deletion_worker: false,
+            deletion_lease: opts.deletion_lease,
         };
         let state = AppState::new(config, db, opts.prober);
         state

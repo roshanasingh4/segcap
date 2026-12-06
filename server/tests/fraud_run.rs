@@ -43,7 +43,7 @@ async fn fraud_run() {
     let device = |name: &'static str| {
         let srv = &srv;
         async move {
-            let (_, token) = srv.enroll(name).await;
+            let (_, token) = enroll_earlier(srv, name).await;
             Api::new(srv, &token)
         }
     };

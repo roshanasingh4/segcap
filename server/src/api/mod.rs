@@ -181,6 +181,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ledger/devices", get(ledger::devices))
         .route("/ledger/devices/{device_id}", get(ledger::device_detail))
         .route("/ledger/totals", get(ledger::totals))
+        .route("/ledger/entries", get(ledger::entries))
         .route(
             "/admin/ledger/sessions/{session_id}/adjustments",
             post(ledger::adjust),

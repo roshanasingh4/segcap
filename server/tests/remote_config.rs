@@ -625,10 +625,18 @@ async fn a_stored_document_that_cannot_be_read_refuses_the_device_and_is_no_serv
     // The administrator can still list and repair.
     let (st, list) = admin(&srv).get("/v1/admin/config").await;
     assert_eq!(st, 200, "{list}");
+    // The ledger agrees with the gate: no assessment under a policy
+    // that cannot be read. The session stays queued.
+    assert!(segcap_server::ledger::assess_session(&srv.state, sid.0)
+        .await
+        .is_err());
 
     set_device(&srv, id, json!({})).await;
     assert_eq!(try_start(&dev, sid, 1).await.0, 200);
     assert_eq!(try_register(&dev).await.0, 200);
+    segcap_server::ledger::assess_session(&srv.state, sid.0)
+        .await
+        .unwrap();
 
     // The same for the default document: every device is refused.
     set_default(&srv, json!({"killed": false})).await;

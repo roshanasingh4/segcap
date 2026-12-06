@@ -37,6 +37,12 @@ CREATE TABLE deletions (
 
 CREATE INDEX deletions_open ON deletions (not_before)
     WHERE state IN ('pending', 'sweeping');
+-- At most one deletion at work per session and per device, whatever
+-- asks for it and however many ask at once.
+CREATE UNIQUE INDEX deletions_one_open_per_session ON deletions (session_id)
+    WHERE state IN ('pending', 'sweeping') AND scope = 'session';
+CREATE UNIQUE INDEX deletions_one_open_per_device ON deletions (device_id)
+    WHERE state IN ('pending', 'sweeping') AND scope = 'device';
 
 -- Tombstones: a session that was deleted stays deleted. Its id cannot
 -- be registered again and uploads for it are refused. `swept_at` is set
@@ -59,6 +65,25 @@ CREATE TABLE deleted_devices (
     deleted_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Work table: the objects and multipart uploads a deletion has counted,
+-- so that each is counted once however many workers come by and however
+-- often a step is repeated. An object written again under the same key
+-- has another modification time and is another row. Emptied when the
+-- deletion completes; not part of the record.
+CREATE TABLE deletion_objects (
+    deletion_id BIGINT NOT NULL REFERENCES deletions (id),
+    object_key  TEXT NOT NULL,
+    -- The object's modification time, or the id of a multipart upload.
+    version     TEXT NOT NULL,
+    bytes       BIGINT NOT NULL,
+    PRIMARY KEY (deletion_id, object_key, version)
+);
+
+-- The record stays, and stays as it was written. Rows are never
+-- removed. Of a deletion, only what the worker must advance may change:
+-- its state (forwards), what it removed, its times, its lease and its
+-- last error; once it is completed, or if it was a dry run, nothing.
+-- Of a tombstone, only `swept_at`, once.
 CREATE FUNCTION deletion_records_stay() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -66,18 +91,70 @@ BEGIN
 END
 $$;
 
+CREATE FUNCTION deletions_change_forwards_only() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF (NEW.id, NEW.created_at, NEW.scope, NEW.session_id, NEW.device_id, NEW.actor,
+        NEW.reason, NEW.dry_run, NEW.found)
+       IS DISTINCT FROM
+       (OLD.id, OLD.created_at, OLD.scope, OLD.session_id, OLD.device_id, OLD.actor,
+        OLD.reason, OLD.dry_run, OLD.found) THEN
+        RAISE EXCEPTION 'a deletion''s request cannot be changed';
+    END IF;
+    IF OLD.state IN ('preview', 'completed') THEN
+        -- Finished: only the lease a worker still holds may be let go.
+        IF (NEW.state, NEW.removed, NEW.rows_deleted_at, NEW.completed_at, NEW.attempts)
+           IS DISTINCT FROM
+           (OLD.state, OLD.removed, OLD.rows_deleted_at, OLD.completed_at, OLD.attempts)
+           OR OLD.state = 'preview' THEN
+            RAISE EXCEPTION 'a % deletion cannot be changed', OLD.state;
+        END IF;
+    ELSIF NOT ((OLD.state, NEW.state) IN (('pending', 'pending'), ('pending', 'sweeping'),
+                                          ('sweeping', 'sweeping'), ('sweeping', 'completed')))
+    THEN
+        RAISE EXCEPTION 'a deletion cannot go from % to %', OLD.state, NEW.state;
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE FUNCTION deleted_sessions_swept_once() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF (NEW.session_id, NEW.device_id, NEW.deletion_id, NEW.deleted_at)
+       IS DISTINCT FROM (OLD.session_id, OLD.device_id, OLD.deletion_id, OLD.deleted_at)
+       OR OLD.swept_at IS NOT NULL THEN
+        RAISE EXCEPTION 'a tombstone cannot be changed';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE FUNCTION deletion_records_unchanged() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION '% rows are never changed', TG_TABLE_NAME;
+END
+$$;
+
 CREATE TRIGGER deletions_stay BEFORE DELETE ON deletions
     FOR EACH ROW EXECUTE FUNCTION deletion_records_stay();
 CREATE TRIGGER deletions_stay_truncate BEFORE TRUNCATE ON deletions
     FOR EACH STATEMENT EXECUTE FUNCTION deletion_records_stay();
+CREATE TRIGGER deletions_forwards BEFORE UPDATE ON deletions
+    FOR EACH ROW EXECUTE FUNCTION deletions_change_forwards_only();
 CREATE TRIGGER deleted_sessions_stay BEFORE DELETE ON deleted_sessions
     FOR EACH ROW EXECUTE FUNCTION deletion_records_stay();
 CREATE TRIGGER deleted_sessions_stay_truncate BEFORE TRUNCATE ON deleted_sessions
     FOR EACH STATEMENT EXECUTE FUNCTION deletion_records_stay();
+CREATE TRIGGER deleted_sessions_swept BEFORE UPDATE ON deleted_sessions
+    FOR EACH ROW EXECUTE FUNCTION deleted_sessions_swept_once();
 CREATE TRIGGER deleted_devices_stay BEFORE DELETE ON deleted_devices
     FOR EACH ROW EXECUTE FUNCTION deletion_records_stay();
 CREATE TRIGGER deleted_devices_stay_truncate BEFORE TRUNCATE ON deleted_devices
     FOR EACH STATEMENT EXECUTE FUNCTION deletion_records_stay();
+CREATE TRIGGER deleted_devices_unchanged BEFORE UPDATE ON deleted_devices
+    FOR EACH ROW EXECUTE FUNCTION deletion_records_unchanged();
 
 -- The key both a registration and a deletion of a session id take, so
 -- that one of them sees the other.

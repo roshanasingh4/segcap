@@ -146,6 +146,8 @@ pub struct SessionsQuery {
     pub to: Option<DateTime<Utc>>,
     /// Only sessions with a signal of this kind.
     pub signal: Option<String>,
+    /// `true`: only sessions whose payable time is below zero.
+    pub below_zero: Option<bool>,
     /// `next_cursor` of the previous page.
     pub cursor: Option<String>,
 }
@@ -188,6 +190,7 @@ pub async fn sessions(
             AND ($4::TIMESTAMPTZ IS NULL OR (started_at, session_id) < ($4, $5))
             AND ($6::TEXT IS NULL
                  OR signals @> jsonb_build_array(jsonb_build_object('kind', $6::TEXT)))
+            AND (NOT $8 OR accepted_hns + adjusted_hns < 0)
           ORDER BY started_at DESC, session_id DESC LIMIT $7"
     ))
     .bind(q.device_id)
@@ -197,6 +200,7 @@ pub async fn sessions(
     .bind(cursor.map(|c| c.1))
     .bind(&q.signal)
     .bind(limit + 1)
+    .bind(q.below_zero.unwrap_or(false))
     .fetch_all(&state.db)
     .await?;
     let more = rows.len() as i64 > limit;
@@ -218,7 +222,12 @@ pub async fn sessions(
 /// One ledger entry.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Entry {
+    /// Grows in commit order over the whole ledger: the cursor of
+    /// `GET /v1/ledger/entries`.
     pub id: i64,
+    pub session_id: Uuid,
+    pub device_id: Uuid,
+    /// The entry's place in its session's history, from 1.
     pub seq: i32,
     pub created_at: DateTime<Utc>,
     /// `assessment`, `adjustment` or `deletion`.
@@ -235,11 +244,16 @@ pub struct Entry {
     pub assessed_through: i32,
     pub actor: Option<String>,
     pub reason: Option<String>,
+    /// What else the entry records. A deletion entry says here whether
+    /// the final assessment ran and what it could not count.
+    pub detail: serde_json::Value,
 }
 
 #[derive(sqlx::FromRow)]
 struct EntryRow {
     id: i64,
+    session_id: Uuid,
+    device_id: Uuid,
     seq: i32,
     created_at: DateTime<Utc>,
     kind: String,
@@ -253,11 +267,18 @@ struct EntryRow {
     assessed_through: i32,
     actor: Option<String>,
     reason: Option<String>,
+    detail: serde_json::Value,
 }
+
+const ENTRY_COLUMNS: &str = "id, session_id, device_id, seq, created_at, kind, rule_version, \
+    rule_key, accepted_delta_hns, rejected_delta, accepted_hns, rejected, adjusted_hns, \
+    assessed_through, actor, reason, detail";
 
 fn entry(r: EntryRow) -> Entry {
     Entry {
         id: r.id,
+        session_id: r.session_id,
+        device_id: r.device_id,
         seq: r.seq,
         created_at: r.created_at,
         kind: r.kind,
@@ -271,6 +292,7 @@ fn entry(r: EntryRow) -> Entry {
         assessed_through: r.assessed_through,
         actor: r.actor,
         reason: r.reason,
+        detail: r.detail,
     }
 }
 
@@ -310,14 +332,11 @@ pub async fn session(
             "no ledger for this session (not assessed yet, or no such session)",
         ));
     };
-    let mut rows: Vec<EntryRow> = sqlx::query_as(
-        "SELECT id, seq, created_at, kind, rule_version, rule_key, accepted_delta_hns,
-                rejected_delta, accepted_hns, rejected, adjusted_hns, assessed_through,
-                actor, reason
-           FROM ledger_entries
+    let mut rows: Vec<EntryRow> = sqlx::query_as(&format!(
+        "SELECT {ENTRY_COLUMNS} FROM ledger_entries
           WHERE session_id = $1 AND ($2::INT IS NULL OR seq < $2)
-          ORDER BY seq DESC LIMIT $3",
-    )
+          ORDER BY seq DESC LIMIT $3"
+    ))
     .bind(id)
     .bind(q.before)
     .bind(limit + 1)
@@ -346,6 +365,8 @@ pub struct DeviceLedger {
     pub pending_seconds: f64,
     /// Sessions showing at least one signal that rejects time.
     pub sessions_with_rejections: i64,
+    /// Sessions whose payable time is below zero.
+    pub sessions_below_zero: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -366,10 +387,10 @@ pub struct DevicesPage {
     pub next_after: Option<Uuid>,
 }
 
-type DeviceRow = (Uuid, Option<String>, i64, i64, i64, i64, i64, i64);
+type DeviceRow = (Uuid, Option<String>, i64, i64, i64, i64, i64, i64, i64);
 
 fn device(r: DeviceRow) -> DeviceLedger {
-    let (device_id, name, sessions, accepted, adjusted, rejected, pending, flagged) = r;
+    let (device_id, name, sessions, accepted, adjusted, rejected, pending, flagged, below) = r;
     DeviceLedger {
         device_id,
         name,
@@ -380,6 +401,7 @@ fn device(r: DeviceRow) -> DeviceLedger {
         rejected_seconds: secs(rejected),
         pending_seconds: secs(pending),
         sessions_with_rejections: flagged,
+        sessions_below_zero: below,
     }
 }
 
@@ -387,7 +409,8 @@ const DEVICE_SUMS: &str = "l.device_id, max(d.name), count(*),
     COALESCE(sum(l.accepted_hns), 0)::bigint, COALESCE(sum(l.adjusted_hns), 0)::bigint,
     COALESCE(sum(l.rejected_hns), 0)::bigint,
     COALESCE(sum(l.pending_hns) FILTER (WHERE l.deleted_at IS NULL), 0)::bigint,
-    count(*) FILTER (WHERE l.rejected_hns > 0)";
+    count(*) FILTER (WHERE l.rejected_hns > 0),
+    count(*) FILTER (WHERE l.accepted_hns + l.adjusted_hns < 0)";
 
 /// `GET /v1/ledger/devices`: every device with a ledger, summed over
 /// its sessions (optionally those started in a range).
@@ -516,22 +539,35 @@ pub async fn device_detail(
     }))
 }
 
+/// A time range for totals must end at least this long ago.
+pub const TOTALS_MARGIN_SECS: i64 = 5;
+
 #[derive(Debug, Deserialize)]
 pub struct TotalsQuery {
-    /// Entries made at or after this.
-    pub from: DateTime<Utc>,
-    /// Entries made before this.
-    pub to: DateTime<Utc>,
+    /// Entries created at or after this, with `to`.
+    pub from: Option<DateTime<Utc>>,
+    /// Entries created before this. At least [`TOTALS_MARGIN_SECS`] in
+    /// the past.
+    pub to: Option<DateTime<Utc>>,
+    /// Instead of a time range: entries with an id above this.
+    pub after_entry: Option<i64>,
+    /// And at most this (default: the newest entry there is).
+    pub through_entry: Option<i64>,
     pub device_id: Option<Uuid>,
 }
 
-/// What the ledger gained in a period: the sum of the entries made in
-/// it. A correction counts in the period it was made, not the one the
-/// session was recorded in, so a period that is over never changes.
+/// What the ledger gained in a range of its entries: the sum of their
+/// deltas.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Totals {
-    pub from: DateTime<Utc>,
-    pub to: DateTime<Utc>,
+    /// The time range asked for, if one was.
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    /// The entries summed are those with an id above `after_entry` and
+    /// up to `through_entry`. Pass `through_entry` as the next call's
+    /// `after_entry` to continue without a gap or an overlap.
+    pub after_entry: i64,
+    pub through_entry: i64,
     pub device_id: Option<Uuid>,
     /// Assessments and adjustments together.
     pub payable_seconds: f64,
@@ -544,22 +580,79 @@ pub struct Totals {
     pub devices: i64,
 }
 
-/// `GET /v1/ledger/totals?from=&to=`.
+/// `GET /v1/ledger/totals`: by entry ids (`after_entry`, optionally
+/// `through_entry`), or by time (`from` and `to`).
+///
+/// Entry ids and times are assigned in commit order (migration 0008),
+/// so a range of ids that ends at an entry that exists is complete for
+/// good. A time range is turned into a range of ids once no append
+/// that began before `to` can still be in flight: `to` must lie a
+/// margin in the past, and the read waits for the append lock.
 pub async fn totals(
     _auth: ViewerAuth,
     State(state): State<AppState>,
     Query(q): Query<TotalsQuery>,
 ) -> ApiResult<Json<Totals>> {
-    if q.to <= q.from {
-        return Err(ApiError::invalid("to must be after from"));
-    }
-    if q.to - q.from > chrono::Duration::days(MAX_TOTALS_DAYS) {
-        return Err(ApiError::invalid(format!(
-            "the range may span at most {MAX_TOTALS_DAYS} days"
-        )));
-    }
-    const RANGE: &str =
-        "e.created_at >= $1 AND e.created_at < $2 AND ($3::UUID IS NULL OR e.device_id = $3)";
+    let mut tx = state.db.begin().await?;
+    let (after, through) = match (q.from, q.to, q.after_entry, q.through_entry) {
+        (Some(from), Some(to), None, None) => {
+            if to <= from {
+                return Err(ApiError::invalid("to must be after from"));
+            }
+            if to - from > chrono::Duration::days(MAX_TOTALS_DAYS) {
+                return Err(ApiError::invalid(format!(
+                    "the range may span at most {MAX_TOTALS_DAYS} days"
+                )));
+            }
+            let settled: bool =
+                sqlx::query_scalar("SELECT $1 <= clock_timestamp() - make_interval(secs => $2)")
+                    .bind(to)
+                    .bind(TOTALS_MARGIN_SECS as f64)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if !settled {
+                return Err(ApiError::invalid(format!(
+                    "to must be at least {TOTALS_MARGIN_SECS} s in the past; for totals up to \
+                     now, ask by entry (after_entry)"
+                )));
+            }
+            // An append stamped before `to` may not have committed yet:
+            // wait for it. Appends that start later are stamped later.
+            sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+                .bind(ledger::ENTRY_LOCK)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT COALESCE((SELECT max(id) FROM ledger_entries WHERE created_at < $1), 0),
+                        COALESCE((SELECT max(id) FROM ledger_entries WHERE created_at < $2), 0)",
+            )
+            .bind(from)
+            .bind(to)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+        (None, None, Some(after), through) => {
+            let newest: i64 =
+                sqlx::query_scalar("SELECT COALESCE(max(id), 0) FROM ledger_entries")
+                    .fetch_one(&mut *tx)
+                    .await?;
+            // Nothing beyond the newest entry: an id that does not
+            // exist yet would make the range grow later.
+            let through = through.map_or(newest, |t| t.min(newest));
+            if after < 0 || through < after {
+                return Err(ApiError::invalid(
+                    "after_entry must be 0 or more and not beyond through_entry or the newest entry",
+                ));
+            }
+            (after, through)
+        }
+        _ => {
+            return Err(ApiError::invalid(
+                "give from and to, or after_entry (and optionally through_entry), not both and not neither",
+            ))
+        }
+    };
+    const RANGE: &str = "e.id > $1 AND e.id <= $2 AND ($3::UUID IS NULL OR e.device_id = $3)";
     let (assessed, adjusted, entries, sessions, devices): (i64, i64, i64, i64, i64) =
         sqlx::query_as(&format!(
             "SELECT COALESCE(sum(accepted_delta_hns) FILTER (WHERE kind = 'assessment'), 0)::bigint,
@@ -567,24 +660,27 @@ pub async fn totals(
                     count(*), count(DISTINCT session_id), count(DISTINCT device_id)
                FROM ledger_entries e WHERE {RANGE}"
         ))
-        .bind(q.from)
-        .bind(q.to)
+        .bind(after)
+        .bind(through)
         .bind(q.device_id)
-        .fetch_one(&state.db)
+        .fetch_one(&mut *tx)
         .await?;
     let by_reason: Vec<(String, i64)> = sqlx::query_as(&format!(
         "SELECT r.key, sum(r.value::bigint)::bigint
            FROM ledger_entries e, jsonb_each_text(e.rejected_delta) r
           WHERE {RANGE} GROUP BY r.key ORDER BY r.key"
     ))
-    .bind(q.from)
-    .bind(q.to)
+    .bind(after)
+    .bind(through)
     .bind(q.device_id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(Json(Totals {
         from: q.from,
         to: q.to,
+        after_entry: after,
+        through_entry: through,
         device_id: q.device_id,
         payable_seconds: secs(assessed + adjusted),
         assessed_seconds: secs(assessed),
@@ -598,17 +694,73 @@ pub async fn totals(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct FeedQuery {
+    /// Entries with an id above this (default 0: from the first).
+    pub after: Option<i64>,
+    /// 1 to 1000, default 200.
+    pub limit: Option<i64>,
+    pub device_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Feed {
+    /// In id order, which is commit order.
+    pub entries: Vec<Entry>,
+    /// Pass as `after` to continue: the last id returned, or the `after`
+    /// that was given when nothing came after it.
+    pub next_after: i64,
+}
+
+/// `GET /v1/ledger/entries`: the ledger as a feed, in commit order. A
+/// reader that keeps passing `next_after` sees every entry exactly once,
+/// however long an append took to commit.
+pub async fn entries(
+    _auth: ViewerAuth,
+    State(state): State<AppState>,
+    Query(q): Query<FeedQuery>,
+) -> ApiResult<Json<Feed>> {
+    let limit = match q.limit {
+        None => 200,
+        Some(n) if (1..=1000).contains(&n) => n,
+        Some(_) => return Err(ApiError::invalid("limit must be between 1 and 1000")),
+    };
+    let after = q.after.unwrap_or(0);
+    let rows: Vec<EntryRow> = sqlx::query_as(&format!(
+        "SELECT {ENTRY_COLUMNS} FROM ledger_entries
+          WHERE id > $1 AND ($2::UUID IS NULL OR device_id = $2)
+          ORDER BY id LIMIT $3"
+    ))
+    .bind(after)
+    .bind(q.device_id)
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await?;
+    let entries: Vec<Entry> = rows.into_iter().map(entry).collect();
+    Ok(Json(Feed {
+        next_after: entries.last().map_or(after, |e| e.id),
+        entries,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdjustRequest {
     /// Seconds to add (or, negative, to take away).
     pub delta_seconds: f64,
     pub actor: String,
     pub reason: String,
+    /// The caller's name for this adjustment, 1 to 128 printable
+    /// characters, unique per session. Sending the same request again
+    /// with the same key adds nothing and answers with the first entry.
+    pub idempotency_key: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AdjustResponse {
     pub entry_id: i64,
+    /// `true`: this key was used before with the same adjustment; the
+    /// entry is the one made then.
+    pub replayed: bool,
     pub ledger: SessionLedger,
 }
 
@@ -620,6 +772,12 @@ pub async fn adjust(
     Json(req): Json<AdjustRequest>,
 ) -> ApiResult<Json<AdjustResponse>> {
     let (actor, reason) = crate::remote_config::check_actor_reason(&req.actor, &req.reason)?;
+    let key = req.idempotency_key.trim();
+    if key.is_empty() || key.chars().count() > 128 || key.chars().any(char::is_control) {
+        return Err(ApiError::invalid(
+            "idempotency_key must be 1 to 128 printable characters",
+        ));
+    }
     let d = req.delta_seconds;
     if !d.is_finite() || d == 0.0 || d.abs() > MAX_ADJUSTMENT_SECS {
         return Err(ApiError::invalid(format!(
@@ -630,9 +788,10 @@ pub async fn adjust(
         delta_hns: (d * 1e7).round() as i64,
         actor,
         reason,
+        idempotency_key: key.to_owned(),
     };
-    let entry_id = match ledger::adjust(&state.db, id, &adj).await {
-        Ok(id) => id,
+    let (entry_id, replayed) = match ledger::adjust(&state.db, id, &adj).await {
+        Ok(done) => done,
         Err(AdjustError::NoLedger) => {
             return Err(ApiError::not_found(
                 "no ledger for this session (not assessed yet, or no such session)",
@@ -642,6 +801,11 @@ pub async fn adjust(
             return Err(ApiError::conflict(
                 "the session was deleted; its ledger is closed",
             ))
+        }
+        Err(AdjustError::KeyReused { entry_id }) => {
+            return Err(ApiError::conflict(format!(
+                "idempotency_key was used for entry {entry_id}, which is another adjustment"
+            )))
         }
         Err(AdjustError::BelowZero { payable_hns }) => {
             return Err(ApiError::invalid(format!(
@@ -659,6 +823,7 @@ pub async fn adjust(
     .await?;
     Ok(Json(AdjustResponse {
         entry_id,
+        replayed,
         ledger: head(row),
     }))
 }

@@ -39,6 +39,8 @@ pub struct Config {
     pub ledger: crate::ledger::LedgerConfig,
     /// Run the deletion worker in this process (`SEGCAP_DELETION_WORKER`).
     pub deletion_worker: bool,
+    /// How long a deletion worker's lease lasts between renewals.
+    pub deletion_lease: Duration,
 }
 
 /// What the storage job may do (`SEGCAP_STORAGE_JOB`).
@@ -651,6 +653,7 @@ impl Config {
                 Some("off") => false,
                 Some(other) => bail!("SEGCAP_DELETION_WORKER must be on or off, got {other:?}"),
             },
+            deletion_lease: crate::deletion::LEASE,
             database_url: req("DATABASE_URL")?,
             s3: S3Config {
                 endpoint: opt("S3_ENDPOINT"),

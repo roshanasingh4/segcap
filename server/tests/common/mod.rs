@@ -12,6 +12,20 @@ use std::time::Duration;
 
 pub const MIB: u64 = 1024 * 1024;
 
+/// Enroll a device and make the enrollment a month old. The ledger
+/// rejects time from before the device was enrolled; tests that record
+/// sessions which began minutes or hours ago therefore need a device
+/// that existed then, as a real one would have.
+pub async fn enroll_earlier(srv: &TestServer, name: &str) -> (uuid::Uuid, String) {
+    let (id, token) = srv.enroll(name).await;
+    sqlx::query("UPDATE devices SET created_at = now() - interval '30 days' WHERE id = $1")
+        .bind(id)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    (id, token)
+}
+
 pub struct Api {
     pub http: reqwest::Client,
     pub base: String,

@@ -5,18 +5,24 @@
 //! worker takes it under a lease and works through it in steps that can
 //! each be repeated, so a worker that dies is simply replaced:
 //!
-//! 1. Rows. Per session, in one transaction and under the session lock:
-//!    a tombstone, a `deletion` entry in the ledger (entries stay; the
-//!    session's ledger is closed), then the session row and with it its
-//!    segments, events and facts. From the commit on, nothing for the
+//! 1. Rows. Per session: a last assessment of whatever is final, so
+//!    that time the ledger had not got to yet is not lost with the
+//!    recording. Then, in one transaction and under the session lock:
+//!    a tombstone, the session row and with it its segments, events and
+//!    facts, and a `deletion` entry in the ledger (entries stay; the
+//!    session's ledger is closed). From the commit on, nothing for the
 //!    session is accepted: registering its id again is refused by a
 //!    database trigger, uploads by the tombstone.
 //! 2. First sweep: every object under the session's two key prefixes is
 //!    deleted and its multipart uploads are aborted.
-//! 3. Last sweep, after the presigned URL lifetime plus a margin: a URL
-//!    issued before step 1 can write until it expires, and a verifier
-//!    that was mid-copy can leave a copy. Then the tombstone is marked
-//!    swept and the deletion completed.
+//! 3. Last sweep, after [`sweep_wait`]: a URL issued before step 1 can
+//!    write until it expires, and a verifier that was mid-copy can
+//!    leave a copy. Then the tombstone is marked swept and the deletion
+//!    completed.
+//!
+//! The worker renews its lease as it goes and stops when it finds the
+//! lease is no longer its own. Should two workers be at one deletion
+//! all the same, each object is still counted once (`deletion_objects`).
 //!
 //! Until a tombstone is swept the storage job leaves the session's keys
 //! alone: the objects are neither counted as unexplained nor do they
@@ -31,10 +37,21 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-/// How long a worker may hold a deletion before another takes it over.
+/// How long a worker may hold a deletion without renewing its lease
+/// before another takes it over (`Config::deletion_lease`).
 pub const LEASE: Duration = Duration::from_secs(600);
-/// Added to the presigned URL lifetime before the last sweep.
-pub const SWEEP_MARGIN: Duration = Duration::from_secs(120);
+/// Allowance for clocks, on top of what [`sweep_wait`] derives.
+pub const SWEEP_MARGIN: Duration = Duration::from_secs(60);
+/// How often the rows step assesses a session again because more of it
+/// became final in the meantime, before it deletes regardless.
+pub const FINAL_ASSESSMENTS: u32 = 3;
+
+/// How long after the rows are gone the last sweep runs. A request
+/// that was let in just before can still hand out a presigned URL
+/// until its deadline, and that URL works for its lifetime.
+pub fn sweep_wait(config: &crate::config::Config) -> Duration {
+    config.limits.request_timeout + config.presign_ttl + SWEEP_MARGIN
+}
 /// How often an idle worker looks for work.
 pub const POLL: Duration = Duration::from_secs(2);
 /// A failed step is tried again after this long.
@@ -70,6 +87,10 @@ pub struct Found {
     /// What the ledger holds for the sessions. It stays.
     pub ledger_payable_seconds: f64,
     pub ledger_entries: i64,
+    /// Time uploaded that is not final (not verified yet, or behind a
+    /// gap). It was never assessed and goes with the recording: the
+    /// ledger will hold nothing for it.
+    pub not_final_seconds: f64,
 }
 
 /// What a deletion removed so far.
@@ -114,6 +135,18 @@ pub async fn find(db: &sqlx::PgPool, session: Option<Uuid>, device: Uuid) -> sql
     .bind(device)
     .fetch_one(db)
     .await?;
+    let not_final: i64 = sqlx::query_scalar(&format!(
+        "SELECT COALESCE(sum(COALESCE(g.duration_hns, (g.info->>'duration_hns')::bigint, 0)),
+                         0)::bigint
+           FROM segments g JOIN sessions s ON s.id = g.session_id
+          WHERE ({WHICH})
+            AND (g.state IN ('pending', 'uploaded')
+                 OR (g.state = 'verified' AND g.idx >= s.final_through))"
+    ))
+    .bind(session)
+    .bind(device)
+    .fetch_one(db)
+    .await?;
     Ok(Found {
         sessions,
         segments,
@@ -121,6 +154,7 @@ pub async fn find(db: &sqlx::PgPool, session: Option<Uuid>, device: Uuid) -> sql
         uploads_in_progress,
         ledger_payable_seconds: (payable as f64 / 1e4).round() / 1e3,
         ledger_entries: entries,
+        not_final_seconds: (not_final as f64 / 1e4).round() / 1e3,
     })
 }
 
@@ -137,7 +171,7 @@ pub struct Request {
 
 /// Record a request. A dry run is recorded as a `preview` and nothing
 /// else happens; anything else is `pending` until a worker takes it.
-pub async fn record(db: &sqlx::PgPool, r: &Request) -> sqlx::Result<i64> {
+pub async fn record<'e>(db: impl sqlx::PgExecutor<'e>, r: &Request) -> sqlx::Result<i64> {
     sqlx::query_scalar(
         "INSERT INTO deletions (scope, session_id, device_id, actor, reason, dry_run, state, found)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
@@ -166,7 +200,14 @@ struct Job {
     lease_token: Uuid,
 }
 
-async fn claim(db: &sqlx::PgPool) -> sqlx::Result<Option<Job>> {
+/// A deletion a worker holds.
+#[derive(Debug, Clone, Copy)]
+pub struct Held {
+    pub id: i64,
+    pub token: Uuid,
+}
+
+async fn claim_job(state: &AppState) -> sqlx::Result<Option<Job>> {
     sqlx::query_as(
         "UPDATE deletions
             SET lease_until = now() + make_interval(secs => $2), lease_token = $1,
@@ -179,13 +220,53 @@ async fn claim(db: &sqlx::PgPool) -> sqlx::Result<Option<Job>> {
       RETURNING id, scope, session_id, device_id, actor, reason, state, lease_token",
     )
     .bind(Uuid::new_v4())
-    .bind(LEASE.as_secs_f64())
-    .fetch_optional(db)
+    .bind(state.config.deletion_lease.as_secs_f64())
+    .fetch_optional(&state.db)
     .await
 }
 
+/// Take the next due deletion under a lease, without working on it.
+pub async fn claim(state: &AppState) -> sqlx::Result<Option<Held>> {
+    Ok(claim_job(state).await?.map(|j| Held {
+        id: j.id,
+        token: j.lease_token,
+    }))
+}
+
+/// Extend a lease. `false`: it is no longer this worker's (it ran out
+/// and another worker took the deletion), and this worker must stop.
+pub async fn renew(state: &AppState, held: &Held) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE deletions SET lease_until = now() + make_interval(secs => $3)
+          WHERE id = $1 AND lease_token = $2",
+    )
+    .bind(held.id)
+    .bind(held.token)
+    .bind(state.config.deletion_lease.as_secs_f64())
+    .execute(&state.db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Renew `held` (if the step runs under a lease at all) or fail.
+async fn keep(state: &AppState, held: Option<&Held>) -> anyhow::Result<()> {
+    if let Some(h) = held {
+        if !renew(state, h).await? {
+            anyhow::bail!(
+                "the lease on deletion {} was lost; another worker has it",
+                h.id
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Add to a deletion's `removed` counts.
-async fn add_removed(db: &sqlx::PgPool, id: i64, add: &Removed) -> sqlx::Result<()> {
+async fn add_removed<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    id: i64,
+    add: &Removed,
+) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE deletions SET removed = jsonb_build_object(
                 'sessions', COALESCE((removed->>'sessions')::bigint, 0) + $2,
@@ -208,9 +289,28 @@ async fn add_removed(db: &sqlx::PgPool, id: i64, add: &Removed) -> sqlx::Result<
     Ok(())
 }
 
+/// How the last assessment before a deletion went, for the ledger entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Final {
+    /// Everything that was final is in the ledger.
+    Done,
+    /// The assessment failed; the deletion went ahead without it.
+    Failed,
+    /// Do not check (the caller decides).
+    Unchecked,
+}
+
+enum Rows {
+    Deleted,
+    NotThere,
+    /// More of the session is final than the ledger has assessed.
+    Unassessed,
+}
+
 /// Remove one session's rows, leaving a tombstone and closing its
 /// ledger. One transaction. `false`: the session was not there (any
-/// more), nothing changed.
+/// more), nothing changed. Whatever is final and not assessed yet is
+/// not assessed by this; [`rows_step`] sees to that first.
 pub async fn delete_session_rows(
     db: &sqlx::PgPool,
     deletion: i64,
@@ -218,6 +318,20 @@ pub async fn delete_session_rows(
     actor: &str,
     reason: &str,
 ) -> sqlx::Result<bool> {
+    Ok(matches!(
+        delete_rows(db, deletion, session, actor, reason, Final::Unchecked).await?,
+        Rows::Deleted
+    ))
+}
+
+async fn delete_rows(
+    db: &sqlx::PgPool,
+    deletion: i64,
+    session: Uuid,
+    actor: &str,
+    reason: &str,
+    assessed: Final,
+) -> sqlx::Result<Rows> {
     let mut tx = db.begin().await?;
     // The lock a registration of this id takes too (migration 0010).
     sqlx::query("SELECT pg_advisory_xact_lock(session_deletion_key($1))")
@@ -225,30 +339,15 @@ pub async fn delete_session_rows(
         .execute(&mut *tx)
         .await?;
     // Session row first, as everywhere.
-    let row: Option<(Uuid, DateTime<Utc>)> =
-        sqlx::query_as("SELECT device_id, started_at FROM sessions WHERE id = $1 FOR UPDATE")
-            .bind(session)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((device, started_at)) = row else {
-        return Ok(false);
-    };
-    let segments: i64 = sqlx::query_scalar("SELECT count(*) FROM segments WHERE session_id = $1")
-        .bind(session)
-        .fetch_one(&mut *tx)
-        .await?;
-    sqlx::query(
-        "INSERT INTO deleted_sessions (session_id, device_id, deletion_id) VALUES ($1, $2, $3)",
+    let row: Option<(Uuid, DateTime<Utc>, i32)> = sqlx::query_as(
+        "SELECT device_id, started_at, final_through FROM sessions WHERE id = $1 FOR UPDATE",
     )
     .bind(session)
-    .bind(device)
-    .bind(deletion)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-
-    // The ledger keeps its entries and its numbers. It gains one entry
-    // that says the session was deleted, by whom and why; what it showed
-    // of the recording (signal spans, application names) goes.
+    let Some((device, started_at, final_through)) = row else {
+        return Ok(Rows::NotThere);
+    };
     sqlx::query(
         "INSERT INTO ledger_sessions (session_id, device_id, started_at) VALUES ($1, $2, $3)
          ON CONFLICT (session_id) DO NOTHING",
@@ -258,31 +357,38 @@ pub async fn delete_session_rows(
     .bind(started_at)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
-        "WITH h AS (SELECT * FROM ledger_sessions WHERE session_id = $1 FOR UPDATE)
-         INSERT INTO ledger_entries
-                (session_id, device_id, seq, kind, rule_version, rule_key,
-                 accepted_delta_hns, accepted_hns, rejected, adjusted_hns,
-                 assessed_through, actor, reason, detail)
-         SELECT h.session_id, h.device_id, h.entries + 1, 'deletion', $2, h.rule_key,
-                0, h.accepted_hns, h.rejected, h.adjusted_hns, h.assessed_through, $3, $4,
-                jsonb_build_object('deletion_id', $5::bigint)
-           FROM h WHERE h.deleted_at IS NULL",
+    let (through, closed): (i32, bool) = sqlx::query_as(
+        "SELECT assessed_through, deleted_at IS NOT NULL FROM ledger_sessions
+          WHERE session_id = $1 FOR UPDATE",
     )
     .bind(session)
-    .bind(crate::ledger::rules::RULE_VERSION)
-    .bind(actor)
-    .bind(reason)
-    .bind(deletion)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
+    .await?;
+    let behind = i64::from((final_through - through).max(0));
+    if assessed == Final::Done && behind > 0 && !closed {
+        return Ok(Rows::Unassessed);
+    }
+    let segments: i64 = sqlx::query_scalar("SELECT count(*) FROM segments WHERE session_id = $1")
+        .bind(session)
+        .fetch_one(&mut *tx)
+        .await?;
+    let not_final: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(COALESCE(duration_hns, (info->>'duration_hns')::bigint, 0)),
+                         0)::bigint
+           FROM segments
+          WHERE session_id = $1
+            AND (state IN ('pending', 'uploaded') OR (state = 'verified' AND idx >= $2))",
+    )
+    .bind(session)
+    .bind(final_through)
+    .fetch_one(&mut *tx)
     .await?;
     sqlx::query(
-        "UPDATE ledger_sessions
-            SET deleted_at = now(), signals = '[]'::jsonb, pending_hns = 0,
-                entries = entries + 1, updated_at = now()
-          WHERE session_id = $1 AND deleted_at IS NULL",
+        "INSERT INTO deleted_sessions (session_id, device_id, deletion_id) VALUES ($1, $2, $3)",
     )
     .bind(session)
+    .bind(device)
+    .bind(deletion)
     .execute(&mut *tx)
     .await?;
     sqlx::query("DELETE FROM ledger_dirty WHERE session_id = $1")
@@ -308,13 +414,94 @@ pub async fn delete_session_rows(
     .bind(segments)
     .execute(&mut *tx)
     .await?;
+    // The ledger keeps its entries and its numbers. It gains one entry
+    // that says the session was deleted, by whom and why, and what of
+    // the recording never reached the ledger; what it showed of the
+    // recording (signal spans, application names) goes. The entry is
+    // the last statement: it is stamped under a lock every other append
+    // waits for (migration 0008).
+    sqlx::query(
+        "UPDATE ledger_sessions
+            SET deleted_at = now(), signals = '[]'::jsonb, pending_hns = 0,
+                entries = entries + 1, updated_at = now()
+          WHERE session_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(session)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO ledger_entries
+                (session_id, device_id, seq, kind, rule_version, rule_key,
+                 accepted_delta_hns, accepted_hns, rejected, adjusted_hns,
+                 assessed_through, actor, reason, detail)
+         SELECT h.session_id, h.device_id, h.entries, 'deletion', $2, h.rule_key,
+                0, h.accepted_hns, h.rejected, h.adjusted_hns, h.assessed_through, $3, $4,
+                jsonb_build_object('deletion_id', $5::bigint,
+                                   'final_assessment', $6::text,
+                                   'final_segments_not_assessed', $7::bigint,
+                                   'not_final_seconds', $8::float8)
+           FROM ledger_sessions h WHERE h.session_id = $1 AND NOT $9",
+    )
+    .bind(session)
+    .bind(crate::ledger::rules::RULE_VERSION)
+    .bind(actor)
+    .bind(reason)
+    .bind(deletion)
+    .bind(match assessed {
+        Final::Done => "done",
+        Final::Failed => "failed",
+        Final::Unchecked => "not_run",
+    })
+    .bind(behind)
+    .bind((not_final as f64 / 1e4).round() / 1e3)
+    .bind(closed)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(Rows::Deleted)
+}
+
+/// Assess what is final of `session`, then remove its rows.
+async fn delete_session(
+    state: &AppState,
+    deletion: i64,
+    session: Uuid,
+    actor: &str,
+    reason: &str,
+) -> anyhow::Result<()> {
+    let mut assessed = Final::Done;
+    for attempt in 0.. {
+        if assessed == Final::Done {
+            if let Err(e) = crate::ledger::assess_finally(state, session).await {
+                // A deletion someone asked for is not held up by the
+                // ledger: it goes ahead, and the entry says so.
+                tracing::warn!(%session, deletion, error = %format!("{e:#}"),
+                    "the last assessment before a deletion failed; deleting without it");
+                assessed = Final::Failed;
+            }
+        }
+        // The device may still be uploading: after a few rounds the
+        // rest is deleted unassessed, and the entry says how much.
+        let how = if attempt + 1 >= FINAL_ASSESSMENTS && assessed == Final::Done {
+            Final::Unchecked
+        } else {
+            assessed
+        };
+        match delete_rows(&state.db, deletion, session, actor, reason, how).await? {
+            Rows::Unassessed => continue,
+            Rows::Deleted | Rows::NotThere => break,
+        }
+    }
+    Ok(())
 }
 
 /// Step 1: the rows. For a device: lock the device out, then its
 /// sessions one by one, then the device itself.
 pub async fn rows_step(state: &AppState, id: i64) -> anyhow::Result<()> {
+    rows(state, id, None).await
+}
+
+async fn rows(state: &AppState, id: i64, held: Option<&Held>) -> anyhow::Result<()> {
     let db = &state.db;
     let (scope, session, device, actor, reason): (String, Option<Uuid>, Uuid, String, String) =
         sqlx::query_as(
@@ -325,7 +512,7 @@ pub async fn rows_step(state: &AppState, id: i64) -> anyhow::Result<()> {
         .await?;
     if scope == "session" {
         let session = session.expect("checked by the table");
-        delete_session_rows(db, id, session, &actor, &reason).await?;
+        delete_session(state, id, session, &actor, &reason).await?;
     } else {
         // The device's token stops working first: no new session and no
         // new upload starts while its sessions go.
@@ -351,6 +538,7 @@ pub async fn rows_step(state: &AppState, id: i64) -> anyhow::Result<()> {
             // still register a session: look until there are none, and
             // remove the device only then.
             loop {
+                keep(state, held).await?;
                 let next: Option<Uuid> = sqlx::query_scalar(
                     "SELECT id FROM sessions WHERE device_id = $1 ORDER BY id LIMIT 1",
                 )
@@ -358,7 +546,7 @@ pub async fn rows_step(state: &AppState, id: i64) -> anyhow::Result<()> {
                 .fetch_optional(db)
                 .await?;
                 let Some(session) = next else { break };
-                delete_session_rows(db, id, session, &actor, &reason).await?;
+                delete_session(state, id, session, &actor, &reason).await?;
             }
             let mut tx = db.begin().await?;
             let gone = sqlx::query(
@@ -376,16 +564,9 @@ pub async fn rows_step(state: &AppState, id: i64) -> anyhow::Result<()> {
             if left > 0 {
                 continue;
             }
-            // The device's own configuration goes; the trail of who set
-            // what stays.
-            sqlx::query("DELETE FROM remote_config WHERE device_id = $1")
-                .bind(device)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
             if gone.rows_affected() == 1 {
                 add_removed(
-                    db,
+                    &mut *tx,
                     id,
                     &Removed {
                         device: true,
@@ -394,10 +575,19 @@ pub async fn rows_step(state: &AppState, id: i64) -> anyhow::Result<()> {
                 )
                 .await?;
             }
+            tx.commit().await?;
+            // The device's own configuration is cleared like any other
+            // change of it: the row stays, empty, and the trail says who
+            // cleared it and why.
+            crate::remote_config::clear_for_deleted_device(db, device, &actor, id)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("clearing the device's configuration: {}", e.message)
+                })?;
             break;
         }
     }
-    let wait = state.config.presign_ttl + SWEEP_MARGIN;
+    let wait = sweep_wait(&state.config);
     sqlx::query(
         "UPDATE deletions
             SET state = 'sweeping', rows_deleted_at = now(),
@@ -411,10 +601,54 @@ pub async fn rows_step(state: &AppState, id: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Count what is about to be removed, each object once whoever comes
+/// by, and add it to the deletion's `removed` in the same transaction.
+async fn count_once(
+    db: &sqlx::PgPool,
+    id: i64,
+    keys: &[String],
+    versions: &[String],
+    bytes: &[i64],
+    multipart: bool,
+) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    let (n, sum): (i64, i64) = sqlx::query_as(
+        "WITH new AS (
+             INSERT INTO deletion_objects (deletion_id, object_key, version, bytes)
+             SELECT $1, * FROM unnest($2::TEXT[], $3::TEXT[], $4::BIGINT[])
+             ON CONFLICT DO NOTHING RETURNING bytes)
+         SELECT count(*), COALESCE(sum(bytes), 0)::bigint FROM new",
+    )
+    .bind(id)
+    .bind(keys)
+    .bind(versions)
+    .bind(bytes)
+    .fetch_one(&mut *tx)
+    .await?;
+    let add = if multipart {
+        Removed {
+            multipart_uploads: n,
+            ..Removed::default()
+        }
+    } else {
+        Removed {
+            objects: n,
+            bytes: sum,
+            ..Removed::default()
+        }
+    };
+    add_removed(&mut *tx, id, &add).await?;
+    tx.commit().await
+}
+
 /// Delete every object under the session's keys and abort its multipart
 /// uploads.
-async fn sweep_session(state: &AppState, session: Uuid) -> anyhow::Result<Removed> {
-    let mut removed = Removed::default();
+async fn sweep_session(
+    state: &AppState,
+    id: i64,
+    session: Uuid,
+    held: Option<&Held>,
+) -> anyhow::Result<()> {
     for root in [UPLOADS_PREFIX, VERIFIED_PREFIX] {
         let prefix = format!("{root}{session}/");
         // Deleting changes the listing: start over until a listing is
@@ -424,10 +658,16 @@ async fn sweep_session(state: &AppState, session: Uuid) -> anyhow::Result<Remove
             if objects.is_empty() {
                 break;
             }
+            keep(state, held).await?;
+            let keys: Vec<String> = objects.iter().map(|o| o.key.clone()).collect();
+            let versions: Vec<String> = objects
+                .iter()
+                .map(|o| o.last_modified.map(|t| t.to_rfc3339()).unwrap_or_default())
+                .collect();
+            let bytes: Vec<i64> = objects.iter().map(|o| o.size as i64).collect();
+            count_once(&state.db, id, &keys, &versions, &bytes, false).await?;
             for o in objects {
                 state.storage.try_delete(&o.key).await?;
-                removed.objects += 1;
-                removed.bytes += o.size as i64;
             }
         }
     }
@@ -438,25 +678,45 @@ async fn sweep_session(state: &AppState, session: Uuid) -> anyhow::Result<Remove
             .storage
             .list_multipart_uploads(&prefix, marker)
             .await?;
+        if !uploads.is_empty() {
+            keep(state, held).await?;
+            let keys: Vec<String> = uploads.iter().map(|u| u.key.clone()).collect();
+            let versions: Vec<String> = uploads
+                .iter()
+                .map(|u| format!("upload:{}", u.upload_id))
+                .collect();
+            let bytes = vec![0i64; uploads.len()];
+            count_once(&state.db, id, &keys, &versions, &bytes, true).await?;
+        }
         for u in uploads {
             state
                 .storage
                 .try_abort_multipart(&u.key, &u.upload_id)
                 .await?;
-            removed.multipart_uploads += 1;
         }
         match next {
             Some(n) => marker = Some(n),
             None => break,
         }
     }
-    Ok(removed)
+    Ok(())
 }
 
 /// Steps 2 and 3: sweep the objects of every session the deletion
 /// removed. With `last`, the tombstones are marked swept and the
 /// deletion completed.
 pub async fn sweep_step(state: &AppState, id: i64, last: bool) -> anyhow::Result<()> {
+    sweep(state, id, last, None).await
+}
+
+/// The same sweep under a lease the caller holds (see [`claim`]): the
+/// lease is renewed as the sweep goes, and the sweep stops, before it
+/// deletes anything more, once the lease is someone else's.
+pub async fn sweep_step_held(state: &AppState, held: &Held, last: bool) -> anyhow::Result<()> {
+    sweep(state, held.id, last, Some(held)).await
+}
+
+async fn sweep(state: &AppState, id: i64, last: bool, held: Option<&Held>) -> anyhow::Result<()> {
     let db = &state.db;
     let mut after = Uuid::nil();
     loop {
@@ -472,41 +732,58 @@ pub async fn sweep_step(state: &AppState, id: i64, last: bool) -> anyhow::Result
         let Some(&end) = sessions.last() else { break };
         after = end;
         for session in sessions {
-            let removed = sweep_session(state, session).await?;
-            add_removed(db, id, &removed).await?;
+            keep(state, held).await?;
+            sweep_session(state, id, session, held).await?;
             if last {
-                sqlx::query("UPDATE deleted_sessions SET swept_at = now() WHERE session_id = $1")
-                    .bind(session)
-                    .execute(db)
-                    .await?;
+                sqlx::query(
+                    "UPDATE deleted_sessions SET swept_at = now()
+                      WHERE session_id = $1 AND swept_at IS NULL",
+                )
+                .bind(session)
+                .execute(db)
+                .await?;
             }
         }
     }
     if last {
-        sqlx::query(
+        let mut tx = db.begin().await?;
+        let done = sqlx::query(
             "UPDATE deletions SET state = 'completed', completed_at = now(), last_error = NULL
               WHERE id = $1 AND state = 'sweeping'",
         )
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+        if done.rows_affected() == 1 {
+            // The counting is over; the work table is not part of the
+            // record.
+            sqlx::query("DELETE FROM deletion_objects WHERE deletion_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
     }
     Ok(())
 }
 
 async fn work(state: &AppState, job: &Job) -> anyhow::Result<()> {
+    let held = Held {
+        id: job.id,
+        token: job.lease_token,
+    };
     if job.state == "pending" {
-        rows_step(state, job.id).await?;
+        rows(state, job.id, Some(&held)).await?;
         // The first sweep, at once: most of the data goes now.
-        sweep_step(state, job.id, false).await
+        sweep(state, job.id, false, Some(&held)).await
     } else {
-        sweep_step(state, job.id, true).await
+        sweep(state, job.id, true, Some(&held)).await
     }
 }
 
 /// Take one due deletion and do its next step. `false`: none was due.
 pub async fn run_one(state: &AppState) -> anyhow::Result<bool> {
-    let Some(job) = claim(&state.db).await? else {
+    let Some(job) = claim_job(state).await? else {
         return Ok(false);
     };
     let result = work(state, &job).await;
@@ -521,6 +798,8 @@ pub async fn run_one(state: &AppState) -> anyhow::Result<bool> {
             device = %job.device_id, actor = %job.actor, reason = %job.reason,
             step = %job.state, "deletion step done");
     }
+    // Only the holder lets go: a worker that lost its lease leaves the
+    // row to whoever has it now.
     sqlx::query(
         "UPDATE deletions
             SET lease_until = NULL, lease_token = NULL,
@@ -552,20 +831,27 @@ pub fn spawn(state: &AppState, shutdown: CancellationToken) -> Option<JoinHandle
         return None;
     }
     let state = state.clone();
-    Some(tokio::spawn(async move {
-        loop {
-            if shutdown.is_cancelled() {
-                return;
-            }
-            match run_one(&state).await {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(e) => tracing::warn!(error = %format!("{e:#}"), "deletion worker"),
-            }
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(POLL) => {}
-            }
+    Some(crate::supervised(
+        "deletion worker",
+        shutdown,
+        POLL,
+        move |shutdown| work_loop(state.clone(), shutdown),
+    ))
+}
+
+async fn work_loop(state: AppState, shutdown: CancellationToken) {
+    loop {
+        if shutdown.is_cancelled() {
+            return;
         }
-    }))
+        match run_one(&state).await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), "deletion worker"),
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(POLL) => {}
+        }
+    }
 }

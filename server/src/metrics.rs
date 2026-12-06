@@ -96,6 +96,9 @@ pub struct Metrics {
     config_refusals: Mutex<BTreeMap<&'static str, u64>>,
     ledger_entries: AtomicU64,
     ledger_unchanged: AtomicU64,
+    ledger_chunk_bytes_max: AtomicU64,
+    ledger_cache: Mutex<Option<(std::time::Instant, LedgerReading)>>,
+    ledger_spans_held_max: AtomicU64,
 }
 
 impl Metrics {
@@ -176,6 +179,33 @@ impl Metrics {
             &self.ledger_unchanged
         };
         c.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Forget the cached ledger totals: the next scrape reads them
+    /// afresh (tests, which cannot wait for the cache to age).
+    pub fn forget_ledger_totals(&self) {
+        *self.ledger_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// An assessment read one chunk of facts of this many bytes.
+    pub fn ledger_chunk(&self, bytes: usize) {
+        self.ledger_chunk_bytes_max
+            .fetch_max(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// The rules held this many spans between two chunks.
+    pub fn ledger_spans_held(&self, spans: usize) {
+        self.ledger_spans_held_max
+            .fetch_max(spans as u64, Ordering::Relaxed);
+    }
+
+    /// The largest chunk of facts an assessment read in this process,
+    /// in bytes, and the most spans the rules held between chunks.
+    pub fn ledger_peaks(&self) -> (u64, u64) {
+        (
+            self.ledger_chunk_bytes_max.load(Ordering::Relaxed),
+            self.ledger_spans_held_max.load(Ordering::Relaxed),
+        )
     }
 
     /// A run of the storage job ended in this process.
@@ -422,35 +452,102 @@ pub async fn render(state: &AppState) -> sqlx::Result<String> {
     Ok(out)
 }
 
-/// The ledger's totals. Labels come from closed sets
-/// ([`crate::ledger::rules::REASONS`] and `SIGNAL_KINDS`).
-async fn ledger(state: &AppState, out: &mut String) -> sqlx::Result<()> {
-    use crate::ledger::rules::{REASONS, SIGNAL_KINDS};
-    let m = &state.metrics;
-    let (accepted, adjusted, rejected, pending, sessions): (i64, i64, i64, i64, i64) =
-        sqlx::query_as(
-            "SELECT COALESCE(sum(accepted_hns), 0)::bigint, COALESCE(sum(adjusted_hns), 0)::bigint,
-                    COALESCE(sum(rejected_hns), 0)::bigint,
-                    COALESCE(sum(pending_hns) FILTER (WHERE deleted_at IS NULL), 0)::bigint,
-                    count(*)
-               FROM ledger_sessions",
-        )
-        .fetch_one(&state.db)
-        .await?;
+/// How long `/metrics` reuses one reading of the ledger's totals. The
+/// reading adds up `ledger_sessions`, so it is not taken per scrape.
+pub const LEDGER_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// One reading of the ledger's totals.
+#[derive(Debug, Clone, Default)]
+pub struct LedgerReading {
+    accepted: i64,
+    adjusted: i64,
+    rejected: i64,
+    pending: i64,
+    sessions: i64,
+    below_zero: i64,
+    by_reason: Vec<(String, i64)>,
+    by_signal: Vec<(String, i64)>,
+}
+
+async fn read_ledger(db: &sqlx::PgPool) -> sqlx::Result<LedgerReading> {
+    let (accepted, adjusted, rejected, pending, sessions, below_zero): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(
+        "SELECT COALESCE(sum(accepted_hns), 0)::bigint, COALESCE(sum(adjusted_hns), 0)::bigint,
+                COALESCE(sum(rejected_hns), 0)::bigint,
+                COALESCE(sum(pending_hns) FILTER (WHERE deleted_at IS NULL), 0)::bigint,
+                count(*), count(*) FILTER (WHERE accepted_hns + adjusted_hns < 0)
+           FROM ledger_sessions",
+    )
+    .fetch_one(db)
+    .await?;
     let by_reason: Vec<(String, i64)> = sqlx::query_as(
         "SELECT r.key, sum(r.value::bigint)::bigint
            FROM ledger_sessions l, jsonb_each_text(l.rejected) r GROUP BY r.key",
     )
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await?;
     let by_signal: Vec<(String, i64)> = sqlx::query_as(
         "SELECT g->>'kind', count(*)
            FROM ledger_sessions l, jsonb_array_elements(l.signals) g GROUP BY 1",
     )
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await?;
+    Ok(LedgerReading {
+        accepted,
+        adjusted,
+        rejected,
+        pending,
+        sessions,
+        below_zero,
+        by_reason,
+        by_signal,
+    })
+}
+
+/// The ledger's totals. Labels come from closed sets
+/// ([`crate::ledger::rules::REASONS`] and `SIGNAL_KINDS`). The totals
+/// are read at most every [`LEDGER_TTL`]; the queue figures, which a
+/// small table and an index answer, on every scrape.
+async fn ledger(state: &AppState, out: &mut String) -> sqlx::Result<()> {
+    use crate::ledger::rules::{REASONS, SIGNAL_KINDS};
+    let m = &state.metrics;
+    let cached = {
+        let c = m.ledger_cache.lock().unwrap_or_else(|p| p.into_inner());
+        c.as_ref()
+            .filter(|(at, _)| at.elapsed() < LEDGER_TTL)
+            .map(|(_, r)| r.clone())
+    };
+    let r = match cached {
+        Some(r) => r,
+        None => {
+            let r = read_ledger(&state.db).await?;
+            *m.ledger_cache.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some((std::time::Instant::now(), r.clone()));
+            r
+        }
+    };
+    let LedgerReading {
+        accepted,
+        adjusted,
+        rejected,
+        pending,
+        sessions,
+        below_zero,
+        by_reason,
+        by_signal,
+    } = r;
+    // Bounded: the catch-up walk stops queueing at
+    // `ledger::CATCHUP_QUEUE_MAX`, and the oldest is first in an index.
     let (queued, oldest): (i64, Option<f64>) = sqlx::query_as(
-        "SELECT count(*), EXTRACT(EPOCH FROM now() - min(not_before))::float8 FROM ledger_dirty",
+        "SELECT (SELECT count(*) FROM (SELECT 1 FROM ledger_dirty LIMIT 100000) q),
+                EXTRACT(EPOCH FROM now() - (SELECT not_before FROM ledger_dirty
+                                             ORDER BY not_before LIMIT 1))::float8",
     )
     .fetch_one(&state.db)
     .await?;
@@ -466,6 +563,9 @@ async fn ledger(state: &AppState, out: &mut String) -> sqlx::Result<()> {
          # HELP segcap_ledger_sessions Sessions with a ledger.\n\
          # TYPE segcap_ledger_sessions gauge\n\
          segcap_ledger_sessions {sessions}\n\
+         # HELP segcap_ledger_sessions_below_zero Sessions whose accepted time plus adjustments is below zero.\n\
+         # TYPE segcap_ledger_sessions_below_zero gauge\n\
+         segcap_ledger_sessions_below_zero {below_zero}\n\
          # HELP segcap_ledger_rejected_seconds Rejected time, by reason.\n\
          # TYPE segcap_ledger_rejected_seconds gauge",
         secs(accepted),

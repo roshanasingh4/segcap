@@ -157,8 +157,18 @@ pub async fn request(
             ))
         }
     };
+    // One open deletion per target, however many ask at once: requests
+    // about one device go one after the other from here to the commit.
+    // (The table's unique indexes say the same for whatever else may
+    // insert.)
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('segcap-deletion-request:' || $1, 0))",
+    )
+    .bind(device.to_string())
+    .execute(&mut *tx)
+    .await?;
     if !req.dry_run {
-        // One open deletion per target.
         let open: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM deletions
               WHERE state IN ('pending', 'sweeping') AND device_id = $2
@@ -166,7 +176,7 @@ pub async fn request(
         )
         .bind(session)
         .bind(device)
-        .fetch_optional(db)
+        .fetch_optional(&mut *tx)
         .await?;
         if let Some(id) = open {
             return Err(ApiError::conflict(format!(
@@ -176,7 +186,7 @@ pub async fn request(
     }
     let found = deletion::find(db, session, device).await?;
     let id = deletion::record(
-        db,
+        &mut *tx,
         &Request {
             scope: req.scope,
             session,
@@ -187,7 +197,14 @@ pub async fn request(
             found,
         },
     )
-    .await?;
+    .await
+    .map_err(|e| match &e {
+        sqlx::Error::Database(d) if d.is_unique_violation() => {
+            ApiError::conflict("a deletion already covers this and is still at work")
+        }
+        _ => e.into(),
+    })?;
+    tx.commit().await?;
     let status = if req.dry_run {
         StatusCode::OK
     } else {

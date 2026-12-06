@@ -19,6 +19,9 @@ pub struct RegisterResponse {
     pub created: bool,
 }
 
+/// A session may claim to start at most this far in the future.
+pub const MAX_START_AHEAD_HOURS: i64 = 24;
+
 pub async fn register(
     auth: DeviceAuth,
     State(state): State<AppState>,
@@ -34,6 +37,14 @@ pub async fn register(
     let started_at = chrono::DateTime::parse_from_rfc3339(&meta.started_at)
         .map_err(|e| ApiError::invalid(format!("started_at is not RFC 3339: {e}")))?
         .with_timezone(&chrono::Utc);
+    // The start time is the recorder's word, and the ledger places the
+    // session in time by it. A start that has not happened yet is not
+    // taken; a day covers any time zone mistake and a clock that is off.
+    if started_at > chrono::Utc::now() + chrono::Duration::hours(MAX_START_AHEAD_HOURS) {
+        return Err(ApiError::invalid(format!(
+            "started_at is more than {MAX_START_AHEAD_HOURS} h in the future; check the clock"
+        )));
+    }
     if meta.width == 0 || meta.height == 0 || meta.fps == 0 || meta.segment_target_hns <= 0 {
         return Err(ApiError::invalid(
             "width, height, fps and segment_target_hns must be positive",
