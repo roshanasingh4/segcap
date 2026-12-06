@@ -160,7 +160,7 @@ jobs:
         run: |
           $out = "$env:RUNNER_TEMP\segcap-ci\bench"
           New-Item -ItemType Directory -Force $out | Out-Null
-          $window = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -ArgumentList @(
+          $window = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -NoNewWindow -ArgumentList @(
             "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts\ci-redaction-window.ps1",
             "-Log", "$out\window.jsonl", "-HoldSeconds", "180", "-StopFile", "$out\window.stop")
           Start-Sleep -Seconds 3

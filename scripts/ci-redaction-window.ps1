@@ -11,7 +11,10 @@
 # or the time is up, and notes once per second whether it still is the
 # foreground window. scripts/ci-capture.ps1 and the benchmark step use it
 # so that what they record is a real window and not the black frames of
-# "no window that can be named is in front".
+# "no window that can be named is in front". If the form cannot take the
+# foreground at all (five tries, 300 ms apart) it notes "no-foreground"
+# and exits with code 3: that is a fact about the machine, and the caller
+# reports it as one instead of recording.
 param(
     [Parameter(Mandatory)][string]$Log,
     [int]$HoldSeconds = 0,
@@ -97,6 +100,10 @@ function Take-Foreground {
 $script:next = 0
 $script:held = $false
 $script:nextNote = 1500
+$script:tries = 0
+$script:nextTry = 500
+$script:exitCode = 0
+$maxTries = 5
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 50
 $timer.Add_Tick({
@@ -109,11 +116,23 @@ $timer.Add_Tick({
             $form.Close()
             return
         }
-        if (-not $script:held -and $ms -ge 500) {
-            $script:held = $true
-            Take-Foreground
-            [void]$plain.Focus()
-            Note "clear"
+        if (-not $script:held) {
+            if ($ms -lt $script:nextTry) { return }
+            if ([SegcapCi.Win]::GetForegroundWindow() -eq $form.Handle) {
+                $script:held = $true
+                $script:nextNote = $ms + 1000
+                [void]$plain.Focus()
+                Note "clear"
+            } elseif ($script:tries -ge $maxTries) {
+                Note "no-foreground"
+                $script:exitCode = 3
+                $timer.Stop()
+                $form.Close()
+            } else {
+                $script:tries++
+                $script:nextTry = $ms + 300
+                Take-Foreground
+            }
         } elseif ($script:held -and $ms -ge $script:nextNote) {
             $script:nextNote += 1000
             # Something else came to the front: take it back, and say so.
@@ -146,3 +165,4 @@ $form.Add_Shown({
     $timer.Start()
 })
 [System.Windows.Forms.Application]::Run($form)
+exit $script:exitCode

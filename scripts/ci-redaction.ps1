@@ -57,19 +57,30 @@ $shell = (Get-Process -Id $PID).Path
 $rule = "$(Split-Path -Leaf $shell):segcap-ci-blocked"
 "== record with --block $rule"
 $recArgs = @("record", "--data-dir", $data, "--seconds", "45", "--fps", "$Fps", "--encoder", $Encoder, "--capture", "auto", "--block", $rule) | ForEach-Object { Format-Argument $_ }
-$p = Start-Process -FilePath $rec -ArgumentList $recArgs -PassThru -NoNewWindow -RedirectStandardOutput "$Out\logs\record.jsonl" -RedirectStandardError "$Out\logs\record.log"
-$deadline = (Get-Date).AddSeconds(60)
-while (-not (Read-Events "$Out\logs\record.jsonl" | Where-Object event -eq "started")) {
-    if ($p.HasExited -or (Get-Date) -gt $deadline) { Get-Content "$Out\logs\record.log" -Tail 80; throw "the recorder did not start" }
-    Start-Sleep -Milliseconds 200
-}
-Start-Sleep -Seconds 2
+$p = $null
+$w = $null
+try {
+    $p = Start-Process -FilePath $rec -ArgumentList $recArgs -PassThru -NoNewWindow -RedirectStandardOutput "$Out\logs\record.jsonl" -RedirectStandardError "$Out\logs\record.log"
+    $deadline = (Get-Date).AddSeconds(60)
+    # Matched as text: the recorder is still writing, and its last line may not
+    # be whole yet.
+    while (-not (Read-Lines "$Out\logs\record.jsonl" | Where-Object { $_ -match '"event"\s*:\s*"started"' })) {
+        if ($p.HasExited -or (Get-Date) -gt $deadline) { Get-Content "$Out\logs\record.log" -Tail 80; throw "the recorder did not start" }
+        Start-Sleep -Milliseconds 200
+    }
+    Start-Sleep -Seconds 2
 
-$helperLog = "$Out\logs\window.jsonl"
-$helperArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $PSScriptRoot "ci-redaction-window.ps1"), "-Log", $helperLog) | ForEach-Object { Format-Argument $_ }
-$w = Start-Process -FilePath $shell -ArgumentList $helperArgs -PassThru -NoNewWindow -RedirectStandardOutput "$Out\logs\window.out" -RedirectStandardError "$Out\logs\window.err"
-if (-not $w.WaitForExit(60000)) { Stop-Process -Id $w.Id -Force; "WARNING: the helper window did not close by itself" }
-if (-not $p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force; throw "the recorder did not stop" }
+    $helperLog = "$Out\logs\window.jsonl"
+    $helperArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $PSScriptRoot "ci-redaction-window.ps1"), "-Log", $helperLog) | ForEach-Object { Format-Argument $_ }
+    $w = Start-Process -FilePath $shell -ArgumentList $helperArgs -PassThru -NoNewWindow -RedirectStandardOutput "$Out\logs\window.out" -RedirectStandardError "$Out\logs\window.err"
+    if (-not $w.WaitForExit(60000)) { Stop-Process -Id $w.Id -Force; "WARNING: the helper window did not close by itself" }
+    if (-not $p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force; throw "the recorder did not stop" }
+} finally {
+    # Neither process may outlive this script, however it ends.
+    foreach ($left in @($w, $p)) {
+        if ($left -and -not $left.HasExited) { Stop-Process -Id $left.Id -Force -ErrorAction SilentlyContinue }
+    }
+}
 
 $ev = Read-Events "$Out\logs\record.jsonl"
 $summary = $ev | Where-Object event -eq "summary" | Select-Object -Last 1
