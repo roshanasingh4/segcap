@@ -1301,21 +1301,50 @@ async fn a_totals_read_that_cannot_get_the_append_lock_gives_up_and_holds_nothin
     let body: serde_json::Value = r.json().await.unwrap();
     assert_eq!(body["error"], "unavailable", "{body}");
     assert!(waited >= TOTALS_LOCK_WAIT, "gave up after {waited:?}");
-    let held: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+    // This test's database only: other tests share the cluster.
+    let waiting: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks
+          WHERE locktype = 'advisory' AND NOT granted
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
     )
     .fetch_one(&db)
     .await
     .unwrap();
-    assert_eq!(held, 0, "the read left a lock request behind");
-
-    // The append commits; another one is not held up by the read that
-    // gave up.
+    assert_eq!(waiting, 0, "the read left a lock request behind");
     stuck.commit().await.unwrap();
-    let mut tx = db.begin().await.unwrap();
-    append(&mut tx, device, 20).await;
-    tx.commit().await.unwrap();
-    let (st, t) = Api::viewer(&srv).get(&range(from, to)).await;
+
+    // A read that does get the lock holds it only for its snapshot. An
+    // append that queued up behind the read (as appends do behind a
+    // waiting lock request) completes as soon as the append before both
+    // commits, without waiting for the read's sums.
+    let mut stuck = db.begin().await.unwrap();
+    append(&mut stuck, device, 20).await;
+    let read = {
+        let viewer = Api::viewer(&srv);
+        let path = range(from, to);
+        tokio::spawn(async move { viewer.get(&path).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let queued = {
+        let db = db.clone();
+        tokio::spawn(async move {
+            let mut tx = db.begin().await.unwrap();
+            append(&mut tx, device, 30).await;
+            tx.commit().await.unwrap();
+            std::time::Instant::now()
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!queued.is_finished() && !read.is_finished());
+    let released = std::time::Instant::now();
+    stuck.commit().await.unwrap();
+    let appended = queued.await.unwrap();
+    assert!(
+        appended - released < segcap_server::api::ledger::TOTALS_SNAPSHOT_TIMEOUT,
+        "the append waited {:?} after the one before it committed",
+        appended - released
+    );
+    let (st, t) = read.await.unwrap();
     assert_eq!(st, 200, "{t}");
     srv.stop().await;
 }
