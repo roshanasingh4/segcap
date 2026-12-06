@@ -111,8 +111,10 @@ jobs:
           for ($i = 1; $i -le 3; $i++) {
             choco install ffmpeg -y --no-progress
             if ($LASTEXITCODE -eq 0) { exit 0 }
-            Write-Output "choco install ffmpeg failed (attempt $i), retrying"
-            Start-Sleep -Seconds (20 * $i)
+            if ($i -lt 3) {
+              Write-Output "choco install ffmpeg failed (attempt $i), retrying"
+              Start-Sleep -Seconds (20 * $i)
+            }
           }
           throw 'choco install ffmpeg failed three times'
       - name: Start Postgres
