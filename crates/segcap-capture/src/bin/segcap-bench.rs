@@ -5,7 +5,9 @@
 //! are written to `--out`. Progress and logs go to stderr.
 //!
 //! Exit codes: 0 success, 1 the benchmark could not run (bad arguments,
-//! output not writable, interrupted, not Windows), 2 the recorder failed.
+//! output not writable, interrupted, not Windows), 2 the recorder failed,
+//! 3 most of the recording was redacted (black frames), so there is
+//! nothing to report.
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -176,6 +178,15 @@ fn main() {
             std::process::exit(if recorder_failed { 2 } else { 1 });
         }
     };
+    if report.recorder.mostly_redacted() {
+        // No table, no bench.json, no bench.md: numbers from black frames
+        // must not be mistaken for what recording costs.
+        eprintln!(
+            "segcap-bench: error: {}",
+            bench::mostly_redacted_message(&report.recorder)
+        );
+        std::process::exit(3);
+    }
     let printed = if cli.json {
         report.to_json().map(|j| println!("{j}"))
     } else {

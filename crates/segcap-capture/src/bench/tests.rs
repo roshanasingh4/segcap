@@ -223,6 +223,47 @@ fn recorder_report_covers_the_sampled_window() {
     );
     assert_eq!(zero.fps_achieved, None);
     assert_eq!(zero.avg_video_bitrate_bps, None);
+    assert!(!zero.mostly_redacted());
+}
+
+#[test]
+fn a_run_that_was_mostly_redacted_is_told_apart() {
+    let window = |redacted_before: u64, redacted_after: u64| {
+        let start = RecorderStats {
+            frames_redacted: redacted_before,
+            ..stats(100, 0)
+        };
+        let end = RecorderStats {
+            frames_redacted: redacted_after,
+            ..stats(700, 5_000_000)
+        };
+        RecorderReport::new(&start, &end, &end, 20.0, 30, SessionFacts::default())
+    };
+    // Only the sampled window counts: what was black before it is not
+    // held against the run.
+    let clean = window(100, 100);
+    assert_eq!((clean.frames_encoded, clean.frames_redacted), (600, 0));
+    assert!(!clean.mostly_redacted());
+    // A few black frames while windows changed hands are reported and
+    // do not spoil the run.
+    let some = window(0, 40);
+    assert_eq!(some.frames_redacted, 40);
+    assert!(!some.mostly_redacted());
+    assert!(!window(0, 300).mostly_redacted());
+    // More black than screen: not a measurement of recording.
+    let black = window(0, 301);
+    assert!(black.mostly_redacted());
+    assert!(window(0, 600).mostly_redacted());
+    let why = mostly_redacted_message(&black);
+    assert!(why.contains("301 of 600 frames"), "{why}");
+    assert!(why.contains("no numbers are reported"), "{why}");
+    // The count is in every form of the report.
+    let mut r = report(Load::Ui);
+    r.recorder.frames_redacted = 40;
+    assert!(r.render_text().contains("Frames redacted"));
+    assert!(r.render_markdown().contains("Frames redacted"));
+    let json: serde_json::Value = serde_json::from_str(&r.to_json().unwrap()).unwrap();
+    assert_eq!(json["recorder"]["frames_redacted"], 40);
 }
 
 #[test]

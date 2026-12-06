@@ -82,9 +82,21 @@ recording is deleted when the run ends; if you pass `--keep`, that log stays
 on disk with the segments.
 
 Exit codes: 0 on success, 2 if the recorder failed (could not start, hit an
-error, or sealed no segment), 1 for anything else (bad arguments, output
+error, or sealed no segment), 3 if more than half of the frames were
+redacted (see below), 1 for anything else (bad arguments, output
 directory not writable, interrupted with Ctrl+C, not Windows). There is no
 performance threshold: a slow result is still a successful run.
+
+The recorder leaves out what must not be recorded (see
+[privacy.md](privacy.md)): while a program on the never-recorded list is
+in front, or no window that it can name, it encodes black frames. Those
+cost next to nothing, so a run that consists of them says nothing about
+recording a screen. The report counts them ("Frames redacted"). When they
+are more than half of the encoded frames the benchmark prints why, writes
+no `bench.json` and no `bench.md`, and exits with code 3. Run it with an
+ordinary window in front. (The window of `--load ui` does not count: it
+is shown without being activated, so that it does not take the keyboard
+away from whatever is in front.)
 
 ## Reading the table
 

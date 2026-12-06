@@ -389,6 +389,9 @@ pub struct RecorderReport {
     pub frames_encoded: u64,
     pub frames_dropped: u64,
     pub frames_duplicated: u64,
+    /// Frames encoded black because the window in front was not to be
+    /// recorded, or could not be named (see `docs/privacy.md`).
+    pub frames_redacted: u64,
     pub slots_skipped: u64,
     pub fps_achieved: Option<f64>,
     pub encode_latency: Option<LatencySummary>,
@@ -439,6 +442,7 @@ impl RecorderReport {
             frames_duplicated: end
                 .frames_duplicated
                 .saturating_sub(start.frames_duplicated),
+            frames_redacted: end.frames_redacted.saturating_sub(start.frames_redacted),
             slots_skipped: end.slots_skipped.saturating_sub(start.slots_skipped),
             fps_achieved: per_sec(frames_encoded as f64),
             encode_latency: last.encode_latency,
@@ -451,6 +455,25 @@ impl RecorderReport {
             device_recoveries: last.device_recoveries,
         }
     }
+}
+
+impl RecorderReport {
+    /// More than half of the encoded frames were black frames of a
+    /// redaction. Such a run did not measure recording the screen: a
+    /// black frame costs next to nothing to convert and encode, so its
+    /// numbers would flatter the recorder.
+    pub fn mostly_redacted(&self) -> bool {
+        self.frames_redacted.saturating_mul(2) > self.frames_encoded
+    }
+}
+
+/// Why a run that was mostly redacted is not reported, for the person who
+/// ran it.
+pub fn mostly_redacted_message(r: &RecorderReport) -> String {
+    format!(
+        "{} of {} frames were black because the window in front was not recorded (it is on the list of programs that are never recorded, or no window that could be named was in front). Encoding black frames is not what recording costs, so no numbers are reported. Run the benchmark with an ordinary window in front.",
+        r.frames_redacted, r.frames_encoded
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -625,6 +648,10 @@ impl Report {
             (
                 "Frames duplicated (screen did not change)",
                 r.frames_duplicated.to_string(),
+            ),
+            (
+                "Frames redacted (black: the window in front was not recorded)",
+                r.frames_redacted.to_string(),
             ),
             (
                 "Slots skipped (pipeline fell behind)",
