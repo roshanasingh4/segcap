@@ -31,7 +31,9 @@
 //! At most one redaction is open at a time. One that redacts everything
 //! (`scope: all`) replaces one that only hides keys (`scope: keys`).
 //!
-//! Nothing here stores or emits an application name or a window title.
+//! Nothing here emits an application name or a window title. The last
+//! window that was judged is remembered, in memory only, so that the same
+//! window is not judged again for every video frame.
 
 use segcap_core::model::{Hns, InputEvent, InputEventKind, HNS_PER_MS, HNS_PER_SEC};
 use segcap_core::redaction::{RedactionReason, RedactionRules, RedactionScope, WindowInfo};
@@ -51,10 +53,49 @@ pub const FOCUS_FRESH: Hns = HNS_PER_SEC;
 /// Counts of redacted input are written at least this often.
 pub const MARKER_WINDOW: Hns = HNS_PER_SEC;
 /// While a window is being activated there is for a moment no foreground
-/// window at all. That is not news about what is on the screen, so the
-/// last verdict stands for this long before "no foreground window" counts
-/// as unknown.
+/// window at all. That is not news about what is on the screen, so no
+/// redaction is started for this long. Nothing new is shown on a guess
+/// either: the video repeats the last frame it showed until a window is
+/// in front again ([`VideoGate::Hold`]). After this long "no foreground
+/// window" counts as unknown.
 pub const NO_FOREGROUND_GRACE: Hns = 200 * HNS_PER_MS;
+/// Audio captured this long after a redaction ended is still silent: what
+/// a blocked application played takes a moment to leave the mixer.
+pub const AUDIO_TAIL: Hns = 100 * HNS_PER_MS;
+/// A loopback packet without a capture time was captured at most this
+/// long before it was read (the length of the capture buffer).
+pub const AUDIO_BUFFER: Hns = 200 * HNS_PER_MS;
+/// Characters a window title is first read into.
+pub const TITLE_BUFFER_START: usize = 512;
+/// The largest buffer a title is read into. A title that fills it is
+/// treated as cut short (see `WindowInfo::title_cut`).
+pub const TITLE_BUFFER_MAX: usize = 32_768;
+
+/// What to make of a window title read into a buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleRead {
+    /// The buffer holds the whole title.
+    Whole,
+    /// The title may be longer than the buffer: read again into one of
+    /// this many characters.
+    Grow(usize),
+    /// The title may be longer than the largest buffer.
+    Cut,
+}
+
+/// `copied` characters came back from a read into a buffer of `capacity`
+/// characters, one of which is taken by the terminator. A read that
+/// filled the buffer says nothing about what did not fit.
+pub fn title_read(copied: usize, capacity: usize) -> TitleRead {
+    if copied + 1 < capacity {
+        TitleRead::Whole
+    } else if capacity < TITLE_BUFFER_MAX {
+        TitleRead::Grow((capacity.max(1) * 4).min(TITLE_BUFFER_MAX))
+    } else {
+        TitleRead::Cut
+    }
+}
+
 /// Keys tracked as held down; more than a keyboard can report at once.
 const MAX_HELD_KEYS: usize = 64;
 
@@ -77,6 +118,11 @@ pub enum Foreground<'a> {
 pub enum VideoGate {
     /// Encode the captured frame.
     Show,
+    /// There is no foreground window for a moment (see
+    /// [`NO_FOREGROUND_GRACE`]): encode again what the previous slot
+    /// showed and keep the newest captured frame for when a look at the
+    /// foreground has found it clear.
+    Hold,
     /// Encode a black frame. With `fresh_after`, the reason for the
     /// redaction is gone since that time: call
     /// [`Redactor::video_resumed`] once a frame captured at or after it is
@@ -89,6 +135,35 @@ pub enum VideoGate {
 pub enum InputVerdict {
     Record,
     Redact,
+}
+
+/// What the audio thread needs to know to decide about a packet by the
+/// time it was captured rather than the time it is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioGate {
+    /// A redaction of scope `all` is open (or nothing was observed yet).
+    pub redacted: bool,
+    /// Since when the screen has been clear; `None` while it is not.
+    pub clear_since: Option<Hns>,
+    /// When this was asked.
+    pub now: Hns,
+}
+
+impl AudioGate {
+    /// Must a packet captured at `start` be silent? `None`: its capture
+    /// time is not known, and it is taken to be as old as it can be.
+    ///
+    /// A packet is recorded only if it was captured after the last
+    /// redaction ended, plus [`AUDIO_TAIL`]. When it is read does not
+    /// matter: a packet captured inside a redaction and read after it
+    /// (the reader was held up) is silent all the same.
+    pub fn mutes(&self, start: Option<Hns>) -> bool {
+        let start = start.unwrap_or(self.now - AUDIO_BUFFER);
+        match self.clear_since {
+            Some(since) if !self.redacted => start < since + AUDIO_TAIL,
+            _ => true,
+        }
+    }
 }
 
 /// Whether the keyboard focus is in a password field.
@@ -191,6 +266,25 @@ pub fn moves_focus(vk: u32) -> bool {
     matches!(vk, 0x09 | 0x0D | 0x1B)
 }
 
+/// A window and the verdict of the rules on it.
+#[derive(Debug)]
+struct Judged {
+    exe: String,
+    title: String,
+    title_cut: bool,
+    owner_title: Option<String>,
+    verdict: Option<RedactionReason>,
+}
+
+impl Judged {
+    fn is(&self, w: &WindowInfo<'_>) -> bool {
+        self.exe == w.exe
+            && self.title == w.title
+            && self.title_cut == w.title_cut
+            && self.owner_title.as_deref() == w.owner_title
+    }
+}
+
 /// The redaction state of one recording session. See the module text.
 #[derive(Debug)]
 pub struct Redactor {
@@ -203,8 +297,21 @@ pub struct Redactor {
     app: Option<RedactionReason>,
     /// Since when there has been no foreground window.
     no_foreground_since: Option<Hns>,
+    /// There is no foreground window and the grace has not run out: the
+    /// last verdict stands, and the video shows nothing new.
+    holding: bool,
+    /// The last window judged and the verdict on it, valid for the
+    /// current rules.
+    judged: Option<Judged>,
     /// The open redaction.
     span: Option<RedactionReason>,
+    /// The last time input was counted instead of recorded.
+    last_redacted_input: Hns,
+    /// Time of the latest event written.
+    last_event: Hns,
+    /// Since when the screen has been clear (no redaction of scope `all`
+    /// open); `None` while one is, or before the first observation.
+    clear_since: Option<Hns>,
     /// The open redaction blacks the video and its cause is gone since
     /// this time; it ends when the video thread says it has a frame.
     clearing: Option<Hns>,
@@ -232,7 +339,12 @@ impl Redactor {
             locked: false,
             app: None,
             no_foreground_since: None,
+            holding: false,
+            judged: None,
             span: None,
+            last_redacted_input: 0,
+            last_event: 0,
+            clear_since: None,
             clearing: None,
             video,
             keys_logging,
@@ -279,6 +391,7 @@ impl Redactor {
         self.span = Some(reason);
         self.clearing = None;
         self.spans += 1;
+        self.last_event = self.last_event.max(t);
         out.push(InputEvent {
             t_hns: t,
             kind: InputEventKind::RedactionStarted {
@@ -289,10 +402,21 @@ impl Redactor {
         });
     }
 
+    /// Keep `clear_since` in line with the open redaction. `t`: when the
+    /// screen became clear, if it just did.
+    fn note_screen(&mut self, t: Hns) {
+        if self.screen_redacted() {
+            self.clear_since = None;
+        } else if self.clear_since.is_none() {
+            self.clear_since = Some(t);
+        }
+    }
+
     fn end_span(&mut self, t: Hns, out: &mut Vec<InputEvent>) {
         self.flush_marker(t, out);
         self.clearing = None;
         if let Some(reason) = self.span.take() {
+            self.last_event = self.last_event.max(t);
             out.push(InputEvent {
                 t_hns: t,
                 kind: InputEventKind::RedactionEnded {
@@ -310,6 +434,7 @@ impl Redactor {
         if m.keys == 0 && m.pointer == 0 {
             return;
         }
+        self.last_event = self.last_event.max(t.max(m.last));
         out.push(InputEvent {
             t_hns: t.max(m.last),
             kind: InputEventKind::InputRedacted {
@@ -326,6 +451,7 @@ impl Redactor {
         if self.span.is_none() || !self.keys_logging {
             return;
         }
+        self.last_redacted_input = self.last_redacted_input.max(t);
         let m = self.marker.get_or_insert(Marker {
             start: t,
             last: t,
@@ -339,6 +465,11 @@ impl Redactor {
 
     /// Bring the open redaction in line with what the screen calls for.
     fn reconcile(&mut self, t: Hns, out: &mut Vec<InputEvent>) {
+        self.reconcile_screen(t, out);
+        self.note_screen(t);
+    }
+
+    fn reconcile_screen(&mut self, t: Hns, out: &mut Vec<InputEvent>) {
         match self.screen_target() {
             Some(want) => {
                 // Whatever was about to end does not.
@@ -399,6 +530,7 @@ impl Redactor {
         let first = !self.observed;
         self.observed = true;
         let since = self.no_foreground_since.take();
+        self.holding = false;
         self.app = match foreground {
             Foreground::None => {
                 let since = since.unwrap_or(t);
@@ -406,18 +538,40 @@ impl Redactor {
                 if first || t - since >= NO_FOREGROUND_GRACE {
                     Some(RedactionReason::UnknownApp)
                 } else {
-                    // The verdict on the window that was there stands.
+                    // The verdict on the window that was there stands,
+                    // for what was already seen of the screen. Nothing
+                    // new is shown until a window is in front.
+                    self.holding = true;
                     self.app
                 }
             }
             Foreground::Unknown => Some(RedactionReason::UnknownApp),
             Foreground::SecureDesktop => Some(RedactionReason::SecureDesktop),
-            Foreground::Window(w) => self.rules.verdict(Some(&w)),
+            Foreground::Window(w) => self.judge(&w),
         };
         if window_changed {
             self.focus.invalidate(t, false);
         }
         self.reconcile(t, out);
+    }
+
+    /// The verdict of the rules on a window. The same window is asked
+    /// about for every video frame, every audio read and every key, so
+    /// the answer for the last one is kept until the window, its title or
+    /// the rules change.
+    fn judge(&mut self, w: &WindowInfo<'_>) -> Option<RedactionReason> {
+        if let Some(j) = self.judged.as_ref().filter(|j| j.is(w)) {
+            return j.verdict;
+        }
+        let verdict = self.rules.verdict(Some(w));
+        self.judged = Some(Judged {
+            exe: w.exe.to_string(),
+            title: w.title.to_string(),
+            title_cut: w.title_cut,
+            owner_title: w.owner_title.map(str::to_string),
+            verdict,
+        });
+        verdict
     }
 
     /// The workstation was locked or unlocked.
@@ -426,6 +580,9 @@ impl Redactor {
             return;
         }
         self.locked = locked;
+        // Key releases do not arrive while locked.
+        self.clear_down.clear();
+        self.redacted_down.clear();
         self.focus.invalidate(t, false);
         self.reconcile(t, out);
     }
@@ -434,6 +591,8 @@ impl Redactor {
     /// [`Redactor::observe_foreground`], which the caller makes at once.
     pub fn set_rules(&mut self, rules: RedactionRules) {
         self.rules = rules;
+        // Judged by the old rules.
+        self.judged = None;
     }
 
     /// Key logging was paused or resumed (or hooks are not installed).
@@ -467,18 +626,43 @@ impl Redactor {
             VideoGate::Black {
                 fresh_after: self.clearing,
             }
+        } else if self.holding {
+            VideoGate::Hold
         } else {
             VideoGate::Show
         }
     }
 
+    /// See [`AudioGate`].
+    pub fn audio_gate(&self, t: Hns) -> AudioGate {
+        AudioGate {
+            redacted: self.screen_redacted(),
+            clear_since: self.clear_since,
+            now: t,
+        }
+    }
+
     /// The video thread has a frame that is safe to show (see
-    /// [`VideoGate::Black`]). Returns true if the frame may be shown: the
-    /// redaction ended here, or none is open. False if the cause came
-    /// back in the meantime.
-    pub fn video_resumed(&mut self, t: Hns, out: &mut Vec<InputEvent>) -> bool {
-        if self.clearing.is_some() && self.all_span() {
-            self.end_span(t, out);
+    /// [`VideoGate::Black`]) and is about to encode it for the slot at
+    /// `slot_pts`. Returns true if the frame may be shown: the redaction
+    /// ended here, or none is open. False if the cause came back in the
+    /// meantime.
+    ///
+    /// The redaction ends at the slot's time, not at `t`, the later moment
+    /// this is called: the frame that is shown lies at `slot_pts` on the
+    /// recording's timeline, and no clear frame may sit inside a span
+    /// that says the video is black. It never ends before its cause was
+    /// seen to be gone, before the last input that was counted instead of
+    /// recorded, or before an event that is already written.
+    pub fn video_resumed(&mut self, t: Hns, slot_pts: Hns, out: &mut Vec<InputEvent>) -> bool {
+        if let (Some(cleared), true) = (self.clearing, self.all_span()) {
+            let end = slot_pts
+                .max(cleared)
+                .max(self.last_redacted_input)
+                .max(self.last_event)
+                .min(t);
+            self.end_span(end, out);
+            self.note_screen(end);
             self.reconcile_keys(t, out);
         }
         !self.screen_redacted()
@@ -519,18 +703,29 @@ impl Redactor {
         self.focus.state(t)
     }
 
-    fn redact_key(&mut self, t: Hns, vk: u32, down: bool) -> InputVerdict {
-        if down {
-            remove(&mut self.clear_down, vk);
-            // An auto-repeat is the same press.
-            if insert(&mut self.redacted_down, vk) {
-                self.count(t, 1, 0);
-            }
-        } else {
-            remove(&mut self.clear_down, vk);
-            remove(&mut self.redacted_down, vk);
+    /// A press that is not recorded.
+    fn redact_press(&mut self, t: Hns, vk: u32) -> InputVerdict {
+        if self.clear_down.contains(&vk) {
+            // Still held from a press that was recorded: this is its
+            // auto-repeat. Not recorded, and the key stays on the books
+            // so that its release is (see `key_verdict`).
+            return InputVerdict::Redact;
+        }
+        // An auto-repeat is the same press.
+        if insert(&mut self.redacted_down, vk) {
+            self.count(t, 1, 0);
         }
         InputVerdict::Redact
+    }
+
+    /// Keys that are no longer held, whatever the books say: `is_down`
+    /// reads the keyboard. A release that never reached the recorder (the
+    /// hooks were blind, the workstation was locked) would otherwise
+    /// leave its key on the books, and the release of a later press of
+    /// the same key, made during a redaction, would be recorded.
+    pub fn forget_released(&mut self, is_down: impl Fn(u32) -> bool) {
+        self.clear_down.retain(|vk| is_down(*vk));
+        self.redacted_down.retain(|vk| is_down(*vk));
     }
 
     /// A key went down or up while keys are being logged.
@@ -554,37 +749,42 @@ impl Redactor {
         down: bool,
         out: &mut Vec<InputEvent>,
     ) -> InputVerdict {
-        if self.screen_redacted() {
-            return self.redact_key(t, vk, down);
-        }
         if !down {
             // A release tells nothing its press did not: it follows the
             // press. This keeps a Shift held across a click whole, and
             // keeps the last character of a password from showing up as
-            // a release after the focus has moved on.
+            // a release after the focus has moved on. It holds during a
+            // redaction of everything as well: a key whose press is in
+            // the recording is never left down in it.
             if remove(&mut self.redacted_down, vk) {
                 return InputVerdict::Redact;
             }
             if remove(&mut self.clear_down, vk) {
                 return InputVerdict::Record;
             }
+            // No press on the books: it was made before the recording
+            // or before releases were lost (a lock, blind hooks), and
+            // may have been one that was not recorded. Dropped.
+            return InputVerdict::Redact;
+        }
+        if self.screen_redacted() {
+            return self.redact_press(t, vk);
         }
         match self.focus.state(t) {
             FocusState::NotSecure => {
-                if down {
-                    insert(&mut self.clear_down, vk);
-                }
+                remove(&mut self.redacted_down, vk);
+                insert(&mut self.clear_down, vk);
                 InputVerdict::Record
             }
             FocusState::Secure => {
                 self.reconcile_keys(t, out);
-                self.redact_key(t, vk, down)
+                self.redact_press(t, vk)
             }
             FocusState::Unknown => {
-                if down && self.span.is_none() {
+                if self.span.is_none() {
                     self.start_span(RedactionReason::UnknownFocus, t, out);
                 }
-                self.redact_key(t, vk, down)
+                self.redact_press(t, vk)
             }
         }
     }
@@ -749,7 +949,7 @@ mod tests {
         );
 
         // A frame from after 500 is there at 640.
-        assert!(r.video_resumed(640, &mut out));
+        assert!(r.video_resumed(640, 640, &mut out));
         assert_eq!(
             kinds(&out),
             vec![
@@ -777,7 +977,7 @@ mod tests {
         assert_eq!(out.len(), 1, "one start, nothing else: {out:?}");
         assert_eq!(r.video_gate(), VideoGate::Black { fresh_after: None });
         // The video thread decided on the old answer; it is told no.
-        assert!(!r.video_resumed(530, &mut out));
+        assert!(!r.video_resumed(530, 530, &mut out));
         assert_eq!(out.len(), 1);
         assert_eq!(r.active(), Some(RedactionReason::BlockedApp));
     }
@@ -786,10 +986,10 @@ mod tests {
     fn video_resumed_without_a_redaction_is_harmless() {
         let mut r = clear_redactor(true);
         let mut out = Vec::new();
-        assert!(r.video_resumed(10, &mut out));
+        assert!(r.video_resumed(10, 10, &mut out));
         assert!(out.is_empty());
         let mut unobserved = Redactor::new(RedactionRules::default(), true, true);
-        assert!(!unobserved.video_resumed(10, &mut out));
+        assert!(!unobserved.video_resumed(10, 10, &mut out));
         assert!(out.is_empty());
     }
 
@@ -838,7 +1038,11 @@ mod tests {
         // Mid-switch: nothing is in front for a few frames.
         r.observe_foreground(100 * MS, Foreground::None, true, &mut out);
         r.observe_foreground(150 * MS, Foreground::None, false, &mut out);
-        assert_eq!(r.video_gate(), VideoGate::Show);
+        // No redaction starts, but nothing new is shown on the guess
+        // that the next window will be a clear one: the video repeats
+        // what it showed last.
+        assert_eq!(r.video_gate(), VideoGate::Hold);
+        assert!(!r.screen_redacted());
         assert!(out.is_empty());
         // The switch ends on a blocked app: black from that observation.
         r.observe_foreground(180 * MS, vault(), true, &mut out);
@@ -865,12 +1069,209 @@ mod tests {
         assert!(out.is_empty());
         r.observe_foreground(300 * MS, Foreground::None, false, &mut out);
         assert_eq!(kinds(&out), vec![started(RedactionReason::UnknownApp)]);
-        // A window in between starts the wait afresh.
+        // A window in between starts the wait afresh, and the video
+        // shows again as soon as that window is seen to be clear.
         let mut r = clear_redactor(true);
         r.observe_foreground(100 * MS, Foreground::None, true, &mut out);
+        assert_eq!(r.video_gate(), VideoGate::Hold);
         r.observe_foreground(200 * MS, editor(), true, &mut out);
+        assert_eq!(r.video_gate(), VideoGate::Show);
         out.clear();
         r.observe_foreground(350 * MS, Foreground::None, true, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(r.video_gate(), VideoGate::Hold);
+        // Once the wait is over the hold becomes a redaction.
+        r.observe_foreground(550 * MS, Foreground::None, false, &mut out);
+        assert_eq!(kinds(&out), vec![started(RedactionReason::UnknownApp)]);
+        assert_eq!(r.video_gate(), VideoGate::Black { fresh_after: None });
+    }
+
+    #[test]
+    fn a_title_is_read_again_until_it_fits_or_counts_as_cut() {
+        assert_eq!(title_read(0, 512), TitleRead::Whole);
+        assert_eq!(title_read(510, 512), TitleRead::Whole);
+        // 511 characters and the terminator fill 512: there may be more.
+        assert_eq!(title_read(511, 512), TitleRead::Grow(2048));
+        assert_eq!(title_read(512, 512), TitleRead::Grow(2048));
+        assert_eq!(title_read(2047, 2048), TitleRead::Grow(8192));
+        assert_eq!(title_read(8191, 8192), TitleRead::Grow(TITLE_BUFFER_MAX));
+        assert_eq!(
+            title_read(TITLE_BUFFER_MAX - 2, TITLE_BUFFER_MAX),
+            TitleRead::Whole
+        );
+        assert_eq!(
+            title_read(TITLE_BUFFER_MAX - 1, TITLE_BUFFER_MAX),
+            TitleRead::Cut
+        );
+        // The loop a reader makes of it ends, and a long private window
+        // title is read whole.
+        let title_len = 700;
+        let mut capacity = TITLE_BUFFER_START;
+        let mut reads = 0;
+        let cut = loop {
+            reads += 1;
+            let copied = title_len.min(capacity - 1);
+            match title_read(copied, capacity) {
+                TitleRead::Whole => break false,
+                TitleRead::Grow(to) => capacity = to,
+                TitleRead::Cut => break true,
+            }
+        };
+        assert_eq!((cut, reads, capacity), (false, 2, 2048));
+        let mut capacity = 0;
+        let mut reads = 0;
+        while let TitleRead::Grow(to) = title_read(usize::MAX - 1, capacity) {
+            capacity = to;
+            reads += 1;
+        }
+        assert!(reads < 10);
+        assert_eq!(title_read(usize::MAX - 1, capacity), TitleRead::Cut);
+    }
+
+    #[test]
+    fn a_redaction_ends_at_the_slot_of_the_first_clear_frame() {
+        let mut r = clear_redactor(true);
+        let mut out = Vec::new();
+        r.observe_foreground(100 * MS, vault(), true, &mut out);
+        r.observe_foreground(500 * MS, editor(), true, &mut out);
+        assert_eq!(
+            r.video_gate(),
+            VideoGate::Black {
+                fresh_after: Some(500 * MS)
+            }
+        );
+        out.clear();
+        // The video thread fills the slot at 533 ms and asks at 541 ms.
+        // The frame it shows lies at 533 ms in the recording: the
+        // redaction is over by then, not 8 ms later.
+        assert!(r.video_resumed(541 * MS, 533 * MS, &mut out));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, ended(RedactionReason::BlockedApp));
+        assert_eq!(out[0].t_hns, 533 * MS);
+
+        // Never before the cause was seen to be gone: a slot that began
+        // before that look is not inside a clear stretch.
+        let mut r = clear_redactor(true);
+        r.observe_foreground(100 * MS, vault(), true, &mut out);
+        r.observe_foreground(500 * MS, editor(), true, &mut out);
+        out.clear();
+        assert!(r.video_resumed(760 * MS, 490 * MS, &mut out));
+        assert_eq!(out[0].t_hns, 500 * MS);
+
+        // Never before input that was counted instead of recorded, and
+        // the count comes before the end.
+        let mut r = clear_redactor(true);
+        r.observe_foreground(100 * MS, vault(), true, &mut out);
+        r.observe_foreground(500 * MS, editor(), true, &mut out);
+        assert_eq!(r.pointer(540 * MS, true), InputVerdict::Redact);
+        out.clear();
+        assert!(r.video_resumed(545 * MS, 533 * MS, &mut out));
+        assert_eq!(out.len(), 2);
+        assert!(matches!(out[0].kind, InputEventKind::InputRedacted { .. }));
+        assert_eq!((out[0].t_hns, out[1].t_hns), (540 * MS, 540 * MS));
+
+        // Never after the moment it is asked.
+        let mut r = clear_redactor(true);
+        r.observe_foreground(100 * MS, vault(), true, &mut out);
+        r.observe_foreground(500 * MS, editor(), true, &mut out);
+        out.clear();
+        assert!(r.video_resumed(520 * MS, 900 * MS, &mut out));
+        assert_eq!(out[0].t_hns, 520 * MS);
+    }
+
+    #[test]
+    fn audio_is_judged_by_when_it_was_captured() {
+        // Nothing observed: silent.
+        let r = Redactor::new(RedactionRules::default(), true, true);
+        assert!(r.audio_gate(0).mutes(Some(0)));
+
+        let mut r = clear_redactor(true);
+        let mut out = Vec::new();
+        // Clear from the first look at time 0.
+        assert!(!r.audio_gate(300 * MS).mutes(Some(250 * MS)));
+        r.observe_foreground(1000 * MS, vault(), true, &mut out);
+        // While redacted every packet is silent, whenever it was made.
+        assert!(r.audio_gate(1010 * MS).mutes(Some(900 * MS)));
+        assert!(r.audio_gate(1010 * MS).mutes(Some(1005 * MS)));
+        r.observe_foreground(2000 * MS, editor(), true, &mut out);
+        assert!(r.audio_gate(2010 * MS).mutes(Some(2005 * MS)));
+        assert!(r.video_resumed(2040 * MS, 2033 * MS, &mut out));
+        let gate = r.audio_gate(2600 * MS);
+        assert_eq!(gate.clear_since, Some(2033 * MS));
+        // The reader was held up and reads half a second late: what was
+        // captured inside the redaction is silent all the same, and so
+        // is what was captured within the tail after it.
+        assert!(gate.mutes(Some(1500 * MS)));
+        assert!(gate.mutes(Some(2030 * MS)));
+        assert!(gate.mutes(Some(2033 * MS + AUDIO_TAIL - 1)));
+        // What was captured after that is recorded, however late it is
+        // read.
+        assert!(!gate.mutes(Some(2033 * MS + AUDIO_TAIL)));
+        assert!(!gate.mutes(Some(2500 * MS)));
+        // A packet without a capture time is taken to be as old as the
+        // capture buffer allows.
+        assert!(r
+            .audio_gate(2033 * MS + AUDIO_TAIL + AUDIO_BUFFER - 1)
+            .mutes(None));
+        assert!(!r
+            .audio_gate(2033 * MS + AUDIO_TAIL + AUDIO_BUFFER)
+            .mutes(None));
+        // A redaction of keys only does not touch the audio.
+        r.focus_invalidate(3000 * MS, false);
+        answer(&mut r, 3000 * MS, Some(true), &mut out);
+        assert_eq!(r.active(), Some(RedactionReason::PasswordField));
+        assert!(!r.audio_gate(3100 * MS).mutes(Some(3050 * MS)));
+        // Without a video thread the redaction ends when its cause does.
+        let mut r = clear_redactor(false);
+        r.observe_foreground(1000 * MS, vault(), true, &mut out);
+        r.observe_foreground(2000 * MS, editor(), true, &mut out);
+        assert_eq!(r.audio_gate(2001 * MS).clear_since, Some(2000 * MS));
+    }
+
+    #[test]
+    fn the_same_window_is_judged_once_until_it_or_the_rules_change() {
+        let mut r = clear_redactor(true);
+        let mut out = Vec::new();
+        let titled = |title| Foreground::Window(WindowInfo::new("notes.exe", title));
+        r.observe_foreground(10 * MS, titled("Diary"), true, &mut out);
+        r.observe_foreground(20 * MS, titled("Diary"), false, &mut out);
+        assert!(out.is_empty());
+        // New rules apply to the window that is already in front.
+        r.set_rules(RedactionRules {
+            blocklist: vec![AppRule::window("notes.exe", "diary")],
+            ..RedactionRules::default()
+        });
+        r.observe_foreground(30 * MS, titled("Diary"), false, &mut out);
+        assert_eq!(kinds(&out), vec![started(RedactionReason::BlockedApp)]);
+        // So does a new title, a title that turns out to be cut short,
+        // and an owner.
+        out.clear();
+        r.observe_foreground(40 * MS, titled("Shopping"), false, &mut out);
+        assert_eq!(
+            r.video_gate(),
+            VideoGate::Black {
+                fresh_after: Some(40 * MS)
+            }
+        );
+        let cut = Foreground::Window(WindowInfo {
+            title_cut: true,
+            ..WindowInfo::new("notes.exe", "Shopping")
+        });
+        r.observe_foreground(50 * MS, cut, false, &mut out);
+        assert_eq!(r.video_gate(), VideoGate::Black { fresh_after: None });
+        r.observe_foreground(60 * MS, titled("Shopping"), false, &mut out);
+        assert!(matches!(
+            r.video_gate(),
+            VideoGate::Black {
+                fresh_after: Some(_)
+            }
+        ));
+        let owned = Foreground::Window(WindowInfo {
+            owner_title: Some("My diary"),
+            ..WindowInfo::new("notes.exe", "Shopping")
+        });
+        r.observe_foreground(70 * MS, owned, false, &mut out);
+        assert_eq!(r.video_gate(), VideoGate::Black { fresh_after: None });
         assert!(out.is_empty());
     }
 
@@ -950,7 +1351,7 @@ mod tests {
                 fresh_after: Some(300)
             }
         );
-        assert!(r.video_resumed(320, &mut out));
+        assert!(r.video_resumed(320, 320, &mut out));
         assert_eq!(
             kinds(&out[1..]),
             vec![ended(RedactionReason::SecureDesktop)]
@@ -1229,15 +1630,75 @@ mod tests {
         fresh.observe_foreground(0, editor(), true, &mut none);
         assert_eq!(fresh.key(5, 65, false, &mut none), InputVerdict::Redact);
         assert!(none.is_empty());
-        // A key held from the clear into a password field: once it
-        // repeats there, its release is not recorded either.
+        // A key held from the clear into a password field: its repeats
+        // there are not recorded, its release is. The press is in the
+        // recording, and a key is never left down in it.
         let mut r = clear_redactor(true);
         let mut out = Vec::new();
         assert_eq!(r.key(0, 88, true, &mut out), InputVerdict::Record);
         r.focus_invalidate(10 * MS, false);
         answer(&mut r, 10 * MS, Some(true), &mut out);
         assert_eq!(r.key(20 * MS, 88, true, &mut out), InputVerdict::Redact);
-        assert_eq!(r.key(30 * MS, 88, false, &mut out), InputVerdict::Redact);
+        assert_eq!(r.key(25 * MS, 88, true, &mut out), InputVerdict::Redact);
+        assert_eq!(r.key(30 * MS, 88, false, &mut out), InputVerdict::Record);
+        // The next press of that key is a new one, typed into the
+        // password field: neither it nor its release is recorded.
+        assert_eq!(r.key(40 * MS, 88, true, &mut out), InputVerdict::Redact);
+        assert_eq!(r.key(50 * MS, 88, false, &mut out), InputVerdict::Redact);
+    }
+
+    #[test]
+    fn no_key_is_left_down_by_a_redaction() {
+        // Ctrl goes down in the clear and is released while a blocked
+        // application is in front: the release is recorded.
+        let mut r = clear_redactor(false);
+        let mut out = Vec::new();
+        assert_eq!(r.key(0, 0xA2, true, &mut out), InputVerdict::Record);
+        r.observe_foreground(100 * MS, vault(), true, &mut out);
+        assert_eq!(r.key(110 * MS, 0xA2, true, &mut out), InputVerdict::Redact);
+        assert_eq!(r.key(120 * MS, 0xA2, false, &mut out), InputVerdict::Record);
+        // Pressed again in there: not recorded, and neither is its
+        // release, even when it comes after the redaction.
+        assert_eq!(r.key(130 * MS, 0xA2, true, &mut out), InputVerdict::Redact);
+        r.observe_foreground(200 * MS, editor(), true, &mut out);
+        answer(&mut r, 200 * MS, Some(false), &mut out);
+        assert_eq!(r.key(210 * MS, 0xA2, false, &mut out), InputVerdict::Redact);
+        // After that the key is an ordinary key again: press and release
+        // are both recorded, and nothing stale is on the books.
+        assert_eq!(r.key(220 * MS, 0xA2, true, &mut out), InputVerdict::Record);
+        assert_eq!(r.key(230 * MS, 0xA2, false, &mut out), InputVerdict::Record);
+        assert!(r.clear_down.is_empty() && r.redacted_down.is_empty());
+
+        // A release that never arrived (the hooks were blind) must not
+        // let the release of a later, redacted press through. The books
+        // are checked against the keyboard.
+        let mut r = clear_redactor(false);
+        assert_eq!(r.key(0, 65, true, &mut out), InputVerdict::Record);
+        r.forget_released(|_| false);
+        assert!(r.clear_down.is_empty());
+        r.observe_foreground(100 * MS, vault(), true, &mut out);
+        assert_eq!(r.key(110 * MS, 65, true, &mut out), InputVerdict::Redact);
+        assert_eq!(r.key(120 * MS, 65, false, &mut out), InputVerdict::Redact);
+        // A key that is still held stays on the books.
+        let mut r = clear_redactor(false);
+        assert_eq!(r.key(0, 65, true, &mut out), InputVerdict::Record);
+        assert_eq!(r.key(1, 66, true, &mut out), InputVerdict::Record);
+        r.forget_released(|vk| vk == 65);
+        assert_eq!(r.clear_down, vec![65]);
+        // Locking loses releases as well.
+        r.set_locked(10 * MS, true, &mut out);
+        assert!(r.clear_down.is_empty() && r.redacted_down.is_empty());
+        r.set_locked(20 * MS, false, &mut out);
+        assert_eq!(r.key(30 * MS, 65, false, &mut out), InputVerdict::Redact);
+        // A press that was redacted and one that was recorded cannot
+        // both be on the books for the same key.
+        let mut r = clear_redactor(false);
+        r.focus_invalidate(0, false);
+        assert_eq!(r.key(5 * MS, 65, true, &mut out), InputVerdict::Redact);
+        answer(&mut r, 10 * MS, Some(false), &mut out);
+        assert_eq!(r.key(20 * MS, 65, true, &mut out), InputVerdict::Record);
+        assert_eq!(r.redacted_down, Vec::<u32>::new());
+        assert_eq!(r.key(30 * MS, 65, false, &mut out), InputVerdict::Record);
     }
 
     #[test]
@@ -1252,8 +1713,9 @@ mod tests {
         assert_eq!(r.pointer(130 * MS, true), InputVerdict::Redact);
         assert_eq!(r.key(140 * MS, 65, true, &mut out), InputVerdict::Redact);
         assert_eq!(r.key(150 * MS, 65, false, &mut out), InputVerdict::Redact);
-        // Ctrl was pressed in the clear; its release here is not recorded.
-        assert_eq!(r.key(160 * MS, 0xA2, false, &mut out), InputVerdict::Redact);
+        // Ctrl was pressed in the clear; its release here is recorded, so
+        // that the recording does not leave it down. It is not counted.
+        assert_eq!(r.key(160 * MS, 0xA2, false, &mut out), InputVerdict::Record);
         // The focus state does not matter here, and opens nothing.
         answer(&mut r, 170 * MS, Some(true), &mut out);
         assert!(out.is_empty());
@@ -1369,7 +1831,7 @@ mod tests {
         r.key(20, 65, true, &mut out);
         r.pointer(30, true);
         r.observe_foreground(40, editor(), true, &mut out);
-        r.video_resumed(50, &mut out);
+        r.video_resumed(50, 50, &mut out);
         assert!(out.len() >= 3);
         for e in &out {
             let line = serde_json::to_string(e).unwrap();
@@ -1406,11 +1868,20 @@ mod tests {
             let mut observed = false;
             let mut blocked = false;
             let mut locked = false;
+            // Since when the walk has seen no foreground window.
+            let mut nothing_since: Option<Hns> = None;
+            // Keys whose press the walk saw recorded.
+            let mut down_in_recording: Vec<u32> = Vec::new();
+            let keys_logging = seed % 3 != 0;
             for _ in 0..400 {
                 t += 1 + rng.next(300) as Hns * MS;
                 let mut out = Vec::new();
                 let was_redacted = r.screen_redacted();
-                match rng.next(11) {
+                let action = rng.next(12);
+                if action <= 2 {
+                    nothing_since = None;
+                }
+                match action {
                     0 => {
                         r.observe_foreground(t, editor(), rng.next(2) == 0, &mut out);
                         (observed, blocked) = (true, false);
@@ -1423,9 +1894,22 @@ mod tests {
                         r.observe_foreground(t, Foreground::Unknown, true, &mut out);
                         (observed, blocked) = (true, true);
                     }
+                    11 => {
+                        r.observe_foreground(t, Foreground::None, true, &mut out);
+                        let since = *nothing_since.get_or_insert(t);
+                        if !observed || t - since >= NO_FOREGROUND_GRACE {
+                            blocked = true;
+                        }
+                        observed = true;
+                    }
                     3 => {
+                        let was = locked;
                         locked = rng.next(2) == 0;
                         r.set_locked(t, locked, &mut out);
+                        if was != locked {
+                            // Releases are lost across a lock.
+                            down_in_recording.clear();
+                        }
                     }
                     4 => {
                         if let Ok(q) = r.focus_begin(t) {
@@ -1442,13 +1926,29 @@ mod tests {
                         if down && (was_redacted || state != FocusState::NotSecure) {
                             assert_eq!(v, InputVerdict::Redact, "seed {seed}");
                         }
+                        // In the recording every release has its press
+                        // and every press gets its release.
+                        let held = down_in_recording.contains(&vk);
+                        match (down, v) {
+                            (true, InputVerdict::Record) if !held => down_in_recording.push(vk),
+                            (false, InputVerdict::Record) => {
+                                assert!(held, "seed {seed}: a release without its press");
+                                down_in_recording.retain(|k| *k != vk);
+                            }
+                            (false, InputVerdict::Redact) if keys_logging => {
+                                assert!(!held, "seed {seed}: a press left without its release");
+                            }
+                            _ => {}
+                        }
                     }
                     8 => {
                         let v = r.pointer(t, rng.next(2) == 0);
                         assert_eq!(v == InputVerdict::Redact, was_redacted, "seed {seed}");
                     }
                     9 => {
-                        let shown = r.video_resumed(t, &mut out);
+                        // The slot being filled began a little earlier.
+                        let slot = t - rng.next(60) as Hns * MS;
+                        let shown = r.video_resumed(t, slot, &mut out);
                         assert_eq!(shown, !r.screen_redacted());
                     }
                     _ => r.tick(t, &mut out),
@@ -1461,7 +1961,19 @@ mod tests {
                         "seed {seed}"
                     );
                     assert!(r.screen_redacted(), "seed {seed}");
+                    // Nor is the audio, whenever it was captured.
+                    assert!(r.audio_gate(t).mutes(Some(t)), "seed {seed}");
+                    assert!(r.audio_gate(t).mutes(None), "seed {seed}");
                 }
+                // Nothing new is shown while no window is in front.
+                if nothing_since.is_some() {
+                    assert_ne!(r.video_gate(), VideoGate::Show, "seed {seed}");
+                }
+                // What the audio thread is told agrees with the state.
+                let gate = r.audio_gate(t);
+                assert_eq!(gate.redacted, r.screen_redacted(), "seed {seed}");
+                assert_eq!(gate.clear_since.is_none(), gate.redacted, "seed {seed}");
+                assert!(gate.clear_since.is_none_or(|since| since <= t));
                 // And never redacted without a reason once it resumed.
                 if r.video_gate() == VideoGate::Show {
                     assert!(observed && !blocked && !locked, "seed {seed}");

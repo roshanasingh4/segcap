@@ -683,8 +683,6 @@ pub fn current_default_id() -> Option<String> {
 
 /// How often a failing reopen of the default endpoint is logged.
 const REOPEN_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-/// How long the audio stays silent after a redaction ended.
-const MUTE_TAIL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Everything the audio thread needs.
 pub struct AudioThread {
@@ -827,7 +825,6 @@ impl AudioThread {
         let mut was_behind = false;
         let mut last_check = Instant::now();
         let mut reopen_failures = 0u32;
-        let mut mute_until: Option<Instant> = None;
         while !self.stop.load(Acquire) {
             std::thread::sleep(Duration::from_millis(10));
             let mut got = 0;
@@ -837,14 +834,13 @@ impl AudioThread {
             if let Some(l) = lb.as_mut() {
                 // Looked at here as well as by the video thread, so the
                 // audio follows the foreground window even while video is
-                // held up. What was captured just before a redaction ended
-                // may be read just after it: stay silent a little longer.
-                if redaction.observe() {
-                    mute_until = Some(Instant::now() + MUTE_TAIL);
-                }
-                let mute = mute_until.is_some_and(|until| Instant::now() < until);
+                // held up. Each packet is then judged by when it was
+                // captured, not by when it is read: what was captured
+                // inside a redaction is silent even if this loop was held
+                // up and reads it after the redaction ended.
+                let gate = redaction.audio_gate();
                 let read = l.read(&clock, |p| {
-                    if writer.packet(&p, mute).is_err() {
+                    if writer.packet(&p, gate.mutes(p.start)).is_err() {
                         behind = true;
                     }
                 });

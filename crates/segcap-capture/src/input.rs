@@ -248,6 +248,7 @@ impl HookState {
             tracing::info!("input hooks are receiving events again");
             // Key-ups during the blind episode never arrived.
             self.mods.resync(key_is_down);
+            self.redaction.keys_checked(key_is_down);
             self.emit_context(InputEvent {
                 t_hns: t,
                 kind: InputEventKind::InputRestored,
@@ -284,7 +285,11 @@ impl HookState {
             self.pointer.reset();
             return;
         }
-        if let Some(on_captured) = self.pointer.update(rect.contains(x, y)) {
+        // Not while the screen is redacted, and not before the foreground
+        // was looked at for the first time (which counts as redacted):
+        // where the pointer is belongs to what is left out.
+        let redacted = self.redaction.screen_redacted();
+        if let Some(on_captured) = self.pointer.observe(rect.contains(x, y), redacted) {
             self.emit_ordered(InputEvent {
                 t_hns: t,
                 kind: InputEventKind::PointerMonitor { on_captured, x, y },
@@ -414,12 +419,17 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         with_state(|st| {
             let t = st.clock.ticks_to_session(ticks);
             st.hook_seen(t);
-            // Modifier state is tracked even while paused so it is right on resume.
-            st.mods.update(vk, down);
             if !st.enabled() {
+                // Modifier state is tracked even while paused so it is
+                // right on resume.
+                st.mods.update(vk, down);
                 return;
             }
-            if st.redaction.key(vk, down) == InputVerdict::Redact {
+            let recorded = st.redaction.key(vk, down) == InputVerdict::Record;
+            // A modifier whose press is not recorded is not reported on
+            // the events that are.
+            st.mods.apply(vk, down, recorded);
+            if !recorded {
                 return;
             }
             let modifiers = st.mods.modifiers();
@@ -485,6 +495,10 @@ fn report_focus() {
         // Before the pause check: video and audio follow the foreground
         // whether or not input is being logged.
         let seen = st.redaction.observe_window();
+        // A key release can be lost when the foreground changes hands.
+        // Checked here, a few times per second and at every change, so a
+        // key that is no longer held does not stay on the books.
+        st.redaction.keys_checked(key_is_down);
         if !st.enabled() {
             return;
         }
@@ -826,7 +840,13 @@ impl InputThread {
                     "input hooks installed (WH_MOUSE_LL, WH_KEYBOARD_LL, WinEvent foreground)"
                 );
                 let _ = ready.send(Ok(()));
+                // The foreground first: until it has been looked at,
+                // nothing may be recorded, the pointer included.
+                report_focus();
                 // Where the pointer is before the first mouse event.
+                // Not written if that look found something to redact
+                // (see `pointer_at`); it is then reported with the first
+                // mouse event after the redaction.
                 let mut pt = POINT::default();
                 if GetCursorPos(&mut pt).is_ok() {
                     with_state(|st| {
@@ -834,7 +854,6 @@ impl InputThread {
                         st.pointer_at(t, pt.x, pt.y);
                     });
                 }
-                report_focus();
             } else if !self.install_hooks {
                 tracing::info!(
                     lock_notifications = session_window.is_some(),

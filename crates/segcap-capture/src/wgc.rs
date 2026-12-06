@@ -11,8 +11,10 @@
 //! turns the next `poll` into an error.
 //!
 //! Buffers: one frame can sit in the slot, one is held by the capture loop
-//! until its conversion has executed on the GPU (see `video.rs`), and WGC
-//! needs one to render into, hence a pool of three.
+//! until its conversion has executed on the GPU (see `video.rs`), one more
+//! is kept by it while the video is black or held for a redaction (the
+//! newest frame, to be shown when the redaction ends), and WGC needs one
+//! to render into, hence a pool of four.
 
 use crate::clock::SessionClock;
 use crate::d3d::{Monitor, D3D};

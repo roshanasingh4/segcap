@@ -83,35 +83,65 @@ pub mod vk {
     pub const RMENU: u32 = 0xA5;
 }
 
+/// The modifier keys in the order of [`ModifierTracker`]'s state.
+const MODIFIER_KEYS: [u32; 8] = [
+    vk::LSHIFT,
+    vk::RSHIFT,
+    vk::LCONTROL,
+    vk::RCONTROL,
+    vk::LMENU,
+    vk::RMENU,
+    vk::LWIN,
+    vk::RWIN,
+];
+
+/// Low-level hooks report the sided codes (VK_LSHIFT, ...); the generic
+/// codes are mapped to the left key.
+fn modifier_slot(vk_code: u32) -> Option<usize> {
+    let sided = match vk_code {
+        vk::SHIFT => vk::LSHIFT,
+        vk::CONTROL => vk::LCONTROL,
+        vk::MENU => vk::LMENU,
+        other => other,
+    };
+    MODIFIER_KEYS.iter().position(|k| *k == sided)
+}
+
 /// Tracks left/right modifier state from the low-level key stream itself
 /// (`GetKeyState` is not updated yet when a low-level hook runs).
+///
+/// A modifier whose press was redacted (it was typed into a password
+/// field, or while a blocked application was in front) is tracked but not
+/// reported: the `modifiers` of the key events that are recorded, and
+/// what a reader derives from them for mouse actions, say nothing about a
+/// key press that is not in the recording.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModifierTracker {
-    lshift: bool,
-    rshift: bool,
-    lctrl: bool,
-    rctrl: bool,
-    lalt: bool,
-    ralt: bool,
-    lwin: bool,
-    rwin: bool,
+    down: [bool; 8],
+    /// Down, by a press that was not recorded.
+    hidden: [bool; 8],
 }
 
 impl ModifierTracker {
-    /// Apply a key transition. Low-level hooks report the sided codes
-    /// (VK_LSHIFT, ...); the generic codes are mapped to the left key.
+    /// Apply a key transition that is recorded, or would be if input
+    /// logging were on.
     pub fn update(&mut self, vk_code: u32, down: bool) {
-        match vk_code {
-            vk::LSHIFT | vk::SHIFT => self.lshift = down,
-            vk::RSHIFT => self.rshift = down,
-            vk::LCONTROL | vk::CONTROL => self.lctrl = down,
-            vk::RCONTROL => self.rctrl = down,
-            vk::LMENU | vk::MENU => self.lalt = down,
-            vk::RMENU => self.ralt = down,
-            vk::LWIN => self.lwin = down,
-            vk::RWIN => self.rwin = down,
-            _ => {}
+        self.apply(vk_code, down, true);
+    }
+
+    /// Apply a key transition. `recorded`: the event goes into the
+    /// recording. A press that does not is hidden until the key is
+    /// released; an auto-repeat does not change what its press was.
+    pub fn apply(&mut self, vk_code: u32, down: bool, recorded: bool) {
+        let Some(slot) = modifier_slot(vk_code) else {
+            return;
+        };
+        if down && !self.down[slot] {
+            self.hidden[slot] = !recorded;
+        } else if !down {
+            self.hidden[slot] = false;
         }
+        self.down[slot] = down;
     }
 
     /// Replace the tracked state with what the keyboard reports right now
@@ -119,25 +149,27 @@ impl ModifierTracker {
     /// the hook (Win+L locks the workstation before the release, an
     /// elevated window had the focus) otherwise leave a modifier stuck down
     /// on every following key event. Returns true when anything changed.
+    /// A modifier whose press was hidden stays hidden for as long as it
+    /// is held.
     pub fn resync(&mut self, is_down: impl Fn(u32) -> bool) -> bool {
         let before = *self;
-        self.lshift = is_down(vk::LSHIFT);
-        self.rshift = is_down(vk::RSHIFT);
-        self.lctrl = is_down(vk::LCONTROL);
-        self.rctrl = is_down(vk::RCONTROL);
-        self.lalt = is_down(vk::LMENU);
-        self.ralt = is_down(vk::RMENU);
-        self.lwin = is_down(vk::LWIN);
-        self.rwin = is_down(vk::RWIN);
+        for (slot, key) in MODIFIER_KEYS.iter().enumerate() {
+            self.down[slot] = is_down(*key);
+            self.hidden[slot] &= self.down[slot];
+        }
         *self != before
+    }
+
+    fn shown(&self, slot: usize) -> bool {
+        self.down[slot] && !self.hidden[slot]
     }
 
     pub fn modifiers(&self) -> Modifiers {
         Modifiers {
-            ctrl: self.lctrl || self.rctrl,
-            shift: self.lshift || self.rshift,
-            alt: self.lalt || self.ralt,
-            win: self.lwin || self.rwin,
+            shift: self.shown(0) || self.shown(1),
+            ctrl: self.shown(2) || self.shown(3),
+            alt: self.shown(4) || self.shown(5),
+            win: self.shown(6) || self.shown(7),
         }
     }
 }
@@ -158,6 +190,19 @@ impl PointerTracker {
         }
         self.on_captured = Some(on);
         Some(on)
+    }
+
+    /// As [`PointerTracker::update`], for the caller that knows whether
+    /// the screen is being redacted. While it is, or before the foreground
+    /// has been looked at for the first time, nothing about the pointer is
+    /// reported, not even which monitor it is on; the state is forgotten,
+    /// so the first observation afterwards is reported afresh.
+    pub fn observe(&mut self, on: bool, screen_redacted: bool) -> Option<bool> {
+        if screen_redacted {
+            self.reset();
+            return None;
+        }
+        self.update(on)
     }
 
     /// Forget the state (the recorded monitor moved): the next observation
@@ -400,6 +445,58 @@ mod tests {
     }
 
     #[test]
+    fn a_modifier_whose_press_was_redacted_is_not_reported() {
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let mut m = ModifierTracker::default();
+        // Shift goes down while keys are redacted (a password field).
+        m.apply(vk::LSHIFT, true, false);
+        assert_eq!(m.modifiers(), Modifiers::default());
+        // Its auto-repeat arrives after the redaction: still the press
+        // that is not in the recording.
+        m.apply(vk::LSHIFT, true, true);
+        assert_eq!(m.modifiers(), Modifiers::default());
+        // Looking at the keyboard does not bring it out either.
+        m.resync(|k| k == vk::LSHIFT);
+        assert_eq!(m.modifiers(), Modifiers::default());
+        // The other Shift, pressed in the clear, is reported.
+        m.apply(vk::RSHIFT, true, true);
+        assert_eq!(m.modifiers(), shift);
+        m.apply(vk::RSHIFT, false, true);
+        assert_eq!(m.modifiers(), Modifiers::default());
+        // Released and pressed again in the clear: an ordinary key.
+        m.apply(vk::LSHIFT, false, false);
+        m.apply(vk::LSHIFT, true, true);
+        assert_eq!(m.modifiers(), shift);
+
+        // The other way round: pressed in the clear, held into a
+        // redaction. The press is in the recording, so the modifier
+        // stays reported while its repeats are redacted, until the
+        // release (which is recorded, see `Redactor::key`).
+        let mut m = ModifierTracker::default();
+        m.apply(vk::LCONTROL, true, true);
+        m.apply(vk::LCONTROL, true, false);
+        assert!(m.modifiers().ctrl);
+        m.apply(vk::LCONTROL, false, true);
+        assert_eq!(m.modifiers(), Modifiers::default());
+
+        // A hidden modifier that was released without the hook seeing it
+        // is forgotten by a look at the keyboard.
+        let mut m = ModifierTracker::default();
+        m.apply(vk::LMENU, true, false);
+        assert!(m.resync(|_| false));
+        m.resync(|k| k == vk::LMENU);
+        assert!(m.modifiers().alt);
+        // The generic codes count as the left key.
+        let mut m = ModifierTracker::default();
+        m.apply(vk::SHIFT, true, false);
+        m.apply(vk::LSHIFT, true, true);
+        assert_eq!(m.modifiers(), Modifiers::default());
+    }
+
+    #[test]
     fn resync_clears_stuck_modifiers() {
         let mut m = ModifierTracker::default();
         // Win+L: the Win key-down was seen, the workstation locked, and the
@@ -426,6 +523,25 @@ mod tests {
         assert_eq!(p.update(true), Some(true));
         p.reset();
         assert_eq!(p.update(true), Some(true));
+    }
+
+    #[test]
+    fn the_pointer_is_not_reported_while_the_screen_is_redacted() {
+        // The input thread's start: the pointer position is asked for
+        // once before any mouse event. Nothing is known about the
+        // foreground yet, which counts as redacted.
+        let mut p = PointerTracker::default();
+        assert_eq!(p.observe(true, true), None);
+        assert_eq!(p.observe(false, true), None);
+        // After the first look found the screen clear, the first
+        // observation is reported.
+        assert_eq!(p.observe(true, false), Some(true));
+        assert_eq!(p.observe(true, false), None);
+        // A redaction forgets the state: nothing during it, and the
+        // pointer is reported afresh afterwards even if it is where it
+        // was.
+        assert_eq!(p.observe(false, true), None);
+        assert_eq!(p.observe(true, false), Some(true));
     }
 
     const MS: Hns = HNS_PER_MS;

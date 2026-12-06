@@ -121,7 +121,7 @@ struct Stack {
     /// the next slot keeps WGC from reusing its buffer before that work has
     /// executed.
     held: Option<CapturedFrame>,
-    /// While the video is black: the newest capture frame, unconverted.
+    /// While the video is black or held: the newest capture frame, unconverted.
     /// It is what the screen shows, and the first frame encoded when the
     /// redaction ends if the screen does not change again.
     pending: Option<CapturedFrame>,
@@ -865,7 +865,7 @@ impl VideoThread {
         // only ever shown when a look made after it was captured found
         // the foreground clear; one that was captured before a blocked
         // window was noticed never is.
-        let (frame, arrived) = match self.redaction_gate(stack, session, frame, arrived) {
+        let (frame, arrived) = match self.redaction_gate(stack, session, frame, arrived, tick.pts) {
             Some(shown) => shown,
             None => {
                 // Nothing of the screen in this slot, and nothing of it
@@ -918,17 +918,29 @@ impl VideoThread {
         self.submit(stack, clock, session, tick, &vf)
     }
 
-    /// Whether this slot may show the screen. `Some`: yes, with the frame
-    /// to use and the count of new frames (after a redaction that is the
-    /// newest frame kept while it lasted). `None`: the slot is black.
+    /// Whether this slot, at `slot_pts`, may show the screen. `Some`: yes,
+    /// with the frame to use and the count of new frames (after a
+    /// redaction that is the newest frame kept while it lasted). `None`:
+    /// the slot is black.
     fn redaction_gate(
         &self,
         stack: &mut Stack,
         session: &mut Session,
         frame: Option<CapturedFrame>,
         arrived: u32,
+        slot_pts: Hns,
     ) -> Option<(Option<CapturedFrame>, u32)> {
         let (gate, now) = session.redaction.video_gate();
+        if gate == VideoGate::Hold {
+            // No window is in front for a moment. Nothing new is shown:
+            // the slot repeats the frame before it. What was captured is
+            // kept, and shown once a look at the foreground made after
+            // it has found a window that may be recorded.
+            if frame.is_some() {
+                stack.pending = frame;
+            }
+            return Some((None, 0));
+        }
         if let VideoGate::Black { fresh_after } = gate {
             if let Some(f) = frame {
                 stack.pending = Some(f);
@@ -943,13 +955,16 @@ impl VideoThread {
                 (Some(since), Some(p)) => p.timestamp >= since || now - since >= VIDEO_RESUME_GRACE,
                 _ => false,
             };
-            if !ready || !session.redaction.video_resumed() {
+            if !ready || !session.redaction.video_resumed(slot_pts) {
                 return None;
             }
             session.blacked = false;
             return Some((stack.pending.take(), arrived.max(1)));
         }
-        if std::mem::take(&mut session.blacked) && frame.is_none() {
+        session.blacked = false;
+        if frame.is_none() {
+            // Kept while the video was black or held, and older than the
+            // look that just found the foreground clear.
             if let Some(p) = stack.pending.take() {
                 return Some((Some(p), arrived.max(1)));
             }

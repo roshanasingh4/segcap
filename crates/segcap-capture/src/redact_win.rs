@@ -5,11 +5,13 @@
 //! threads and by the focus probe thread started here. Every call takes
 //! one short lock. Inside it only calls that cannot block are made:
 //!
-//! - `GetForegroundWindow`, `GetWindowThreadProcessId` and
-//!   `InternalGetWindowText` read window manager state and never send a
-//!   message to the window, so a hung application cannot hold them up;
+//! - `GetForegroundWindow`, `GetWindowThreadProcessId`, `GetAncestor`,
+//!   `FindWindowExW` (by class only) and `InternalGetWindowText` read
+//!   window manager state and never send a message to the window, so a
+//!   hung application cannot hold them up;
 //! - the executable name is read once per (window, process) with
-//!   `QueryFullProcessImageNameW`;
+//!   `QueryFullProcessImageNameW`, and made a long name with
+//!   `GetLongPathNameW` (a file system query, also once);
 //! - the input desktop is only looked at when there is no foreground
 //!   window.
 //!
@@ -25,17 +27,22 @@
 
 use crate::clock::SessionClock;
 use crate::gate::SinkMsg;
-use crate::redaction::{Foreground, InputVerdict, Redactor, VideoGate, FOCUS_SETTLE};
+use crate::redaction::{
+    title_read, AudioGate, Foreground, InputVerdict, Redactor, TitleRead, VideoGate, FOCUS_SETTLE,
+    TITLE_BUFFER_START,
+};
 use crate::stats::{redaction_code, Counters};
 use crate::winerr::ComGuard;
-use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
-use segcap_core::model::{Hns, InputEvent, HNS_PER_MS};
-use segcap_core::redaction::{RedactionRules, WindowInfo};
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
+use segcap_core::model::{Hns, InputEvent, InputEventKind, HNS_PER_MS};
+use segcap_core::redaction::{is_app_frame_host, RedactionRules, WindowInfo};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use windows::core::PWSTR;
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
@@ -49,8 +56,9 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowThreadProcessId,
-    InternalGetWindowText, GUITHREADINFO, GWL_STYLE,
+    FindWindowExW, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
+    GetWindowLongW, GetWindowThreadProcessId, InternalGetWindowText, GA_ROOTOWNER, GUITHREADINFO,
+    GWL_STYLE,
 };
 
 /// How often the focus is asked about when nothing prompted a question.
@@ -63,11 +71,21 @@ const UIA_TIMEOUT_MS: u32 = 400;
 /// `ES_PASSWORD`: an edit control that shows dots.
 const ES_PASSWORD: u32 = 0x0020;
 
+/// Events about redactions that could not be handed to the writer yet
+/// are kept, up to this many. Far more than a writer that is merely slow
+/// leaves behind: there is one event per change of what is in front and
+/// one count per second.
+const MAX_UNSENT_EVENTS: usize = 4096;
+
 /// The file name of a process's executable; empty when it cannot be read
 /// (a protected system process, or the process has just exited).
+///
+/// The name is the one on disk. A program started through its short
+/// ("8.3") path reports that path, `1PASSW~1.EXE`; it is turned into the
+/// long one first, so that a rule for `1Password.exe` matches it.
 pub fn exe_name(pid: u32) -> String {
-    // SAFETY: the handle is closed below; the buffer length is passed in
-    // and out.
+    // SAFETY: the handle is closed below; the buffer lengths are passed
+    // in and out; the path is null terminated by the call that wrote it.
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             // Limited query access is granted for almost every process,
@@ -79,16 +97,102 @@ pub fn exe_name(pid: u32) -> String {
             // at all. See the `input_blind` event.)
             return String::new();
         };
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
+        // One more than is passed in, so the terminator always fits.
+        let mut buf = [0u16; 1025];
+        let mut len = (buf.len() - 1) as u32;
         let r =
             QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
         let _ = CloseHandle(h);
         if r.is_err() {
             return String::new();
         }
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let len = (len as usize).min(buf.len() - 1);
+        buf[len] = 0;
+        let mut long = [0u16; 1024];
+        let n = GetLongPathNameW(PCWSTR(buf.as_ptr()), Some(&mut long)) as usize;
+        // Zero: the file cannot be looked at (no access to a folder on
+        // the way). More than fits: not a path a rule could name either.
+        // In both cases the path as the process reports it is used.
+        let path = if n > 0 && n < long.len() {
+            String::from_utf16_lossy(&long[..n])
+        } else {
+            String::from_utf16_lossy(&buf[..len])
+        };
         path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string()
+    }
+}
+
+/// The process id of the packaged application shown in the frame window
+/// `frame` of the frame host process `host_pid`: the owner of the frame's
+/// child window of the class every such application has. `None` while
+/// there is none (the application is starting, or is suspended).
+fn hosted_pid(frame: HWND, host_pid: u32) -> Option<u32> {
+    let mut after = None;
+    // A frame has a handful of children at most.
+    for _ in 0..64 {
+        // SAFETY: plain queries by class name; no message is sent.
+        let child = unsafe {
+            FindWindowExW(
+                Some(frame),
+                after,
+                w!("Windows.UI.Core.CoreWindow"),
+                PCWSTR::null(),
+            )
+        }
+        .ok()
+        .filter(|c| !c.is_invalid())?;
+        let mut pid = 0u32;
+        // SAFETY: valid out pointer; a stale handle gives 0.
+        if unsafe { GetWindowThreadProcessId(child, Some(&mut pid)) } != 0
+            && pid != 0
+            && pid != host_pid
+        {
+            return Some(pid);
+        }
+        after = Some(child);
+    }
+    None
+}
+
+/// Read the title of `hwnd` into `out`, growing `buf` until it fits.
+/// True when the title may be longer than what was read. No message is
+/// sent to the window; a title that cannot be read comes back empty.
+fn read_title(hwnd: HWND, buf: &mut Vec<u16>, out: &mut String) -> bool {
+    if buf.len() < TITLE_BUFFER_START {
+        buf.resize(TITLE_BUFFER_START, 0);
+    }
+    loop {
+        // SAFETY: the buffer and its length are passed together.
+        let n = unsafe { InternalGetWindowText(hwnd, buf) }.max(0) as usize;
+        let cut = match title_read(n, buf.len()) {
+            TitleRead::Whole => false,
+            TitleRead::Grow(to) => {
+                buf.resize(to, 0);
+                continue;
+            }
+            TitleRead::Cut => true,
+        };
+        out.clear();
+        out.extend(
+            char::decode_utf16(buf[..n.min(buf.len())].iter().copied())
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
+        );
+        return cut;
+    }
+}
+
+/// The window at the root of the owner chain of `hwnd`, when that is
+/// another window of the same process: the window a dialog belongs to.
+fn root_owner(hwnd: HWND, pid: u32) -> Option<HWND> {
+    // SAFETY: plain queries on window handles; stale ones fail.
+    unsafe {
+        let root = GetAncestor(hwnd, GA_ROOTOWNER);
+        if root.is_invalid() || root == hwnd {
+            return None;
+        }
+        let mut owner_pid = 0u32;
+        (GetWindowThreadProcessId(root, Some(&mut owner_pid)) != 0 && owner_pid == pid)
+            .then_some(root)
     }
 }
 
@@ -188,11 +292,28 @@ pub struct ForegroundSnapshot {
     pub redacted: bool,
 }
 
+/// The executable behind a window, found once per (window, process).
+struct Exe {
+    hwnd: isize,
+    pid: u32,
+    name: String,
+    /// The process the name belongs to: `pid`, or for a window of the
+    /// frame host the packaged application shown in it.
+    app_pid: u32,
+}
+
 struct State {
     redactor: Redactor,
-    /// Executable name of the last foreground window, by (hwnd, pid).
-    exe_cache: Option<(isize, u32, String)>,
+    /// Executable of the last foreground window.
+    exe: Option<Exe>,
     title: String,
+    /// `title` or `owner_title` may be longer than what was read.
+    title_cut: bool,
+    /// Title of the window that owns the foreground window.
+    owner_title: String,
+    has_owner: bool,
+    /// Scratch space for reading titles.
+    title_buf: Vec<u16>,
     last_hwnd: isize,
     last_pid: u32,
     /// The control that had the keyboard focus at the last look.
@@ -202,6 +323,10 @@ struct State {
     /// when two threads read the clock on either side of the lock.
     last_t: Hns,
     out: Vec<InputEvent>,
+    /// Events the writer had no room for, oldest first. They are offered
+    /// again at every call until they are taken: a `redaction_started`
+    /// that went missing would leave black video unexplained.
+    unsent: VecDeque<InputEvent>,
 }
 
 enum Seen {
@@ -212,12 +337,62 @@ enum Seen {
 }
 
 impl State {
-    /// Look at the foreground window. Leaves its executable name in
-    /// `exe_cache` and its title in `title`.
+    /// The executable name for the foreground window `hwnd` of process
+    /// `pid`, from the cache or looked up. False when it cannot be read.
+    fn find_exe(&mut self, hwnd: HWND, pid: u32) -> bool {
+        let key = hwnd.0 as isize;
+        let known = self
+            .exe
+            .as_ref()
+            .is_some_and(|e| e.hwnd == key && e.pid == pid);
+        // A frame whose application could not be found yet is asked
+        // about again: its window appears a moment after the frame.
+        let unresolved_host = known
+            && self
+                .exe
+                .as_ref()
+                .is_some_and(|e| e.app_pid == pid && is_app_frame_host(&e.name));
+        if known && !unresolved_host {
+            return true;
+        }
+        let mut name = if unresolved_host {
+            self.exe.take().map(|e| e.name).unwrap_or_default()
+        } else {
+            exe_name(pid)
+        };
+        if name.is_empty() {
+            self.exe = None;
+            return false;
+        }
+        let mut app_pid = pid;
+        if is_app_frame_host(&name) {
+            // The frame host shows the windows of packaged applications.
+            // A rule should name the application, so look for it. Until
+            // it is found the window is judged as the host's, which an
+            // allow list never accepts (see `RedactionRules::verdict`).
+            if let Some(hosted) = hosted_pid(hwnd, pid) {
+                let hosted_name = exe_name(hosted);
+                if !hosted_name.is_empty() {
+                    name = hosted_name;
+                    app_pid = hosted;
+                }
+            }
+        }
+        self.exe = Some(Exe {
+            hwnd: key,
+            pid,
+            name,
+            app_pid,
+        });
+        true
+    }
+
+    /// Look at the foreground window. Leaves its executable in `exe` and
+    /// its title, and that of its owner, in `title` and `owner_title`.
     fn look(&mut self) -> (Seen, isize, u32) {
         // SAFETY: plain queries; see the module text for why none of them
         // can block.
-        unsafe {
+        let (hwnd, pid) = unsafe {
             let hwnd = GetForegroundWindow();
             if hwnd.is_invalid() {
                 let own = match &self.own_desktop {
@@ -238,25 +413,19 @@ impl State {
                 // Destroyed between the two calls.
                 return (Seen::None, 0, 0);
             }
-            let key = hwnd.0 as isize;
-            let cached = matches!(&self.exe_cache, Some((h, p, _)) if *h == key && *p == pid);
-            if !cached {
-                let name = exe_name(pid);
-                if name.is_empty() {
-                    self.exe_cache = None;
-                    return (Seen::Unknown, key, pid);
-                }
-                self.exe_cache = Some((key, pid, name));
-            }
-            let mut buf = [0u16; 512];
-            let n = InternalGetWindowText(hwnd, &mut buf).max(0) as usize;
-            self.title.clear();
-            self.title.extend(
-                char::decode_utf16(buf[..n.min(buf.len())].iter().copied())
-                    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
-            );
-            (Seen::Window, key, pid)
+            (hwnd, pid)
+        };
+        let key = hwnd.0 as isize;
+        if !self.find_exe(hwnd, pid) {
+            return (Seen::Unknown, key, pid);
         }
+        self.title_cut = read_title(hwnd, &mut self.title_buf, &mut self.title);
+        self.has_owner = false;
+        if let Some(owner) = root_owner(hwnd, pid) {
+            self.has_owner = true;
+            self.title_cut |= read_title(owner, &mut self.title_buf, &mut self.owner_title);
+        }
+        (Seen::Window, key, pid)
     }
 
     /// Look at the foreground and tell the redactor. True when the focus
@@ -266,11 +435,16 @@ impl State {
         let changed = hwnd != self.last_hwnd || pid != self.last_pid;
         self.last_hwnd = hwnd;
         self.last_pid = pid;
-        let exe = self.exe_cache.as_ref().map(|(_, _, n)| n.as_str());
+        let exe = self.exe.as_ref().map(|e| e.name.as_str());
         let foreground = match (seen, exe) {
             (Seen::None, _) => Foreground::None,
             (Seen::Secure, _) => Foreground::SecureDesktop,
-            (Seen::Window, Some(exe)) => Foreground::Window(WindowInfo::new(exe, &self.title)),
+            (Seen::Window, Some(exe)) => Foreground::Window(WindowInfo {
+                exe,
+                title: &self.title,
+                title_cut: self.title_cut,
+                owner_title: self.has_owner.then_some(self.owner_title.as_str()),
+            }),
             (Seen::Unknown, _) | (Seen::Window, None) => Foreground::Unknown,
         };
         self.redactor
@@ -290,6 +464,16 @@ impl State {
         self.redactor.tick(t, &mut self.out);
         changed || moved
     }
+}
+
+/// Whether an event may be given up when the writer has had no room for
+/// a long time: the counts may, the start and the end of a redaction
+/// never.
+fn droppable(e: &InputEvent) -> bool {
+    !matches!(
+        e.kind,
+        InputEventKind::RedactionStarted { .. } | InputEventKind::RedactionEnded { .. }
+    )
 }
 
 /// The redaction state of one session, shared by its threads.
@@ -320,14 +504,19 @@ impl RedactionShared {
         let shared = Arc::new(Self {
             state: Mutex::new(State {
                 redactor: Redactor::new(rules, true, keys_logging),
-                exe_cache: None,
+                exe: None,
                 title: String::new(),
+                title_cut: false,
+                owner_title: String::new(),
+                has_owner: false,
+                title_buf: Vec::new(),
                 last_hwnd: 0,
                 last_pid: 0,
                 last_focus: 0,
                 own_desktop: None,
                 last_t: 0,
                 out: Vec::new(),
+                unsent: VecDeque::new(),
             }),
             tx,
             counters,
@@ -356,14 +545,32 @@ impl RedactionShared {
         let t = self.clock.now().max(st.last_t);
         st.last_t = t;
         let r = f(&mut st, t);
-        for e in st.out.drain(..) {
-            // Context, like lock state and hook health: recorded whether
-            // or not input logging is on, and never blocking.
-            if self.tx.try_send(SinkMsg::Event(e)).is_ok() {
-                self.counters.input_events.fetch_add(1, Relaxed);
-            } else {
-                self.counters.input_events_dropped.fetch_add(1, Relaxed);
+        // Context, like lock state and hook health: recorded whether or
+        // not input logging is on, and never blocking. Unlike those, an
+        // event the writer has no room for is not dropped but offered
+        // again, in order, at the next call (there is one per video
+        // frame at least).
+        let st = &mut *st;
+        st.unsent.extend(st.out.drain(..));
+        while let Some(e) = st.unsent.pop_front() {
+            match self.tx.try_send(SinkMsg::Event(e)) {
+                Ok(()) => {
+                    self.counters.input_events.fetch_add(1, Relaxed);
+                }
+                Err(TrySendError::Full(SinkMsg::Event(e))) => {
+                    st.unsent.push_front(e);
+                    break;
+                }
+                // The writer is gone: the recording is over.
+                Err(_) => {
+                    self.counters.input_events_dropped.fetch_add(1, Relaxed);
+                }
             }
+        }
+        while st.unsent.len() > MAX_UNSENT_EVENTS {
+            let at = st.unsent.iter().position(droppable).unwrap_or(0);
+            st.unsent.remove(at);
+            self.counters.input_events_dropped.fetch_add(1, Relaxed);
         }
         self.screen.store(st.redactor.screen_redacted(), Relaxed);
         self.counters
@@ -375,16 +582,7 @@ impl RedactionShared {
         r
     }
 
-    /// Look at the foreground window now. True while video, audio and
-    /// input must be redacted.
-    pub fn observe(&self) -> bool {
-        self.with(|st, t| {
-            self.observed(st, t);
-            st.redactor.screen_redacted()
-        })
-    }
-
-    /// As [`RedactionShared::observe`], and say what was seen.
+    /// Look at the foreground window now and say what was seen.
     pub fn observe_window(&self) -> ForegroundSnapshot {
         self.with(|st, t| {
             self.observed(st, t);
@@ -397,12 +595,9 @@ impl RedactionShared {
             }
             ForegroundSnapshot {
                 hwnd: st.last_hwnd,
-                pid: st.last_pid,
-                exe: st
-                    .exe_cache
-                    .as_ref()
-                    .map(|(_, _, n)| n.clone())
-                    .unwrap_or_default(),
+                // Of the application the name belongs to.
+                pid: st.exe.as_ref().map_or(st.last_pid, |e| e.app_pid),
+                exe: st.exe.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
                 title: st.title.clone(),
                 redacted,
             }
@@ -424,9 +619,26 @@ impl RedactionShared {
         })
     }
 
-    /// See [`Redactor::video_resumed`].
-    pub fn video_resumed(&self) -> bool {
-        self.with(|st, t| st.redactor.video_resumed(t, &mut st.out))
+    /// See [`Redactor::video_resumed`]. `slot_pts`: the time of the slot
+    /// the frame is about to be encoded for.
+    pub fn video_resumed(&self, slot_pts: Hns) -> bool {
+        self.with(|st, t| st.redactor.video_resumed(t, slot_pts, &mut st.out))
+    }
+
+    /// For the audio thread, once per read: look at the foreground and
+    /// say which packets must be silent (see [`AudioGate`]).
+    pub fn audio_gate(&self) -> AudioGate {
+        self.with(|st, t| {
+            self.observed(st, t);
+            st.redactor.audio_gate(t)
+        })
+    }
+
+    /// Key releases may have been missed (the hooks were blind, another
+    /// window took the focus): keys that `is_down` says are no longer
+    /// held are taken off the books.
+    pub fn keys_checked(&self, is_down: impl Fn(u32) -> bool) {
+        self.with(|st, _| st.redactor.forget_released(is_down));
     }
 
     /// A key went down or up while input logging is on.
