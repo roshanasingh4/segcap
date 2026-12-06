@@ -33,6 +33,7 @@ use crate::AppState;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -62,14 +63,26 @@ pub const LOCK_WAIT: Duration = Duration::from_secs(60);
 /// [`STEP_LIMIT`], so that a step stopped at its limit gives its
 /// connection back within this time at the latest.
 pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(600);
-/// How often in a row the final assessment of a session may give up
-/// waiting (see `gave_up_waiting`) before the session is deleted
-/// without it (`Config::deletion_assessment_give_ups`). Each try takes
-/// at least [`RETRY_AFTER`] plus up to a [`LOCK_WAIT`], so 120 tries
-/// keep at it for one to three hours when a lock is held, longer when
-/// statements run out of time. Past it the deletion entry records
-/// `failed`: no assessment before the deletion finished.
+/// How often in a row (no final assessment finishing in between) the
+/// final assessment may give up waiting (see `gave_up_waiting`), or be
+/// stopped at the [`STEP_LIMIT`], before the session is deleted without
+/// it (`Config::deletion_assessment_give_ups`). Each try takes at least
+/// [`RETRY_AFTER`] plus up to a [`LOCK_WAIT`], so 120 tries keep at it
+/// for one to three hours when a lock is held, longer when statements
+/// run out of time, and up to five days when every try reaches the step
+/// limit. Past it the deletion entry records `failed`: no assessment
+/// before the deletion finished.
 pub const ASSESSMENT_GIVE_UPS: u32 = 120;
+/// The `application_name` of a step's connections, as
+/// `pg_stat_activity` shows it.
+pub const STEP_APPLICATION_NAME: &str = "segcap deletion step";
+
+tokio::task_local! {
+    /// The session whose final assessment the running step is in, if
+    /// any: a step stopped at its limit there counts as a give-up.
+    static ASSESSING: Arc<Mutex<Option<Uuid>>>;
+}
+
 /// Connections one step may use at once.
 const STEP_CONNECTIONS: u32 = 4;
 /// Allowance for clocks, on top of what [`sweep_wait`] derives.
@@ -551,8 +564,8 @@ impl std::fmt::Display for AssessmentGaveUp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the last assessment of session {} before its deletion was cancelled or gave up \
-             waiting; it is tried again",
+            "the last assessment of session {} before its deletion was cancelled, gave up \
+             waiting or ran out of time; it is tried again",
             self.session
         )
     }
@@ -574,7 +587,21 @@ async fn delete_session(
     let mut assessed = Final::Done;
     for attempt in 0.. {
         if assessed == Final::Done {
-            if let Err(e) = crate::ledger::assess_finally(state, session).await {
+            let set = |s| {
+                let _ = ASSESSING.try_with(|a| *a.lock().unwrap_or_else(|p| p.into_inner()) = s);
+            };
+            set(Some(session));
+            let assessment = crate::ledger::assess_finally(state, session).await;
+            set(None);
+            if assessment.is_ok() && gave_up_before > 0 {
+                // An assessment finished: the give-ups are no longer in a
+                // row.
+                sqlx::query("UPDATE deletions SET assessment_give_ups = 0 WHERE id = $1")
+                    .bind(deletion)
+                    .execute(&state.db)
+                    .await?;
+            }
+            if let Err(e) = assessment {
                 // The assessment did not fail, it did not get its turn:
                 // the step fails and is tried again. But a requested
                 // deletion always completes: past the limit it goes
@@ -914,10 +941,12 @@ fn step_pool(state: &AppState) -> sqlx::PgPool {
             Box::pin(async move {
                 sqlx::query(
                     "SELECT set_config('lock_timeout', $1, false),
-                            set_config('statement_timeout', $2, false)",
+                            set_config('statement_timeout', $2, false),
+                            set_config('application_name', $3, false)",
                 )
                 .bind(lock)
                 .bind(statement)
+                .bind(STEP_APPLICATION_NAME)
                 .execute(conn)
                 .await?;
                 Ok(())
@@ -955,7 +984,11 @@ async fn renewing(state: &AppState, on_step: &AppState, job: &Job) -> anyhow::Re
     };
     let every = (state.config.deletion_lease / 3).max(Duration::from_millis(50));
     let limit = state.config.deletion_step_limit;
-    let step = tokio::time::timeout(limit, work(on_step, job));
+    let assessing = Arc::new(Mutex::new(None));
+    let step = tokio::time::timeout(
+        limit,
+        ASSESSING.scope(assessing.clone(), work(on_step, job)),
+    );
     tokio::pin!(step);
     let mut ticker = tokio::time::interval(every);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -964,9 +997,16 @@ async fn renewing(state: &AppState, on_step: &AppState, job: &Job) -> anyhow::Re
         tokio::select! {
             r = &mut step => {
                 return r.unwrap_or_else(|_| {
-                    Err(anyhow::anyhow!(
+                    let e = anyhow::anyhow!(
                         "the step ran longer than {limit:?} and was stopped; it is tried again"
-                    ))
+                    );
+                    // Stopped in a final assessment: that assessment did
+                    // not get done in time, which counts like a give-up.
+                    let session = *assessing.lock().unwrap_or_else(|p| p.into_inner());
+                    Err(match session {
+                        Some(session) => e.context(AssessmentGaveUp { session }),
+                        None => e,
+                    })
                 })
             }
             _ = ticker.tick() => match renew(state, &held).await {
@@ -1083,6 +1123,6 @@ mod tests {
             session: Uuid::nil(),
         });
         assert!(e.downcast_ref::<AssessmentGaveUp>().is_some());
-        assert!(format!("{e:#}").contains("cancelled or gave up waiting"));
+        assert!(format!("{e:#}").contains("gave up waiting"));
     }
 }

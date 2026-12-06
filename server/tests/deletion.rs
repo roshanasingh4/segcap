@@ -1317,6 +1317,8 @@ async fn a_step_that_hangs_is_stopped_at_the_step_limit_and_tried_again() {
     let started = std::time::Instant::now();
     assert!(deletion::run_one(&srv.state).await.unwrap());
     assert!(started.elapsed() >= limit);
+    // It was stopped in the final assessment: that counts as a give-up.
+    assert_eq!(give_ups(&srv, id).await, 1);
     let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
     assert_eq!(d["state"], "pending", "{d}");
     assert!(
@@ -1497,11 +1499,11 @@ fn release_once_the_assessment_gives_up(
             .fetch_one(&mut *holder)
             .await
             .unwrap();
-        // Waiting for the holder, not for anything else that writes
-        // facts (the verifier of the session's last segment) for a
-        // moment.
+        // The step's assessment waiting for the holder, not anything
+        // else that writes facts (a verifier) or waits for the holder.
         let assessing = "SELECT count(*) FROM pg_stat_activity
                           WHERE datname = current_database() AND wait_event_type = 'Lock'
+                            AND application_name = $2
                             AND query ILIKE '%segment_facts%'
                             AND $1 = ANY (pg_blocking_pids(pid))";
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -1509,6 +1511,7 @@ fn release_once_the_assessment_gives_up(
         while std::time::Instant::now() < deadline {
             let n: i64 = sqlx::query_scalar(assessing)
                 .bind(held_by)
+                .bind(deletion::STEP_APPLICATION_NAME)
                 .fetch_one(&db)
                 .await
                 .unwrap();
@@ -1566,7 +1569,7 @@ async fn a_final_assessment_that_gives_up_waiting_is_tried_again_not_recorded_as
         d["last_error"]
             .as_str()
             .unwrap_or("")
-            .contains("cancelled or gave up waiting"),
+            .contains("cancelled, gave up waiting or ran out of time"),
         "{d}"
     );
     assert_eq!(give_ups(&srv, id).await, 1);
@@ -1576,6 +1579,51 @@ async fn a_final_assessment_that_gives_up_waiting_is_tried_again_not_recorded_as
     assert_eq!(d["state"], "sweeping", "{d}");
     assert_eq!(final_assessment(&srv).await, "done");
     assert_eq!(give_ups(&srv, id).await, 0);
+    srv.stop().await;
+}
+
+/// The give-ups count in a row: an assessment that finishes starts the
+/// count again, even when the step then fails for another reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assessment_that_finishes_starts_the_give_ups_again() {
+    let Some(srv) = TestServer::start_with(TestOptions {
+        deletion_lock_wait: Duration::from_millis(500),
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (id, holder) = deletion_held_up(&srv).await;
+    assert!(deletion::run_one(&srv.state).await.unwrap());
+    assert_eq!(give_ups(&srv, id).await, 1);
+    holder.rollback().await.unwrap();
+    // Now hold what only the row deletion takes: the session's deletion
+    // lock (migration 0010).
+    let sid: Uuid = sqlx::query_scalar("SELECT session_id FROM deletions WHERE id = $1")
+        .bind(id)
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    let mut holder = srv.state.db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(session_deletion_key($1))")
+        .bind(sid)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    due_now(&srv, id).await;
+    assert!(deletion::run_one(&srv.state).await.unwrap());
+    let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
+    assert_eq!(d["state"], "pending", "{d}");
+    assert!(
+        d["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("lock timeout"),
+        "{d}"
+    );
+    assert_eq!(give_ups(&srv, id).await, 0);
+    holder.rollback().await.unwrap();
     srv.stop().await;
 }
 

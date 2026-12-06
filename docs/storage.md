@@ -651,16 +651,23 @@ time, is cancelled (an operator's `pg_cancel_backend` looks the same)
 or finds no connection free, that is not recorded as a `failed`
 assessment: the step fails, and the assessment runs again with it
 (`a_final_assessment_that_gives_up_waiting_is_tried_again_not_recorded_as_failed`).
-A requested deletion still completes: after 120 such tries in a row
-for one session (one to three hours while a lock is held), the session
-is deleted without the assessment and its deletion entry records
+A step stopped at its one-hour limit while it was in the final
+assessment counts the same way. A requested deletion still completes:
+after 120 such tries in a row (one to three hours while a lock is held;
+up to five days if every try runs into the step limit), the session is
+deleted without the assessment and its deletion entry records
 `failed`, because no assessment before the deletion finished
 (`incomplete` is for one that finished but could not catch up). The
-count is kept in `deletions.assessment_give_ups` and starts again at 0
-with each session removed
+count is kept in `deletions.assessment_give_ups`. "In a row" means
+with no final assessment finishing in between: the count starts again
+at 0 when one finishes, even if the step then fails for another reason
+(`an_assessment_that_finishes_starts_the_give_ups_again`), and when a
+session is removed
 (`a_final_assessment_that_keeps_giving_up_lets_the_deletion_go_ahead`).
-A lock that the row deletion itself needs still holds the deletion up
-until it is let go.
+Once the deletion is completed the count no longer changes, like the
+rest of its record (migration 0014). A lock that the row deletion
+itself needs still holds the deletion up until it is let go. A step's
+connections show as `segcap deletion step` in `pg_stat_activity`.
 One
 step runs for at most an hour: a step that does not end for any other
 reason (a storage call that never answers) is stopped there and tried
