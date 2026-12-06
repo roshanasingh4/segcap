@@ -93,6 +93,15 @@ pub struct Job {
 /// a class the device that was served longest ago (round-robin by device),
 /// then the oldest job. The chosen device's turn is recorded in the same
 /// statement.
+///
+/// `None` means no job was claimable. A round that finds candidates but
+/// claims none lost every one of them to claims running at that instant;
+/// those commit at once and their jobs then no longer rank, so the claim
+/// goes on, after a short pause that doubles each time
+/// ([`contention_pause`]), however slow the machine and however many
+/// workers claim at once. It gives up only when its candidates have stayed
+/// out of reach for [`CLAIM_PATIENCE`]: rows held by a transaction that
+/// does not end, which no claim can take.
 pub async fn claim(db: &sqlx::PgPool) -> sqlx::Result<Option<Job>> {
     #[derive(sqlx::FromRow)]
     struct Claimed {
@@ -107,11 +116,9 @@ pub async fn claim(db: &sqlx::PgPool) -> sqlx::Result<Option<Job>> {
     }
     for priority in [PRIORITY_LIVE, PRIORITY_BACKFILL] {
         // Each round either claims a job, finds the class empty, or lost
-        // every candidate to claims running at this instant. Those commit
-        // at once and their jobs then no longer rank, so the next round
-        // sees the jobs behind them. Bounded all the same: a worker that
-        // keeps losing goes back to its idle wait.
-        for _ in 0..MAX_CLAIM_ROUNDS {
+        // every candidate to claims running at this instant (see above).
+        let since = tokio::time::Instant::now();
+        for lost in 0u32.. {
             let c: Claimed = sqlx::query_as(CLAIM_SQL)
                 .bind(Uuid::new_v4())
                 .bind(LEASE.as_secs_f64())
@@ -145,18 +152,33 @@ pub async fn claim(db: &sqlx::PgPool) -> sqlx::Result<Option<Job>> {
                     lock_token,
                 }));
             }
-            if c.candidates == 0 {
+            if c.candidates == 0 || since.elapsed() >= CLAIM_PATIENCE {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(contention_pause(lost)).await;
         }
     }
     Ok(None)
 }
 
-/// Rounds one [`claim`] spends on a priority class whose candidates are
-/// all being claimed by other workers at that moment.
-const MAX_CLAIM_ROUNDS: usize = 64;
+/// How long one [`claim`] keeps at a priority class whose candidates are
+/// all taken by other claims, round after round. Concurrent claims commit
+/// in milliseconds; only a row held by a transaction that does not end
+/// keeps a claim out this long.
+pub const CLAIM_PATIENCE: Duration = Duration::from_secs(10);
+/// The longest pause between two rounds of a contended claim.
+pub const MAX_CONTENTION_PAUSE: Duration = Duration::from_millis(100);
+
+/// The pause after the `lost`-th round in a row that claimed nothing while
+/// candidates were there: from about 1 ms, doubling up to
+/// [`MAX_CONTENTION_PAUSE`], with up to 50% jitter so that claimers that
+/// lost together do not come back together.
+pub fn contention_pause(lost: u32) -> Duration {
+    let base = Duration::from_millis(1)
+        .saturating_mul(1u32 << lost.min(16))
+        .min(MAX_CONTENTION_PAUSE);
+    base.mul_f64(1.0 + rand::random::<f64>() * 0.5)
+}
 
 /// Claim one job of the priority class `$3` (`$1`: the new lock token,
 /// `$2`: the lease in seconds).
@@ -516,6 +538,22 @@ pub fn spawn_workers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_contended_claim_pauses_longer_each_round_up_to_a_cap() {
+        let mut prev = Duration::ZERO;
+        for lost in 0..40 {
+            let p = contention_pause(lost);
+            let base = Duration::from_millis(1u64 << lost.min(16)).min(MAX_CONTENTION_PAUSE);
+            assert!(p >= base && p <= base.mul_f64(1.5), "round {lost}: {p:?}");
+            assert!(
+                p >= prev.mul_f64(1.0 / 1.5),
+                "round {lost}: {p:?} after {prev:?}"
+            );
+            prev = p;
+        }
+        assert!(contention_pause(1000) <= MAX_CONTENTION_PAUSE.mul_f64(1.5));
+    }
 
     #[test]
     fn backoff_grows_and_caps() {

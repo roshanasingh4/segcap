@@ -62,6 +62,96 @@ async fn claims_are_exclusive_and_owned() {
     assert!(jobs::finish(db, &stale).await.unwrap());
 }
 
+/// The race behind the rest, made to last: the job at the head of the
+/// queue is held by another claim that has not committed yet, so every
+/// round finds a candidate and takes nothing. Such a claim commits in
+/// moments on any machine but a slow one may need many rounds for it; a
+/// claim must wait it out and take a job, not report that there is none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_that_loses_to_a_claim_in_flight_waits_for_it_instead_of_giving_up() {
+    let Some(srv) = no_workers().await else {
+        return;
+    };
+    let db = &srv.state.db;
+    for _ in 0..2 {
+        sqlx::query("INSERT INTO jobs (kind, payload) VALUES ('test_noop', '{}')")
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    let mut in_flight = db.begin().await.unwrap();
+    let head: i64 =
+        sqlx::query_scalar("SELECT id FROM jobs ORDER BY run_at, id LIMIT 1 FOR UPDATE")
+            .fetch_one(&mut *in_flight)
+            .await
+            .unwrap();
+    let claimer = {
+        let db = db.clone();
+        tokio::spawn(async move { jobs::claim(&db).await.unwrap() })
+    };
+    // Far longer than any number of rounds without a pause would take.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The other claim commits: it took the head job.
+    sqlx::query("UPDATE jobs SET locked_until = now() + interval '5 minutes' WHERE id = $1")
+        .bind(head)
+        .execute(&mut *in_flight)
+        .await
+        .unwrap();
+    in_flight.commit().await.unwrap();
+    let job = claimer
+        .await
+        .unwrap()
+        .expect("a job was claimable all along");
+    assert_ne!(job.id, head);
+}
+
+/// Many workers claiming at once, all from one group (jobs without a
+/// device rank one candidate per round, so nearly every round is lost to
+/// another claimer): every job is claimed exactly once, and a claimer
+/// that gets `None` gets it only once no job is left to claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_claimers_take_every_job_once_and_none_means_none_is_left() {
+    let Some(srv) = no_workers().await else {
+        return;
+    };
+    let db = &srv.state.db;
+    const JOBS: usize = 40;
+    for _ in 0..JOBS {
+        sqlx::query("INSERT INTO jobs (kind, payload) VALUES ('test_noop', '{}')")
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    let handles: Vec<_> = (0..24)
+        .map(|_| {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let mut mine = Vec::new();
+                while let Some(job) = jobs::claim(&db).await.unwrap() {
+                    mine.push(job.id);
+                }
+                // `None`: nothing claimable was left at that moment.
+                let left: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM jobs WHERE locked_until IS NULL")
+                        .fetch_one(&db)
+                        .await
+                        .unwrap();
+                (mine, left)
+            })
+        })
+        .collect();
+    let mut ids = Vec::new();
+    for h in handles {
+        let (mine, left) = h.await.unwrap();
+        assert_eq!(left, 0, "a claimer gave up with {left} jobs unclaimed");
+        ids.extend(mine);
+    }
+    assert_eq!(ids.len(), JOBS);
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), JOBS, "a job was claimed twice");
+}
+
 #[tokio::test]
 async fn transient_failures_retry_forever_and_crashes_get_buried() {
     let Some(srv) = no_workers().await else {
