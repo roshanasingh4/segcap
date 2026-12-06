@@ -561,6 +561,13 @@ impl VideoThread {
     /// resume time so the stream stays in time order) and the journal.
     fn declare_gap(&self, start: Hns, duration: Hns, dropped_frames: u32, cause: &'static str) {
         self.counters.video_gaps.fetch_add(1, Relaxed);
+        tracing::warn!(
+            cause,
+            lasted_ms = duration / segcap_core::model::HNS_PER_MS,
+            dropped_frames,
+            t_ms = start / segcap_core::model::HNS_PER_MS,
+            "video gap"
+        );
         let event = InputEvent {
             t_hns: start + duration,
             kind: InputEventKind::VideoGap {
@@ -1146,12 +1153,6 @@ impl VideoThread {
                 }
             }
             Delivery::Resumed(gap) => {
-                tracing::warn!(
-                    start_hns = gap.start,
-                    duration_ms = gap.duration / segcap_core::model::HNS_PER_MS,
-                    dropped_frames = gap.dropped_frames,
-                    "video resumed at a keyframe after a back-pressure gap"
-                );
                 self.declare_gap(
                     gap.start,
                     gap.duration,
