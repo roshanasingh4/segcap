@@ -1225,6 +1225,13 @@ impl<'a> Reducer<'a> {
                 self.interrupt("session_locked");
                 self.pointer_on_captured = None;
             }
+            // A redaction that was already open, said again at the start
+            // of a segment: nothing changes here. (When the segment with
+            // the real start was lost, the hole has already interrupted
+            // what was open.)
+            Some(InputEventKind::RedactionStarted {
+                continued: true, ..
+            }) => {}
             Some(
                 InputEventKind::RedactionStarted { scope, .. }
                 | InputEventKind::RedactionEnded { scope, .. },
@@ -3015,6 +3022,34 @@ mod tests {
         assert_eq!(a[2].t_end_hns, 8 * S + 50 * MS);
         assert_eq!((a[3].interrupted, &a[3].modifiers), (None, &None));
         assert_eq!(a[5].modifiers, Some(vec![]));
+    }
+
+    /// A password field has the focus for longer than a segment. The
+    /// mouse is still recorded, and the note at the segment start that
+    /// the redaction goes on does not cut a drag in two.
+    #[test]
+    fn a_redaction_said_again_at_a_segment_start_interrupts_nothing() {
+        use crate::redaction::{RedactionReason, RedactionScope};
+        let started = |continued| InputEventKind::RedactionStarted {
+            reason: RedactionReason::PasswordField,
+            scope: RedactionScope::Keys,
+            continued,
+        };
+        let mut s = Stream::new();
+        s.push(S, started(false))
+            .button(2 * S, Left, true, 10, 10)
+            .push(2 * S + 100 * MS, started(true))
+            .button(2 * S + 200 * MS, Left, false, 10, 10);
+        let a = s.reduce();
+        assert_eq!(kinds(&a), ["click"]);
+        assert_eq!(a[0].interrupted, None);
+
+        // The real start does interrupt.
+        let mut s = Stream::new();
+        s.button(2 * S, Left, true, 10, 10)
+            .push(2 * S + 100 * MS, started(false))
+            .button(2 * S + 200 * MS, Left, false, 10, 10);
+        assert_eq!(s.reduce()[0].interrupted, Some("redacted"));
     }
 
     #[test]
