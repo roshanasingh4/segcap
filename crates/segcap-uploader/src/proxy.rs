@@ -624,18 +624,30 @@ fn auto_key(url: &Url) -> String {
 /// automatic configuration on a blocking thread if it has to. Await this
 /// before sending a request: the per-request choice in the HTTP client
 /// then only reads the answer and never blocks the async runtime.
+///
+/// Waits at most [`PREPARE_TIMEOUT`]. A lookup that takes longer goes on
+/// in the background and its answer is kept for later requests; this
+/// one goes out routed by what is known (as if the lookup had failed:
+/// the manual proxy, or none).
 pub async fn prepare(url: &Url) {
-    let plan = current();
+    prepare_with(current(), url, PREPARE_TIMEOUT).await;
+}
+
+/// How long a request waits for automatic configuration before it is
+/// sent anyway.
+pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn prepare_with(plan: Arc<ProxyPlan>, url: &Url, timeout: Duration) {
     if !plan.needs_lookup(url) {
         return;
     }
     let url = url.clone();
-    // A lookup that panics or a runtime that is shutting down: the
-    // request goes out routed by what is known.
-    let _ = tokio::task::spawn_blocking(move || {
+    // A lookup that panics, a runtime that is shutting down, or one that
+    // takes too long: the request goes out routed by what is known.
+    let lookup = tokio::task::spawn_blocking(move || {
         plan.route(&url);
-    })
-    .await;
+    });
+    let _ = tokio::time::timeout(timeout, lookup).await;
 }
 
 static CURRENT: RwLock<Option<Arc<ProxyPlan>>> = RwLock::new(None);
@@ -1082,6 +1094,43 @@ mod tests {
         assert_eq!(proxy.unwrap().as_str(), "http://pac.corp:8080/");
         assert_eq!(source, Source::AutoConfig);
         assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_does_not_wait_for_a_lookup_without_end() {
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let gate = release.clone();
+        let plan = Arc::new(pac_and_manual(Arc::new(move |_: &str| {
+            let (open, cv) = &*gate;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            AutoAnswer::Proxy("pac.corp:8080".into())
+        })));
+        let target = url("https://storage.example/part/1");
+        let began = Instant::now();
+        prepare_with(plan.clone(), &target, Duration::from_millis(200)).await;
+        let waited = began.elapsed();
+        assert!(waited >= Duration::from_millis(200), "{waited:?}");
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+        // Sent as if the lookup had failed: the manual proxy.
+        let (proxy, source) = plan.route_known(&target);
+        assert_eq!(proxy.unwrap().as_str(), "http://manual.corp:3128/");
+        assert_eq!(source, Source::SystemSettings);
+        // The lookup goes on, and its answer serves later requests.
+        {
+            let (open, cv) = &*release;
+            *open.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while plan.needs_lookup(&target) {
+            assert!(Instant::now() < deadline, "the answer never arrived");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(plan.route_known(&target).1, Source::AutoConfig);
+        assert!(PREPARE_TIMEOUT <= Duration::from_secs(15));
     }
 
     #[test]

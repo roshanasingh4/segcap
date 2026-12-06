@@ -59,6 +59,12 @@ pub fn auto_proxy_for(url: &str, pac_url: Option<&str>, auto_detect: bool) -> Au
     imp::auto_proxy_for(url, pac_url, auto_detect)
 }
 
+/// The timeouts of the WinHTTP session that fetches the setup script, in
+/// milliseconds: name resolution, connect, send, receive. A server that
+/// does not answer costs seconds, not minutes. Discovery itself (DHCP,
+/// DNS for WPAD) is not covered; the caller bounds the whole wait.
+pub const LOOKUP_TIMEOUTS_MS: [i32; 4] = [5_000, 5_000, 5_000, 10_000];
+
 /// Whether a failed lookup is tried again with the user's credentials:
 /// only when the failure was the sign-in itself.
 pub fn retry_with_logon(win32_error: u32) -> bool {
@@ -75,9 +81,10 @@ mod imp {
     use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
     use windows::Win32::Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpGetIEProxyConfigForCurrentUser, WinHttpGetProxyForUrl,
-        WinHttpOpen, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_AUTOPROXY_AUTO_DETECT,
-        WINHTTP_AUTOPROXY_CONFIG_URL, WINHTTP_AUTOPROXY_OPTIONS, WINHTTP_AUTO_DETECT_TYPE_DHCP,
-        WINHTTP_AUTO_DETECT_TYPE_DNS_A, WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_PROXY_INFO,
+        WinHttpOpen, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_AUTOPROXY_AUTO_DETECT, WINHTTP_AUTOPROXY_CONFIG_URL, WINHTTP_AUTOPROXY_OPTIONS,
+        WINHTTP_AUTO_DETECT_TYPE_DHCP, WINHTTP_AUTO_DETECT_TYPE_DNS_A,
+        WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_PROXY_INFO,
     };
 
     /// Copies a string WinHTTP allocated and frees it.
@@ -133,6 +140,10 @@ mod imp {
             if session.is_null() {
                 return AutoProxyAnswer::Failed;
             }
+            // Fetching the script is bounded: WinHTTP's own defaults
+            // allow it a minute and more per step.
+            let [resolve, connect, send, receive] = super::LOOKUP_TIMEOUTS_MS;
+            let _ = WinHttpSetTimeouts(session, resolve, connect, send, receive);
             let mut answer = AutoProxyAnswer::Failed;
             // First without sending the user's Windows credentials to
             // whoever serves the script; with them only if that server
@@ -205,6 +216,13 @@ mod tests {
             auto_proxy_for("https://example.com/", Some("http://wpad/x.pac"), true),
             AutoProxyAnswer::Failed
         );
+    }
+
+    #[test]
+    fn fetching_the_script_is_bounded_to_seconds() {
+        for ms in LOOKUP_TIMEOUTS_MS {
+            assert!((1_000..=10_000).contains(&ms), "{ms}");
+        }
     }
 
     #[test]

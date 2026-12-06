@@ -308,7 +308,10 @@ The proxy is chosen per request, in this order:
    host, cached for five minutes (a lookup that failed, for one minute).
    The lookup runs on a blocking thread before the request is sent, never
    on the async runtime, and requests to one host that arrive together
-   share it. The script is asked without the user's Windows credentials
+   share it. Fetching the script has WinHTTP timeouts of 5 s per step
+   (10 s to receive), and a request waits at most 10 s for the lookup:
+   after that it goes out as if the lookup had failed, and the answer,
+   when it comes, serves later requests. The script is asked without the user's Windows credentials
    first, and with them only if the server holding it asks for a sign-in.
    A script that answers `DIRECT` means a direct connection, even with a
    manual proxy configured; only when there is no answer at all (the
