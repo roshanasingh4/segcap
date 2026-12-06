@@ -11,4 +11,5 @@
 
 pub mod autostart;
 pub mod disk;
+pub mod session_end;
 pub mod window;

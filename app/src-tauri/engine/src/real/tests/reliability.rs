@@ -850,3 +850,248 @@ fn a_launch_that_is_already_quitting_starts_nothing() {
     ));
     assert_eq!(h.fake.starts(), 1);
 }
+
+/* ------------------------------------------------------------------ */
+/* The end of the Windows session                                      */
+/* ------------------------------------------------------------------ */
+
+use crate::session_end::{SessionEnd, SessionEndEvent, SessionEndLimits, BLOCK_REASON};
+use segcap_capture::host::session_end::{SessionEndHandler, ShutdownBlock};
+
+/// The reason Windows would show, as a list of what was done to it.
+#[derive(Default)]
+struct FakeBlock(Mutex<Vec<String>>);
+
+impl FakeBlock {
+    fn calls(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl ShutdownBlock for FakeBlock {
+    fn hold(&self, reason: &str) {
+        self.0.lock().unwrap().push(format!("hold: {reason}"));
+    }
+    fn release(&self) {
+        self.0.lock().unwrap().push("release".into());
+    }
+}
+
+type Reported = Arc<Mutex<Vec<SessionEndEvent>>>;
+
+fn session_end(
+    h: &Harness,
+    e: &Arc<RealEngine>,
+    limits: SessionEndLimits,
+) -> (SessionEnd, Reported) {
+    let reported = Reported::default();
+    let sink = reported.clone();
+    let driver = SessionEnd::new(e.clone(), h.gate.clone(), limits, move |event| {
+        sink.lock().unwrap().push(event)
+    });
+    (driver, reported)
+}
+
+#[test]
+fn a_session_that_ends_while_idle_needs_no_reason_and_stops_nothing() {
+    let h = Harness::new();
+    let e = Arc::new(h.engine());
+    let (mut end, reported) = session_end(&h, &e, SessionEndLimits::default());
+    let block = FakeBlock::default();
+    end.query(&block);
+    assert_eq!(h.gate.leaving(), Some(Leaving::SessionEnding));
+    end.end(true, &block);
+    assert!(block.calls().is_empty(), "{:?}", block.calls());
+    assert_eq!(*reported.lock().unwrap(), vec![SessionEndEvent::Sealed]);
+    assert_eq!(h.fake.starts(), 0);
+}
+
+#[test]
+fn a_recording_is_sealed_when_windows_asks_and_resumes_after_the_restart() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = Arc::new(h.engine());
+    e.start_recording().unwrap();
+    let first = h.session();
+    first.seal();
+    let (mut end, reported) = session_end(&h, &e, SessionEndLimits::default());
+    let block = FakeBlock::default();
+
+    // "May the session end?" The answer comes with the recording sealed.
+    end.query(&block);
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert_eq!(all_sealed(&e, first.id), 2);
+    let core = e.inner.core.as_ref().unwrap();
+    assert_eq!(
+        core.reads.session(first.id).unwrap().unwrap().state,
+        SessionState::Stopped
+    );
+    // The seal was quick: Windows was never given a reason to wait.
+    assert!(block.calls().is_empty(), "{:?}", block.calls());
+    // Nothing starts any more, also not from the tray.
+    assert!(matches!(
+        tray_click(&*e, &h.gate, TrayMenu::Start),
+        Err(EngineFailure::Busy(_))
+    ));
+
+    // "It ends now."
+    end.end(true, &block);
+    assert!(block.calls().is_empty());
+    assert_eq!(*reported.lock().unwrap(), vec![SessionEndEvent::Sealed]);
+    // The monitor looks once more before the process is gone: the
+    // intent to record stands.
+    e.tick_now();
+    assert!(h.intent_on_disk());
+    drop(end);
+
+    // After the restart of the PC the app goes on recording.
+    let e = h.relaunch(Arc::into_inner(e).unwrap());
+    assert!(matches!(e.resume_on_launch(), Ok(true)));
+    assert_eq!(e.status().state, RecorderState::Recording);
+    assert!(e.status().recovery.is_none(), "nothing had to be repaired");
+}
+
+#[test]
+fn a_slow_seal_holds_a_reason_only_until_it_is_done() {
+    let h = Harness::new();
+    let (slow, stop) = Gate::new();
+    let e = h.hooked_engine(Hooks {
+        stop,
+        ..Hooks::default()
+    });
+    e.start_recording().unwrap();
+    let first = h.session().id;
+    let limits = SessionEndLimits {
+        query_wait: Duration::from_millis(100),
+        end_wait: Duration::from_secs(20),
+    };
+    let (mut end, reported) = session_end(&h, &e, limits);
+    let block = Arc::new(FakeBlock::default());
+
+    // The disk is slow: the seal is still running when the answer is
+    // due. Windows gets a reason, once.
+    end.query(&*block);
+    slow.wait_entered();
+    assert_eq!(block.calls(), vec![format!("hold: {BLOCK_REASON}")]);
+    end.query(&*block);
+    assert_eq!(block.calls().len(), 1, "asked again: still one reason");
+
+    // "It ends now" waits for the seal, which finishes meanwhile.
+    let opener = {
+        let block = block.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            // Still held while the seal runs.
+            assert_eq!(block.calls().len(), 1);
+            slow.open();
+        })
+    };
+    end.end(true, &*block);
+    opener.join().unwrap();
+    assert_eq!(
+        block.calls(),
+        vec![format!("hold: {BLOCK_REASON}"), "release".to_string()]
+    );
+    assert_eq!(*reported.lock().unwrap(), vec![SessionEndEvent::Sealed]);
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert_eq!(all_sealed(&e, first), 1);
+}
+
+#[test]
+fn a_seal_that_takes_too_long_gives_the_reason_back_and_leaves_the_rest_to_recovery() {
+    let h = Harness::new();
+    let (stuck, stop) = Gate::new();
+    let e = h.hooked_engine(Hooks {
+        stop,
+        ..Hooks::default()
+    });
+    e.start_recording().unwrap();
+    let limits = SessionEndLimits {
+        query_wait: Duration::from_millis(50),
+        end_wait: Duration::from_millis(100),
+    };
+    let (mut end, reported) = session_end(&h, &e, limits);
+    let block = FakeBlock::default();
+    end.query(&block);
+    let began = Instant::now();
+    end.end(true, &block);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "bounded by the limit"
+    );
+    assert_eq!(
+        block.calls(),
+        vec![format!("hold: {BLOCK_REASON}"), "release".to_string()]
+    );
+    assert_eq!(
+        *reported.lock().unwrap(),
+        vec![SessionEndEvent::NotSealedInTime]
+    );
+    // Let the stuck stop go so the test ends tidily.
+    stuck.wait_entered();
+    stuck.open();
+    wait_state(&e, RecorderState::Idle);
+}
+
+#[test]
+fn a_shutdown_that_is_called_off_goes_on_recording() {
+    let h = Harness::new();
+    let e = Arc::new(h.engine());
+    e.start_recording().unwrap();
+    let first = h.session().id;
+    let (mut end, reported) = session_end(&h, &e, SessionEndLimits::default());
+    let block = FakeBlock::default();
+    end.query(&block);
+    assert_eq!(e.status().state, RecorderState::Idle);
+
+    // Another program has unsaved work and the user cancels.
+    end.end(false, &block);
+    assert_eq!(h.gate.leaving(), None);
+    assert_eq!(e.status().state, RecorderState::Recording);
+    assert_ne!(h.session().id, first, "in a new session");
+    assert_eq!(
+        *reported.lock().unwrap(),
+        vec![SessionEndEvent::CalledOff { resumed: true }]
+    );
+    assert!(block.calls().is_empty());
+
+    // The next shutdown is handled like the first.
+    end.query(&block);
+    assert_eq!(e.status().state, RecorderState::Idle);
+    end.end(true, &block);
+    assert_eq!(reported.lock().unwrap().len(), 2);
+    assert_eq!(h.fake.starts(), 2);
+}
+
+#[test]
+fn a_called_off_shutdown_does_not_start_what_the_user_had_stopped() {
+    let h = Harness::new();
+    let e = Arc::new(h.engine());
+    e.start_recording().unwrap();
+    e.stop_recording().unwrap();
+    let (mut end, reported) = session_end(&h, &e, SessionEndLimits::default());
+    let block = FakeBlock::default();
+    end.query(&block);
+    end.end(false, &block);
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert_eq!(h.fake.starts(), 1);
+    assert_eq!(
+        *reported.lock().unwrap(),
+        vec![SessionEndEvent::CalledOff { resumed: false }]
+    );
+}
+
+#[test]
+fn a_critical_shutdown_that_never_asked_is_sealed_too() {
+    let h = Harness::new();
+    let e = Arc::new(h.engine());
+    e.start_recording().unwrap();
+    let first = h.session().id;
+    let (mut end, reported) = session_end(&h, &e, SessionEndLimits::default());
+    let block = FakeBlock::default();
+    end.end(true, &block);
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert_eq!(all_sealed(&e, first), 1);
+    assert_eq!(*reported.lock().unwrap(), vec![SessionEndEvent::Sealed]);
+    assert!(h.intent_on_disk());
+}

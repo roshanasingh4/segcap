@@ -11,6 +11,7 @@
 //! * [`host`]: the facts about the machine the engine acts on.
 //! * [`intent`]: whether a recording was meant to be running, across launches.
 //! * [`restart`]: when a recording that was interrupted starts again.
+//! * [`session_end`]: sealing when Windows ends the session.
 //! * [`shell`]: pure helpers for the tray and for quitting.
 //! * [`uploads`]: why uploads wait, as the status says it.
 //! * [`update`]: update decisions (channel, downgrade refusal, staged
@@ -24,6 +25,7 @@ pub mod host;
 pub mod intent;
 pub mod real;
 pub mod restart;
+pub mod session_end;
 pub mod shell;
 pub mod store;
 pub mod update;

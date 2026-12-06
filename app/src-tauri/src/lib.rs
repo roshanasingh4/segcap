@@ -11,6 +11,7 @@ use segcap_app_engine::engine::{
     MockOptions, RecentSession, RecorderState, SelfCapture, Settings, Status,
 };
 use segcap_app_engine::real::RealEngine;
+use segcap_app_engine::session_end::{self, SessionEnd, SessionEndEvent, SessionEndLimits};
 use segcap_app_engine::shell::{
     resume_on_launch, seal_before_quit, tray_click, tray_menu, tray_toggle_enabled,
     tray_toggle_label, tray_tooltip, ExitGate, StatusPusher, TrayMenu,
@@ -47,6 +48,9 @@ struct AppState {
     /// Whether the window is left out of recordings: the answer for the
     /// window that exists now, set each time one is created.
     self_capture: Mutex<SelfCapture>,
+    /// Listens for the end of the Windows session for as long as the app
+    /// runs (see `engine::session_end`).
+    _session_end: Mutex<Option<session_end::SessionEndWatch>>,
 }
 
 impl AppState {
@@ -582,6 +586,43 @@ fn spawn_status_loop(app: AppHandle) {
         .expect("spawn status loop");
 }
 
+/// When Windows signs out, restarts or shuts down, the recording is
+/// sealed first, within the time Windows allows; if the shutdown is
+/// called off, it goes on. All of that is decided in
+/// `engine::session_end`; here it is only connected to the window.
+fn watch_session_end(
+    app: &AppHandle,
+    engine: Arc<dyn Engine>,
+    gate: Arc<ExitGate>,
+) -> Option<session_end::SessionEndWatch> {
+    let app = app.clone();
+    let driver = SessionEnd::new(engine, gate, SessionEndLimits::default(), move |event| {
+        if let SessionEndEvent::ResumeFailed(message) = event {
+            let _ = app.emit(
+                "error",
+                engine::EngineError {
+                    code: "resume".into(),
+                    message,
+                },
+            );
+        }
+        // The state is managed a moment after this is set up; a session
+        // does not end before that.
+        if app.try_state::<AppState>().is_some() {
+            push_status(&app);
+        }
+    });
+    match session_end::watch(Box::new(driver)) {
+        Ok(watch) => Some(watch),
+        Err(e) => {
+            // Without it a shutdown ends the app like a crash would, and
+            // the next launch repairs the last segment.
+            eprintln!("the end of the Windows session is not watched: {e}");
+            None
+        }
+    }
+}
+
 /// Once per launch: a recording that was cut off when the app last ended
 /// starts again, if the user agreed to that in Settings. Off the main
 /// thread, since starting a recorder takes a moment. A resume that was
@@ -663,6 +704,7 @@ pub fn run() {
                 Arc::new(RealEngine::with_gate(sink, gate.clone()))
             };
             let hotkey = engine.settings().pause_hotkey;
+            let session_end = watch_session_end(&handle, engine.clone(), gate.clone());
             app.manage(AppState {
                 engine,
                 tray: Mutex::new(None),
@@ -671,6 +713,7 @@ pub fn run() {
                 exit: Mutex::new(()),
                 pushed: StatusPusher::default(),
                 self_capture: Mutex::new(SelfCapture::Unsupported),
+                _session_end: Mutex::new(session_end),
             });
             if let Some(window) = app.get_webview_window(MAIN) {
                 keep_out_of_recordings(&handle, &window);
