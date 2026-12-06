@@ -1226,6 +1226,58 @@ async fn concurrent_requests_for_the_same_deletion_make_one() {
     srv.stop().await;
 }
 
+/// A step can take longer than the lease (a long final assessment, a
+/// slow listing): the worker renews on a timer while it works, so no
+/// other worker takes the deletion from under it, and the step
+/// completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_that_takes_longer_than_the_lease_keeps_its_deletion() {
+    let lease = Duration::from_millis(1500);
+    let Some(srv) = TestServer::start_with(TestOptions {
+        deletion_lease: lease,
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let admin = Api::new(&srv, ADMIN_TOKEN);
+    let (_, token) = enroll_earlier(&srv, "A").await;
+    let dev = Api::new(&srv, &token);
+    let sid = SessionId::new();
+    record(&dev, sid, ago(5), 16, 0, &[Input::Human]).await;
+    let (st, d) = ask(&admin, session_request(sid, false)).await;
+    assert_eq!(st, 202, "{d}");
+    let id = d["id"].as_i64().unwrap();
+
+    // The session's row is held elsewhere: the final assessment waits
+    // for it, for three times the lease.
+    let mut holder = srv.state.db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(sid.0)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let worker = {
+        let state = srv.state.clone();
+        tokio::spawn(async move { deletion::run_one(&state).await.unwrap() })
+    };
+    for _ in 0..9 {
+        tokio::time::sleep(lease / 3).await;
+        assert!(
+            deletion::claim(&srv.state).await.unwrap().is_none(),
+            "another worker took the deletion while the first was still at it"
+        );
+    }
+    holder.commit().await.unwrap();
+    assert!(worker.await.unwrap());
+    let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
+    assert_eq!(d["state"], "sweeping", "{d}");
+    assert!(d["last_error"].is_null(), "{d}");
+    assert_eq!(d["removed"]["sessions"], 1, "{d}");
+    srv.stop().await;
+}
+
 /// A worker keeps its lease for as long as it works and renews it; a
 /// worker whose lease ran out stops before it deletes anything more;
 /// and two workers at the same objects count each one once.
@@ -1300,6 +1352,11 @@ async fn a_lease_is_renewed_a_lost_one_stops_the_worker_and_counts_stay_exact() 
     // (The deletion now waits for its last sweep; make that due, so that
     // the lease is all that keeps it from being taken.)
     presigned_urls_have_expired(&srv).await;
+    // `rows_step` ran outside the worker, so nothing renewed the lease
+    // while it did, and on a slow machine it may have taken longer than
+    // the lease: renew once more, as the holder would, before checking
+    // that the lease is all that keeps others away.
+    assert!(deletion::renew(&srv.state, &first).await.unwrap());
     assert!(deletion::claim(&srv.state).await.unwrap().is_none());
     tokio::time::sleep(lease + Duration::from_millis(300)).await;
     let second = deletion::claim(&srv.state).await.unwrap().unwrap();

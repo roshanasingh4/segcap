@@ -611,9 +611,12 @@ or alters the record
 ### If a worker dies
 
 Every step can be repeated. A deletion is held under a lease (ten
-minutes) that the worker renews as it goes: before each session and
-before each batch of objects. A deletion of any size therefore stays
-with the worker that is doing it. When a worker dies, its lease runs
+minutes) that the worker renews on a timer, every third of the lease,
+for as long as a step runs, and once more before each session and
+before each batch of objects. A step that takes longer than the lease
+(the final assessment of a long recording, a slow listing) and a
+deletion of any size therefore stay with the worker that is doing them
+(`a_step_that_takes_longer_than_the_lease_keeps_its_deletion`). When a worker dies, its lease runs
 out and another worker starts where the row says the first one was:
 sessions whose rows are gone are skipped, sweeps list and delete what
 is there. A worker that comes back after its lease was taken over

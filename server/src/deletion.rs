@@ -801,12 +801,46 @@ async fn work(state: &AppState, job: &Job) -> anyhow::Result<()> {
     }
 }
 
+/// Do the job's next step while renewing its lease on a timer, a third of
+/// the lease apart, whatever the step is doing: one session's final
+/// assessment, or one storage listing, may take longer than the lease.
+/// The step itself also renews before it deletes anything ([`keep`]).
+/// When a renewal finds the lease is someone else's, the step is dropped
+/// where it stands (an open transaction rolls back) and this worker
+/// stops.
+async fn work_renewing(state: &AppState, job: &Job) -> anyhow::Result<()> {
+    let held = Held {
+        id: job.id,
+        token: job.lease_token,
+    };
+    let every = (state.config.deletion_lease / 3).max(Duration::from_millis(50));
+    let step = work(state, job);
+    tokio::pin!(step);
+    let mut ticker = tokio::time::interval(every);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await; // the first tick is immediate
+    loop {
+        tokio::select! {
+            r = &mut step => return r,
+            _ = ticker.tick() => match renew(state, &held).await {
+                Ok(true) => {}
+                Ok(false) => anyhow::bail!(
+                    "the lease on deletion {} was lost; another worker has it", job.id
+                ),
+                // Tried again at the next tick; `keep` decides before
+                // anything is deleted.
+                Err(e) => tracing::warn!(deletion = job.id, error = %e, "lease renewal failed"),
+            },
+        }
+    }
+}
+
 /// Take one due deletion and do its next step. `false`: none was due.
 pub async fn run_one(state: &AppState) -> anyhow::Result<bool> {
     let Some(job) = claim_job(state).await? else {
         return Ok(false);
     };
-    let result = work(state, &job).await;
+    let result = work_renewing(state, &job).await;
     let (error, retry) = match &result {
         Ok(()) => (None, 0.0),
         Err(e) => (Some(format!("{e:#}")), RETRY_AFTER.as_secs_f64()),
