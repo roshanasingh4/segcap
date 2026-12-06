@@ -751,6 +751,7 @@ mod tests {
 
         // The journal gets at most one summary per cause and minute.
         let before_end = notices(&sink.msgs).len();
+        let msgs_before_end = sink.msgs.len();
         assert!(
             before_end <= (minutes as usize) * 2,
             "{before_end} summaries"
@@ -793,6 +794,28 @@ mod tests {
             .collect();
         assert_eq!(stalled[0]["first_start_hns"], at(1));
         assert_eq!(stalled.last().unwrap()["last_end_hns"], at(slots - 2));
+        // When each was written during the session (the one at its end
+        // aside): the session time of the hole declared just before it,
+        // which is the frame that wrote it.
+        let mut when = 0;
+        let mut written = Vec::new();
+        for m in &sink.msgs[..msgs_before_end] {
+            match m {
+                SinkMsg::Event(e) => when = e.t_hns,
+                SinkMsg::Notice { detail, .. } if detail["cause"] == "capture_stalled" => {
+                    written.push(when)
+                }
+                _ => {}
+            }
+        }
+        assert!(written.len() >= 2, "{} summaries", written.len());
+        for pair in written.windows(2) {
+            assert!(
+                pair[1] - pair[0] >= GAP_SUMMARY_EVERY,
+                "summaries {} hns apart",
+                pair[1] - pair[0]
+            );
+        }
     }
 
     #[test]
