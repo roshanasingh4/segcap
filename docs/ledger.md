@@ -340,7 +340,8 @@ a commit.
 
 A read never makes them wait for long. A totals request for a period
 takes the append lock (shared) in a transaction of its own that does
-two index probes and commits, each statement bounded to 2 s, after a
+two backward probes of the index on `(created_at, id)`, each reading
+one entry, and commits, each statement bounded to 2 s, after a
 wait for the lock of at most 5 s. It then sums the entries up to the
 id it found, in another transaction that holds no such lock, bounded
 to 30 s. Entries up to an id that was committed never change, so the

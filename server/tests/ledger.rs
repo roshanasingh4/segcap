@@ -1160,6 +1160,121 @@ async fn totals_for_a_period_wait_for_an_entry_that_is_still_being_committed() {
     srv.stop().await;
 }
 
+fn plan_nodes<'a>(node: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+    out.push(node);
+    for child in node["Plans"].as_array().into_iter().flatten() {
+        plan_nodes(child, out);
+    }
+}
+
+/// Turning a period into entry ids runs while the append lock is held,
+/// so it must not grow with the ledger: each bound is one backward probe
+/// of `ledger_entries_created` that reads a single entry, however many
+/// entries come after it. (`max(id) WHERE created_at < $1` walks the
+/// primary key backwards from the newest entry instead.)
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_a_period_into_entry_ids_reads_one_entry_per_bound() {
+    use segcap_server::api::ledger::PERIOD_IDS_SQL;
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let db = &srv.state.db;
+    sqlx::query(
+        "INSERT INTO ledger_entries
+                (id, created_at, session_id, device_id, seq, kind, rule_version, rule_key,
+                 accepted_delta_hns, accepted_hns, adjusted_hns, assessed_through)
+         SELECT 0, now(), gen_random_uuid(), gen_random_uuid(), 1, 'assessment', 1, 'k',
+                1, 1, 0, 1
+           FROM generate_series(1, 30000)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE ledger_entries")
+        .execute(db)
+        .await
+        .unwrap();
+    let (first, last): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as("SELECT min(created_at), max(created_at) FROM ledger_entries")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    // Bounds near the start, in the middle and near the end of the
+    // ledger: a walk from the newest entry reads everything after an
+    // early bound, and a scan of the index up to a late bound reads
+    // everything before it. A probe reads one entry wherever it is.
+    let span = last - first;
+    let at = |share: i32| first + span * share / 100;
+    // The statement is prepared, so after a few runs Postgres may plan it
+    // without looking at the bounds (a generic plan): both kinds of plan
+    // must probe.
+    let (from, to) = (at(1), at(50));
+    for (mode, from, to) in [
+        ("force_custom_plan", at(1), at(50)),
+        ("force_custom_plan", at(50), at(99)),
+        ("force_generic_plan", at(1), at(50)),
+        ("force_generic_plan", at(50), at(99)),
+    ] {
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query(&format!("SET LOCAL plan_cache_mode = {mode}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let plan: serde_json::Value =
+            sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {PERIOD_IDS_SQL}"))
+                .bind(from)
+                .bind(to)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        tx.rollback().await.unwrap();
+        let mut nodes = Vec::new();
+        plan_nodes(&plan[0]["Plan"], &mut nodes);
+        let reads: Vec<&&serde_json::Value> = nodes
+            .iter()
+            .filter(|n| n["Relation Name"] == "ledger_entries")
+            .collect();
+        assert_eq!(reads.len(), 2, "{mode}: {plan:#}");
+        for n in reads {
+            let rows = n["Actual Rows"].as_f64().unwrap() * n["Actual Loops"].as_f64().unwrap();
+            let removed = n["Rows Removed by Filter"].as_f64().unwrap_or(0.0);
+            assert!(
+                n["Index Name"] == "ledger_entries_created" && rows <= 1.0 && removed == 0.0,
+                "{mode}: read {rows}+{removed} rows:\n{plan:#}"
+            );
+        }
+    }
+    // And it answers what the old query answered.
+    let (a, b): (i64, i64) = sqlx::query_as(PERIOD_IDS_SQL)
+        .bind(from)
+        .bind(to)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let (x, y): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE((SELECT max(id) FROM ledger_entries WHERE created_at < $1), 0),
+                COALESCE((SELECT max(id) FROM ledger_entries WHERE created_at < $2), 0)",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!((a, b), (x, y));
+    let (_, all): (i64, i64) = sqlx::query_as(PERIOD_IDS_SQL)
+        .bind(from)
+        .bind(last + chrono::Duration::seconds(1))
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let newest: i64 = sqlx::query_scalar("SELECT max(id) FROM ledger_entries")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(all, newest);
+    srv.stop().await;
+}
+
 /// A totals read for a period waits for an append being committed, but
 /// not for ever: past the bound it answers `503` with `Retry-After`, and
 /// lets go of everything it held, so the append it waited for, and the

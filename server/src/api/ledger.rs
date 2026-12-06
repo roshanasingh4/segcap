@@ -586,8 +586,9 @@ pub struct Totals {
 pub const TOTALS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// The longest one statement of the short transaction that turns a time
 /// range into entry ids may run. It holds the append lock (shared), so
-/// it must be short whatever the size of the ledger: both statements are
-/// probes of `ledger_entries_created`.
+/// it must be short whatever the size of the ledger: it is two backward
+/// probes of the index `ledger_entries_created (created_at, id)`, each
+/// reading one entry ([`PERIOD_IDS_SQL`]).
 pub const TOTALS_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The longest the sums over a range of entry ids may run. They hold no
 /// lock that an append waits for.
@@ -623,6 +624,22 @@ fn busy(e: sqlx::Error) -> ApiError {
     }
 }
 
+/// The newest entry before `$1` and the newest before `$2` (0: none).
+///
+/// Not `max(id) ... WHERE created_at < $1`: Postgres plans that as a
+/// backward walk of the primary key that filters on the time, which reads
+/// every entry after the bound (seconds on a large ledger, while the
+/// append lock is held). Ordered by `(created_at, id)` it is one probe of
+/// `ledger_entries_created`, and the entry it finds has the highest id
+/// before the bound, because `created_at` grows strictly with `id`
+/// (both are assigned under the append lock, migration 0008). The plan is
+/// checked in `server/tests/ledger.rs`.
+pub const PERIOD_IDS_SQL: &str = "
+SELECT COALESCE((SELECT id FROM ledger_entries WHERE created_at < $1
+                  ORDER BY created_at DESC, id DESC LIMIT 1), 0),
+       COALESCE((SELECT id FROM ledger_entries WHERE created_at < $2
+                  ORDER BY created_at DESC, id DESC LIMIT 1), 0)";
+
 /// The entry ids a time range covers: `(last id before from, last id
 /// before to)`.
 ///
@@ -645,14 +662,11 @@ async fn ids_for_period(
         .await?;
     // Only now: a statement timeout counts the wait for a lock as well.
     set_local(&mut tx, "statement_timeout", TOTALS_SNAPSHOT_TIMEOUT).await?;
-    let ids = sqlx::query_as::<_, (i64, i64)>(
-        "SELECT COALESCE((SELECT max(id) FROM ledger_entries WHERE created_at < $1), 0),
-                COALESCE((SELECT max(id) FROM ledger_entries WHERE created_at < $2), 0)",
-    )
-    .bind(from)
-    .bind(to)
-    .fetch_one(&mut *tx)
-    .await?;
+    let ids = sqlx::query_as::<_, (i64, i64)>(PERIOD_IDS_SQL)
+        .bind(from)
+        .bind(to)
+        .fetch_one(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(ids)
 }
