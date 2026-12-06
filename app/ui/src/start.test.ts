@@ -11,8 +11,8 @@ test("a device that is not enrolled starts on enrollment while nothing records",
 });
 
 test("a device whose user chose to record without a server does not start on enrollment again", () => {
-  // The choice is stored with the settings, so it is still there after an
-  // update or a reinstall over the old version.
+  // The choice was stored with the settings earlier, so it is still there
+  // after a later update or reinstall.
   assert.equal(firstView({ enrolled: false, local_only: true, restart_required: null, state: "idle" }, null), "recorder");
   assert.equal(firstView({ enrolled: false, local_only: true, restart_required: null, state: "idle" }, "settings"), "settings");
   assert.equal(firstView({ enrolled: false, local_only: false, restart_required: null, state: "idle" }, null), "enroll");
