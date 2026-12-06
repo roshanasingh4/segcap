@@ -419,7 +419,8 @@ pub struct UploaderStats {
     /// Lost segments whose video file is on disk again, after the server
     /// had recorded the loss. The files are kept; nothing is uploaded.
     pub lost_files_kept: Vec<KeptLostFile>,
-    /// Set while the server refuses the device token (401): nothing is
+    /// Set while the server refuses the device token (401), once a probe
+    /// a few seconds after the first refusal was refused too: nothing is
     /// sent but a probe now and then, the backlog waits, and the device
     /// has to be enrolled again. See [`crate::auth`].
     pub auth_rejected: Option<String>,
@@ -2737,7 +2738,7 @@ async fn publish_stats(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone(),
-                auth_rejected: inner.api.auth().rejected(),
+                auth_rejected: inner.api.auth().confirmed(),
                 ..s.clone()
             };
             let changed = *s != next;

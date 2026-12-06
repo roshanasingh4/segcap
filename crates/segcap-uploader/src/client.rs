@@ -1,7 +1,7 @@
 //! Typed client for the segcap HTTP API (`docs/api.md`) and for presigned
 //! storage URLs.
 
-use crate::auth::{Admit, AuthWatch};
+use crate::auth::{Admit, AuthWatch, DEFAULT_CONFIRM_DELAY};
 use bytes::Bytes;
 use futures_util::Stream;
 use segcap_core::model::{SegmentIndex, SegmentInfo, SessionId, SessionMeta, SessionState};
@@ -573,14 +573,14 @@ impl ApiClient {
             base: server_url.trim_end_matches('/').to_owned(),
             token: device_token.to_owned(),
             stall_timeout: DEFAULT_STALL_TIMEOUT,
-            auth: Arc::new(AuthWatch::default()),
+            auth: Arc::new(AuthWatch::default().with_confirm_delay(DEFAULT_CONFIRM_DELAY)),
         }
     }
 
     /// How long after the server refused the token the first probe goes
     /// out (see [`crate::auth`]). Call before the client is cloned.
     pub fn with_auth_probe_delay(mut self, delay: Duration) -> Self {
-        self.auth = Arc::new(AuthWatch::new(delay));
+        self.auth = Arc::new(AuthWatch::new(delay).with_confirm_delay(DEFAULT_CONFIRM_DELAY));
         self
     }
 
@@ -612,7 +612,8 @@ impl ApiClient {
         rb: reqwest::RequestBuilder,
         about_device: bool,
     ) -> ApiResult<reqwest::Response> {
-        if let Admit::Refuse(reason) = self.auth.admit(Instant::now()) {
+        let admit = self.auth.admit(Instant::now());
+        if let Admit::Refuse(reason) = admit {
             return Err(ApiError::Server {
                 status: 401,
                 code: "unauthorized".into(),
@@ -626,8 +627,12 @@ impl ApiClient {
         let resp = rb.send().await?;
         let status = resp.status().as_u16();
         if status == 401 || (status == 403 && about_device) {
-            self.auth
-                .refused(Instant::now(), format!("the server answered {status}"));
+            let reason = format!("the server answered {status}");
+            if admit == Admit::Probe {
+                self.auth.probe_refused(Instant::now(), reason);
+            } else {
+                self.auth.refused(Instant::now(), reason);
+            }
         } else if resp.status().is_success() || status == 304 {
             self.auth.accepted();
         }

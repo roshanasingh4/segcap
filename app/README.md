@@ -180,9 +180,13 @@ held for the floor.
 
 When the server answers 401 to the device token, or 403 to a heartbeat,
 the uploader stops sending requests about sessions and segments. It
-keeps a single heartbeat as a probe, after 1 minute and then with
-growing pauses up to 15 minutes. Recording continues and every segment
-stays on this PC. `Status.uploads.needs_enrollment` is true, the window
+keeps a single heartbeat as a probe: the first 5 seconds later, then
+after 1 minute and with growing pauses up to 15 minutes. Recording
+continues and every segment stays on this PC. One 401 alone can be a
+mistake of the moment (a server being restored, a proxy in the way), so
+the user is only asked to enroll again once that first probe has been
+refused too; an accepted probe ends it all. Then
+`Status.uploads.needs_enrollment` is true, the window
 says "This device needs to be enrolled again" with an "Enroll again"
 button, the tray tooltip says the same, and one `error` event with code
 `needs_enrollment` is sent.
@@ -700,7 +704,8 @@ Windows build for this change:
   space is freed. `GetDiskFreeSpaceExW` on a network share and on a
   volume with user quotas reports what the user may use.
 - **Enrolling again.** Delete the device row on the server (or change
-  its token) while recording: the window offers "Enroll again", no
+  its token) while recording: about five seconds after the first
+  refused request (one refused probe) the window offers "Enroll again", no
   further session requests reach the server (one heartbeat at growing
   intervals does), and after enrolling the backlog uploads, except
   sessions the server already held under the old device, which are

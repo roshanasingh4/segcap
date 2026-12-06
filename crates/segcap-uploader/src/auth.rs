@@ -12,7 +12,14 @@
 //! nothing out except a single probe now and then (after a minute, then
 //! two, four, up to fifteen), and every other request is answered locally
 //! as refused, without touching the network. One accepted probe ends the
-//! lockout. Nothing in the journal changes meanwhile: the backlog waits,
+//! lockout.
+//!
+//! One `401` alone does not make the app ask the user to enroll again: a
+//! server that is being restored or a proxy in the way can answer one by
+//! mistake. The first probe goes out a few seconds after the first
+//! refusal ([`DEFAULT_CONFIRM_DELAY`]), and only once a probe has been
+//! refused too is the refusal confirmed ([`AuthWatch::confirmed`]): that is
+//! what the status reports, and what "Enroll again" waits for. Nothing in the journal changes meanwhile: the backlog waits,
 //! and goes up when the token works again or the device is enrolled again
 //! (a new uploader with a new token starts with a clean watch).
 //!
@@ -29,6 +36,8 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_PROBE_DELAY: Duration = Duration::from_secs(60);
 /// The longest wait between two probes.
 pub const MAX_PROBE_DELAY: Duration = Duration::from_secs(15 * 60);
+/// Wait before the probe that confirms a first refusal.
+pub const DEFAULT_CONFIRM_DELAY: Duration = Duration::from_secs(5);
 
 /// What may happen to a request that is about to be sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +57,8 @@ struct Rejected {
     /// Probes let through so far.
     probes: u32,
     next_probe: Instant,
+    /// A probe was refused too: the refusal is not a passing mistake.
+    confirmed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -62,6 +73,8 @@ struct State {
 pub struct AuthWatch {
     state: Mutex<State>,
     probe_delay: Duration,
+    /// Wait before the first probe; at most `probe_delay`.
+    confirm_delay: Duration,
 }
 
 impl Default for AuthWatch {
@@ -77,11 +90,21 @@ pub fn probe_delay(base: Duration, probes: u32) -> Duration {
 }
 
 impl AuthWatch {
+    /// Probes `probe_delay` after a refusal, then doubling.
     pub fn new(probe_delay: Duration) -> Self {
         Self {
             state: Mutex::new(State::default()),
             probe_delay,
+            confirm_delay: probe_delay,
         }
+    }
+
+    /// The first probe after a refusal goes out after `delay` (at most
+    /// the probe delay), to confirm the refusal soon; the ones after it
+    /// keep the schedule of [`Self::new`], counted from it.
+    pub fn with_confirm_delay(mut self, delay: Duration) -> Self {
+        self.confirm_delay = delay.min(self.probe_delay);
+        self
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -95,9 +118,12 @@ impl AuthWatch {
             None => Admit::Send,
             Some(r) if now >= r.next_probe => {
                 // The next one is due only after this one had its time,
-                // whether or not it is ever answered.
+                // whether or not it is ever answered. An early probe to
+                // confirm does not count in the doubling.
+                let early = self.confirm_delay < self.probe_delay;
+                let index = if early { r.probes } else { r.probes + 1 };
                 r.probes += 1;
-                r.next_probe = now + probe_delay(self.probe_delay, r.probes);
+                r.next_probe = now + probe_delay(self.probe_delay, index);
                 Admit::Probe
             }
             Some(r) => Admit::Refuse(r.reason.clone()),
@@ -112,26 +138,54 @@ impl AuthWatch {
         }
     }
 
-    /// The server refused the token itself.
+    /// The server refused the token itself, on a request that was not a
+    /// probe (one admitted with [`Admit::Send`]).
     pub fn refused(&self, now: Instant, reason: impl Into<String>) {
+        self.refusal(now, reason.into(), false);
+    }
+
+    /// The server refused a request admitted as [`Admit::Probe`]: the
+    /// refusal is confirmed.
+    pub fn probe_refused(&self, now: Instant, reason: impl Into<String>) {
+        self.refusal(now, reason.into(), true);
+    }
+
+    fn refusal(&self, now: Instant, reason: String, probe: bool) {
         let mut state = self.state();
         match state.rejected.as_mut() {
-            // A probe that was refused: the schedule set when it was let
-            // through stands.
-            Some(r) => r.reason = reason.into(),
+            // A probe that was refused, or an answer that was under way:
+            // the schedule set when the probe was let through stands.
+            Some(r) => {
+                r.reason = reason;
+                r.confirmed |= probe;
+            }
             None => {
                 state.rejected = Some(Rejected {
-                    reason: reason.into(),
+                    reason,
                     probes: 0,
-                    next_probe: now + probe_delay(self.probe_delay, 0),
+                    next_probe: now + self.confirm_delay,
+                    // A probe that finds the gate open again (it was
+                    // accepted in between) is an ordinary first refusal.
+                    confirmed: false,
                 })
             }
         }
     }
 
-    /// Why the token is refused, while it is.
+    /// Why the token is refused, while it is: from the first refusal on,
+    /// nothing but probes is sent.
     pub fn rejected(&self) -> Option<String> {
         self.state().rejected.as_ref().map(|r| r.reason.clone())
+    }
+
+    /// Why the token is refused, once a probe was refused too: the
+    /// device has to be enrolled again.
+    pub fn confirmed(&self) -> Option<String> {
+        self.state()
+            .rejected
+            .as_ref()
+            .filter(|r| r.confirmed)
+            .map(|r| r.reason.clone())
     }
 
     /// When the next probe may go out, while the token is refused.
@@ -226,6 +280,54 @@ mod tests {
         watch.refused(t0 + 2 * S, "third");
         assert_eq!(watch.next_probe(), Some(t0 + 60 * S));
         assert_eq!(watch.rejected().as_deref(), Some("third"));
+    }
+
+    #[test]
+    fn a_refusal_is_confirmed_by_a_refused_probe_a_few_seconds_later() {
+        let watch = AuthWatch::new(60 * S).with_confirm_delay(DEFAULT_CONFIRM_DELAY);
+        let t0 = Instant::now();
+        watch.refused(t0, "unauthorized");
+        // Locked out at once, but not yet confirmed: no "enroll again".
+        assert_eq!(watch.rejected().as_deref(), Some("unauthorized"));
+        assert_eq!(watch.confirmed(), None);
+        // Answers that were under way confirm nothing.
+        watch.refused(t0 + S, "unauthorized");
+        assert_eq!(watch.confirmed(), None);
+        assert!(matches!(watch.admit(t0 + 4 * S), Admit::Refuse(_)));
+        assert_eq!(watch.admit(t0 + 5 * S), Admit::Probe);
+        watch.probe_refused(t0 + 5 * S, "unauthorized");
+        assert_eq!(watch.confirmed().as_deref(), Some("unauthorized"));
+        // From then on the usual schedule: 1, 2, 4 minutes apart.
+        let mut probes = Vec::new();
+        for second in 6..800u32 {
+            let now = t0 + S * second;
+            if watch.admit(now) == Admit::Probe {
+                probes.push(second);
+                watch.probe_refused(now, "unauthorized");
+            }
+        }
+        assert_eq!(probes, [65, 185, 425]);
+        // An accepted request ends it, confirmed or not.
+        watch.accepted();
+        assert_eq!(watch.confirmed(), None);
+        assert_eq!(watch.rejected(), None);
+    }
+
+    #[test]
+    fn a_probe_that_is_accepted_leaves_nothing_confirmed() {
+        let watch = AuthWatch::new(60 * S).with_confirm_delay(DEFAULT_CONFIRM_DELAY);
+        let t0 = Instant::now();
+        watch.refused(t0, "unauthorized");
+        assert_eq!(watch.admit(t0 + 5 * S), Admit::Probe);
+        // The first 401 was a mistake of the moment.
+        watch.accepted();
+        assert_eq!(watch.confirmed(), None);
+        assert_eq!(watch.admit(t0 + 6 * S), Admit::Send);
+        // The confirmation delay is never longer than the probe delay.
+        let quick =
+            AuthWatch::new(Duration::from_millis(300)).with_confirm_delay(DEFAULT_CONFIRM_DELAY);
+        quick.refused(t0, "unauthorized");
+        assert_eq!(quick.next_probe(), Some(t0 + Duration::from_millis(300)));
     }
 
     #[test]
