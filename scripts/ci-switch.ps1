@@ -447,8 +447,9 @@ for ($i = 0; $i -lt $changes.Count; $i++) {
     $end = if ($i + 1 -lt $changes.Count) { $changes[$i + 1].Ms } else { $sessionEnd }
     if ($changes[$i].Ms -ge $sessionZero -and $end - $changes[$i].Ms -ge 300) { $empty.Add($end - $changes[$i].Ms) }
 }
-# The recorder's log is written with colours; the escapes are dropped
-# before its fields are read.
+# The recorder writes its log to a file as plain text. Colour escapes, if
+# any ever appear, are dropped before its fields are read, so that a
+# field like verdict="clear" is still matched whole.
 $judged = @(Get-Content -LiteralPath "$Out\logs\record.log" -ErrorAction SilentlyContinue |
     ForEach-Object { $_ -replace "$([char]27)\[[0-9;]*m", "" } |
     Where-Object { $_ -match "judged the windows on the screen" })
