@@ -212,12 +212,10 @@ scripts/ci/supply_chain.sh            # or: rust, npm
   banned (rustls everywhere); only crates.io; RustSec advisories.
   Accepted advisories are listed in `deny.toml`, each with its reason.
 - `cargo audit` over both lockfiles, with the same accepted advisories.
-  It reads the whole lockfile, crates that are never built included, so
-  it also accepts RUSTSEC-2023-0071 (rsa, through sqlx's MySQL driver,
-  which is not enabled); the script says why. For the app it only checks
-  vulnerabilities: whether a crate is unmaintained or unsound is taken
-  from `cargo deny`, which leaves out the crates only the app's Linux
-  build compiles.
+  It reads the whole lockfile, crates that are never built included.
+  For the app it only checks vulnerabilities: whether a crate is
+  unmaintained or unsound is taken from `cargo deny`, which leaves out
+  the crates only the app's Linux build compiles.
 - What gates: licenses, bans, sources and vulnerability advisories. What
   is reported without gating, as a warning on the run: advisories that a
   crate is unmaintained or unsound, and yanked versions. Those can appear

@@ -29,9 +29,7 @@ all-features = true
 # listed in `ignore` with the reason, never silenced in CI.
 #
 # cargo audit, which reads the whole lockfile rather than the built graph,
-# is given this list plus RUSTSEC-2023-0071 (rsa, through sqlx's MySQL
-# driver, which is never enabled or built); scripts/ci/supply_chain.sh
-# says why. It is not listed here because cargo deny does not see it.
+# is given the same list.
 version = 2
 yanked = "deny"
 unmaintained = "all"

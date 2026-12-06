@@ -17,8 +17,7 @@
 #
 # Needs cargo-deny and cargo-audit on PATH (cargo install --locked
 # cargo-deny cargo-audit). Accepted advisories, with the reason, are listed
-# in deny.toml; cargo audit is given the same list, plus one that only
-# cargo audit sees (below).
+# in deny.toml; cargo audit is given the same list.
 #
 #   scripts/ci/supply_chain.sh            everything
 #   scripts/ci/supply_chain.sh rust       only cargo deny and cargo audit
@@ -89,12 +88,8 @@ with open(sys.argv[1], "rb") as f:
   report "cargo deny advisories, informational (app, Windows)" cargo deny "${app[@]}" check advisories
 
   # cargo audit reads the whole lockfile, crates that are never built
-  # included. RUSTSEC-2023-0071 (rsa, no fixed version) is in Cargo.lock
-  # only through sqlx's MySQL driver, which this project does not enable:
-  # `cargo tree -i rsa --target all` prints nothing, and cargo deny,
-  # which reads the built graph, does not report it. Without --deny,
-  # cargo audit fails only on vulnerabilities.
-  audit_server=(--file "$repo/Cargo.lock" "${ignores[@]}" --ignore RUSTSEC-2023-0071)
+  # included. Without --deny, it fails only on vulnerabilities.
+  audit_server=(--file "$repo/Cargo.lock" "${ignores[@]}")
   audit_app=(--file "$repo/app/src-tauri/Cargo.lock" --target-os windows "${ignores[@]}")
   step "cargo audit (server workspace)" cargo audit "${audit_server[@]}"
   step "cargo audit (app)" cargo audit "${audit_app[@]}"
