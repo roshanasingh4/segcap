@@ -2956,8 +2956,17 @@ async fn a_tombstone_is_not_held_for_ever_by_a_file_that_keeps_changing_or_a_res
     let half = data[..data.len() / 2].to_vec();
     std::fs::write(&path, &half).unwrap();
     // On a thread of its own: its blocking writes never hold up the
-    // uploader's runtime.
+    // uploader's runtime. It stops when the test ends, also by a panic
+    // (the guard), and a write that fails once the test's files are
+    // gone is no error of its own.
+    struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     let touching = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let stop_touching = StopOnDrop(touching.clone());
     let toucher = {
         let (path, half, touching) = (path.clone(), half.clone(), touching.clone());
         std::thread::spawn(move || {
@@ -2968,7 +2977,7 @@ async fn a_tombstone_is_not_held_for_ever_by_a_file_that_keeps_changing_or_a_res
                 // Another size and another modification time each time.
                 let mut bytes = half.clone();
                 bytes.extend(std::iter::repeat_n(n, usize::from(n % 7) + 1));
-                std::fs::write(&path, bytes).unwrap();
+                let _ = std::fs::write(&path, bytes);
             }
         })
     };
@@ -3011,7 +3020,11 @@ async fn a_tombstone_is_not_held_for_ever_by_a_file_that_keeps_changing_or_a_res
     // when read was over when the server answered, and the tombstone
     // leaves on the pass after the look that ended the hold, with no
     // look in between.
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    // A generous bound on the clock, so that looks that came far less
+    // often than every relook (say only on the idle wake) fail here
+    // rather than pass slowly: then each look adds at most one gap, and
+    // what was left of the hold takes far longer than this.
+    let deadline = std::time::Instant::now() + 10 * grace;
     let took = loop {
         let now_held = held();
         // The hold went on from where the first run left it.
@@ -3033,7 +3046,7 @@ async fn a_tombstone_is_not_held_for_ever_by_a_file_that_keeps_changing_or_a_res
         );
         assert!(
             std::time::Instant::now() < deadline,
-            "the tombstone never left"
+            "the tombstone did not leave within 10 x the grace period: looks are too rare"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
@@ -3044,7 +3057,7 @@ async fn a_tombstone_is_not_held_for_ever_by_a_file_that_keeps_changing_or_a_res
         "the tombstone left {took} ms after the restart, with {before} ms held before"
     );
     assert_eq!(fx.state(0), SegmentState::Lost);
-    touching.store(false, std::sync::atomic::Ordering::SeqCst);
+    drop(stop_touching);
     toucher.join().unwrap();
     assert!(path.exists(), "the file was deleted");
     stop.cancel();
