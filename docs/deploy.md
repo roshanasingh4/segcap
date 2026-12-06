@@ -109,7 +109,8 @@ relies on connection state: the storage job's run lock is a
 session-level advisory lock (and the watermark listener uses `LISTEN`).
 Behind a transaction-mode pooler (PgBouncer in transaction mode, Neon's
 pooled endpoint) the job lock can be left held on a server connection
-the process no longer talks to, and from then on no run starts. If the
+the process no longer talks to, and from then on no run starts; or two
+instances can both be given the lock and run at once. If the
 instances that serve requests have to go through such a pooler, set
 `SEGCAP_STORAGE_JOB=off` on them and run one instance with a direct
 connection and the job enabled (`docs/storage.md`, "Limitations").

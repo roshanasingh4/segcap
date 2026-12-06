@@ -339,6 +339,15 @@ so both of these apply:
   (`too_many_row_less_verified_objects_and_none_of_them_is_deleted`,
   `a_few_row_less_verified_objects_are_ordinary_garbage`).
 
+The breaker judges objects. It does not gate multipart uploads in
+progress: an upload under `uploads/` that no row refers to
+(`unreferenced_multipart`) is aborted once it is older than the orphan
+age whether the breaker is open or not, and so is the stale upload of a
+`pending` segment. An upload in progress is not a recording yet (its
+parts are not an object, and nothing was ever served or verified from
+it), so a missing row costs at most a re-upload from a recorder that
+still has the file.
+
 The breaker stays open, run after run, until the objects are explained
 or an operator who has checked that they really are garbage raises the
 two limits for a while. `GET /v1/storage/audit` shows the refusal;
@@ -753,8 +762,14 @@ As JSON for `PutBucketLifecycleConfiguration`:
   the lock is taken on whichever server connection ran that statement
   and the unlock may go to another: the lock can stay held and every
   later run then finds the job `Busy`
-  (`segcap_storage_last_run_timestamp_seconds` stops moving). Two runs
-  at once cannot result. If the instances serving requests must use a
+  (`segcap_storage_last_run_timestamp_seconds` stops moving). The
+  opposite can happen as well: two instances whose lock statements land
+  on the same server connection both get the lock (a session-level
+  advisory lock can be taken again by the session that holds it), and
+  two runs go on at once. The per-object guards still hold then (every
+  delete is decided again under the row locks), but the "one run at a
+  time" rule, the interval and the per-run delete limit do not. If the
+  instances serving requests must use a
   transaction-mode pooler, set `SEGCAP_STORAGE_JOB=off` on them and run
   one instance with a direct connection and the job on.
 - **After an abort, the local store cannot show the recorder's
