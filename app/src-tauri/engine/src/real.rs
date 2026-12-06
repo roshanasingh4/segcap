@@ -1256,13 +1256,10 @@ impl Inner {
     fn refresh_local_backlog(&self) {
         let Some(core) = &self.core else { return };
         self.local_backlog_dirty.store(false, Ordering::Release);
-        if let Ok(rows) = core.reads.pending_uploads() {
-            let bytes = rows
-                .iter()
-                .filter_map(|r| r.info.as_ref())
-                .map(|i| i.size_bytes)
-                .sum();
-            *lock(&self.local_backlog) = (rows.len() as u32, bytes);
+        // Counted by the database: this runs with every look at the
+        // disk, and a backlog can be tens of thousands of rows.
+        if let Ok((segments, bytes)) = core.reads.pending_upload_totals() {
+            *lock(&self.local_backlog) = (segments.min(u64::from(u32::MAX)) as u32, bytes);
         }
     }
 

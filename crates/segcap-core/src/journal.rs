@@ -1820,6 +1820,20 @@ impl Journal {
         rows.map(|r| Ok(self.resolve_segment(r?))).collect()
     }
 
+    /// How many segments [`Self::pending_uploads`] would return and
+    /// their size in bytes, counted by the database: no row is loaded.
+    /// For callers that ask often (the disk limits of the app).
+    pub fn pending_upload_totals(&self) -> anyhow::Result<(u64, u64)> {
+        let conn = self.lock();
+        let (count, bytes): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM segments
+             WHERE state IN ('sealed', 'uploading', 'uploaded')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((count.max(0) as u64, bytes.max(0) as u64))
+    }
+
     /// Sessions crash recovery must look at: still `recording`, or holding a
     /// segment in `recording`, `sealed` or `uploading` (whose file must
     /// exist). Finished, fully uploaded sessions are skipped, so startup cost
@@ -2389,6 +2403,35 @@ mod tests {
         assert!(j
             .log_event(SessionId::new(), "x", &serde_json::json!({}))
             .is_err());
+    }
+
+    #[test]
+    fn the_backlog_totals_match_the_rows_without_loading_them() {
+        let (_d, j, id) = setup();
+        assert_eq!(j.pending_upload_totals().unwrap(), (0, 0));
+        // One still recording (not counted), three sealed.
+        for idx in 0..3 {
+            begin(&j, id, idx);
+            j.seal_segment(&info(id, idx)).unwrap();
+        }
+        begin(&j, id, 3);
+        let from_rows = |j: &Journal| {
+            let rows = j.pending_uploads().unwrap();
+            let bytes: u64 = rows
+                .iter()
+                .filter_map(|r| r.info.as_ref())
+                .map(|i| i.size_bytes)
+                .sum();
+            (rows.len() as u64, bytes)
+        };
+        assert_eq!(j.pending_upload_totals().unwrap(), (3, 3 * 1234));
+        assert_eq!(j.pending_upload_totals().unwrap(), from_rows(&j));
+        // Uploaded still waits for the server; verified is done.
+        j.mark_uploaded(id, 0).unwrap();
+        assert_eq!(j.pending_upload_totals().unwrap(), (3, 3 * 1234));
+        j.mark_verified(id, 0).unwrap();
+        assert_eq!(j.pending_upload_totals().unwrap(), (2, 2 * 1234));
+        assert_eq!(j.pending_upload_totals().unwrap(), from_rows(&j));
     }
 
     #[test]
