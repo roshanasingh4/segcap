@@ -1789,6 +1789,10 @@ impl Inner {
         self.emit(EngineEvent::StateChanged);
         match self.launch(core, &settings) {
             Ok((active, mut view)) => {
+                // Named before the journal says what it continues: a
+                // process killed in between must not leave the next
+                // launch continuing the older session as well.
+                self.session_live(view.id);
                 if let Some(resumed) = resumed {
                     view.continued = Some(resumed.notice.into());
                     let at = now_rfc3339();
@@ -1906,6 +1910,12 @@ impl Inner {
         };
         match self.launch(core, &settings) {
             Ok((active, mut view)) => {
+                // It records, if only for a moment: a launch that resumes
+                // continues this session, also when it is sealed at once
+                // below. Named before the link is written, so a process
+                // killed in between never leaves the next launch
+                // continuing the older session too.
+                self.session_live(view.id);
                 // The link between the two sessions, for whoever reads the
                 // recording later: this one continues that one. Written
                 // before the session is shown as recording, so nobody who
@@ -1924,14 +1934,10 @@ impl Inner {
                 if rec.pending.take().is_none() {
                     // Stopped by the user (or a seal for them) while this
                     // was starting.
-                    let id = view.id;
                     rec.view = Some(view);
                     let by = rec.cancelled_by.take().unwrap_or(StoppedBy::User);
                     drop(rec);
-                    // It recorded, if only for a moment: a launch that
-                    // resumes continues this session, and the seal below
-                    // records why it ended.
-                    self.session_live(id);
+                    // The seal records why it ended.
                     self.finish_stop(active, guard, by);
                     return;
                 }
@@ -2232,6 +2238,9 @@ impl Inner {
         };
         match self.launch(core, &settings) {
             Ok((active, mut view)) => {
+                // As for a restart: what a launch continues, named before
+                // the link is written.
+                self.session_live(view.id);
                 if let Some(previous) = previous {
                     let _ = core.journal.log_event(
                         view.id,
@@ -2247,12 +2256,9 @@ impl Inner {
                 if rec.disk_hold.take().is_none() {
                     // Stopped by the user (or a seal for them) while this
                     // was starting.
-                    let id = view.id;
                     rec.view = Some(view);
                     let by = rec.cancelled_by.take().unwrap_or(StoppedBy::User);
                     drop(rec);
-                    // As for a restart: what a launch continues.
-                    self.session_live(id);
                     self.finish_stop(active, guard, by);
                     return;
                 }
