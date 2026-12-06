@@ -99,6 +99,146 @@ Dashboard (dashboard/, TypeScript, Vite)  <------  | uploads/, verified/        
 How it is tested, layer by layer, and how to run each layer:
 [`docs/testing.md`](docs/testing.md).
 
+## Getting started
+
+### Prerequisites
+
+- Rust: `rustup` installs the toolchain pinned in `rust-toolchain.toml`
+  on the first `cargo` command.
+- Postgres 13 or newer, with a role that may create databases (the tests
+  create one per test). For example:
+
+  ```sh
+  sudo -u postgres psql -c "CREATE ROLE segcap LOGIN SUPERUSER PASSWORD 'segcap'" \
+                        -c "CREATE DATABASE segcap OWNER segcap"
+  ```
+
+- Node 22 for the dashboard and the recorder UI (the recorder UI tests
+  need 22.18 or newer).
+- Python 3 for the end-to-end harness, and `ffmpeg` and `ffprobe` on
+  `PATH`: tests that need them fall back to checked-in fixtures or say
+  what they did not check.
+- Windows 10 version 1903 or newer for the real recorder and the
+  installer. Everything else builds and runs on Linux.
+
+### Run the server locally
+
+The server needs Postgres and an S3-compatible bucket. For local work,
+`segcap-e2e store` serves one over a directory (it is the store the
+end-to-end tests use, not something to deploy). Migrations run when the
+server starts.
+
+```sh
+cargo build --release -p segcap-server -p segcap-core -p segcap-e2e --bins
+(cd dashboard && npm ci && npm run build)    # so the server can serve it at /
+
+# terminal 1: local object store on 127.0.0.1:9100
+target/release/segcap-e2e store --dir target/local-store --bucket segcap
+
+# terminal 2: the server on 127.0.0.1:8080
+export DATABASE_URL=postgres://segcap:segcap@localhost/segcap
+export S3_ENDPOINT=http://127.0.0.1:9100 S3_BUCKET=segcap S3_REGION=us-east-1 S3_FORCE_PATH_STYLE=true
+export S3_ACCESS_KEY_ID=segcap-e2e-access S3_SECRET_ACCESS_KEY=segcap-e2e-secret
+export SEGCAP_ENROLL_KEY=local-enroll-key-0123456789 SEGCAP_VIEWER_TOKEN=local-viewer-token-0123456789
+export SEGCAP_BIND=127.0.0.1:8080 SEGCAP_DASHBOARD_DIR=dashboard/dist
+target/release/segcap-server
+
+curl http://127.0.0.1:8080/readyz    # {"bucket":"ok","postgres":"ok","ready":true}
+```
+
+Every setting, and a real deployment on a cloud bucket and a managed
+Postgres: [`docs/deploy.md`](docs/deploy.md) and
+[`.env.example`](.env.example).
+
+### Record and upload without Windows
+
+`segcap-sim` is the recorder without capture hardware: it runs an H.264
+(and optional AAC) file through the real segmenter, journal and
+recovery. `segcap-e2e upload` runs the product's uploader over the
+recorder's data directory, as the tray app does. With the server above
+running:
+
+```sh
+# enrol a device; the answer carries its token
+curl -s -X POST http://127.0.0.1:8080/v1/devices \
+  -H "Authorization: Bearer local-enroll-key-0123456789" \
+  -H "Content-Type: application/json" -d '{"name":"dev-pc","os_version":"linux"}'
+export SEGCAP_E2E_DEVICE_TOKEN=<token from the answer>
+
+target/release/segcap-sim record --data-dir target/local-rec --segment-secs 2 \
+  --h264 crates/segcap-core/tests/fixtures/testsrc2_160x90_30fps_10s.h264 \
+  --aac crates/segcap-core/tests/fixtures/sine440_22050_mono_10s.aac
+target/release/segcap-e2e upload --data-dir target/local-rec --server http://127.0.0.1:8080
+```
+
+The uploader prints a JSON line of statistics as it goes; stop it with
+Ctrl-C once `verified_segments` reaches the number of segments. Then
+open http://127.0.0.1:8080/ and sign in with the viewer token to watch
+the session. `segcap-sim record --realtime --loop-secs 60` paces the
+file like a live encoder, so the session grows while you watch, and
+`segcap-sim export` turns a session into a dataset
+([`docs/dataset.md`](docs/dataset.md)).
+
+### Run the dashboard
+
+```sh
+cd dashboard
+npm ci
+npm run dev      # http://localhost:5173, proxies /v1 to the server on 127.0.0.1:8080
+```
+
+Open http://localhost:5173/?demo=1 to use the in-repo sample dataset
+with no server. More in [`dashboard/README.md`](dashboard/README.md).
+
+### Build the recorder app
+
+```sh
+cd app
+npm ci
+npm run dev                                   # window UI in a browser, simulated recorder: http://localhost:1420/?demo=1
+npm run tauri dev -- --features mock-engine   # the app with the simulated recorder
+npm run tauri build                           # Windows: NSIS installer
+```
+
+The app's own Cargo workspace is `app/src-tauri`; on Linux it needs the
+WebView libraries listed in [`app/README.md`](app/README.md), which
+describes the engine, every behaviour and what is left to check on
+Windows. On Windows, `segcap-rec` records the desktop from the command
+line: `cargo build --release -p segcap-capture --bins`, then
+`target\release\segcap-rec.exe record --data-dir <dir> --seconds 20`.
+
+### End-to-end harness
+
+`scripts/e2e/segcap_e2e.py` starts the store, the server, a recorder
+and the uploader as separate processes, kills them in various ways and
+judges the result from the outside only:
+
+```sh
+cargo build --release -p segcap-server -p segcap-core -p segcap-e2e --bins
+export TEST_DATABASE_URL=postgres://segcap:segcap@localhost/segcap
+python3 scripts/e2e/segcap_e2e.py happy --recorder sim     # one scenario
+python3 scripts/e2e/segcap_e2e.py all --recorder sim       # happy path and chaos
+```
+
+Logs, fetched media and `summary.md` go to `target/e2e`. The scenarios
+and what each one proves are in [`docs/testing.md`](docs/testing.md).
+
+### Run the tests
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+CI=true TEST_DATABASE_URL=postgres://segcap:segcap@localhost/segcap cargo test --workspace
+(cd app/src-tauri && cargo test --locked --workspace)
+(cd dashboard && npm ci && npm run typecheck && npm test && npm run build)
+(cd app && npm ci && npm test && npm run build)
+```
+
+Without `TEST_DATABASE_URL` the tests that need Postgres are skipped;
+with `CI=true` a missing database fails them instead. Every test layer,
+the CI job that runs it and how to run it locally:
+[`docs/testing.md`](docs/testing.md).
+
 ## Measurements
 
 Only numbers that were measured are here. Recording overhead can only be
