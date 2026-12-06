@@ -2,6 +2,7 @@
 
 pub mod config;
 mod devices;
+pub mod ledger;
 pub mod read;
 mod sessions;
 pub mod storage;
@@ -167,6 +168,15 @@ pub fn router(state: AppState) -> Router {
             get(watermark::session_watermark),
         )
         .route("/watermarks", get(watermark::feed))
+        .route("/ledger/sessions", get(ledger::sessions))
+        .route("/ledger/sessions/{session_id}", get(ledger::session))
+        .route("/ledger/devices", get(ledger::devices))
+        .route("/ledger/devices/{device_id}", get(ledger::device_detail))
+        .route("/ledger/totals", get(ledger::totals))
+        .route(
+            "/admin/ledger/sessions/{session_id}/adjustments",
+            post(ledger::adjust),
+        )
         .route("/storage", get(storage::summary))
         .route("/storage/devices", get(storage::devices))
         .route("/storage/sessions", get(storage::sessions))

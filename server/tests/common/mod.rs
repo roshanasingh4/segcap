@@ -243,3 +243,140 @@ pub async fn wait_state(api: &Api, sid: SessionId, index: u32, want: &str) -> Va
     }
     panic!("segment {index} never reached {want}");
 }
+
+// ---- Synthetic recordings for the ledger tests ----
+
+pub const HNS: i64 = 10_000_000;
+/// Fragments per synthetic ledger segment: 60 s of session time.
+pub const LEDGER_FRAGMENTS: usize = 30;
+pub const LEDGER_SEGMENT_SECS: i64 = 60;
+
+/// What the input in one synthetic segment looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    /// Key presses at uneven gaps (0.2 s to 1.8 s) and pointer movement.
+    Human,
+    /// No input at all.
+    Nothing,
+    /// As `Human`, every key event flagged as injected.
+    Injected,
+    /// A key press exactly every second.
+    Scripted,
+    /// As `Human`, with this application in the foreground.
+    HumanIn(&'static str),
+    /// As `Human`; the workstation is locked for the middle 20 s.
+    HumanLockedMid,
+}
+
+fn key_line(t: i64, down: bool, injected: bool) -> String {
+    let inj = if injected { ",\"injected\":true" } else { "" };
+    format!(
+        "{{\"t_hns\":{t},\"type\":\"key\",\"vk\":65,\"scan\":30,\"down\":{down},\"modifiers\":{{\"ctrl\":false,\"shift\":false,\"alt\":false,\"win\":false}}{inj}}}\n"
+    )
+}
+
+/// The events file of one synthetic segment covering
+/// `start_hns..start_hns + dur_hns`. Deterministic for a given `seed`.
+pub fn input_events(start_hns: i64, dur_hns: i64, input: Input, seed: u64) -> Vec<u8> {
+    let end = start_hns + dur_hns;
+    let mut out = String::new();
+    let mut lcg = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let mut next_gap = |uneven: bool| -> i64 {
+        if !uneven {
+            return HNS;
+        }
+        lcg = lcg
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (200 + ((lcg >> 33) % 1600) as i64) * (HNS / 1000)
+    };
+    match input {
+        Input::Nothing => return Vec::new(),
+        Input::HumanIn(app) => out += &format!(
+            "{{\"t_hns\":{start_hns},\"type\":\"focus_change\",\"app\":\"{app}\",\"title\":\"\",\"pid\":7}}\n"
+        ),
+        _ => {}
+    }
+    let uneven = input != Input::Scripted;
+    let injected = input == Input::Injected;
+    let (lock_at, unlock_at) = (start_hns + 20 * HNS, start_hns + 40 * HNS);
+    let mut locked_written = 0;
+    let mut t = start_hns + 3 * HNS / 10;
+    while t < end - 2 * HNS / 10 {
+        if input == Input::HumanLockedMid {
+            if locked_written == 0 && t >= lock_at {
+                out += &format!("{{\"t_hns\":{lock_at},\"type\":\"session_locked\"}}\n");
+                locked_written = 1;
+            }
+            if locked_written == 1 && t >= unlock_at {
+                out += &format!("{{\"t_hns\":{unlock_at},\"type\":\"session_unlocked\"}}\n");
+                locked_written = 2;
+            }
+            if locked_written == 1 {
+                t += next_gap(true);
+                continue;
+            }
+        }
+        out += &key_line(t, true, injected);
+        out += &key_line(t + 8 * HNS / 100, false, injected);
+        if uneven {
+            out += &format!(
+                "{{\"t_hns\":{},\"type\":\"mouse_move\",\"x\":10,\"y\":20}}\n",
+                t + HNS / 10
+            );
+        }
+        t += next_gap(uneven);
+    }
+    out.into_bytes()
+}
+
+/// Session metadata with a start time of the caller's choosing.
+pub fn meta_at(id: SessionId, started_at: chrono::DateTime<chrono::Utc>) -> SessionMeta {
+    SessionMeta {
+        started_at: started_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        ..meta(id)
+    }
+}
+
+/// Register a session that started at `started_at`, upload one 60 s
+/// segment per entry of `plan` (index `first_index` onward) and wait
+/// until each is verified. `sample_size` decides the video bytes: two
+/// recordings with the same value and indexes are byte-identical.
+pub async fn record(
+    dev: &Api,
+    sid: SessionId,
+    started_at: chrono::DateTime<chrono::Utc>,
+    sample_size: u32,
+    first_index: u32,
+    plan: &[Input],
+) {
+    let (st, v) = dev
+        .put(
+            &format!("/v1/sessions/{sid}"),
+            json!(meta_at(sid, started_at)),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    for (i, input) in plan.iter().enumerate() {
+        let index = first_index + i as u32;
+        let (data, info) = segment(sid, index, LEDGER_FRAGMENTS, sample_size);
+        let events = input_events(
+            info.start_hns,
+            info.duration_hns,
+            *input,
+            u64::from(index) + 1,
+        );
+        dev.upload(&data, &info, &events).await;
+        wait_state(dev, sid, index, "verified").await;
+    }
+}
+
+/// End a session that holds `segments` segments.
+pub async fn stop(dev: &Api, sid: SessionId, segments: u32) {
+    let st = dev
+        .set_state(sid, json!({"state": "stopped", "segment_count": segments}))
+        .await;
+    assert_eq!(st, 204);
+}
