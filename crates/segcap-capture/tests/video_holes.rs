@@ -6,10 +6,13 @@
 //!
 //! The capture loop itself needs Windows; this drives the same decisions
 //! the video thread makes for every slot (`pacing`, `holes`, `gate`) with
-//! a simulated capture source, encoder and segmenter thread.
+//! a simulated capture source, encoder and segmenter thread. Frames that
+//! come out of the encoder go through `HoleDeclarations`, the code the
+//! video thread hands them to, and the end of the session through its
+//! `finish`.
 
-use segcap_capture::gate::{Delivery, Offer, SampleSink, VideoThrottle};
-use segcap_capture::holes::{GapCause, Hole, Outbox, VideoHoles};
+use segcap_capture::gate::{MessageSink, Offer, SampleSink, SinkMsg, VideoThrottle};
+use segcap_capture::holes::{GapCause, Hole, HoleDeclarations, VideoHoles, GAP_SUMMARY_KIND};
 use segcap_capture::pacing::{decide, keyframe_due, FramePacer, SlotAction};
 use segcap_core::fmp4::{probe_detailed, VIDEO_TIMESCALE};
 use segcap_core::journal::{Journal, JOURNAL_FILE_NAME};
@@ -39,19 +42,14 @@ impl Rng {
     }
 }
 
-enum Msg {
-    Sample(EncodedSample),
-    Event(InputEvent),
-}
-
 /// The bounded channel to the segmenter thread.
 struct Channel {
-    queue: VecDeque<Msg>,
+    queue: VecDeque<SinkMsg>,
     capacity: usize,
 }
 
 impl Channel {
-    fn try_send(&mut self, msg: Msg) -> Option<Msg> {
+    fn try_send(&mut self, msg: SinkMsg) -> Option<SinkMsg> {
         if self.queue.len() >= self.capacity {
             return Some(msg);
         }
@@ -59,14 +57,19 @@ impl Channel {
         None
     }
 
-    /// The segmenter thread takes up to `n` messages.
-    fn drain(&mut self, n: usize, seg: &mut Segmenter) {
+    /// The segmenter thread takes up to `n` messages: samples and events
+    /// to the segmenter, notices to the journal (as `pipeline` does).
+    fn drain(&mut self, n: usize, seg: &mut Segmenter, journal: &Journal, id: SessionId) {
         for _ in 0..n {
             match self.queue.pop_front() {
-                Some(Msg::Sample(s)) => {
+                Some(SinkMsg::Sample(s)) => {
                     seg.push(s).unwrap();
                 }
-                Some(Msg::Event(e)) => seg.push_event(e).unwrap(),
+                Some(SinkMsg::Event(e)) => seg.push_event(e).unwrap(),
+                Some(SinkMsg::Notice { kind, detail }) => {
+                    journal.log_event(id, kind, &detail).unwrap();
+                }
+                Some(_) => unreachable!("the video path sends nothing else here"),
                 None => return,
             }
         }
@@ -75,15 +78,21 @@ impl Channel {
 
 impl SampleSink for Channel {
     fn offer(&mut self, sample: EncodedSample) -> Offer {
-        match self.try_send(Msg::Sample(sample)) {
+        match self.try_send(SinkMsg::Sample(sample)) {
             None => Offer::Accepted,
-            Some(Msg::Sample(s)) => Offer::Full(s),
-            Some(Msg::Event(_)) => unreachable!(),
+            Some(SinkMsg::Sample(s)) => Offer::Full(s),
+            Some(_) => unreachable!(),
         }
     }
 
     fn has_room(&self) -> bool {
         self.queue.len() <= self.capacity / 2
+    }
+}
+
+impl MessageSink for Channel {
+    fn queue(&mut self, msg: SinkMsg) -> Option<SinkMsg> {
+        self.try_send(msg)
     }
 }
 
@@ -160,36 +169,20 @@ impl Encoder {
 
 /// What the video thread keeps per session, minus the hardware.
 struct Loop {
-    holes: VideoHoles,
+    declarations: HoleDeclarations,
     throttle: VideoThrottle,
-    unsent: Outbox<Msg>,
     last_pts: Option<Hns>,
     started: bool,
     declared: Vec<Hole>,
 }
 
 impl Loop {
-    fn send_declarations(&mut self, chan: &mut Channel) {
-        self.unsent.flush(|m| chan.try_send(m));
-    }
-
-    fn declare(&mut self, hole: Hole, chan: &mut Channel) {
-        self.declared.push(hole);
-        self.unsent.push(Msg::Event(InputEvent {
-            t_hns: hole.start + hole.duration,
-            kind: InputEventKind::VideoGap {
-                start_hns: hole.start,
-                duration_hns: hole.duration,
-                dropped_frames: hole.dropped_frames,
-            },
-        }));
-        self.send_declarations(chan);
-    }
-
-    /// `VideoThread::deliver`.
+    /// `VideoThread::deliver`: what it checks before the frame is handed
+    /// on (a time that does not increase, output before the first
+    /// keyframe, both dropped), then the shared `HoleDeclarations::deliver`.
     fn deliver(&mut self, (pts, key): (Hns, bool), now: Hns, chan: &mut Channel) {
-        if !self.unsent.is_empty() {
-            self.send_declarations(chan);
+        if self.declarations.waiting() > 0 {
+            self.declarations.send(chan);
         }
         if self.last_pts.is_some_and(|p| pts <= p) {
             return;
@@ -211,19 +204,12 @@ impl Loop {
                 vec![0, 0, 0, 2, 0x41, 0x9a]
             },
         };
-        match self.throttle.deliver(chan, sample, now).unwrap() {
-            Delivery::Sent => {
-                if let Some(h) = self.holes.delivered(pts, false) {
-                    self.declare(h, chan);
-                }
-            }
-            Delivery::Dropped => {}
-            Delivery::Resumed(_) => {
-                if let Some(h) = self.holes.delivered(pts, true) {
-                    self.declare(h, chan);
-                }
-            }
-        }
+        let (_, hole) = self
+            .declarations
+            .deliver(&mut self.throttle, chan, sample, now)
+            .unwrap();
+        assert_eq!(self.declarations.take_lost(), 0);
+        self.declared.extend(hole);
     }
 }
 
@@ -334,6 +320,8 @@ fn declared_in_files(journal: &Journal, id: SessionId) -> Vec<(u64, u64, u32)> {
 
 struct Run {
     declared: Vec<Hole>,
+    /// The `video_gaps` summaries in the journal.
+    summaries: Vec<serde_json::Value>,
     duplicated: u64,
     segments: usize,
     holes_in_files: Vec<(u64, u64)>,
@@ -358,9 +346,8 @@ fn record(seed: u64, secs: i64) -> Run {
     let first_paced = pacer.next_slot();
     let interval = pacer.interval();
     let mut lp = Loop {
-        holes: VideoHoles::new(FPS, pacer.next_slot()),
+        declarations: HoleDeclarations::new(FPS, pacer.next_slot()),
         throttle: VideoThrottle::default(),
-        unsent: Outbox::default(),
         last_pts: None,
         started: false,
         declared: Vec::new(),
@@ -407,7 +394,7 @@ fn record(seed: u64, secs: i64) -> Run {
             || hole
             || lp.throttle.take_keyframe_request(&chan, now);
         let outs = enc.encode(tick.pts, force, it, &mut rng);
-        lp.holes.submitted(tick.slot);
+        lp.declarations.submitted(tick.slot);
         last_slot = Some(tick.slot);
         last_submitted = Some(tick.pts);
         for o in outs {
@@ -420,19 +407,21 @@ fn record(seed: u64, secs: i64) -> Run {
         } else {
             2 + rng.below(4) as usize
         };
-        chan.drain(n, &mut seg);
+        chan.drain(n, &mut seg, &journal, id);
     }
     let end = pacer.next_deadline();
     for o in enc.drain() {
         lp.deliver(o, end, &mut chan);
     }
-    // The end of the session: the declarations still waiting are sent
-    // with a short wait each, so the segmenter takes them.
-    while !lp.unsent.is_empty() {
-        chan.drain(usize::MAX, &mut seg);
-        lp.send_declarations(&mut chan);
-    }
-    chan.drain(usize::MAX, &mut seg);
+    // The end of the session: the declarations still waiting and the
+    // last journal summaries are sent with a short wait, in which the
+    // segmenter takes what is queued.
+    let given_up = lp.declarations.finish(|m| {
+        chan.drain(usize::MAX, &mut seg, &journal, id);
+        chan.try_send(m).is_none()
+    });
+    assert_eq!(given_up, 0);
+    chan.drain(usize::MAX, &mut seg, &journal, id);
     seg.finish().unwrap();
 
     let (slots, segments) = slots_in_files(&journal, id);
@@ -450,8 +439,16 @@ fn record(seed: u64, secs: i64) -> Run {
             holes_in_files.push((w[0] + 1, w[1]));
         }
     }
+    let summaries = journal
+        .events(id)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, kind, _)| kind == GAP_SUMMARY_KIND)
+        .map(|(_, _, detail)| detail)
+        .collect();
     Run {
         declared: lp.declared,
+        summaries,
         duplicated,
         segments,
         holes_in_files,
@@ -493,30 +490,53 @@ fn irregular_capture_leaves_no_undeclared_hole() {
             run.holes_in_files.len()
         );
 
-        // Every hole in the files is declared, exactly, and nothing else.
+        // Every hole in the files is declared exactly once, and nothing
+        // else: the lists are equal, so a hole declared twice fails too.
         let in_files: Vec<(u64, u64, u32)> = run
             .holes_in_files
             .iter()
             .map(|&(from, to)| (from, to, (to - from) as u32))
             .collect();
-        let missing: Vec<_> = in_files
-            .iter()
-            .filter(|h| !run.declared_in_files.contains(h))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "seed {seed:#x}: undeclared holes {missing:?}"
+        assert_eq!(
+            run.declared_in_files, in_files,
+            "seed {seed:#x}: declared holes differ from the holes in the files"
         );
-        let extra: Vec<_> = run
-            .declared_in_files
+        let declared: Vec<(u64, u64, u32)> = run
+            .declared
             .iter()
-            .filter(|h| !in_files.contains(h))
+            .map(|h| {
+                (
+                    slot_of_hns(h.start),
+                    slot_of_hns(h.start + h.duration),
+                    h.dropped_frames,
+                )
+            })
             .collect();
-        assert!(
-            extra.is_empty(),
-            "seed {seed:#x}: declared but no hole {extra:?}"
+        assert_eq!(declared, in_files, "seed {seed:#x}");
+
+        // The journal gets one summary per cause for these 40 s (less
+        // than a minute, so written at the end), not a row per hole, and
+        // the summaries add up to the holes.
+        assert_eq!(
+            run.summaries.len(),
+            3,
+            "seed {seed:#x}: {:?}",
+            run.summaries
         );
-        assert_eq!(run.declared_in_files.len(), run.declared.len());
+        for cause in GapCause::ALL {
+            let of: Vec<&Hole> = run.declared.iter().filter(|h| h.cause == cause).collect();
+            let summary = run
+                .summaries
+                .iter()
+                .find(|s| s["cause"] == cause.as_str())
+                .unwrap();
+            assert_eq!(summary["holes"], of.len() as u64, "seed {seed:#x}");
+            assert_eq!(
+                summary["dropped_frames"],
+                of.iter().map(|h| u64::from(h.dropped_frames)).sum::<u64>(),
+                "seed {seed:#x}"
+            );
+        }
     }
 }
 

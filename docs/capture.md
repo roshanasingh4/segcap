@@ -179,13 +179,19 @@ is a `video_gap` like a hole of minutes. The recorder finds them on the
 frames that reach the segment writer, by their slots, so a hole is
 declared whatever caused it. A hole at the very start counts too: when
 the session's first frame is not for the first slot paced, the slots
-before it are declared. Each hole is a `video_gap` event, in the input
-event stream and as a session event, with its start (the time of the
-first slot without a frame), its duration and the number of frame slots
-lost (the session event also names the cause). The event is stamped
-with the time of the frame that ends the hole. Short holes are logged
-at most once a minute, with the number not logged; each one is still an
-event. In the files a hole appears like this:
+before it are declared. Each hole is a `video_gap` event in the input
+event stream, with its start (the time of the first slot without a
+frame), its duration and the number of frame slots lost. The event is
+stamped with the time of the frame that ends the hole. The journal does
+not get a row per hole: a machine that misses slots all the time would
+write thousands an hour. It gets a `video_gaps` session event per cause
+instead, at most once a minute of session time: how many holes there
+were since the last one, the slots and the time they lost, the longest,
+and the first and last of them. The holes not yet summarised when the
+session ends are summarised before it ends, whether it ends normally or
+on an error. Short holes are logged at most once a minute, with the
+number not logged; each one is still an event. In the files a hole
+appears like this:
 
 - up to 2 seconds without a frame: the last frame before the hole is
   shown for that long. Nothing else changes;
@@ -203,8 +209,7 @@ among them, have no segment to go to. A sealed events file is not
 reopened: its digest is in the journal and it may already be uploading. They are written to the
 journal as `trailing_input_events` session events instead and reach the
 server that way (see [api.md](api.md)); nothing is dropped without a
-trace. The `video_gap` session event with the cause is written in any
-case.
+trace. The hole is counted in a `video_gaps` session event in any case.
 
 No fragment (a segment file is written as a sequence of them) therefore
 spans more than 12 seconds, however long the hole was: a fragment is cut

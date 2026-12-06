@@ -142,6 +142,25 @@ impl SampleSink for Sender<SinkMsg> {
     }
 }
 
+/// Where messages that must not be lost but must not block either go (the
+/// declarations of holes in the video): the channel to the segmenter, or a
+/// fake in tests.
+pub trait MessageSink {
+    /// Queue `msg`, or hand it back when there is no room right now. A
+    /// message for a receiver that no longer exists is dropped: nothing is
+    /// written any more.
+    fn queue(&mut self, msg: SinkMsg) -> Option<SinkMsg>;
+}
+
+impl MessageSink for Sender<SinkMsg> {
+    fn queue(&mut self, msg: SinkMsg) -> Option<SinkMsg> {
+        match self.try_send(msg) {
+            Ok(()) | Err(TrySendError::Disconnected(_)) => None,
+            Err(TrySendError::Full(m)) => Some(m),
+        }
+    }
+}
+
 /// A stretch of video that was dropped under back-pressure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoGap {

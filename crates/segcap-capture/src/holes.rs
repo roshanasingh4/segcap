@@ -28,8 +28,19 @@
 //! a hole that ends with the keyframe that resumed video after the disk
 //! caught up is `writer_backpressure`; one whose slots were all handed to
 //! the encoder is `encoder_dropped`; anything else is `capture_stalled`.
+//!
+//! [`HoleDeclarations`] is what the video thread does with a frame that
+//! comes out of the encoder: it hands it to the segmenter through the
+//! back-pressure policy and declares the hole in front of it. Every hole
+//! is an input event of its own (that is what readers and exports use).
+//! The journal gets a summary per cause instead ([`GapSummary`]), at most
+//! once a minute and at the end of the session, so a machine that misses
+//! slots all the time does not also write a journal row for each one.
 
-use segcap_core::model::{Hns, HNS_PER_SEC};
+use crate::gate::{Delivery, MessageSink, SampleSink, SinkMsg, VideoThrottle};
+use anyhow::Result;
+use segcap_core::media::EncodedSample;
+use segcap_core::model::{Hns, InputEvent, InputEventKind, HNS_PER_SEC};
 use std::collections::VecDeque;
 
 /// Why slots have no frame of their own. The `cause` of a `video_gap`
@@ -47,6 +58,21 @@ pub enum GapCause {
 }
 
 impl GapCause {
+    /// Every cause, in the order summaries are written.
+    pub const ALL: [GapCause; 3] = [
+        Self::CaptureStalled,
+        Self::EncoderDropped,
+        Self::WriterBackpressure,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::CaptureStalled => 0,
+            Self::EncoderDropped => 1,
+            Self::WriterBackpressure => 2,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::CaptureStalled => "capture_stalled",
@@ -214,6 +240,18 @@ impl<T> Outbox<T> {
         }
     }
 
+    /// The oldest waiting message.
+    pub fn pop(&mut self) -> Option<T> {
+        self.queue.pop_front()
+    }
+
+    /// Gives up everything that waits; returns how many that was.
+    pub fn clear(&mut self) -> usize {
+        let n = self.queue.len();
+        self.queue.clear();
+        n
+    }
+
     pub fn len(&self) -> usize {
         self.queue.len()
     }
@@ -228,9 +266,207 @@ impl<T> Outbox<T> {
     }
 }
 
+/// The journal gets a `video_gaps` summary per cause at most this often
+/// (session time), and once more when the session ends.
+pub const GAP_SUMMARY_EVERY: Hns = 60 * HNS_PER_SEC;
+
+/// The session event kind of a summary.
+pub const GAP_SUMMARY_KIND: &str = "video_gaps";
+
+/// The holes of one cause since the last summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GapTally {
+    holes: u64,
+    dropped_frames: u64,
+    duration: Hns,
+    longest: Hns,
+    first_start: Hns,
+    last_end: Hns,
+}
+
+/// Coalesces the holes for the journal: one `video_gaps` session event per
+/// cause and window, the window opening with the first hole after the last
+/// summary and closing a minute (session time) later or when the session
+/// ends. The input events still declare every hole on its own.
+#[derive(Debug, Default)]
+pub struct GapSummary {
+    tallies: [Option<GapTally>; 3],
+    /// When the open window began: the session time the first hole in it
+    /// was found at.
+    since: Option<Hns>,
+}
+
+impl GapSummary {
+    /// A hole was declared at session time `now`.
+    pub fn add(&mut self, hole: &Hole, now: Hns) {
+        self.since.get_or_insert(now);
+        let end = hole.start + hole.duration;
+        let t = self.tallies[hole.cause.index()].get_or_insert(GapTally {
+            holes: 0,
+            dropped_frames: 0,
+            duration: 0,
+            longest: 0,
+            first_start: hole.start,
+            last_end: end,
+        });
+        t.holes += 1;
+        t.dropped_frames += u64::from(hole.dropped_frames);
+        t.duration += hole.duration;
+        t.longest = t.longest.max(hole.duration);
+        t.first_start = t.first_start.min(hole.start);
+        t.last_end = t.last_end.max(end);
+    }
+
+    /// The summaries to write at session time `now`: none until the open
+    /// window is [`GAP_SUMMARY_EVERY`] old.
+    pub fn due(&mut self, now: Hns) -> Vec<SinkMsg> {
+        match self.since {
+            Some(since) if now - since >= GAP_SUMMARY_EVERY => self.take(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The summaries of the open window, whatever its age (the end of the
+    /// session).
+    pub fn take(&mut self) -> Vec<SinkMsg> {
+        self.since = None;
+        GapCause::ALL
+            .iter()
+            .filter_map(|&cause| {
+                let t = self.tallies[cause.index()].take()?;
+                Some(SinkMsg::Notice {
+                    kind: GAP_SUMMARY_KIND,
+                    detail: serde_json::json!({
+                        "cause": cause.as_str(),
+                        "holes": t.holes,
+                        "dropped_frames": t.dropped_frames,
+                        "duration_hns": t.duration,
+                        "longest_hns": t.longest,
+                        "first_start_hns": t.first_start,
+                        "last_end_hns": t.last_end,
+                    }),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The input event that declares `hole`, stamped at the frame that ends
+/// it so the stream stays in time order.
+pub fn gap_event(hole: &Hole) -> InputEvent {
+    InputEvent {
+        t_hns: hole.start + hole.duration,
+        kind: InputEventKind::VideoGap {
+            start_hns: hole.start,
+            duration_hns: hole.duration,
+            dropped_frames: hole.dropped_frames,
+        },
+    }
+}
+
+/// Finds the holes in the video a session writes and declares them: a
+/// `video_gap` input event for each, a [`GapSummary`] for the journal.
+/// Declarations that find the channel full wait in an [`Outbox`].
+#[derive(Debug)]
+pub struct HoleDeclarations {
+    holes: VideoHoles,
+    unsent: Outbox<SinkMsg>,
+    summary: GapSummary,
+    /// `unsent.lost()` already reported by `take_lost`.
+    lost_reported: u64,
+}
+
+impl HoleDeclarations {
+    /// See [`VideoHoles::new`].
+    pub fn new(fps: u32, first_slot: u64) -> Self {
+        Self {
+            holes: VideoHoles::new(fps, first_slot),
+            unsent: Outbox::default(),
+            summary: GapSummary::default(),
+            lost_reported: 0,
+        }
+    }
+
+    /// A frame for `slot` was handed to the encoder.
+    pub fn submitted(&mut self, slot: u64) {
+        self.holes.submitted(slot);
+    }
+
+    /// Hand a frame that came out of the encoder to the segmenter through
+    /// `throttle` (never waiting), and declare the hole in front of it if
+    /// it was written. `now` is the session clock. Returns what became of
+    /// the frame and the hole declared.
+    pub fn deliver<S: SampleSink + MessageSink>(
+        &mut self,
+        throttle: &mut VideoThrottle,
+        sink: &mut S,
+        sample: EncodedSample,
+        now: Hns,
+    ) -> Result<(Delivery, Option<Hole>)> {
+        // What waits goes first, so the declarations keep their order.
+        self.send(sink);
+        let pts = sample.pts;
+        let delivery = throttle.deliver(sink, sample, now)?;
+        let hole = match delivery {
+            Delivery::Sent => self.holes.delivered(pts, false),
+            // The hole runs from the last frame written to this keyframe;
+            // it is measured on the slots, like every other one.
+            Delivery::Resumed(_) => self.holes.delivered(pts, true),
+            Delivery::Dropped => None,
+        };
+        if let Some(h) = &hole {
+            self.unsent.push(SinkMsg::Event(gap_event(h)));
+            self.summary.add(h, now);
+        }
+        for notice in self.summary.due(now) {
+            self.unsent.push(notice);
+        }
+        self.send(sink);
+        Ok((delivery, hole))
+    }
+
+    /// Queue the waiting declarations as far as the sink has room, without
+    /// waiting.
+    pub fn send(&mut self, sink: &mut impl MessageSink) {
+        self.unsent.flush(|m| sink.queue(m));
+    }
+
+    /// Declarations given up since the last call because too many waited.
+    pub fn take_lost(&mut self) -> u64 {
+        let lost = self.unsent.lost() - self.lost_reported;
+        self.lost_reported = self.unsent.lost();
+        lost
+    }
+
+    /// Declarations waiting for room.
+    pub fn waiting(&self) -> usize {
+        self.unsent.len()
+    }
+
+    /// The end of the session: the last summaries join what waits, and
+    /// everything is handed to `send` in order. `send` may wait a little
+    /// and says whether the message was taken; after the first one that
+    /// was not, nothing more is tried (the segmenter is stuck or gone) and
+    /// the rest is given up. Returns how many were given up, including
+    /// the one that failed.
+    pub fn finish(&mut self, mut send: impl FnMut(SinkMsg) -> bool) -> u64 {
+        for notice in self.summary.take() {
+            self.unsent.push(notice);
+        }
+        while let Some(m) = self.unsent.pop() {
+            if !send(m) {
+                return 1 + self.unsent.clear() as u64;
+            }
+        }
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gate::Offer;
+    use segcap_core::media::TrackKind;
 
     const FPS: u32 = 60;
 
@@ -404,5 +640,250 @@ mod tests {
         // Submitting the same or an older slot again is ignored.
         h.submitted(5);
         assert_eq!(h.submitted.len(), MAX_OUTSTANDING);
+    }
+
+    /// The channel to the segmenter. `full`: takes nothing;
+    /// `no_messages`: takes samples, but the declarations find no room.
+    #[derive(Default)]
+    struct Sink {
+        msgs: Vec<SinkMsg>,
+        full: bool,
+        no_messages: bool,
+    }
+
+    impl SampleSink for Sink {
+        fn offer(&mut self, sample: EncodedSample) -> Offer {
+            if self.full {
+                return Offer::Full(sample);
+            }
+            self.msgs.push(SinkMsg::Sample(sample));
+            Offer::Accepted
+        }
+
+        fn has_room(&self) -> bool {
+            !self.full
+        }
+    }
+
+    impl MessageSink for Sink {
+        fn queue(&mut self, msg: SinkMsg) -> Option<SinkMsg> {
+            if self.full || self.no_messages {
+                return Some(msg);
+            }
+            self.msgs.push(msg);
+            None
+        }
+    }
+
+    fn frame(n: u64) -> EncodedSample {
+        EncodedSample {
+            track: TrackKind::Video,
+            pts: at(n),
+            dts: at(n),
+            duration: at(1),
+            keyframe: n.is_multiple_of(FPS as u64),
+            data: vec![0, 0, 0, 1, 0x41],
+        }
+    }
+
+    fn notices(msgs: &[SinkMsg]) -> Vec<&serde_json::Value> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                SinkMsg::Notice { kind, detail } => {
+                    assert_eq!(*kind, GAP_SUMMARY_KIND);
+                    Some(detail)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_burst_of_holes_declares_each_and_summarises_them_for_the_journal() {
+        // Ten minutes at 60 fps with every other slot missing: 18 000
+        // holes, some the loop's, some the encoder's.
+        let minutes = 10u64;
+        let slots = minutes * 60 * FPS as u64;
+        let mut d = HoleDeclarations::new(FPS, 0);
+        let mut throttle = VideoThrottle::default();
+        let mut sink = Sink::default();
+        let mut expected = Vec::new();
+        for n in (0..slots).step_by(2) {
+            if n % 14 == 12 {
+                // Slot n - 1 went into the encoder and never came out.
+                d.submitted(n - 1);
+            }
+            d.submitted(n);
+            let (delivery, hole) = d
+                .deliver(&mut throttle, &mut sink, frame(n), at(n))
+                .unwrap();
+            assert_eq!(delivery, Delivery::Sent);
+            if n > 0 {
+                let cause = if n % 14 == 12 {
+                    GapCause::EncoderDropped
+                } else {
+                    GapCause::CaptureStalled
+                };
+                let h = Hole {
+                    start: at(n - 1),
+                    duration: at(n) - at(n - 1),
+                    dropped_frames: 1,
+                    cause,
+                };
+                assert_eq!(hole, Some(h));
+                expected.push(h);
+            } else {
+                assert_eq!(hole, None);
+            }
+        }
+        // Every hole is an input event of its own, exactly once, in order.
+        let events: Vec<InputEvent> = sink
+            .msgs
+            .iter()
+            .filter_map(|m| match m {
+                SinkMsg::Event(e) => Some(e.clone()),
+                _ => None,
+            })
+            .collect();
+        let want: Vec<InputEvent> = expected.iter().map(gap_event).collect();
+        assert_eq!(events, want);
+        assert_eq!(events.len() as u64, slots / 2 - 1);
+
+        // The journal gets at most one summary per cause and minute.
+        let before_end = notices(&sink.msgs).len();
+        assert!(
+            before_end <= (minutes as usize) * 2,
+            "{before_end} summaries"
+        );
+        let dropped = d.finish(|m| {
+            sink.msgs.push(m);
+            true
+        });
+        assert_eq!(dropped, 0);
+        assert_eq!(d.waiting(), 0);
+        let all = notices(&sink.msgs);
+        // The last window is written at the end.
+        assert!(all.len() > before_end);
+        assert!(
+            all.len() <= (minutes as usize + 1) * 2,
+            "{} summaries",
+            all.len()
+        );
+        // Nothing is lost in the summaries: they add up to the holes.
+        for cause in [GapCause::CaptureStalled, GapCause::EncoderDropped] {
+            let of: Vec<&Hole> = expected.iter().filter(|h| h.cause == cause).collect();
+            let sum = |key: &str| -> i64 {
+                all.iter()
+                    .filter(|n| n["cause"] == cause.as_str())
+                    .map(|n| n[key].as_i64().unwrap())
+                    .sum()
+            };
+            assert_eq!(sum("holes"), of.len() as i64);
+            assert_eq!(sum("dropped_frames"), of.len() as i64);
+            assert_eq!(
+                sum("duration_hns"),
+                of.iter().map(|h| h.duration).sum::<Hns>()
+            );
+        }
+        // Summaries of one cause are at least a minute of session time
+        // apart and cover the whole session.
+        let stalled: Vec<_> = all
+            .iter()
+            .filter(|n| n["cause"] == "capture_stalled")
+            .collect();
+        assert_eq!(stalled[0]["first_start_hns"], at(1));
+        assert_eq!(stalled.last().unwrap()["last_end_hns"], at(slots - 2));
+    }
+
+    #[test]
+    fn summaries_wait_a_minute_and_the_rest_comes_at_the_end() {
+        let mut d = HoleDeclarations::new(FPS, 0);
+        let mut throttle = VideoThrottle::default();
+        let mut sink = Sink::default();
+        // One hole early on, then none for 59 s: no summary yet.
+        for n in [0u64, 2] {
+            d.submitted(n);
+            d.deliver(&mut throttle, &mut sink, frame(n), at(n))
+                .unwrap();
+        }
+        for n in 3..(59 * FPS as u64) {
+            d.submitted(n);
+            d.deliver(&mut throttle, &mut sink, frame(n), at(n))
+                .unwrap();
+        }
+        assert!(notices(&sink.msgs).is_empty());
+        // A minute after the hole, the next frame writes it.
+        for n in (59 * FPS as u64)..(61 * FPS as u64) {
+            d.submitted(n);
+            d.deliver(&mut throttle, &mut sink, frame(n), at(n))
+                .unwrap();
+        }
+        let n = notices(&sink.msgs);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0]["cause"], "capture_stalled");
+        assert_eq!(n[0]["holes"], 1);
+        // A hole of five slots after that waits for the end of the session.
+        let next = 61 * FPS as u64 + 5;
+        d.submitted(next);
+        d.deliver(&mut throttle, &mut sink, frame(next), at(next))
+            .unwrap();
+        assert_eq!(notices(&sink.msgs).len(), 1);
+        assert_eq!(
+            d.finish(|m| {
+                sink.msgs.push(m);
+                true
+            }),
+            0
+        );
+        let n = notices(&sink.msgs);
+        assert_eq!(n.len(), 2);
+        assert_eq!(n[1]["dropped_frames"], 5);
+        // Nothing more to say at a second end.
+        assert_eq!(d.finish(|_| unreachable!()), 0);
+    }
+
+    #[test]
+    fn the_end_of_the_session_stops_at_the_first_send_that_fails() {
+        let mut d = HoleDeclarations::new(FPS, 0);
+        let mut throttle = VideoThrottle::default();
+        let mut sink = Sink::default();
+        d.deliver(&mut throttle, &mut sink, frame(0), at(0))
+            .unwrap();
+        // The channel fills up; frames are dropped, then a keyframe gets
+        // through and its declaration has to wait.
+        sink.full = true;
+        for n in 1..10 {
+            d.deliver(&mut throttle, &mut sink, frame(n), at(n))
+                .unwrap();
+        }
+        sink.full = false;
+        let (delivery, hole) = d
+            .deliver(&mut throttle, &mut sink, frame(60), at(60))
+            .unwrap();
+        assert!(matches!(delivery, Delivery::Resumed(_)));
+        assert_eq!(hole.unwrap().cause, GapCause::WriterBackpressure);
+        // Sent at once: nothing waits.
+        assert_eq!(d.waiting(), 0);
+        // Now three holes find no room for their declarations.
+        sink.no_messages = true;
+        for n in [62u64, 64, 66] {
+            let (delivery, hole) = d
+                .deliver(&mut throttle, &mut sink, frame(n), at(n))
+                .unwrap();
+            assert_eq!(delivery, Delivery::Sent);
+            assert!(hole.is_some());
+        }
+        assert_eq!(d.waiting(), 3);
+        let mut tries = 0;
+        let given_up = d.finish(|_| {
+            tries += 1;
+            false
+        });
+        // One wait, not one per message.
+        assert_eq!(tries, 1);
+        // The three events and the two summaries (writer_backpressure,
+        // capture_stalled).
+        assert_eq!(given_up, 5);
+        assert_eq!(d.waiting(), 0);
     }
 }
