@@ -44,16 +44,26 @@ step() {
   fi
 }
 
-# An informational check: a failure is a warning, unless strict.
+# An informational check: a failure is a warning, unless strict. `gate`
+# names the gating step over the same lockfile: when that one failed, a
+# vulnerability is among what this check found, and the failure already
+# stands as such rather than as a warning about unmaintained crates.
 report() {
-  local name="$1"
-  shift
+  local name="$1" gate="$2"
+  shift 2
   echo "::group::$name"
   if "$@"; then
     echo "::endgroup::"
     echo "ok: $name"
   else
     echo "::endgroup::"
+    local f
+    for f in "${failed[@]}"; do
+      if [[ "$f" == "$gate" ]]; then
+        echo "FAILED: $name (\"$gate\" failed too, and gates; see both logs)"
+        return
+      fi
+    done
     if [[ "$strict" == 1 ]]; then
       echo "FAILED: $name"
       failed+=("$name")
@@ -84,8 +94,8 @@ with open(sys.argv[1], "rb") as f:
   informational=(-A unmaintained -A unsound -A yanked)
   step "cargo deny (server workspace)" cargo deny "${server[@]}" check "${informational[@]}"
   step "cargo deny (app, Windows)" cargo deny "${app[@]}" check "${informational[@]}"
-  report "cargo deny advisories, informational (server workspace)" cargo deny "${server[@]}" check advisories
-  report "cargo deny advisories, informational (app, Windows)" cargo deny "${app[@]}" check advisories
+  report "cargo deny advisories, informational (server workspace)" "cargo deny (server workspace)" cargo deny "${server[@]}" check advisories
+  report "cargo deny advisories, informational (app, Windows)" "cargo deny (app, Windows)" cargo deny "${app[@]}" check advisories
 
   # cargo audit reads the whole lockfile, crates that are never built
   # included. Without --deny, it fails only on vulnerabilities.
@@ -97,7 +107,7 @@ with open(sys.argv[1], "rb") as f:
   # leaves out what the Windows build never compiles: --target-os only
   # drops advisories about other systems, not crates only other systems
   # build (the D-Bus crates above are reported unmaintained).
-  report "cargo audit, informational (server workspace)" cargo audit "${audit_server[@]}" --deny warnings
+  report "cargo audit, informational (server workspace)" "cargo audit (server workspace)" cargo audit "${audit_server[@]}" --deny warnings
 fi
 
 if [[ "$what" == all || "$what" == npm ]]; then
