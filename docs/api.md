@@ -69,6 +69,8 @@ Idempotent register. Body: `SessionMeta` (see `crates/segcap-core/src/model.rs`)
 The session is bound to the calling device. The path id must equal
 `session_id` in the body. Ids are canonical lowercase hyphenated UUIDs; the
 server parses and re-formats them before using them in keys or queries.
+`started_at` must be an RFC 3339 time no more than 24 h in the future
+(`400` otherwise): the ledger places the session in time by it.
 → `200 {"session_id": "...", "created": true|false}`
 
 ### `POST /v1/sessions/{session_id}/state`
@@ -400,6 +402,40 @@ else the built-in value:
 | `apps` | `{"mode": "any", "list": []}` | `allow`: only the listed apps may be in the foreground; `block`: the listed apps may not. Names are process names as in `focus_change` events (`chrome.exe`), compared without regard to case | server: the ledger does not accept time with a refused app in the foreground (`docs/ledger.md`). Client: pause capture while such an app is in the foreground |
 | `max_bitrate_kbps` | `null` (no cap) | highest video bitrate to encode at | client only; the server stores and serves it |
 | `min_client_version` | `null` | lowest client version that may record, dotted numbers | server: no new session from a device whose last heartbeat reported a lower `app_version` (`client_too_old`); a device that reported none is not refused. Client: tell the user to update |
+| `injected_input_exempt` | `false` | the ledger does not reject this device's time for injected input (`docs/ledger.md`, "Exempting a device") | server: the ledger. Set in a device's own document only; the default document refuses it (`400`) |
+
+**The kill switch for all devices wins.** `killed: true` in the default
+document stops every device, whatever its own document says: a device
+document can add a kill (`killed: true` for that device alone), it
+cannot lift the one that is on for everyone. `killed: false` in a
+device document therefore only means "no kill of its own". Every other
+field follows the rule above (the device's value where it has one).
+
+**What stops uploads, and what only stops new sessions.**
+`capture_allowed: false` and `min_client_version` refuse **new
+sessions only**. A session the server already has keeps uploading:
+what was recorded before the change must still be able to go up, and
+the server cannot tell a segment recorded before the change from one
+recorded after it. A client that ignores its configuration can
+therefore keep recording into a session it already has. To stop
+uploads from a device, set `upload_allowed: false` or `killed: true`:
+both refuse every upload start, in sessions old and new, from the
+moment the change is stored.
+
+**A stored document the server cannot read.** Documents are checked
+when they are written: an unknown field or a wrong type is `400`. When
+they are read, unknown fields are ignored (a document written by a
+newer version still applies as far as this version understands it). A
+stored document with a known field of the wrong type cannot be applied
+at all. It is not treated as "nothing set", which could lift a kill:
+every device it bears on (one device, or all of them for the default
+document) is refused new sessions and upload starts with
+`403 device_disabled` and a message that says so, `GET /v1/config`
+shows `"unreadable": true`, the ledger does not assess the device's
+sessions until the document is stored again, and the server logs an
+error on each read. It is never a `5xx`, which a recorder would retry
+as a passing fault. Storing the document again through the admin route
+ends it.
 
 Server-side enforcement does not depend on the client fetching
 anything: the routes refuse from the moment the change is stored. It
@@ -554,11 +590,12 @@ refused, by the four codes above).
 What the numbers mean is in [`docs/ledger.md`](ledger.md). Viewer token
 unless noted. Times are seconds as numbers, rounded to the millisecond.
 
-`GET /v1/ledger/sessions?limit=<1..200, default 50>&device_id=<uuid>&from=<time>&to=<time>&signal=<kind>&cursor=<next_cursor>` → `200`
+`GET /v1/ledger/sessions?limit=<1..200, default 50>&device_id=<uuid>&from=<time>&to=<time>&signal=<kind>&below_zero=<bool>&cursor=<next_cursor>` → `200`
 `{"sessions": [SessionLedger], "next_cursor"}`, newest start first.
 `from` and `to` filter on when the session started (`from` inclusive,
 `to` exclusive, RFC 3339). `signal` keeps sessions that show that
-signal; an unknown kind is `400`. `next_cursor` is `null` on the last
+signal; an unknown kind is `400`. `below_zero=true` keeps sessions
+whose `payable_seconds` is negative (`docs/ledger.md`, "Adjustments"). `next_cursor` is `null` on the last
 page.
 
 ```json
@@ -598,23 +635,32 @@ the `SessionLedger` fields plus `"entry_list": [Entry]` (newest first)
 and `"next_before"`. `404` when the session was never assessed.
 
 ```json
-{"id": 41, "seq": 2, "created_at": "2026-01-10T10:07:02Z",
+{"id": 41, "session_id": "0193a8f2-6c1e-7b3a-9d40-2f6e8c1a7b55",
+ "device_id": "5f0c2a9e-0d7b-4c6e-9a53-1b2f8e7d6c40",
+ "seq": 2, "created_at": "2026-01-10T10:07:02Z",
  "kind": "assessment", "rule_version": 1, "rule_key": "1:3f9a1c0b7d2e",
  "accepted_delta_seconds": 59.2,
  "rejected_delta_by_reason": {"idle": 120.8},
  "accepted_seconds": 179.2, "adjusted_seconds": 0.0,
  "rejected_by_reason": {"idle": 120.8}, "assessed_through": 5,
- "actor": null, "reason": null}
+ "actor": null, "reason": null, "detail": {}}
 ```
 
 `kind` is `assessment`, `adjustment` or `deletion`. The `_delta_` fields
 are what this entry changed; the others are the standing after it.
-`actor` and `reason` are set on adjustments and deletions.
+`actor` and `reason` are set on adjustments and deletions. `id` and
+`created_at` are given in commit order over the whole ledger: an entry
+never appears with a lower id or an earlier time than one that could
+already be read. `seq` is the entry's place in its own session.
+`detail` holds what else the entry records: the thresholds of an
+assessment; for a deletion, `deletion_id`, `final_assessment` (`done`,
+`failed` or `not_run`) and `not_final_seconds`.
 
 `GET /v1/ledger/devices?limit=<1..200, default 50>&from=<time>&to=<time>&after=<device id>` → `200`
 `{"devices": [{"device_id", "name", "sessions", "accepted_seconds",
 "adjusted_seconds", "payable_seconds", "rejected_seconds",
-"pending_seconds", "sessions_with_rejections"}], "next_after"}`, by
+"pending_seconds", "sessions_with_rejections", "sessions_below_zero"}],
+"next_after"}`, by
 device id: the sums of the sessions of each device that started in the
 range. `name` is `null` for a device that was deleted.
 
@@ -624,23 +670,51 @@ fields plus `"rejected_by_reason"`, `"signals": [{"kind", "rejects",
 (`null` for a deleted device). `404` when no session of the device was
 ever assessed.
 
-`GET /v1/ledger/totals?from=<time>&to=<time>&device_id=<uuid>` → `200`
-`{"from", "to", "device_id", "payable_seconds", "assessed_seconds",
-"adjusted_seconds", "rejected_seconds", "rejected_by_reason", "entries",
-"sessions", "devices"}`: the sum of the ledger entries **created** in
-`[from, to)`. Both bounds are required and at most 366 days apart.
+`GET /v1/ledger/totals` → `200`
+`{"from", "to", "after_entry", "through_entry", "device_id",
+"payable_seconds", "assessed_seconds", "adjusted_seconds",
+"rejected_seconds", "rejected_by_reason", "entries", "sessions",
+"devices"}`: the sum of a range of ledger entries, asked for in one of
+two ways (`400` for both at once or neither), each optionally for one
+`device_id`:
+
+- `?after_entry=<id>&through_entry=<id>`: the entries with
+  `after_entry < id <= through_entry`. `through_entry` is optional and
+  defaults to the newest entry; a value beyond the newest entry is
+  lowered to it. The answer's `through_entry` is what was counted
+  through: pass it as the next `after_entry`. `after_entry=0` starts
+  from the first entry.
+- `?from=<time>&to=<time>`: the entries **created** in `[from, to)`,
+  at most 366 days apart. `to` must be at least 5 s in the past
+  (`400` otherwise), and the request waits for an append that is still
+  being committed, so the answer for a period does not change later.
+  The answer also carries the `after_entry` and `through_entry` the
+  period came to.
+
 `assessed_seconds` is what assessments added (less what they took
 back), `adjusted_seconds` what adjustments did, `payable_seconds` their
-sum. This is the figure for a period: consecutive periods never count
-anything twice.
+sum. Consecutive ranges never count anything twice and never miss an
+entry.
+
+`GET /v1/ledger/entries?after=<id, default 0>&limit=<1..1000, default 200>&device_id=<uuid>` → `200`
+`{"entries": [Entry], "next_after"}`: the entries with an id above
+`after`, in id order, which is commit order. `next_after` is the last
+id returned, or `after` itself when nothing came after it; pass it as
+the next `after`. A reader that keeps doing so sees every entry once.
 
 `POST /v1/admin/ledger/sessions/{id}/adjustments` (admin token)
-`{"delta_seconds": -60.0, "actor": "name", "reason": "why"}` → `200`
-`{"entry_id", "ledger": SessionLedger}`. `delta_seconds` is not 0 and at
-most 31 days either way; `actor` and `reason` are required. `404` when
-the session has no ledger yet, `409` when it was deleted, `400` when
-the adjustment would take the session below 0 payable seconds. Unknown
-fields are refused.
+`{"delta_seconds": -60.0, "actor": "name", "reason": "why",
+"idempotency_key": "any text, 1 to 128 characters"}` → `200`
+`{"entry_id", "replayed", "ledger": SessionLedger}`. `delta_seconds` is
+not 0 and at most 31 days either way; `actor`, `reason` and
+`idempotency_key` are required. The key is the caller's name for this
+adjustment, unique per session: the same request sent again returns
+the first entry with `"replayed": true` and changes nothing; the same
+key with another amount, actor or reason is `409`. `404` when the
+session has no ledger yet, `409` when it was deleted, `400` when the
+adjustment would take the session below 0 payable seconds (a bound
+that holds at the time of the adjustment; see `docs/ledger.md`).
+Unknown fields are refused.
 
 Metrics are listed in `docs/ledger.md`.
 
@@ -671,7 +745,7 @@ deletion that covers it is still at work (the message names it).
  "state": "sweeping",
  "found": {"sessions": 1, "segments": 144, "stored_bytes": 1460000000,
            "uploads_in_progress": 2, "ledger_payable_seconds": 1236.0,
-           "ledger_entries": 9},
+           "ledger_entries": 9, "not_final_seconds": 20.0},
  "removed": {"sessions": 1, "segments": 144, "objects": 290,
              "bytes": 1463000000, "multipart_uploads": 2, "device": false},
  "rows_deleted_at": "2026-01-12T09:00:01Z",
@@ -682,7 +756,12 @@ deletion that covers it is still at work (the message names it).
 `state` is `preview` (a dry run; final), `pending`, `sweeping` (the
 rows are gone, the last sweep is due at `last_sweep_due_at`) or
 `completed`. `found` is counted from the database when the request is
-made; `removed` grows as the worker goes.
+made; `removed` grows as the worker goes, and counts each object and
+each byte once, however many workers and attempts it took.
+`found.not_final_seconds` is time that was uploaded but is not final:
+the last assessment before the deletion cannot count it, and it goes
+with the recording. Two requests for the same session or device at the
+same moment make one deletion; the other gets `409`.
 
 `GET /v1/deletions?limit=<1..200, default 50>&before=<id>&device_id=<uuid>` → `200`
 `{"deletions": [Deletion], "next_before"}`, newest first, dry runs
@@ -693,7 +772,10 @@ those who can see the recordings.
 After a deletion the session's read routes answer `404`, and the device
 that owned it gets `403 session_deleted` on everything it sends for
 that session (see "Errors"). The uploader parks the session like any
-other `403`; nothing is retried and local files are kept.
+other `403`: local files are kept, and the session is offered again
+once per park interval (an hour by default) and after a restart, each
+time with the same answer (see "Parked sessions and refused
+segments").
 
 ### `GET /healthz` → `200 ok` (no auth)
 Liveness: the process is up.

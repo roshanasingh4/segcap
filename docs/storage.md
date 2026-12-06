@@ -298,8 +298,16 @@ counters and `segcap_storage_adopt_setting_stale` to 1; alert on that
 metric and remove the setting. If the bucket stops being bound while
 the old setting is still there (the database was restored again), the
 run refuses with `adopt_mismatch`: the setting names a state that is
-gone, and somebody has to look again
-(`an_adoption_setting_left_in_place_adopts_only_once`,
+gone, and somebody has to look again. "No marker" is the one state a
+bucket can be in twice (a marker that is deleted reads as `none`
+again), so the database also remembers that it has adopted an unmarked
+bucket (`storage_deployment.unmarked_adopted_at`) and a setting that
+ends in `/none` adopts nothing after that: the run refuses with
+`adopt_mismatch`. If a second unmarked bucket really has to be adopted
+by the same database, an operator sets that column to `NULL` by hand
+first
+(`an_adoption_of_an_unmarked_bucket_is_not_repeated_when_the_marker_is_deleted`,
+`an_adoption_setting_left_in_place_adopts_only_once`,
 `an_unreadable_marker_is_replaced_only_when_the_setting_says_so`,
 `a_dry_run_reports_a_leftover_adoption_setting_too`).
 
@@ -515,7 +523,9 @@ it.
 
 - **Dry run.** Counts what the deletion would cover (sessions,
   segments, stored bytes by the rows, uploads in progress, what the
-  ledger holds) and records the request as a `preview`. Nothing else
+  ledger holds, and `not_final_seconds`: time uploaded that is not
+  final and will therefore never be assessed) and records the request
+  as a `preview`. Nothing else
   happens. The count is from the database; objects are not listed for
   it.
 - **Deletion.** Recorded as `pending` and answered with `202`. A worker
@@ -524,24 +534,37 @@ it.
 
 ### What happens, in order
 
-1. **Rows.** Per session, in one transaction under the session lock: a
-   tombstone in `deleted_sessions`, a `deletion` entry in the ledger,
-   then the session row and with it its segments, client events and
-   ledger facts. From that commit on the session takes nothing.
+1. **Rows.** Per session, first a **final assessment**: whatever of
+   the session is final is read and assessed now, so time that was
+   verified but not yet on the ledger is not lost with the recording.
+   Then, in one transaction under the session lock: a check that
+   nothing more became final since (if it did, the assessment runs
+   again, up to three times; after that, or if the assessment fails,
+   the deletion goes ahead and the `deletion` entry says so in
+   `detail.final_assessment`), a tombstone in `deleted_sessions`, a
+   `deletion` entry in the ledger, then the session row and with it its
+   segments, client events and ledger facts. From that commit on the
+   session takes nothing. Time that was uploaded but not final (not
+   verified yet, or behind a gap) is never assessed; the dry run and
+   the entry both say how much that was (`not_final_seconds`).
 2. **First sweep**, at once: every object under the session's two key
    prefixes (`uploads/<session>/`, `verified/<session>/`) is deleted and
    its multipart uploads are aborted.
-3. **Last sweep**, after the presigned URL lifetime
-   (`SEGCAP_PRESIGN_SECS`) plus two minutes: the same again. A URL
-   issued before step 1 can still write to the bucket until it expires,
+3. **Last sweep**, after the request timeout
+   (`SEGCAP_REQUEST_TIMEOUT_SECS`) plus the presigned URL lifetime
+   (`SEGCAP_PRESIGN_SECS`) plus one minute: the same again. A request
+   that was let in just before step 1 can still hand out a URL until
+   its own deadline, that URL can write to the bucket until it expires,
    and a verifier that was copying at that moment can leave a copy. The
    last sweep takes both. Then the tombstones are marked swept and the
    deletion is `completed`, with what was removed (`removed`).
 
 For a device, first the device's token is made unusable (its requests
 get `401` from then on), then its sessions go one by one as above, then
-the device row and its remote configuration document. Other devices are
-not touched.
+the device row. Its remote configuration document is cleared the way
+an administrator would clear it: the row stays, empty and one version
+on, and the audit trail gains a row with the deletion's actor and
+number. Other devices are not touched.
 
 ### What stays
 
@@ -557,8 +580,16 @@ not touched.
   configuration.
 
 The database refuses to delete or truncate `deletions` and the two
-tombstone tables. A superuser can drop the triggers; nothing short of
-that removes the record.
+tombstone tables, and it refuses to rewrite them. Of a deletion, the
+request (who, what, why, when, what was found, dry run or not) cannot
+be changed at all; its state only moves forwards (`pending`,
+`sweeping`, `completed`); a dry run and a completed deletion take no
+change to what they record. A session's tombstone can be marked swept
+once and is otherwise fixed; a device's tombstone takes no change. The
+audit trail of remote configuration changes is append-only in the same
+way. A superuser can drop the triggers; nothing short of that removes
+or alters the record
+(`the_record_of_a_deletion_and_its_tombstones_cannot_be_rewritten`).
 
 ### Why a deleted session cannot come back
 
@@ -580,10 +611,23 @@ that removes the record.
 ### If a worker dies
 
 Every step can be repeated. A deletion is held under a lease (ten
-minutes); when it runs out another worker starts where the row says the
-first one was: sessions whose rows are gone are skipped, sweeps list
-and delete what is there, counts of removed objects are only added for
-objects this pass removed. A failed step is tried again after 30
+minutes) that the worker renews as it goes: before each session and
+before each batch of objects. A deletion of any size therefore stays
+with the worker that is doing it. When a worker dies, its lease runs
+out and another worker starts where the row says the first one was:
+sessions whose rows are gone are skipped, sweeps list and delete what
+is there. A worker that comes back after its lease was taken over
+finds out at its next renewal and stops before it deletes anything
+more.
+
+`removed` is exact whoever did the work. Before an object is deleted
+it is written down for the deletion (key and last-modified time, or
+upload id) in the same transaction that adds it to the counts, and an
+object already written down is not counted again. Two workers at the
+same objects, or a step that is repeated, count each object and each
+byte once. The list is a work table, emptied when the deletion
+completes
+(`a_lease_is_renewed_a_lost_one_stops_the_worker_and_counts_stay_exact`). A failed step is tried again after 30
 seconds and its error is kept in `last_error`. A completed deletion is
 never taken up again.
 
@@ -613,13 +657,18 @@ prefixes is ordinary garbage and the job's age rules apply.
   what the sweeps actually deleted, including uploads that were never
   verified, so the two differ.
 - **One open deletion per target.** A second request for a session or
-  device that a deletion is still working on is `409`.
+  device that a deletion is still working on is `409`. Requests for
+  the same target are taken one at a time, and the table has a unique
+  index over open deletions per session and per device, so two
+  requests at the same moment make one deletion
+  (`concurrent_requests_for_the_same_deletion_make_one`).
 - **Tested against a local S3-compatible store**, like the storage job
   (see "Limitations").
 
 Metrics: `segcap_deletions_open` (asked for and not completed) and
 `segcap_deletions_oldest_open_seconds`. A deletion normally completes a
-little after the presigned URL lifetime (17 minutes by default). Alert
+little after the request timeout plus the presigned URL lifetime (about
+16 and a half minutes by default). Alert
 when the oldest is much older than that.
 
 ## Settings

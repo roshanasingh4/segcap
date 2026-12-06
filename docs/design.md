@@ -364,5 +364,9 @@ Pass 6, ledger and deletion:
   one: red stays the recording lamp. The dialog asks for the admin
   token (kept only for that request), a name and a reason, shows a dry
   run first with what would go and what stays, and only then offers the
-  delete key, which needs the first eight characters of the id typed.
-  Sample data offers no delete.
+  delete key, which needs the last eight characters of the id typed
+  (ids are time-ordered: two made close together share their start,
+  not their end). The token field is marked `autocomplete="new-password"`
+  so that browsers neither fill it nor offer to save it. The backdrop
+  is the sunk panel colour at part opacity; weights and spacing are the
+  tokens'. Sample data offers no delete.

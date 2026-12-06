@@ -264,12 +264,31 @@ Deletion on request (`docs/storage.md`, "Deletion") needs
 carried out. The worker runs in every instance unless
 `SEGCAP_DELETION_WORKER=off`; at least one instance must run it.
 
-Upgrading an existing deployment: migrations 0008 to 0010 add the
-ledger and deletion tables. 0009 builds an index on the segments'
-hashes with `CREATE INDEX CONCURRENTLY`, so it does not block uploads
-but takes as long as a pass over the `segments` table. After the
-upgrade every existing session is assessed once, 500 sessions a minute
-being queued; `segcap_ledger_queue_sessions` shows the backlog.
+Upgrading an existing deployment: migrations 0007 to 0011 add the
+remote configuration, ledger and deletion tables and one column. What
+each costs on a database that already holds many sessions:
+
+| Migration | What it does | Locks | Cost |
+|---|---|---|---|
+| `0007_remote_config` | new tables and triggers on them | none on existing tables | milliseconds |
+| `0008_ledger` | new tables, and one trigger on `sessions` that queues a session for assessment when its watermark or state changes | `SHARE ROW EXCLUSIVE` on `sessions` for the moment the trigger is created: writes to `sessions` (registration, state changes, heartbeats that name a session, watermark advances) wait for it, reads do not. It waits in turn for transactions that are writing to `sessions`, and holds up later writers while it waits | milliseconds once it has the lock. It reads and writes no existing row: existing sessions are **not** queued by the migration |
+| `0009_ledger_sha256_index` | the index the replayed-content rule looks up | `CREATE INDEX CONCURRENTLY`, outside a transaction: writes are not blocked | two passes over `segments`. If the build is interrupted it leaves an invalid index: drop `segments_sha256` by hand and start again |
+| `0010_deletion` | new tables, and one trigger on `sessions` that refuses a row for a deleted id | `SHARE ROW EXCLUSIVE` on `sessions`, as for `0008` | milliseconds |
+| `0011_storage_adoption` | one nullable column on the one-row table `storage_deployment` | `ACCESS EXCLUSIVE` on that table | milliseconds |
+
+After the upgrade every existing session is assessed once. The
+migration does not do that; a catch-up walk in the ledger worker does,
+500 sessions a minute by primary key, and it queues nothing while 2000
+sessions are already waiting (`docs/ledger.md`, "Rule versions and
+threshold changes"). `segcap_ledger_queue_sessions` shows the queue,
+not the whole backlog: on a large database the first pass takes
+`sessions / 500` minutes at least, and longer if assessment is the
+slower side. Sessions that are still recording do not wait for the
+walk; their own changes queue them.
+
+Entries are appended to the ledger one at a time across the deployment
+(`docs/ledger.md`, "Totals over a period"); with several instances
+assessing, that lock is where they queue.
 
 What `enforce` can delete under `verified/`, where the recordings are:
 
