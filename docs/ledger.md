@@ -51,7 +51,8 @@ All times are seconds, rounded to the millisecond. Internally they are
    events file once and reduces it to numbers: how many input events,
    how many of them buttons, wheel steps and keys, how many of those
    carry the `injected` flag, the stretches with any input, the
-   stretches with presses, the gaps between presses (count, sum, sum of
+   stretches with presses, the stretches with presses that are not
+   injected, the gaps between presses (count, sum, sum of
    squares), lock and unlock, input logging paused and resumed, hooks
    blind and restored, focus changes with the application name, and
    counts of events that are outside their segment, out of order or
@@ -170,7 +171,14 @@ Details that decide edge cases:
   it began, when no closing event follows: either the session ends, or
   another stretch of the same kind begins. Without any such input it
   runs to the end of the session. Input in the first 2 s does not
-  count (a key on its way down as the screen locks). Because stretches
+  count (a key on its way down as the screen locks). Only a person's
+  input counts here: a key, a button or a wheel step without the
+  `injected` flag. Injected input is what a tool that wanted the
+  stretch over would send, so it never ends one, and mouse moves,
+  which carry no flag at all, do not either. (Facts stored before this
+  was kept apart, version 1, whose events file is gone: where they hold
+  no injected event their input counts as before; where they hold any,
+  none of it ends a stretch.) Because stretches
   of input are stored as spans, "the first input known" can be up to
   the merge distance late, which errs towards rejecting. The signal
   counts these in `stretches_ended_by_input`.
@@ -420,7 +428,10 @@ the rule got it wrong.
 - **Injected pointer movement.** Mouse moves carry no `injected` flag
   in the events format, so the injected rule sees buttons, wheel steps
   and keys only. Injected movement alone keeps a session from being
-  idle; `pointer_only` is the hint for that.
+  idle; `pointer_only` is the hint for that. It does not end a lock, a
+  pause or a blind stretch, though: only presses without the flag do.
+  A person who comes back to an unclosed lock and only moves the mouse
+  keeps the stretch open until the first key or click.
 - **Anything inside a window, more finely than the window.** Injected
   and scripted are decided per window and per whole segment.
 - **Events files over 16 MiB** and events files that retention removed

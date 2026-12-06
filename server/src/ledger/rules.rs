@@ -16,7 +16,11 @@ use uuid::Uuid;
 /// The version of the rules below. Bump it with any change to what they
 /// accept: every session is then assessed again, and where the result
 /// differs a new ledger entry says so under the new version.
-pub const RULE_VERSION: i32 = 1;
+///
+/// - 1: the first.
+/// - 2: only input without the injected flag ends a lock, a pause or a
+///   blind stretch that is never closed.
+pub const RULE_VERSION: i32 = 2;
 
 /// Most spans kept per signal for display.
 pub const MAX_SIGNAL_SPANS: usize = 200;
@@ -642,9 +646,20 @@ impl Assessor {
 
         // State changes and input, in time order. Times never run
         // backwards from one segment to the next.
+        //
+        // Only input a person made ends a stretch: keys, buttons and wheel
+        // steps without the injected flag. Injected input is what a tool
+        // that wanted the stretch over would send, and mouse moves carry
+        // no flag at all. Facts of version 1 did not keep that apart;
+        // where they show no injected event at all their input is read
+        // as before, and otherwise none of it ends a stretch.
         let active = spans_of(&f.active);
-        let mut inputs = active.as_slice().iter().peekable();
-        let gap = f.active_gap.max(ACTIVITY_MERGE_HNS);
+        let (genuine, gap) = match &f.genuine {
+            Some(g) => (spans_of(g), f.genuine_gap.max(ACTIVITY_MERGE_HNS)),
+            None if f.injected == 0 => (active.clone(), f.active_gap.max(ACTIVITY_MERGE_HNS)),
+            None => (Spans::new(), ACTIVITY_MERGE_HNS),
+        };
+        let mut inputs = genuine.as_slice().iter().peekable();
         let mut marks: Vec<&Mark> = f.marks.iter().collect();
         marks.sort_by_key(|m| m.t);
         let mut input_until = |me: &mut Self, t: i64| {
@@ -1290,6 +1305,63 @@ mod tests {
                 1,
                 "{open:?}"
             );
+            check_sums(&s, &a);
+        }
+    }
+
+    /// Injected input is what a tool that wanted the stretch over would
+    /// send: it does not end a lock, a pause or a blind stretch, however
+    /// much of it there is. Input a person made does, as before; and
+    /// facts of version 1 that held injected input cannot tell the two
+    /// apart, so none of their input ends a stretch.
+    #[test]
+    fn injected_input_does_not_end_a_stretch_that_is_never_closed() {
+        for (open, reason) in [
+            (MarkKind::Locked, LOCKED),
+            (MarkKind::InputOff, INPUT_OFF),
+            (MarkKind::Blind, INPUT_OFF),
+        ] {
+            let all_injected = |idx| {
+                let mut g = busy(idx);
+                g.facts.injected = g.facts.discrete;
+                g.facts.genuine = Some(Vec::new());
+                g
+            };
+            let rules = Rules {
+                // The injected rule is not what is tested here.
+                injected_min_events: u64::MAX,
+                ..Rules::default()
+            };
+
+            let mut segs: Vec<SegIn> = (0..6).map(all_injected).collect();
+            segs[0].facts.marks = vec![mark(5 * S, open)];
+            let s = session(segs.clone());
+            let a = assess(&s, &rules);
+            assert_eq!(a.rejected[reason], 55 * S, "{open:?}: {a:?}");
+            assert!(
+                signal(&a, reason)
+                    .evidence
+                    .get("stretches_ended_by_input")
+                    .is_none_or(|n| n == 0),
+                "{open:?}"
+            );
+            check_sums(&s, &a);
+
+            // A person's key in segment 3 ends it there.
+            segs[3].facts.genuine = Some(vec![[32 * S, 33 * S]]);
+            let s = session(segs.clone());
+            let a = assess(&s, &rules);
+            assert_eq!(a.rejected[reason], 27 * S, "{open:?}: {a:?}");
+            assert_eq!(signal(&a, reason).evidence["stretches_ended_by_input"], 1);
+            check_sums(&s, &a);
+
+            // Version 1 facts: no `genuine`, injected input present.
+            for g in &mut segs {
+                g.facts.genuine = None;
+            }
+            let s = session(segs);
+            let a = assess(&s, &rules);
+            assert_eq!(a.rejected[reason], 55 * S, "{open:?}: v1 facts");
             check_sums(&s, &a);
         }
     }

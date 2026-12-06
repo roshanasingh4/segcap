@@ -19,7 +19,10 @@ use std::collections::HashSet;
 /// version are computed again while their events file is stored; where
 /// it is gone they are kept and read as they are, so a reader of this
 /// version must keep understanding every earlier one.
-pub const FACTS_VERSION: i32 = 1;
+///
+/// - 1: the first.
+/// - 2: adds `genuine` (stretches of input without the injected flag).
+pub const FACTS_VERSION: i32 = 2;
 
 /// The most one segment's facts take, serialized.
 pub const MAX_FACTS_BYTES: usize = 16 * 1024;
@@ -85,6 +88,15 @@ pub struct Facts {
     pub active_gap: i64,
     /// Stretches with buttons, wheel steps or keys.
     pub pressing: Vec<[i64; 2]>,
+    /// Stretches with buttons, wheel steps or keys that do not carry the
+    /// `injected` flag: the input that shows a person was there, and so
+    /// the only input that can end a lock, a pause or a blind stretch
+    /// whose own closing event never came. Mouse moves carry no flag
+    /// either way and are not in it. `None`: facts of version 1, which
+    /// did not keep this.
+    pub genuine: Option<Vec<[i64; 2]>>,
+    /// The widest gap inside one of the `genuine` stretches.
+    pub genuine_gap: i64,
     /// Presses: a key or button going down that was not already down
     /// (so keyboard auto-repeat is one press).
     pub presses: u64,
@@ -169,6 +181,10 @@ struct Wire {
     active: Vec<[i64; 2]>,
     active_gap: i64,
     pressing: Vec<[i64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    genuine: Option<Vec<[i64; 2]>>,
+    #[serde(skip_serializing_if = "is_zero")]
+    genuine_gap: i64,
     presses: u64,
     press_first: Option<i64>,
     press_last: Option<i64>,
@@ -209,6 +225,8 @@ impl From<Facts> for Wire {
             active: f.active,
             active_gap: f.active_gap,
             pressing: f.pressing,
+            genuine: f.genuine,
+            genuine_gap: f.genuine_gap,
             presses: f.presses,
             press_first: f.press_first,
             press_last: f.press_last,
@@ -238,6 +256,8 @@ impl From<Wire> for Facts {
             active: w.active,
             active_gap: w.active_gap,
             pressing: w.pressing,
+            genuine: w.genuine,
+            genuine_gap: w.genuine_gap,
             presses: w.presses,
             press_first: w.press_first,
             press_last: w.press_last,
@@ -259,6 +279,10 @@ impl From<Wire> for Facts {
             unreadable: w.unreadable,
         }
     }
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 /// Points merged into at most `max` stretches; the second value is the
@@ -289,6 +313,7 @@ pub fn from_events(data: &[u8], start_hns: i64, duration_hns: i64) -> Facts {
     };
     let end = start_hns.saturating_add(duration_hns.max(0));
     let (mut any, mut discrete): (Vec<i64>, Vec<i64>) = (Vec::new(), Vec::new());
+    let mut genuine: Vec<i64> = Vec::new();
     let mut held: HashSet<String> = HashSet::new();
     let mut last_t: Option<i64> = None;
     let mut apps: Vec<String> = Vec::new();
@@ -340,6 +365,8 @@ pub fn from_events(data: &[u8], start_hns: i64, duration_hns: i64) -> Facts {
                 discrete.push(t);
                 if ev.injected {
                     f.injected += 1;
+                } else {
+                    genuine.push(t);
                 }
                 let id = match (ev.kind.as_str(), &ev.button) {
                     ("key", _) => format!("k{}", ev.vk.unwrap_or(0)),
@@ -422,10 +449,14 @@ pub fn from_events(data: &[u8], start_hns: i64, duration_hns: i64) -> Facts {
     }
     any.sort_unstable();
     discrete.sort_unstable();
+    genuine.sort_unstable();
     let mut max = MAX_ACTIVITY_SPANS;
     loop {
         (f.active, f.active_gap) = merged(&any, max);
         f.pressing = merged(&discrete, max).0;
+        let (g, gap) = merged(&genuine, max);
+        f.genuine = Some(g);
+        f.genuine_gap = if genuine.is_empty() { 0 } else { gap };
         if serialized_len(&f) <= MAX_FACTS_BYTES {
             return f;
         }
@@ -625,7 +656,17 @@ mod tests {
         assert_eq!((f.press_first, f.press_last), (Some(S), Some(3 * S)));
         assert_eq!(f.active, vec![[S / 2, S + S / 10], [3 * S, 4 * S]]);
         assert_eq!(f.pressing, vec![[S, S + S / 10], [3 * S, 4 * S]]);
+        // Injected keys and the mouse move are not a person's input.
+        assert_eq!(f.genuine, Some(vec![[S, S + S / 10]]));
         assert_eq!((f.unreadable, f.out_of_range, f.backwards), (1, 1, 0));
+        let back: Facts = serde_json::from_slice(&serde_json::to_vec(&f).unwrap()).unwrap();
+        assert_eq!(back, f);
+        // Facts stored by version 1 have no `genuine`, and read as such.
+        let mut v1 = serde_json::to_value(&f).unwrap();
+        v1.as_object_mut().unwrap().remove("genuine");
+        v1.as_object_mut().unwrap().remove("genuine_gap");
+        let old: Facts = serde_json::from_value(v1).unwrap();
+        assert_eq!(old.genuine, None);
     }
 
     #[test]
