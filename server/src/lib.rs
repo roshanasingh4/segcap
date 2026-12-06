@@ -9,6 +9,7 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod jobs;
+pub mod ledger;
 pub mod lifecycle;
 pub mod metrics;
 pub mod mp4scan;
@@ -133,6 +134,7 @@ pub async fn serve(
     let workers = jobs::spawn_workers(&state, state.config.verify_workers, shutdown.clone());
     let listener_task = watermark::spawn_listener(&state, shutdown.clone());
     let storage_job = lifecycle::spawn(&state, shutdown.clone());
+    let ledger_worker = ledger::spawn(&state, shutdown.clone());
     let closing = state.closing.clone();
     let app: Router = api::router(state);
     let addr = listener.local_addr()?;
@@ -169,6 +171,10 @@ pub async fn serve(
         let _ = w.await;
     }
     let _ = listener_task.await;
+    // The ledger worker finishes the session it is on (one transaction).
+    if let Some(w) = ledger_worker {
+        let _ = w.await;
+    }
     // A run in progress stops before its next object and records what
     // it did. One guarded delete may be waiting on a row lock or on
     // storage, for longer than a shutdown should take; past the timeout

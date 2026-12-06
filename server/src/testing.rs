@@ -59,6 +59,10 @@ pub struct TestOptions {
     pub storage: StorageConfig,
     /// The admin token; `None` runs the server without one.
     pub admin_token: Option<String>,
+    /// Ledger settings. The default turns the worker off and assesses
+    /// recording sessions without waiting; tests run
+    /// [`crate::ledger::run_until_idle`] themselves.
+    pub ledger: crate::ledger::LedgerConfig,
 }
 
 impl Default for TestOptions {
@@ -75,6 +79,11 @@ impl Default for TestOptions {
                 ..StorageConfig::default()
             },
             admin_token: Some(ADMIN_TOKEN.into()),
+            ledger: crate::ledger::LedgerConfig {
+                worker: false,
+                assess_interval: Duration::ZERO,
+                ..Default::default()
+            },
         }
     }
 }
@@ -341,6 +350,7 @@ impl TestServer {
             metrics_token: opts.metrics_token,
             limits: opts.limits,
             storage: opts.storage,
+            ledger: opts.ledger,
         };
         let state = AppState::new(config, db, opts.prober);
         state

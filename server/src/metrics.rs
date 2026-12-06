@@ -94,6 +94,8 @@ pub struct Metrics {
     /// Error code -> requests refused by remote configuration. Keys are
     /// [`crate::remote_config::REFUSAL_CODES`]: a closed set.
     config_refusals: Mutex<BTreeMap<&'static str, u64>>,
+    ledger_entries: AtomicU64,
+    ledger_unchanged: AtomicU64,
 }
 
 impl Metrics {
@@ -163,6 +165,17 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         *m.entry(code.as_str()).or_default() += 1;
+    }
+
+    /// The ledger worker assessed a session; `entry` says whether the
+    /// result differed and the ledger gained an entry.
+    pub fn ledger_assessed(&self, entry: bool) {
+        let c = if entry {
+            &self.ledger_entries
+        } else {
+            &self.ledger_unchanged
+        };
+        c.fetch_add(1, Ordering::Relaxed);
     }
 
     /// A run of the storage job ended in this process.
@@ -375,6 +388,7 @@ pub async fn render(state: &AppState) -> sqlx::Result<String> {
             refusals.get(code.as_str()).copied().unwrap_or(0)
         );
     }
+    ledger(state, &mut out).await?;
     let _ = writeln!(
         out,
         "# HELP segcap_http_requests_total API requests answered, by method, route and status.\n\
@@ -390,6 +404,96 @@ pub async fn render(state: &AppState) -> sqlx::Result<String> {
         );
     }
     Ok(out)
+}
+
+/// The ledger's totals. Labels come from closed sets
+/// ([`crate::ledger::rules::REASONS`] and `SIGNAL_KINDS`).
+async fn ledger(state: &AppState, out: &mut String) -> sqlx::Result<()> {
+    use crate::ledger::rules::{REASONS, SIGNAL_KINDS};
+    let m = &state.metrics;
+    let (accepted, adjusted, rejected, pending, sessions): (i64, i64, i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT COALESCE(sum(accepted_hns), 0)::bigint, COALESCE(sum(adjusted_hns), 0)::bigint,
+                    COALESCE(sum(rejected_hns), 0)::bigint,
+                    COALESCE(sum(pending_hns) FILTER (WHERE deleted_at IS NULL), 0)::bigint,
+                    count(*)
+               FROM ledger_sessions",
+        )
+        .fetch_one(&state.db)
+        .await?;
+    let by_reason: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT r.key, sum(r.value::bigint)::bigint
+           FROM ledger_sessions l, jsonb_each_text(l.rejected) r GROUP BY r.key",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let by_signal: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT g->>'kind', count(*)
+           FROM ledger_sessions l, jsonb_array_elements(l.signals) g GROUP BY 1",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let (queued, oldest): (i64, Option<f64>) = sqlx::query_as(
+        "SELECT count(*), EXTRACT(EPOCH FROM now() - min(not_before))::float8 FROM ledger_dirty",
+    )
+    .fetch_one(&state.db)
+    .await?;
+    let secs = |hns: i64| hns as f64 / 1e7;
+    let _ = writeln!(
+        out,
+        "# HELP segcap_ledger_seconds Recorded time in the ledger, by where it stands.\n\
+         # TYPE segcap_ledger_seconds gauge\n\
+         segcap_ledger_seconds{{disposition=\"accepted\"}} {}\n\
+         segcap_ledger_seconds{{disposition=\"adjusted\"}} {}\n\
+         segcap_ledger_seconds{{disposition=\"rejected\"}} {}\n\
+         segcap_ledger_seconds{{disposition=\"pending\"}} {}\n\
+         # HELP segcap_ledger_sessions Sessions with a ledger.\n\
+         # TYPE segcap_ledger_sessions gauge\n\
+         segcap_ledger_sessions {sessions}\n\
+         # HELP segcap_ledger_rejected_seconds Rejected time, by reason.\n\
+         # TYPE segcap_ledger_rejected_seconds gauge",
+        secs(accepted),
+        secs(adjusted),
+        secs(rejected),
+        secs(pending)
+    );
+    for reason in REASONS {
+        let v = by_reason
+            .iter()
+            .find(|(k, _)| k == reason)
+            .map_or(0, |r| r.1);
+        let _ = writeln!(
+            out,
+            "segcap_ledger_rejected_seconds{{reason=\"{reason}\"}} {}",
+            secs(v)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP segcap_ledger_signal_sessions Sessions showing a signal, by kind.\n\
+         # TYPE segcap_ledger_signal_sessions gauge"
+    );
+    for kind in SIGNAL_KINDS {
+        let v = by_signal.iter().find(|(k, _)| k == kind).map_or(0, |r| r.1);
+        let _ = writeln!(out, "segcap_ledger_signal_sessions{{kind=\"{kind}\"}} {v}");
+    }
+    let _ = writeln!(
+        out,
+        "# HELP segcap_ledger_queue_sessions Sessions waiting to be assessed.\n\
+         # TYPE segcap_ledger_queue_sessions gauge\n\
+         segcap_ledger_queue_sessions {queued}\n\
+         # HELP segcap_ledger_queue_oldest_seconds How long the longest-waiting session has been due.\n\
+         # TYPE segcap_ledger_queue_oldest_seconds gauge\n\
+         segcap_ledger_queue_oldest_seconds {}\n\
+         # HELP segcap_ledger_assessments_total Assessments made by this process, by whether the ledger gained an entry.\n\
+         # TYPE segcap_ledger_assessments_total counter\n\
+         segcap_ledger_assessments_total{{result=\"entry\"}} {}\n\
+         segcap_ledger_assessments_total{{result=\"unchanged\"}} {}",
+        oldest.unwrap_or(0.0).max(0.0),
+        m.ledger_entries.load(Ordering::Relaxed),
+        m.ledger_unchanged.load(Ordering::Relaxed)
+    );
+    Ok(())
 }
 
 #[cfg(test)]

@@ -36,6 +36,7 @@ pub struct Config {
     pub metrics_token: Option<String>,
     pub limits: Limits,
     pub storage: StorageConfig,
+    pub ledger: crate::ledger::LedgerConfig,
 }
 
 /// What the storage job may do (`SEGCAP_STORAGE_JOB`).
@@ -581,8 +582,68 @@ impl Config {
             price_per_gb_month,
         };
 
+        let frac = |k: &str, default: f64| -> anyhow::Result<f64> {
+            let v = match opt(k) {
+                Some(v) => v
+                    .parse::<f64>()
+                    .with_context(|| format!("{k} must be a number"))?,
+                None => default,
+            };
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                bail!("{k} must be between 0 and 1");
+            }
+            Ok(v)
+        };
+        let dl = crate::ledger::LedgerConfig::default();
+        let dr = &dl.rules;
+        let ledger = crate::ledger::LedgerConfig {
+            worker: match opt("SEGCAP_LEDGER_WORKER").as_deref() {
+                None | Some("on") => true,
+                Some("off") => false,
+                Some(other) => bail!("SEGCAP_LEDGER_WORKER must be on or off, got {other:?}"),
+            },
+            assess_interval: Duration::from_secs(num(
+                "SEGCAP_LEDGER_ASSESS_INTERVAL_SECS",
+                dl.assess_interval.as_secs(),
+                0..=86_400,
+            )?),
+            rules: crate::ledger::rules::Rules {
+                idle_secs: num("SEGCAP_LEDGER_IDLE_SECS", dr.idle_secs, 1..=86_400)?,
+                window_secs: num("SEGCAP_LEDGER_WINDOW_SECS", dr.window_secs, 5..=3600)?,
+                injected_min_events: num(
+                    "SEGCAP_LEDGER_INJECTED_MIN_EVENTS",
+                    dr.injected_min_events,
+                    1..=1_000_000,
+                )?,
+                injected_share: frac("SEGCAP_LEDGER_INJECTED_SHARE", dr.injected_share)?,
+                scripted_min_gaps: num(
+                    "SEGCAP_LEDGER_SCRIPTED_MIN_GAPS",
+                    dr.scripted_min_gaps,
+                    2..=1_000_000,
+                )?,
+                scripted_cv: frac("SEGCAP_LEDGER_SCRIPTED_VARIATION", dr.scripted_cv)?,
+                pointer_only_secs: num(
+                    "SEGCAP_LEDGER_POINTER_ONLY_SECS",
+                    dr.pointer_only_secs,
+                    1..=86_400,
+                )?,
+                wall_clock_slack_secs: num(
+                    "SEGCAP_LEDGER_WALL_CLOCK_SLACK_SECS",
+                    dr.wall_clock_slack_secs,
+                    0..=86_400,
+                )?,
+                overlap_slack_secs: num(
+                    "SEGCAP_LEDGER_OVERLAP_SLACK_SECS",
+                    dr.overlap_slack_secs,
+                    0..=3600,
+                )?,
+                accept_without_input: flag("SEGCAP_LEDGER_ACCEPT_WITHOUT_INPUT")?,
+            },
+        };
+
         Ok(Self {
             storage,
+            ledger,
             database_url: req("DATABASE_URL")?,
             s3: S3Config {
                 endpoint: opt("S3_ENDPOINT"),
@@ -627,6 +688,31 @@ mod tests {
 
     fn load(m: &HashMap<&str, &str>) -> anyhow::Result<Config> {
         Config::from_lookup(|k| m.get(k).map(|v| v.to_string()))
+    }
+
+    #[test]
+    fn ledger_thresholds() {
+        let c = load(&base()).unwrap();
+        assert_eq!(c.ledger, crate::ledger::LedgerConfig::default());
+        let mut m = base();
+        m.insert("SEGCAP_LEDGER_IDLE_SECS", "300");
+        m.insert("SEGCAP_LEDGER_INJECTED_SHARE", "0.8");
+        m.insert("SEGCAP_LEDGER_ACCEPT_WITHOUT_INPUT", "true");
+        m.insert("SEGCAP_LEDGER_WORKER", "off");
+        let c = load(&m).unwrap();
+        assert_eq!(c.ledger.rules.idle_secs, 300);
+        assert_eq!(c.ledger.rules.injected_share, 0.8);
+        assert!(c.ledger.rules.accept_without_input && !c.ledger.worker);
+        // Other thresholds, another rule key.
+        assert_ne!(
+            c.ledger.rules.key(),
+            crate::ledger::rules::Rules::default().key()
+        );
+        m.insert("SEGCAP_LEDGER_INJECTED_SHARE", "1.5");
+        assert!(load(&m).is_err());
+        m.insert("SEGCAP_LEDGER_INJECTED_SHARE", "0.5");
+        m.insert("SEGCAP_LEDGER_WORKER", "maybe");
+        assert!(load(&m).is_err());
     }
 
     #[test]
