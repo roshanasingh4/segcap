@@ -331,9 +331,20 @@ pub enum InputEventKind {
     /// carry `[redacted]` for the application and the title. At most one
     /// redaction is open at a time. Neither event ever names the window
     /// or the application that caused it.
+    ///
+    /// A redaction that is still open when a new segment starts is
+    /// announced again as that segment's first event, with `continued`
+    /// set and the segment's start as its time. Every segment therefore
+    /// says by itself whether it begins inside a redaction, also when the
+    /// segment before it is missing. A reader that follows the stream
+    /// treats a `continued` event for the redaction it already knows as
+    /// no news.
     RedactionStarted {
         reason: RedactionReason,
         scope: RedactionScope,
+        /// See above. Omitted from the JSON when false.
+        #[serde(default, skip_serializing_if = "is_false")]
+        continued: bool,
     },
     /// The redaction opened by the last `redaction_started` is over. A
     /// session that ends inside a redaction has no such event.
@@ -650,6 +661,12 @@ mod tests {
             InputEventKind::RedactionStarted {
                 reason: RedactionReason::BlockedApp,
                 scope: RedactionScope::All,
+                continued: false,
+            },
+            InputEventKind::RedactionStarted {
+                reason: RedactionReason::BlockedApp,
+                scope: RedactionScope::All,
+                continued: true,
             },
             InputEventKind::RedactionEnded {
                 reason: RedactionReason::PasswordField,
@@ -687,6 +704,7 @@ mod tests {
             kind: InputEventKind::RedactionStarted {
                 reason: RedactionReason::NotAllowedApp,
                 scope: RedactionScope::All,
+                continued: false,
             },
         })
         .unwrap();
@@ -695,6 +713,22 @@ mod tests {
             serde_json::json!({
                 "t_hns": 3, "type": "redaction_started",
                 "reason": "not_allowed_app", "scope": "all"
+            })
+        );
+        let j = serde_json::to_value(InputEvent {
+            t_hns: 4,
+            kind: InputEventKind::RedactionStarted {
+                reason: RedactionReason::BlockedApp,
+                scope: RedactionScope::All,
+                continued: true,
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            j,
+            serde_json::json!({
+                "t_hns": 4, "type": "redaction_started",
+                "reason": "blocked_app", "scope": "all", "continued": true
             })
         );
         let j = serde_json::to_value(InputEvent {

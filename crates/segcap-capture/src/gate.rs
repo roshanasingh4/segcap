@@ -469,7 +469,8 @@ where
                 None => {
                     if self.pending_events.len() >= MAX_PENDING_EVENTS {
                         self.counters.overflow += 1;
-                        self.pending_events.pop_front();
+                        // The start and the end of a redaction go last.
+                        segcap_core::segmenter::drop_oldest_event(&mut self.pending_events);
                     }
                     self.pending_events.push_back(e);
                 }

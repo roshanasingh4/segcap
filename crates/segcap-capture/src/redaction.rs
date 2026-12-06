@@ -284,6 +284,7 @@ impl Redactor {
             kind: InputEventKind::RedactionStarted {
                 reason,
                 scope: reason.scope(),
+                continued: false,
             },
         });
     }
@@ -639,6 +640,7 @@ mod tests {
         InputEventKind::RedactionStarted {
             reason,
             scope: reason.scope(),
+            continued: false,
         }
     }
 
@@ -1473,7 +1475,7 @@ mod tests {
                 assert!(e.t_hns >= last, "seed {seed}: {all:?}");
                 last = e.t_hns;
                 match &e.kind {
-                    InputEventKind::RedactionStarted { reason, scope } => {
+                    InputEventKind::RedactionStarted { reason, scope, .. } => {
                         assert_eq!(open, None, "seed {seed}");
                         assert_eq!(*scope, reason.scope());
                         open = Some(*reason);

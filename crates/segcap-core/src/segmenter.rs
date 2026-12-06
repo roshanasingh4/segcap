@@ -52,6 +52,12 @@
 //!   of the segment whose fragment is flushed next with a boundary after
 //!   the event's `t_hns` (events are expected in `t_hns` order), so an
 //!   event lands in the segment that covers its time.
+//! - A redaction that is open when a segment starts (`redaction_started`
+//!   was written, `redaction_ended` not yet) is announced again as the
+//!   first event of that segment, with `continued` set. A reader of one
+//!   segment, or of the segments after a lost one, knows that it begins
+//!   inside a redaction. When the event queue overflows, the start and
+//!   the end of a redaction are the last events to be dropped.
 //! - `new` first puts the session (back) into `Recording`, in the same
 //!   journal transaction that picks the next segment index, so a session
 //!   being resumed cannot be pruned underneath the recorder.
@@ -108,9 +114,10 @@ use crate::fsutil;
 use crate::journal::Journal;
 use crate::media::{AudioTrackConfig, EncodedSample, TrackKind, VideoTrackConfig};
 use crate::model::{
-    events_file_name, segment_file_name, Hns, InputEvent, SegmentIndex, SegmentInfo, SessionId,
-    SessionState, HNS_PER_SEC,
+    events_file_name, segment_file_name, Hns, InputEvent, InputEventKind, SegmentIndex,
+    SegmentInfo, SessionId, SessionState, HNS_PER_SEC,
 };
+use crate::redaction::{RedactionReason, RedactionScope};
 use anyhow::{bail, ensure, Context};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -285,8 +292,45 @@ pub struct Segmenter {
     audio_floor: Hns,
     pending_events: VecDeque<InputEvent>,
     events_dropped: u64,
+    /// The redaction that is open after the last event that left the
+    /// queue: announced again at the start of every segment (see
+    /// `InputEventKind::RedactionStarted`).
+    redaction: Option<(RedactionReason, RedactionScope)>,
     nominal_video_hns: Hns,
     failed: bool,
+}
+
+/// Whether the event opens or closes a redaction.
+fn redaction_edge(e: &InputEvent) -> bool {
+    matches!(
+        e.kind,
+        InputEventKind::RedactionStarted { .. } | InputEventKind::RedactionEnded { .. }
+    )
+}
+
+/// The redaction that is open after `e`, given the one open before it.
+fn redaction_after(
+    open: Option<(RedactionReason, RedactionScope)>,
+    e: &InputEvent,
+) -> Option<(RedactionReason, RedactionScope)> {
+    match e.kind {
+        InputEventKind::RedactionStarted { reason, scope, .. } => Some((reason, scope)),
+        InputEventKind::RedactionEnded { .. } => None,
+        _ => open,
+    }
+}
+
+/// Make room in a full event queue: remove the oldest event that is not
+/// the start or the end of a redaction. Those two are never dropped,
+/// because everything after them is read in their light: without the
+/// start, a stretch of black video and missing input would look like a
+/// fault. Returns the event that was removed (the oldest one of all when
+/// the queue holds nothing else).
+pub fn drop_oldest_event(queue: &mut VecDeque<InputEvent>) -> Option<InputEvent> {
+    match queue.iter().position(|e| !redaction_edge(e)) {
+        Some(at) => queue.remove(at),
+        None => queue.pop_front(),
+    }
 }
 
 /// Where the fragment being flushed ends.
@@ -328,6 +372,7 @@ impl Segmenter {
             audio_floor: 0,
             pending_events: VecDeque::new(),
             events_dropped: 0,
+            redaction: None,
             failed: false,
         })
     }
@@ -489,11 +534,14 @@ impl Segmenter {
     pub fn push_event(&mut self, event: InputEvent) -> anyhow::Result<()> {
         self.ensure_usable()?;
         // Only ever the result of reading a newer file; never written.
-        if event.kind == crate::model::InputEventKind::Unknown {
+        if event.kind == InputEventKind::Unknown {
             return Ok(());
         }
         if self.pending_events.len() >= MAX_PENDING_EVENTS {
-            self.pending_events.pop_front();
+            if let Some(dropped) = drop_oldest_event(&mut self.pending_events) {
+                // Only when the queue holds nothing but such events.
+                self.redaction = redaction_after(self.redaction, &dropped);
+            }
             if self.events_dropped == 0 {
                 tracing::warn!("input event queue full; dropping the oldest events");
             }
@@ -625,12 +673,37 @@ impl Segmenter {
             }
         };
         fsutil::sync_dir(&self.cfg.dir)?;
+        let mut events = BufWriter::new(file);
+        // A redaction that is open here is announced again, so that this
+        // segment says by itself that it begins inside one. Not when an
+        // event that is about to be written (it waited out a gap in the
+        // video) starts or ends a redaction before this segment's start:
+        // that event is among the first of the segment and says it.
+        let settled = !self
+            .pending_events
+            .iter()
+            .take_while(|e| e.t_hns < start_hns)
+            .any(redaction_edge);
+        if let (Some((reason, scope)), true) = (self.redaction, settled) {
+            let again = InputEvent {
+                t_hns: start_hns,
+                kind: InputEventKind::RedactionStarted {
+                    reason,
+                    scope,
+                    continued: true,
+                },
+            };
+            write_event(&mut events, &again)
+                .and_then(|()| Ok(events.flush()?))
+                .and_then(|()| Ok(events.get_ref().sync_data()?))
+                .with_context(|| format!("write {}", events_path.display()))?;
+        }
         self.current = Some(OpenSegment {
             index,
             path,
             events_path,
             writer,
-            events: BufWriter::new(file),
+            events,
             start_hns,
         });
         Ok(())
@@ -711,6 +784,7 @@ impl Segmenter {
         };
         if n_events > 0 {
             for e in self.pending_events.drain(..n_events) {
+                self.redaction = redaction_after(self.redaction, &e);
                 write_event(&mut seg.events, &e)
                     .with_context(|| format!("write {}", seg.events_path.display()))?;
             }
@@ -996,6 +1070,152 @@ mod tests {
         // frame 30 opened segment 1 before its event was pushed.
         assert_eq!(lines(0), 31);
         assert_eq!(lines(1), 15);
+    }
+
+    fn event_lines(path: &std::path::Path) -> Vec<InputEvent> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<InputEvent>(l).unwrap())
+            .collect()
+    }
+
+    fn redaction_start(t: Hns, continued: bool) -> InputEvent {
+        InputEvent {
+            t_hns: t,
+            kind: InputEventKind::RedactionStarted {
+                reason: RedactionReason::BlockedApp,
+                scope: RedactionScope::All,
+                continued,
+            },
+        }
+    }
+
+    fn redaction_end(t: Hns) -> InputEvent {
+        InputEvent {
+            t_hns: t,
+            kind: InputEventKind::RedactionEnded {
+                reason: RedactionReason::BlockedApp,
+                scope: RedactionScope::All,
+            },
+        }
+    }
+
+    #[test]
+    fn an_open_redaction_is_announced_again_at_every_segment_start() {
+        let (_d, j, mut seg) = setup(1, false);
+        let id = seg.cfg.session_id;
+        let mv = |t: Hns| InputEvent {
+            t_hns: t,
+            kind: InputEventKind::MouseMove { x: 1, y: 2 },
+        };
+        // One-second segments. The redaction starts in segment 0 and
+        // ends in segment 3.
+        for n in 0..150 {
+            seg.push(video(n)).unwrap();
+            if n == 15 {
+                seg.push_event(redaction_start(n * FRAME, false)).unwrap();
+            }
+            if n == 100 {
+                seg.push_event(redaction_end(n * FRAME)).unwrap();
+            }
+            if n % 30 == 20 {
+                seg.push_event(mv(n * FRAME)).unwrap();
+            }
+        }
+        seg.finish().unwrap();
+        let rows = j.segments(id).unwrap();
+        assert_eq!(rows.len(), 5);
+        let events: Vec<Vec<InputEvent>> =
+            rows.iter().map(|r| event_lines(&r.events_path)).collect();
+        assert_eq!(
+            events[0],
+            vec![redaction_start(15 * FRAME, false), mv(20 * FRAME)]
+        );
+        // Each of the following segments says by itself that it begins
+        // inside the redaction, at its own start time, before anything
+        // else.
+        for (i, start) in [(1, 30), (2, 60), (3, 90)] {
+            assert_eq!(events[i][0], redaction_start(start * FRAME, true), "{i}");
+        }
+        assert_eq!(events[1].len(), 2);
+        assert_eq!(events[2].len(), 2);
+        assert_eq!(
+            events[3][1..],
+            [redaction_end(100 * FRAME), mv(110 * FRAME)]
+        );
+        // Over: nothing is announced.
+        assert_eq!(events[4], vec![mv(140 * FRAME)]);
+        // A segment that is lost takes nothing from what the others say.
+        assert!(events[2]
+            .iter()
+            .any(|e| e.kind == redaction_start(0, true).kind));
+    }
+
+    #[test]
+    fn a_redaction_edge_from_inside_a_video_gap_speaks_for_itself() {
+        // 20 s segments, so only the gaps cut.
+        let (_d, j, mut seg) = setup(20, false);
+        let id = seg.cfg.session_id;
+        for n in 0..45 {
+            seg.push(video(n)).unwrap();
+        }
+        seg.push_event(redaction_start(FRAME, false)).unwrap();
+        // The redaction ends while there is no video.
+        seg.push_event(redaction_end(10 * HNS_PER_SEC)).unwrap();
+        for n in 600..645 {
+            seg.push(video(n)).unwrap();
+        }
+        // The next one starts while there is no video, and is open when
+        // video is back and for a third segment after another gap.
+        seg.push_event(redaction_start(30 * HNS_PER_SEC, false))
+            .unwrap();
+        for n in 1200..1245 {
+            seg.push(video(n)).unwrap();
+        }
+        for n in 1800..1845 {
+            seg.push(video(n)).unwrap();
+        }
+        seg.finish().unwrap();
+        let rows = j.segments(id).unwrap();
+        assert_eq!(rows.len(), 4);
+        let events: Vec<Vec<InputEvent>> =
+            rows.iter().map(|r| event_lines(&r.events_path)).collect();
+        assert_eq!(events[0], vec![redaction_start(FRAME, false)]);
+        // The end, not an announcement that would contradict it.
+        assert_eq!(events[1], vec![redaction_end(10 * HNS_PER_SEC)]);
+        // The start itself, once.
+        assert_eq!(events[2], vec![redaction_start(30 * HNS_PER_SEC, false)]);
+        assert_eq!(events[3], vec![redaction_start(1800 * FRAME, true)]);
+    }
+
+    #[test]
+    fn a_full_event_queue_keeps_the_edges_of_redactions() {
+        let mv = |t: Hns| InputEvent {
+            t_hns: t,
+            kind: InputEventKind::MouseMove { x: 0, y: 0 },
+        };
+        let mut q: VecDeque<InputEvent> =
+            [redaction_start(1, false), mv(2), redaction_end(3), mv(4)]
+                .into_iter()
+                .collect();
+        assert_eq!(drop_oldest_event(&mut q), Some(mv(2)));
+        assert_eq!(drop_oldest_event(&mut q), Some(mv(4)));
+        assert_eq!(q, [redaction_start(1, false), redaction_end(3)]);
+        // Nothing else left to give up.
+        assert_eq!(drop_oldest_event(&mut q), Some(redaction_start(1, false)));
+        assert!(redaction_after(None, &redaction_start(1, false)).is_some());
+        assert_eq!(
+            redaction_after(redaction_after(None, &redaction_start(1, false)), &mv(2)),
+            Some((RedactionReason::BlockedApp, RedactionScope::All))
+        );
+        assert_eq!(
+            redaction_after(
+                Some((RedactionReason::BlockedApp, RedactionScope::All)),
+                &redaction_end(3)
+            ),
+            None
+        );
     }
 
     #[test]

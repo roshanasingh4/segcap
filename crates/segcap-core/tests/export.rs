@@ -3440,7 +3440,11 @@ fn redacted_session() -> Session {
     let mut s = Session::new(false);
     s.record(0, 360, nominal);
     let sec = HNS_PER_SEC;
-    let started = |reason, scope| InputEventKind::RedactionStarted { reason, scope };
+    let started = |reason, scope| InputEventKind::RedactionStarted {
+        reason,
+        scope,
+        continued: false,
+    };
     let ended = |reason, scope| InputEventKind::RedactionEnded { reason, scope };
     let mut script = Script::default();
     script
@@ -3507,6 +3511,120 @@ fn redacted_session() -> Session {
         );
     script.install(&s, 3);
     s
+}
+
+/// A redaction that lasts over several segments, one of which is lost.
+/// The recorder says at the start of every segment that the redaction
+/// goes on, so what follows the hole is still known to be redacted, and
+/// the repeats are not counted as redactions of their own.
+#[test]
+fn a_redaction_across_a_lost_segment_is_one_span_and_labels_what_follows() {
+    use segcap_core::redaction::{RedactionReason, RedactionScope};
+    let mut s = Session::new(false);
+    s.record(0, 420, nominal);
+    let sec = HNS_PER_SEC;
+    let started = |continued| InputEventKind::RedactionStarted {
+        reason: RedactionReason::BlockedApp,
+        scope: RedactionScope::All,
+        continued,
+    };
+    let mut script = Script::default();
+    script
+        .focus(0, "editor.exe")
+        .click(500 * MS, 100, 100)
+        .push(sec, started(false))
+        // Segments are 4 s long: 1, 2 and 3 begin inside the redaction.
+        .push(4 * sec, started(true))
+        .push(8 * sec, started(true))
+        .push(12 * sec, started(true))
+        .push(
+            13 * sec,
+            InputEventKind::RedactionEnded {
+                reason: RedactionReason::BlockedApp,
+                scope: RedactionScope::All,
+            },
+        )
+        .focus(13 * sec, "editor.exe")
+        .click(13 * sec + 500 * MS, 100, 100);
+    script.install(&s, 4);
+
+    let redacted_episodes = |out: &Path| -> Vec<(i64, i64)> {
+        read_jsonl(out, EPISODES_FILE)
+            .iter()
+            .filter(|e| e["kind"] == "redacted")
+            .map(|e| {
+                assert_eq!(e["reason"], "blocked_app");
+                (
+                    e["t_start_hns"].as_i64().unwrap(),
+                    e["t_end_hns"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    };
+
+    // Whole: one span, one episode, whatever the repeats say.
+    let m = s.export("whole", ExportOptions::default()).unwrap();
+    check_export(&s.out("whole"), &m);
+    let r = &m.capture_redaction;
+    assert_eq!(r.spans, 1);
+    assert_eq!(r.spans_by_reason["blocked_app"], 1);
+    assert_eq!(r.all_hns, 12 * sec);
+    assert_eq!(r.listed.len(), 1);
+    assert_eq!(
+        (r.listed[0].t_start_hns, r.listed[0].t_end_hns),
+        (sec, Some(13 * sec))
+    );
+    assert_eq!(redacted_episodes(&s.out("whole")), vec![(sec, 13 * sec)]);
+
+    // Segment 1 is lost. The clip after the hole starts with the
+    // recorder's own word that it is inside the redaction.
+    s.journal.mark_lost(s.id, 1, "test").unwrap();
+    let m = s.export("holed", gaps_allowed()).unwrap();
+    let events = check_export(&s.out("holed"), &m);
+    assert_eq!(m.clips.len(), 2);
+    let first = events.iter().find(|e| e["clip"] == 1).unwrap();
+    assert_eq!(first["type"], "redaction_started");
+    assert_eq!(first["continued"], true);
+    assert_eq!(first["t_hns"], 8 * sec);
+    assert_eq!(
+        redacted_episodes(&s.out("holed")),
+        vec![(sec, 4 * sec), (8 * sec, 13 * sec)]
+    );
+    // Nothing between the hole and the end of the redaction is taken
+    // for ordinary work.
+    for e in read_jsonl(&s.out("holed"), EPISODES_FILE) {
+        let (a, b) = (
+            e["t_start_hns"].as_i64().unwrap(),
+            e["t_end_hns"].as_i64().unwrap(),
+        );
+        if e["kind"] != "redacted" && e["kind"] != "gap" {
+            assert!(b <= sec || a >= 13 * sec, "{e}");
+        }
+    }
+    // Still one span from start to end; the hole is the manifest's to
+    // report, not the redaction's.
+    let r = &m.capture_redaction;
+    assert_eq!(r.spans, 1);
+    assert_eq!(
+        (r.listed[0].t_start_hns, r.listed[0].t_end_hns),
+        (sec, Some(13 * sec))
+    );
+
+    // The first segment is lost as well: the start itself is gone, and
+    // the repeat stands in for it.
+    s.journal.mark_lost(s.id, 0, "test").unwrap();
+    let m = s.export("headless", gaps_allowed()).unwrap();
+    check_export(&s.out("headless"), &m);
+    let r = &m.capture_redaction;
+    assert_eq!(r.spans, 1);
+    assert_eq!(
+        (r.listed[0].t_start_hns, r.listed[0].t_end_hns),
+        (8 * sec, Some(13 * sec))
+    );
+    assert_eq!(
+        redacted_episodes(&s.out("headless")),
+        vec![(8 * sec, 13 * sec)]
+    );
 }
 
 #[test]

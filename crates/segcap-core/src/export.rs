@@ -537,7 +537,20 @@ struct RedactionScan {
 impl RedactionScan {
     fn event(&mut self, e: &RawEvent) {
         match &e.kind {
-            Some(InputEventKind::RedactionStarted { reason, scope }) => {
+            Some(InputEventKind::RedactionStarted {
+                reason,
+                scope,
+                continued,
+            }) => {
+                // The recorder saying again, at the start of a segment,
+                // that the open redaction goes on: the same span. (With
+                // no span open its start is missing; it starts here.)
+                let same = |(listed, _, _): &(Option<usize>, i64, bool)| {
+                    listed.is_none_or(|at| self.out.listed[at].reason == reason.as_str())
+                };
+                if *continued && self.open.as_ref().is_some_and(same) {
+                    return;
+                }
                 // A start while a span is open: its end was lost. The
                 // open one keeps `t_end_hns: null`.
                 self.out.spans += 1;
@@ -1553,6 +1566,7 @@ fn field_allowed(
         ("redaction_started" | "redaction_ended", "scope") => {
             matches!(v.as_str(), Some("keys" | "all" | "other"))
         }
+        ("redaction_started", "continued") => v.is_boolean(),
         ("video_gap", "dropped_frames") => v.is_u64(),
         ("video_gap", "cause") => {
             matches!(v.as_str(), Some("writer_backpressure" | "capture_stalled"))
