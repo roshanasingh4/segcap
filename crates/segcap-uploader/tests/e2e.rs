@@ -3406,7 +3406,14 @@ async fn a_pause_in_the_middle_of_a_part_stops_the_transfer_and_keeps_the_parts_
         cfg.bandwidth_limit_bytes_per_sec = Some(2 * MIB);
     });
     let parts = || fx.journal.parts(fx.session, 0).unwrap();
-    wait_for("the first part journaled", || !parts().is_empty()).await;
+    // Paused once a part is done and the next one has bytes on the wire
+    // (the count is published every half second).
+    let sum = |rows: &[PartRow]| rows.iter().map(|p| p.size).sum::<u64>();
+    wait_for("a part done and the next under way", || {
+        let done = parts();
+        !done.is_empty() && handle.stats().borrow().bytes_uploaded > sum(&done) + 256 * 1024
+    })
+    .await;
     handle.set_limits(UploadLimits {
         paused: true,
         bytes_per_sec: 2 * MIB,
@@ -3451,6 +3458,23 @@ async fn a_pause_in_the_middle_of_a_part_stops_the_transfer_and_keeps_the_parts_
         "sent {after} after the pause; {kept_bytes} of {} were done",
         data.len()
     );
+    // A part was under way when the pause came: more went out before it
+    // than the parts that were done...
+    assert!(
+        paused_at > kept_bytes + events,
+        "no part was cut off: {paused_at} sent, {kept_bytes} in done parts"
+    );
+    // ...and that part went out again, whole, with the ones after it.
+    assert!(
+        after >= data.len() as u64 - kept_bytes,
+        "sent {after} after the pause; {} were left",
+        data.len() as u64 - kept_bytes
+    );
+    let finished = parts();
+    assert_eq!(finished.len(), 3, "{finished:?}");
+    for done in &kept {
+        assert!(finished.contains(done), "{done:?} was sent again");
+    }
     stop.cancel();
     task.await.unwrap().unwrap();
 }
