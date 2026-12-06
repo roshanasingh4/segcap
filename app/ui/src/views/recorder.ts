@@ -2,6 +2,7 @@ import { h, replace } from "../dom";
 import { bytes, plural, rate, timecode } from "../format";
 import type { App, View } from "../main";
 import { isBusy, transportCommand, transportNotice } from "../transport";
+import { inputLoggingLine } from "../redaction";
 import type { RedactionReason, SegmentState, Status } from "../types";
 
 const TILE_LABEL: Record<SegmentState, string> = {
@@ -331,11 +332,8 @@ export function recorderView(app: App): View {
     if (s.enrolled && s.upload_error) upError.textContent = `Uploads are not getting through and will be retried: ${s.upload_error}`;
 
     privacy.classList.toggle("paused", !s.input_logging);
-    privState.textContent = s.input_logging
-      ? recording
-        ? "On. Keys, mouse and the focused window are being saved."
-        : "On. Keys, mouse and the focused window are saved while recording."
-      : "Paused. Video still records; keys, mouse, focus and titles are not saved.";
+    const inputLine = inputLoggingLine(s.input_logging, recording, recording ? s.redaction : null);
+    if (privState.textContent !== inputLine) privState.textContent = inputLine;
     pauseKey.setAttribute("aria-pressed", String(!s.input_logging));
     // Advertise the shortcut only when it is registered and works.
     replace(pauseKey, s.input_logging ? "Pause input logging" : "Resume input logging", s.hotkey_registered ? h("kbd", null, hotkey) : null);

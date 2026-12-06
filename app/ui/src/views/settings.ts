@@ -1,5 +1,6 @@
 import { h } from "../dom";
 import { abandonConfirmation, backlogAtRisk, type App, type View } from "../main";
+import { normalizeRuleText, rulesFromText, rulesToText, withBuiltIn } from "../redaction";
 import type { AppRule, CaptureMethod, EncoderPreference, Settings } from "../types";
 import { aboutSection } from "./about";
 
@@ -27,29 +28,15 @@ function select<T extends string | number>(options: [T, string][], value: T) {
   return s;
 }
 
-/** One rule per line: `program.exe`, or `program.exe: text in the window title`. */
-export function rulesToText(rules: AppRule[]): string {
-  return rules.map((r) => (r.title ? `${r.exe}: ${r.title}` : r.exe)).join("\n");
-}
-
-/** The inverse of rulesToText. Empty lines are skipped; the server side checks the rest. */
-export function rulesFromText(text: string): AppRule[] {
-  const rules: AppRule[] = [];
-  for (const raw of text.split("\n")) {
-    const line = raw.trim();
-    if (!line) continue;
-    // A file name cannot contain a colon, so the first one separates the two.
-    const at = line.indexOf(":");
-    const exe = (at < 0 ? line : line.slice(0, at)).trim();
-    const title = at < 0 ? "" : line.slice(at + 1).trim();
-    rules.push(title ? { exe, title } : { exe });
-  }
-  return rules;
-}
-
 function ruleList(rules: AppRule[], label: string) {
   const rows = Math.min(10, Math.max(3, rules.length + 1));
-  return h("textarea", { class: "field", rows, spellcheck: false, autocomplete: "off", "aria-label": label }, rulesToText(rules));
+  const list = h("textarea", { class: "field", rows, spellcheck: false, autocomplete: "off", "aria-label": label }, rulesToText(rules));
+  // Show each rule the way it is stored as soon as the field is left: a pasted path becomes its file name.
+  list.addEventListener("change", () => {
+    const text = normalizeRuleText(list.value);
+    if (text !== list.value) list.value = text;
+  });
+  return list;
 }
 
 /** Turns a keydown into "Ctrl+Shift+F9" style text, or null for lone modifiers. */
@@ -132,6 +119,21 @@ export function settingsView(app: App): View {
     const passwords = toggle("Leave out keys typed into password fields", true, "Always on. Those keys are counted, never saved. Keys are also left out whenever segcap cannot tell whether the focus is in a password field.");
     passwords.input.disabled = true;
     const blocked = ruleList(s.redaction.blocklist, "Programs that are never recorded, one per line");
+    const restore = h("button", { class: "key quiet", type: "button" }, "Add the built-in programs back");
+    restore.addEventListener("click", () => {
+      void (async () => {
+        try {
+          const builtIn = await app.backend.invoke("builtin_blocklist");
+          const before = rulesFromText(blocked.value);
+          const after = withBuiltIn(before, builtIn);
+          blocked.value = rulesToText(after);
+          const added = after.length - before.length;
+          app.say(added ? `Added ${added} built-in ${added === 1 ? "program" : "programs"} to the list. Save to apply.` : "The list already has every built-in program.");
+        } catch (e) {
+          app.fail(e);
+        }
+      })();
+    });
     const allowOnly = toggle("Record only the programs listed below", s.redaction.allow_only, "Every other program is treated like one on the list above.");
     const allowed = ruleList(s.redaction.allowlist, "The only programs that are recorded, one per line");
     const allowedRow = field("Programs to record", allowed, "One per line, in the same form.");
@@ -183,8 +185,9 @@ export function settingsView(app: App): View {
         field(
           "Programs that are never recorded",
           blocked,
-          "One per line, by file name: notepad.exe. To name only some windows, add text from their title after a colon: msedge.exe: [InPrivate]. While one of these is in front the video is black, the audio is silent and input is only counted. Changes apply at once, also to a running recording.",
+          "One per line, by file name: notepad.exe. A pasted path is shortened to the file name. To name only some windows, add text from their title after a colon: msedge.exe: [InPrivate]. While one of these is in front the video is black, the audio is silent and input is only counted. Changes apply at once, also to a running recording.",
         ),
+        h("div", { class: "field-row" }, restore),
         h("p", { class: "help" }, "This goes by the window in front. A listed program that is visible behind or beside another window is still in the picture. Private windows of Chrome cannot be told apart from normal ones; list chrome.exe to leave Chrome out entirely."),
         allowOnly.row,
         allowedRow,

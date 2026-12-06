@@ -225,6 +225,8 @@ export interface Commands {
   stop_recording: { args: undefined; result: Status };
   set_input_logging: { args: { enabled: boolean }; result: Status };
   get_settings: { args: undefined; result: Settings };
+  /** The programs that are never recorded out of the box. */
+  builtin_blocklist: { args: undefined; result: AppRule[] };
   /** confirmAbandonBacklog is sent only from the confirmation step. */
   save_settings: { args: { settings: Settings; confirmAbandonBacklog?: boolean }; result: Settings };
   enroll: { args: { serverUrl: string; enrollKey: string; confirmAbandonBacklog?: boolean }; result: Enrollment };

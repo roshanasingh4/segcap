@@ -179,7 +179,7 @@ legend {
   box-shadow: inset 3px 0 0 var(--amber);
 }
 .redacting {
-  font-weight: 560;
+  font-weight: var(--label-weight);
 }
 .link {
   font: inherit;

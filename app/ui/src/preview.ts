@@ -11,10 +11,13 @@
  * About section shows (default: a stable build that is up to date).
  */
 import type { Backend } from "./backend";
-import type { Commands, Events, RecentSession, RedactionReason, SegmentTile, Settings, Status, UpdateStatus } from "./types";
+import type { AppRule, Commands, Events, RecentSession, RedactionReason, SegmentTile, Settings, Status, UpdateStatus } from "./types";
 
 const HNS = 10_000_000;
 const SEGMENT_MS = 4000;
+
+/** A short stand-in for the engine's built-in list. */
+const BUILT_IN: AppRule[] = [{ exe: "1Password.exe" }, { exe: "Bitwarden.exe" }, { exe: "KeePassXC.exe" }, { exe: "msedge.exe", title: "[InPrivate]" }, { exe: "firefox.exe", title: "Private Browsing" }];
 
 export class PreviewBackend implements Backend {
   readonly preview = true;
@@ -32,7 +35,7 @@ export class PreviewBackend implements Backend {
     record_window_titles: true,
     pause_hotkey: "Ctrl+Shift+F9",
     redaction: {
-      blocklist: [{ exe: "1Password.exe" }, { exe: "Bitwarden.exe" }, { exe: "KeePassXC.exe" }, { exe: "msedge.exe", title: "[InPrivate]" }, { exe: "firefox.exe", title: "Private Browsing" }],
+      blocklist: BUILT_IN.map((r) => ({ ...r })),
       allow_only: false,
       allowlist: [],
     },
@@ -267,6 +270,8 @@ export class PreviewBackend implements Backend {
         return this.status();
       case "get_settings":
         return { ...this.settings };
+      case "builtin_blocklist":
+        return BUILT_IN.map((r) => ({ ...r }));
       case "save_settings": {
         const s = a?.settings as Settings;
         if (![15, 24, 30, 60].includes(s.fps)) throw { code: "invalid", message: "Frame rate must be 15, 24, 30 or 60 fps." };
