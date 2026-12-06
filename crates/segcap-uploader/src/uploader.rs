@@ -2761,6 +2761,40 @@ pub fn set_bulk_read_hook(hook: BulkReadHook) {
     let _ = BULK_READ_HOOK.set(hook);
 }
 
+/// What is done around bulk CPU work (hashing a segment file) on a thread
+/// that is shared with journal calls: called with `true` before the work
+/// and `false` after it. The app lowers the thread's CPU priority for the
+/// work only, so that a thread that later runs a journal call (and holds
+/// the journal's lock) runs it at normal priority.
+pub type BulkWorkHook = Arc<dyn Fn(bool) + Send + Sync>;
+
+static BULK_WORK_HOOK: std::sync::OnceLock<BulkWorkHook> = std::sync::OnceLock::new();
+
+/// Sets the [`BulkWorkHook`] for the whole process. The first call wins.
+pub fn set_bulk_work_hook(hook: BulkWorkHook) {
+    let _ = BULK_WORK_HOOK.set(hook);
+}
+
+/// Bulk work under way on this thread, until dropped.
+struct BulkWork;
+
+impl BulkWork {
+    fn begin() -> Self {
+        if let Some(hook) = BULK_WORK_HOOK.get() {
+            hook(true);
+        }
+        Self
+    }
+}
+
+impl Drop for BulkWork {
+    fn drop(&mut self) {
+        if let Some(hook) = BULK_WORK_HOOK.get() {
+            hook(false);
+        }
+    }
+}
+
 /// Opens a segment file that is about to be read through.
 fn open_for_bulk_read(path: &Path) -> std::io::Result<std::fs::File> {
     let file = std::fs::File::open(path)?;
@@ -2772,6 +2806,7 @@ fn open_for_bulk_read(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// SHA-256 and size of a file, streaming.
 fn digest_file(path: &Path) -> std::io::Result<(u64, String)> {
+    let _bulk = BulkWork::begin();
     let mut f = open_for_bulk_read(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];

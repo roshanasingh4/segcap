@@ -468,6 +468,32 @@ const RESUMED_ON_LAUNCH: &str =
 /// Said when a resume at launch failed: the intent stands.
 const RESUME_AGAIN: &str = "Press Record to start, or segcap tries again the next time it starts.";
 
+/// The runtime the uploader runs on. Its worker threads (HTTP, TLS) run
+/// at low CPU priority, lowered once each, the first time it goes idle:
+/// the workers never call the journal. Its blocking threads are left at
+/// normal priority: they run the journal calls, and one that held the
+/// journal's lock at low priority while the CPU is busy would keep the
+/// recorder waiting on the journal. Hashing on those threads lowers the
+/// priority for its own duration only (`segcap_uploader::BulkWorkHook`).
+///
+/// The park callback is only called by worker threads; the blocking
+/// pool's threads never park through the scheduler.
+fn upload_runtime(host: Arc<dyn Host>) -> std::io::Result<tokio::runtime::Runtime> {
+    thread_local! {
+        static LOWERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("segcap-upload")
+        .on_thread_park(move || {
+            if !LOWERED.with(|l| l.replace(true)) {
+                host.background_thread();
+            }
+        })
+        .enable_all()
+        .build()
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -925,18 +951,19 @@ impl RealEngine {
             _ => {}
         }
 
-        // Uploading and hashing run below the edit: each thread of this
-        // runtime lowers its priority as it starts, and segment files are
-        // read at low disk priority (`Host::background_*`).
-        let (thread_host, file_host) = (parts.host.clone(), parts.host.clone());
+        // Uploading and hashing run below the edit (`Host::background_*`):
+        // see `upload_runtime`. Segment files are read at low disk
+        // priority.
+        let (work_host, file_host) = (parts.host.clone(), parts.host.clone());
         segcap_uploader::set_bulk_read_hook(Arc::new(move |file| file_host.background_file(file)));
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("segcap-upload")
-            .on_thread_start(move || thread_host.background_thread())
-            .enable_all()
-            .build()
-        {
+        segcap_uploader::set_bulk_work_hook(Arc::new(move |bulk| {
+            if bulk {
+                work_host.background_thread();
+            } else {
+                work_host.foreground_thread();
+            }
+        }));
+        let runtime = match upload_runtime(parts.host.clone()) {
             Ok(rt) => Some(rt),
             Err(e) => {
                 notices.push(format!("Uploads are unavailable: {e}."));

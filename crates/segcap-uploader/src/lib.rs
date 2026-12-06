@@ -33,8 +33,8 @@ pub use client::{
 };
 pub use tokio_util::sync::CancellationToken;
 pub use uploader::{
-    completed_parts, set_bulk_read_hook, BulkReadHook, HostMetrics, UploadLimits, Uploader,
-    UploaderConfig, UploaderHandle, UploaderStats, DEFAULT_ABSENCE_GRACE, DEFAULT_ABSENCE_RELOOK,
-    DEFAULT_LOCAL_RETENTION, DEFAULT_PARK_RETRY, DEFAULT_PART_SIZE, DEFAULT_PRUNE_INTERVAL,
-    MIN_PART_SIZE,
+    completed_parts, set_bulk_read_hook, set_bulk_work_hook, BulkReadHook, BulkWorkHook,
+    HostMetrics, UploadLimits, Uploader, UploaderConfig, UploaderHandle, UploaderStats,
+    DEFAULT_ABSENCE_GRACE, DEFAULT_ABSENCE_RELOOK, DEFAULT_LOCAL_RETENTION, DEFAULT_PARK_RETRY,
+    DEFAULT_PART_SIZE, DEFAULT_PRUNE_INTERVAL, MIN_PART_SIZE,
 };

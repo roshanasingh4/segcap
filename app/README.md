@@ -365,11 +365,16 @@ power source is, uploads run.
 
 ### Priority (`host/priority.rs`)
 
-The uploader's threads, which also hash segments before upload, run at
-background priority (`THREAD_MODE_BACKGROUND_BEGIN`, which lowers CPU,
-I/O and memory priority together), and the segment files it reads are
-opened with a low I/O priority hint. Capture and encoding threads are
-not touched. On a PC with idle cores this changes nothing measurable;
+The uploader's worker threads (HTTP and TLS) run at
+`THREAD_PRIORITY_BELOW_NORMAL`, lowered once each, the first time it goes
+idle. Its blocking threads stay at normal priority, because they run the
+journal's SQLite calls: one that held the journal's lock at low priority
+while the CPU is busy would keep the recorder waiting on the journal.
+Hashing a segment on such a thread lowers it for the hash only. The
+segment files the uploader reads are opened with a low I/O priority hint,
+per handle, so journal writes keep their I/O priority. Thread-wide
+background mode (`THREAD_MODE_BACKGROUND_BEGIN`) is not used for the same
+reason. Capture and encoding threads are not touched. On a PC with idle cores this changes nothing measurable;
 it is meant for the moment an export wants every core and the disk.
 
 ### The window comes and goes (`src/lib.rs`)
@@ -762,12 +767,13 @@ Windows build for this change:
   window says why; plug it in: they continue. With "Upload on battery"
   on they do not wait. `GetSystemPowerStatus` on a desktop without a
   battery and on a UPS has not been run.
-- **Background priority.** While uploading, the uploader threads show
-  priority "Lowest" in Process Explorer and their I/O priority is "Very
-  low"; capture and encoder threads are unchanged. Whether
-  `THREAD_MODE_BACKGROUND_BEGIN` slows uploads noticeably on a busy PC,
-  and whether the low I/O hint is honoured on a network share, is not
-  known.
+- **Background priority.** While uploading, the two `segcap-upload`
+  worker threads show priority "Below normal" in Process Explorer, other
+  `segcap-upload` threads (journal calls) show "Normal" except while one
+  hashes a segment, and reads of segment files have I/O priority "Low";
+  capture and encoder threads are unchanged. Whether the lower priority
+  slows uploads noticeably on a busy PC, and whether the low I/O hint is
+  honoured on a network share, is not known.
 - **The window comes and goes.** Close the window while recording:
   recording and uploads continue, the pause shortcut works, and the
   `msedgewebview2.exe` processes that belonged to segcap exit. Open it

@@ -29,9 +29,12 @@ pub trait Host: Send + Sync + 'static {
     fn on_battery(&self) -> bool {
         false
     }
-    /// Called on each thread that uploads or hashes, once, as it starts:
-    /// such work stays out of the way of the edit.
+    /// Lowers the CPU priority of the calling thread: uploading and
+    /// hashing stay out of the way of the edit. Never for a thread while
+    /// it may run a journal call (see `segcap_capture::host::priority`).
     fn background_thread(&self) {}
+    /// Undoes [`Self::background_thread`] on the calling thread.
+    fn foreground_thread(&self) {}
     /// Called for each segment file opened to be hashed or uploaded.
     fn background_file(&self, _file: &std::fs::File) {}
 }
@@ -93,6 +96,10 @@ impl Host for SystemHost {
 
     fn background_thread(&self) {
         segcap_capture::host::priority::lower_current_thread();
+    }
+
+    fn foreground_thread(&self) {
+        segcap_capture::host::priority::restore_current_thread();
     }
 
     fn background_file(&self, file: &std::fs::File) {

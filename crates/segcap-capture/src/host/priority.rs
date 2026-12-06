@@ -6,7 +6,10 @@
 //!
 //! - [`lower_current_thread`] puts the calling thread at
 //!   `THREAD_PRIORITY_BELOW_NORMAL`: it runs when nothing at normal
-//!   priority wants the CPU.
+//!   priority wants the CPU; [`restore_current_thread`] puts it back.
+//!   Only for threads that never hold the journal's lock: a low thread
+//!   that holds it while the CPU is busy would keep the recorder waiting
+//!   on the journal (priority inversion).
 //! - [`low_io_priority`] marks one open file so that reads through that
 //!   handle queue behind normal disk I/O (`IoPriorityHintLow`). It is set
 //!   on the handle, not the thread, so a thread that also writes the
@@ -22,6 +25,12 @@
 /// whether it was done.
 pub fn lower_current_thread() -> bool {
     imp::lower_current_thread()
+}
+
+/// Puts the calling thread back at normal CPU priority. Returns whether
+/// it was done.
+pub fn restore_current_thread() -> bool {
+    imp::restore_current_thread()
 }
 
 /// Makes reads through `file` low priority disk I/O. Returns whether it
@@ -40,12 +49,17 @@ mod imp {
         FILE_IO_PRIORITY_HINT_INFO,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
     };
 
     pub fn lower_current_thread() -> bool {
         // SAFETY: the pseudo handle of the calling thread is always valid.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL).is_ok() }
+    }
+
+    pub fn restore_current_thread() -> bool {
+        // SAFETY: as above.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL).is_ok() }
     }
 
     pub fn low_io_priority(file: &std::fs::File) -> bool {
@@ -72,6 +86,10 @@ mod imp {
         false
     }
 
+    pub fn restore_current_thread() -> bool {
+        false
+    }
+
     pub fn low_io_priority(_file: &std::fs::File) -> bool {
         false
     }
@@ -84,6 +102,7 @@ mod tests {
     #[test]
     fn other_platforms_change_nothing() {
         assert!(!lower_current_thread());
+        assert!(!restore_current_thread());
         // Any file that can be opened will do: this test binary.
         let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
         assert!(!low_io_priority(&file));

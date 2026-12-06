@@ -3662,3 +3662,68 @@ fn enrolling_with_the_first_server_again_before_the_restart_goes_back_to_its_fol
     assert!(st.enrolled && st.last_error.is_none());
     h.close(e);
 }
+
+/* ------------------------------------------------------------------ */
+/* Priority of the upload threads                                      */
+/* ------------------------------------------------------------------ */
+
+/// Records which threads were lowered and raised again.
+#[derive(Default)]
+struct PriorityHost {
+    lowered: Mutex<Vec<std::thread::ThreadId>>,
+}
+
+impl Host for PriorityHost {
+    fn free_space(&self, _dir: &Path) -> Option<u64> {
+        None
+    }
+    fn set_autostart(&self, _wanted: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn background_thread(&self) {
+        self.lowered
+            .lock()
+            .unwrap()
+            .push(std::thread::current().id());
+    }
+}
+
+#[test]
+fn upload_workers_run_low_and_the_threads_that_call_the_journal_do_not() {
+    let host = Arc::new(PriorityHost::default());
+    let runtime = upload_runtime(host.clone()).unwrap();
+    // A worker, the kind of thread that sends HTTP requests.
+    let worker = runtime.block_on(async {
+        tokio::spawn(async { std::thread::current().id() })
+            .await
+            .unwrap()
+    });
+    // A blocking thread, the kind the uploader runs journal calls on.
+    let blocking = runtime.block_on(async {
+        tokio::task::spawn_blocking(|| std::thread::current().id())
+            .await
+            .unwrap()
+    });
+    // A worker is lowered the first time it goes idle, which it does
+    // after the task above if not before.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !host.lowered.lock().unwrap().contains(&worker) {
+        assert!(Instant::now() < deadline, "the worker was never lowered");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Many parks, one lowering each.
+    for _ in 0..20 {
+        runtime.block_on(async { tokio::spawn(async {}).await.unwrap() });
+    }
+    thread::sleep(Duration::from_millis(50));
+    let lowered = host.lowered.lock().unwrap().clone();
+    assert!(
+        !lowered.contains(&blocking),
+        "a blocking thread was lowered"
+    );
+    let mut distinct = lowered.clone();
+    distinct.sort_by_key(|id| format!("{id:?}"));
+    distinct.dedup();
+    assert_eq!(distinct.len(), lowered.len(), "lowered twice: {lowered:?}");
+    assert!(lowered.len() <= 2, "only the two workers: {lowered:?}");
+}
