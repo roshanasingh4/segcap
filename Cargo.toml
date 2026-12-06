@@ -5,6 +5,8 @@ members = [
     "crates/segcap-capture",
     "crates/segcap-uploader",
     "server",
+    # Test helpers for the end-to-end, chaos and load jobs. Never shipped.
+    "tools/segcap-e2e",
 ]
 # The Tauri app needs WebView system libraries; it is built on its own.
 exclude = ["app/src-tauri"]

@@ -126,10 +126,23 @@ pub fn database_url() -> Option<String> {
 }
 
 /// `s3s-fs` plus `ListMultipartUploads`. Every other operation the server
-/// uses is passed through unchanged.
-struct LocalStore {
+/// uses is passed through unchanged. Public so that a helper outside this
+/// crate (the end-to-end tool in `tools/segcap-e2e`) can serve the same
+/// store from a process of its own.
+pub struct LocalStore {
     fs: s3s_fs::FileSystem,
     root: std::path::PathBuf,
+}
+
+impl LocalStore {
+    /// A store over `dir`: one sub-directory per bucket.
+    pub fn new(dir: &std::path::Path) -> anyhow::Result<Self> {
+        let fs = s3s_fs::FileSystem::new(dir).map_err(|e| anyhow::anyhow!("s3s-fs: {e:?}"))?;
+        Ok(Self {
+            fs,
+            root: dir.to_owned(),
+        })
+    }
 }
 
 /// The multipart uploads in progress, read from the files `s3s-fs` keeps
@@ -244,11 +257,7 @@ local_store! {
 
 async fn start_s3(dir: &std::path::Path) -> anyhow::Result<(String, JoinHandle<()>)> {
     use hyper_util::rt::{TokioExecutor, TokioIo};
-    let fs = s3s_fs::FileSystem::new(dir).map_err(|e| anyhow::anyhow!("s3s-fs: {e:?}"))?;
-    let mut b = s3s::service::S3ServiceBuilder::new(LocalStore {
-        fs,
-        root: dir.to_owned(),
-    });
+    let mut b = s3s::service::S3ServiceBuilder::new(LocalStore::new(dir)?);
     b.set_auth(s3s::auth::SimpleAuth::from_single(
         S3_ACCESS_KEY,
         S3_SECRET_KEY,
@@ -279,13 +288,31 @@ impl TestServer {
     pub async fn start_with(opts: TestOptions) -> Option<Self> {
         let url = database_url()?;
         Some(
-            Self::start_inner(&url, opts)
+            Self::start_inner(&url, opts, None)
                 .await
                 .expect("start test server"),
         )
     }
 
-    async fn start_inner(url: &str, opts: TestOptions) -> anyhow::Result<Self> {
+    /// Like [`TestServer::start_with`], on a database that already exists
+    /// (named `db_name`, reachable through `TEST_DATABASE_URL`) instead of
+    /// a fresh one: migrations it does not have yet are applied, as a
+    /// server does at startup. The database is dropped with the server.
+    /// For tests that prepare a database in an older schema first.
+    pub async fn start_on_database(db_name: &str, opts: TestOptions) -> Option<Self> {
+        let url = database_url()?;
+        Some(
+            Self::start_inner(&url, opts, Some(db_name.to_owned()))
+                .await
+                .expect("start test server"),
+        )
+    }
+
+    async fn start_inner(
+        url: &str,
+        opts: TestOptions,
+        existing: Option<String>,
+    ) -> anyhow::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("segcap-test-server")
@@ -295,7 +322,10 @@ impl TestServer {
         // Everything is set up on the server's runtime, so that every
         // connection it opens is driven by that runtime's threads.
         let url = url.to_owned();
-        match runtime.spawn(Self::start_on_runtime(url, opts)).await {
+        match runtime
+            .spawn(Self::start_on_runtime(url, opts, existing))
+            .await
+        {
             Ok(Ok(mut srv)) => {
                 srv.runtime = Some(runtime);
                 Ok(srv)
@@ -311,13 +341,22 @@ impl TestServer {
         }
     }
 
-    async fn start_on_runtime(url: String, opts: TestOptions) -> anyhow::Result<Self> {
+    async fn start_on_runtime(
+        url: String,
+        opts: TestOptions,
+        existing: Option<String>,
+    ) -> anyhow::Result<Self> {
         let admin = PgConnectOptions::from_str(&url)?.disable_statement_logging();
-        let db_name = format!("segcap_test_{}", Uuid::new_v4().simple());
-        let mut conn = admin.connect().await.context("connect TEST_DATABASE_URL")?;
-        conn.execute(format!("CREATE DATABASE {db_name}").as_str())
-            .await?;
-        drop(conn);
+        let db_name = match existing {
+            Some(name) => name,
+            None => {
+                let name = format!("segcap_test_{}", Uuid::new_v4().simple());
+                let mut conn = admin.connect().await.context("connect TEST_DATABASE_URL")?;
+                conn.execute(format!("CREATE DATABASE {name}").as_str())
+                    .await?;
+                name
+            }
+        };
         let db = PgPoolOptions::new()
             .max_connections(8)
             .connect_with(admin.clone().database(&db_name))

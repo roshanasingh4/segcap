@@ -3012,6 +3012,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "segcap-e2e"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "clap",
+ "hex",
+ "hyper-util",
+ "s3s",
+ "segcap-core",
+ "segcap-server",
+ "segcap-uploader",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "segcap-server"
 version = "0.1.0"
 dependencies = [
