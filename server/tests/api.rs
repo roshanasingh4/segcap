@@ -229,6 +229,127 @@ async fn enrolling_again_with_the_installation_secret_keeps_the_device() {
     srv.stop().await;
 }
 
+/// The race a deletion's lock-out and an enrolment of the same
+/// installation run: the lock-out has scrambled the device's token and
+/// written its tombstone, and not committed yet, when the enrolment
+/// comes. The enrolment waits for it, and then must see it: no working
+/// token for a device being deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_enrolment_that_races_a_deletion_lock_out_gets_no_working_token() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let enroll = Api::new(&srv, ENROLL_KEY);
+    let secret = "installation-that-is-being-deleted-0123456789";
+    let body = json!({"name": "DESK", "os_version": "11", "installation_secret": secret});
+    let (st, first) = enroll.post("/v1/devices", body.clone()).await;
+    assert_eq!(st, StatusCode::CREATED, "{first}");
+    let id: uuid::Uuid = first["device_id"].as_str().unwrap().parse().unwrap();
+    let db = &srv.state.db;
+
+    // What the request and the worker's first step write, in one
+    // transaction that stays open.
+    let mut lock_out = db.begin().await.unwrap();
+    let deletion: i64 = sqlx::query_scalar(
+        "INSERT INTO deletions (scope, device_id, actor, reason, dry_run, state)
+         VALUES ('device', $1, 'maria', 'left', false, 'pending') RETURNING id",
+    )
+    .bind(id)
+    .fetch_one(&mut *lock_out)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE devices SET token_hash = sha256(gen_random_uuid()::text::bytea || token_hash)
+          WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&mut *lock_out)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO deleted_devices (device_id, deletion_id) VALUES ($1, $2)")
+        .bind(id)
+        .bind(deletion)
+        .execute(&mut *lock_out)
+        .await
+        .unwrap();
+
+    let again = {
+        let enroll = Api::new(&srv, ENROLL_KEY);
+        let body = body.clone();
+        tokio::spawn(async move { enroll.post("/v1/devices", body).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(
+        !again.is_finished(),
+        "the enrolment did not wait for the lock-out"
+    );
+    lock_out.commit().await.unwrap();
+    let (st, v) = again.await.unwrap();
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    // Whatever was answered, no token works for the device.
+    for token in [first["token"].as_str(), v["token"].as_str()]
+        .into_iter()
+        .flatten()
+    {
+        let dev = Api::new(&srv, token);
+        assert_eq!(dev.post("/v1/heartbeat", json!({})).await.0, 401);
+    }
+    srv.stop().await;
+}
+
+/// Enrolments of one installation at the same moment make one device:
+/// one of them creates it, the others enrol it again, and the last token
+/// handed out is the one that works.
+#[tokio::test(flavor = "multi_thread")]
+async fn simultaneous_enrolments_with_one_secret_make_one_device() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let secret = "one-installation-many-enrolments-0123456789";
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let enroll = Api::new(&srv, ENROLL_KEY);
+            tokio::spawn(async move {
+                enroll
+                    .post(
+                        "/v1/devices",
+                        json!({"name": format!("DESK-{i}"), "os_version": "11",
+                               "installation_secret": secret}),
+                    )
+                    .await
+            })
+        })
+        .collect();
+    let mut created = 0;
+    let mut ids = std::collections::HashSet::new();
+    let mut tokens = Vec::new();
+    for h in handles {
+        let (st, v) = h.await.unwrap();
+        match st {
+            StatusCode::CREATED => created += 1,
+            StatusCode::OK => assert_eq!(v["reenrolled"], true, "{v}"),
+            other => panic!("{other}: {v}"),
+        }
+        ids.insert(v["device_id"].as_str().unwrap().to_owned());
+        tokens.push(v["token"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(created, 1);
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM devices")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+    let mut working = 0;
+    for t in &tokens {
+        if Api::new(&srv, t).post("/v1/heartbeat", json!({})).await.0 == 204 {
+            working += 1;
+        }
+    }
+    assert_eq!(working, 1, "exactly the last token handed out works");
+    srv.stop().await;
+}
+
 #[tokio::test]
 async fn enrollment_is_rate_limited() {
     let Some(srv) = TestServer::start().await else {

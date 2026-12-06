@@ -120,30 +120,19 @@ pub async fn enroll(
             }),
         ));
     };
-    // One statement, so two enrolments with one secret at once end up
-    // with one row. A device whose data is being deleted is not given a
-    // working token again: its deletion locked it out on purpose.
-    let row: Option<(Uuid, bool)> = sqlx::query_as(
-        "INSERT INTO devices (id, name, os_version, token_hash, installation_hash)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (installation_hash) WHERE installation_hash IS NOT NULL DO UPDATE
-            SET name = EXCLUDED.name, os_version = EXCLUDED.os_version,
-                token_hash = EXCLUDED.token_hash, reenrolled_at = now()
-          WHERE NOT EXISTS (SELECT 1 FROM deleted_devices dd WHERE dd.device_id = devices.id)
-         RETURNING id, reenrolled_at IS NOT NULL",
+    let (device_id, reenrolled) = enroll_installation(
+        &state.db,
+        &name,
+        &os_version,
+        &hash_token(&token),
+        &hash_token(secret),
     )
-    .bind(Uuid::now_v7())
-    .bind(&name)
-    .bind(&os_version)
-    .bind(hash_token(&token).as_slice())
-    .bind(hash_token(secret).as_slice())
-    .fetch_optional(&state.db)
-    .await?;
-    let Some((device_id, reenrolled)) = row else {
-        return Err(ApiError::conflict(
+    .await?
+    .ok_or_else(|| {
+        ApiError::conflict(
             "this installation's device is being deleted; enrol again once the deletion is done",
-        ));
-    };
+        )
+    })?;
     if reenrolled {
         tracing::info!(%device_id, %name, "device enrolled again; its old token no longer works");
     } else {
@@ -161,6 +150,85 @@ pub async fn enroll(
             token,
             reenrolled,
         }),
+    ))
+}
+
+/// Enrol the installation whose secret hashes to `secret_hash`: its
+/// device again with a new token (`(id, true)`), or a new device
+/// (`(id, false)`). `None`: its device is being deleted.
+///
+/// The device's row is locked first (`FOR UPDATE`), and whether it is
+/// being deleted is read afterwards, in a statement of its own. A
+/// deletion's lock-out writes the same row, so it either waits for this
+/// enrolment and then scrambles the token it gave, or commits first, and
+/// then the check here sees it. (A check inside the upsert's own
+/// statement would read the snapshot taken before it waited, and miss a
+/// lock-out that committed in the meantime.) Two enrolments with one
+/// secret at once make one row: the second insert finds the first's
+/// row once that commits, and goes round again to lock it.
+async fn enroll_installation(
+    db: &sqlx::PgPool,
+    name: &str,
+    os_version: &str,
+    token_hash: &[u8],
+    secret_hash: &[u8],
+) -> sqlx::Result<Option<(Uuid, bool)>> {
+    let mut tx = db.begin().await?;
+    for _ in 0..8 {
+        let found: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM devices WHERE installation_hash = $1 FOR UPDATE")
+                .bind(secret_hash)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(id) = found {
+            let deleting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM deleted_devices WHERE device_id = $1)
+                     OR EXISTS (SELECT 1 FROM deletions
+                                 WHERE device_id = $1 AND scope = 'device'
+                                   AND state IN ('pending', 'sweeping'))",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if deleting {
+                return Ok(None);
+            }
+            sqlx::query(
+                "UPDATE devices SET name = $2, os_version = $3, token_hash = $4,
+                        reenrolled_at = now()
+                  WHERE id = $1",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(os_version)
+            .bind(token_hash)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(Some((id, true)));
+        }
+        let inserted: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO devices (id, name, os_version, token_hash, installation_hash)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (installation_hash) WHERE installation_hash IS NOT NULL DO NOTHING
+             RETURNING id",
+        )
+        .bind(Uuid::now_v7())
+        .bind(name)
+        .bind(os_version)
+        .bind(token_hash)
+        .bind(secret_hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(id) = inserted {
+            tx.commit().await?;
+            return Ok(Some((id, false)));
+        }
+        // Another enrolment with this secret inserted its row and
+        // committed meanwhile: lock that one.
+    }
+    Err(sqlx::Error::Protocol(
+        "an enrolment with this installation secret did not settle".into(),
     ))
 }
 

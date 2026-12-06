@@ -77,9 +77,12 @@ and the device's name and OS version are updated. The old token stops
 working at once. The device keeps its sessions, its remote
 configuration (a kill switch included), its ledger and its enrolment
 time. Without a secret, or with another one, an enrolment is a new
-device, as before. While the device's data is being deleted the
-answer is `409 conflict`; once the deletion is done the device is
-gone, and the same secret enrols a new device.
+device, as before. From the moment a deletion of the device's data is
+requested (not a dry run) until it is done, the answer is
+`409 conflict`; an enrolment that races the deletion's lock-out of the
+device waits for it and then answers `409` too, so it never hands out a
+token that works for a device being deleted. Once the deletion is done
+the device is gone, and the same secret enrols a new device.
 
 Whoever holds the enrolment key and an installation's secret can take
 over that device id (the old token stops working), so the secret is
