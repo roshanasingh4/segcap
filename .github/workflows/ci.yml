@@ -163,6 +163,8 @@ jobs:
         run: |
           command -v cargo-deny || cargo install --locked cargo-deny@0.22.3
           command -v cargo-audit || cargo install --locked cargo-audit@0.23.0
+      # Licenses, bans, sources and vulnerabilities gate; unmaintained,
+      # unsound and yanked are warnings here (the nightly run is strict).
       - name: Check
         run: scripts/ci/supply_chain.sh
 

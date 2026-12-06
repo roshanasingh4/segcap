@@ -147,6 +147,37 @@ jobs:
             ${{ runner.temp }}/soak
           retention-days: 14
 
+  # The supply-chain checks, strict: advisories that a crate is
+  # unmaintained or unsound, and yanked versions, fail here. On pull
+  # requests and releases they are warnings only, because they can appear
+  # in the advisory database with no change to the code.
+  supply-chain-strict:
+    name: supply chain (strict)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-audit
+          key: supply-chain-tools-${{ runner.os }}-cargo-deny-0.22.3-cargo-audit-0.23.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Install cargo-deny and cargo-audit
+        run: |
+          command -v cargo-deny || cargo install --locked cargo-deny@0.22.3
+          command -v cargo-audit || cargo install --locked cargo-audit@0.23.0
+      - name: Check
+        env:
+          SUPPLY_CHAIN_STRICT: "1"
+        run: scripts/ci/supply_chain.sh
+
   # Line coverage of the Rust workspace's tests (the same tests as the rust
   # job in ci.yml, Postgres included). A report, not a gate: the summary
   # goes to the run's summary and the lcov file to an artifact.

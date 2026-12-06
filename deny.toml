@@ -1,10 +1,14 @@
 # cargo-deny: licenses, advisories, banned and duplicate crates, sources.
 #
-#   cargo deny --all-features check
-#   (cd app/src-tauri && cargo deny --config ../../deny.toml --all-features check)
+#   scripts/ci/supply_chain.sh       (runs everything below, as CI does)
+#   cargo deny check
+#   cargo deny --manifest-path app/src-tauri/Cargo.toml --config deny.toml \
+#     --target x86_64-pc-windows-msvc check
 #
 # Runs in CI (ci.yml, job "supply chain") for the server workspace and for
-# the app's workspace. docs/testing.md says what each part checks.
+# the app's workspace. There, licenses, bans, sources and vulnerability
+# advisories gate; unmaintained, unsound and yanked are reported as
+# warnings (the nightly run is strict). docs/testing.md says more.
 
 [graph]
 # The product ships for Windows (recorder, tray app) and Linux (server
@@ -17,11 +21,17 @@ targets = [
 all-features = true
 
 [advisories]
-# Every advisory in the RustSec database fails the check: vulnerabilities,
-# unsound crates, yanked versions, and unmaintained crates that this
-# project depends on directly or through another crate. An advisory that
-# does not apply is listed in `ignore` with the reason, never silenced in
-# CI.
+# Every advisory in the RustSec database is an error to cargo deny:
+# vulnerabilities, unsound crates, yanked versions, and unmaintained
+# crates that this project depends on directly or through another crate.
+# (CI lets the last three through as warnings on pull requests and
+# releases; see the top of this file.) An advisory that does not apply is
+# listed in `ignore` with the reason, never silenced in CI.
+#
+# cargo audit, which reads the whole lockfile rather than the built graph,
+# is given this list plus RUSTSEC-2023-0071 (rsa, through sqlx's MySQL
+# driver, which is never enabled or built); scripts/ci/supply_chain.sh
+# says why. It is not listed here because cargo deny does not see it.
 version = 2
 yanked = "deny"
 unmaintained = "all"

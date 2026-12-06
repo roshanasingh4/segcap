@@ -20,7 +20,7 @@ what is too slow for that).
 | Load smoke test, two server instances | `segcap_e2e.py load` | `e2e`, nightly `soak-linux` | Linux |
 | Soak (memory and handles over time) | `segcap_e2e.py soak` | nightly | Linux, Windows |
 | Accessibility | `tests/a11y` | `accessibility` | Linux (Chromium) |
-| Supply chain | `deny.toml`, `scripts/ci/supply_chain.sh` | `supply-chain` | Linux |
+| Supply chain | `deny.toml`, `scripts/ci/supply_chain.sh` | `supply-chain`, nightly `supply-chain-strict` | Linux |
 | Coverage report | `cargo llvm-cov` | nightly `coverage` | Linux |
 | Release helpers and installer smoke test | `scripts/release` | `release.yml` (`plan`, `smoke`) | Linux, Windows |
 
@@ -209,13 +209,22 @@ scripts/ci/supply_chain.sh            # or: rust, npm
 - `cargo deny` with `deny.toml`, over the server workspace and over the
   app's workspace (for Windows, the only platform the app ships for):
   only permissive licenses (and MPL-2.0, used unmodified); OpenSSL is
-  banned (rustls everywhere); only crates.io; every RustSec advisory,
-  unsound and yanked crate fails. Accepted advisories are listed in
-  `deny.toml`, each with its reason.
+  banned (rustls everywhere); only crates.io; RustSec advisories.
+  Accepted advisories are listed in `deny.toml`, each with its reason.
 - `cargo audit` over both lockfiles, with the same accepted advisories.
   It reads the whole lockfile, crates that are never built included, so
-  it also lists one advisory for a crate of sqlx's MySQL driver, which is
-  not enabled; the script says why it is accepted.
+  it also accepts RUSTSEC-2023-0071 (rsa, through sqlx's MySQL driver,
+  which is not enabled); the script says why. For the app it only checks
+  vulnerabilities: whether a crate is unmaintained or unsound is taken
+  from `cargo deny`, which leaves out the crates only the app's Linux
+  build compiles.
+- What gates: licenses, bans, sources and vulnerability advisories. What
+  is reported without gating, as a warning on the run: advisories that a
+  crate is unmaintained or unsound, and yanked versions. Those can appear
+  in the live advisory database overnight with no change to the code, and
+  must not stop a release by themselves. The nightly
+  `supply-chain-strict` job runs the same script with
+  `SUPPLY_CHAIN_STRICT=1`, where they fail.
 - `npm audit --audit-level=high` over `dashboard`, `app` and `tests/a11y`.
 
 ## Coverage
@@ -244,6 +253,8 @@ length):
   recorder capturing the runner's desktop (software encoder), then a soak
   of the real recorder. The database outage is made by cutting
   connections there.
+- `supply-chain-strict`: the supply-chain checks with unmaintained,
+  unsound and yanked failing too.
 - `coverage`.
 
 ## Benchmark
