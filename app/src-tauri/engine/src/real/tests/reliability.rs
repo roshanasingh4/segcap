@@ -1160,6 +1160,69 @@ fn a_restart_sealed_while_it_was_starting_is_what_the_next_launch_continues() {
 }
 
 #[test]
+fn a_resume_after_a_disk_hold_sealed_while_it_was_starting_is_what_the_next_launch_continues() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    h.host.set_free_gb(100);
+    let (slow, start) = Gate::new();
+    let e = h.hooked_engine(Hooks {
+        start,
+        ..Hooks::default()
+    });
+    let starter = {
+        let e = e.clone();
+        thread::spawn(move || e.start_recording())
+    };
+    slow.wait_entered();
+    slow.open();
+    starter.join().unwrap().unwrap();
+    let first = h.session().id;
+
+    // The disk fills up and the recording is held; when there is room
+    // again, starting the recorder takes longer than the seal for an
+    // update waits.
+    h.host.set_free_gb(3);
+    e.tick_now();
+    assert_eq!(e.status().state, RecorderState::Resuming);
+    assert_eq!(e.status().storage.blocked, Some(DiskBlock::DiskLow));
+    h.host.set_free_gb(100);
+    let ticker = {
+        let e = e.clone();
+        thread::spawn(move || e.tick_now())
+    };
+    wait_for("the resume to begin", || {
+        slow.entered.load(Ordering::SeqCst) == 2
+    });
+    h.gate.begin_install().unwrap();
+    let sealed = seal_before_install(&e, Duration::from_millis(300));
+    assert!(!sealed.idle);
+    // The resume gets its recorder after all: the new session is sealed
+    // at once, for the update.
+    slow.open();
+    ticker.join().unwrap();
+    wait_state(&e, RecorderState::Idle);
+    let second = h.session();
+    assert_ne!(second.id, first);
+    assert_eq!(*second.asked.lock().unwrap(), Some(StopReason::AppUpdate));
+    assert_eq!(
+        continues(&e, second.id),
+        (first.to_string(), "disk_space".to_owned())
+    );
+    assert!(lock(&e.inner.rec).cancelled_by.is_none());
+
+    // After the update the launch continues the session that was sealed
+    // for it, not the one the disk ended.
+    let e = h.relaunch(Arc::into_inner(e).unwrap());
+    assert!(matches!(e.resume_on_launch(), Ok(true)));
+    let third = h.session().id;
+    assert_ne!(third, second.id);
+    assert_eq!(
+        continues(&e, third),
+        (second.id.to_string(), "app_update".to_owned())
+    );
+}
+
+#[test]
 fn a_launch_into_another_data_folder_continues_nothing() {
     let mut h = Harness::new();
     h.consent_to_resume();
