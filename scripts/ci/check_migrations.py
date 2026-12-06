@@ -73,8 +73,13 @@ def append_problems(old: dict[str, bytes], new: dict[str, bytes]) -> list[str]:
 
 
 def release_tags(repo: Path) -> list[str]:
-    """The newest stable tag and the newest dev tag, where they exist."""
-    tags = git("tag", "--list", "v*", "--sort=-v:refname", cwd=repo).decode().split()
+    """The newest stable tag and the newest dev tag, where they exist,
+    leaving out tags on HEAD itself: on a tag push the tag being built is
+    not a previous release."""
+    head = git("rev-parse", "HEAD", cwd=repo).decode().strip()
+    on_head = set(git("tag", "--points-at", head, cwd=repo).decode().split())
+    tags = [t for t in git("tag", "--list", "v*", "--sort=-v:refname", cwd=repo).decode().split()
+            if t not in on_head]
     stable = [t for t in tags if re.fullmatch(r"v\d+\.\d+\.\d+", t)]
     dev = [t for t in tags if re.fullmatch(r"v\d+\.\d+\.\d+-dev\.\d+", t)]
     return stable[:1] + dev[:1]

@@ -119,16 +119,26 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      # On a push (also when release.yml calls this workflow, where the
+      # event is the caller's) the base is the commit main was at before
+      # the push, so every commit of a multi-commit push is covered. A new
+      # branch or tag has no such commit (all zeros), and a force push may
+      # name one that is not in the clone: then the previous commit.
       - name: Migrations are append-only
         env:
           BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
         run: |
           python3 scripts/ci/check_migrations.py --self-test
           if [ -n "$BASE_REF" ]; then
-            python3 scripts/ci/check_migrations.py --base "origin/$BASE_REF" --release-tags
+            base="origin/$BASE_REF"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+              && git rev-parse --verify --quiet "$BEFORE^{commit}" >/dev/null; then
+            base="$BEFORE"
           else
-            python3 scripts/ci/check_migrations.py --base HEAD^ --release-tags
+            base="HEAD^"
           fi
+          python3 scripts/ci/check_migrations.py --base "$base" --release-tags
 
   # Licenses, advisories, banned crates and sources (deny.toml), cargo
   # audit over both lockfiles, npm audit (high and critical) over the three
