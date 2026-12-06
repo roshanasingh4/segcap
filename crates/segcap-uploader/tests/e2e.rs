@@ -2934,7 +2934,16 @@ async fn a_segment_without_a_seal_record_that_the_server_holds_is_not_called_a_m
 /// uploader is stopped and started again before the grace period is
 /// over. The hold is timed in the journal across both, and when it has
 /// lasted the grace period the loss stands and the server is told.
-#[tokio::test]
+///
+/// The hold counts the time the file was looked for, each look adding
+/// at most three relooks (here 3 x 100 ms) since the one before, so a
+/// stalled runner makes it slower on the clock, never faster. What is
+/// checked is therefore the hold in the journal, not the clock: it never
+/// goes back after the restart, the tombstone is not sent before it has
+/// reached the grace period, and it is sent before the hold could have
+/// gone on much past it (which a hold started over by the restart
+/// would). The clock only gives the lower bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tombstone_is_not_held_for_ever_by_a_file_that_keeps_changing_or_a_restart() {
     let Some(srv) = TestServer::start().await else {
         return;
@@ -2946,12 +2955,15 @@ async fn a_tombstone_is_not_held_for_ever_by_a_file_that_keeps_changing_or_a_res
     let path = fx.path(0);
     let half = data[..data.len() / 2].to_vec();
     std::fs::write(&path, &half).unwrap();
+    // On a thread of its own: its blocking writes never hold up the
+    // uploader's runtime.
+    let touching = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let toucher = {
-        let (path, half) = (path.clone(), half.clone());
-        tokio::spawn(async move {
+        let (path, half, touching) = (path.clone(), half.clone(), touching.clone());
+        std::thread::spawn(move || {
             let mut n = 0u8;
-            loop {
-                tokio::time::sleep(Duration::from_millis(40)).await;
+            while touching.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(40));
                 n = n.wrapping_add(1);
                 // Another size and another modification time each time.
                 let mut bytes = half.clone();
@@ -2961,6 +2973,10 @@ async fn a_tombstone_is_not_held_for_ever_by_a_file_that_keeps_changing_or_a_res
         })
     };
     let grace = Duration::from_secs(3);
+    let grace_ms = grace.as_millis() as i64;
+    // The most one look adds to the hold: three relooks of 100 ms (see
+    // `start_uploader_with`).
+    let look_gap_ms = 300;
     let held = || {
         fx.journal
             .absence(fx.session, 0)
@@ -2980,7 +2996,10 @@ async fn a_tombstone_is_not_held_for_ever_by_a_file_that_keeps_changing_or_a_res
     stop.cancel();
     task.await.unwrap().unwrap();
     let before = held();
-    assert!(before < 2500, "the test was too slow: {before} ms");
+    assert!(
+        before < grace_ms - 2 * look_gap_ms,
+        "the test was too slow: {before} ms"
+    );
     assert_eq!(fx.journal.unsent_events().unwrap().len(), 1);
     assert!(!lost_on_server().await, "the tombstone was sent too early");
 
@@ -2988,18 +3007,45 @@ async fn a_tombstone_is_not_held_for_ever_by_a_file_that_keeps_changing_or_a_res
     let (stop, task, _handle) = start_uploader_with(&srv, &token, &fx.journal, |cfg| {
         cfg.absence_grace = grace;
     });
-    wait_for_async("the tombstone on the server", lost_on_server).await;
-    let took = unix_ms() - restarted;
-    // The hold went on from where the first run left it: it did not
-    // take a whole grace period more.
-    assert!(held() >= before, "the hold was started over");
+    // The hold is read before the server is asked: a hold that was over
+    // when read was over when the server answered, and the tombstone
+    // leaves on the pass after the look that ended the hold, with no
+    // look in between.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let took = loop {
+        let now_held = held();
+        // The hold went on from where the first run left it.
+        assert!(
+            now_held >= before,
+            "the hold was started over: {now_held} ms after {before} ms"
+        );
+        if lost_on_server().await {
+            assert!(
+                held() >= grace_ms,
+                "the tombstone left before the hold was over: {} ms",
+                held()
+            );
+            break unix_ms() - restarted;
+        }
+        assert!(
+            now_held < grace_ms + 2 * look_gap_ms,
+            "the hold went on to {now_held} ms without the tombstone being sent"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tombstone never left"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    // Never sooner than what was left of the hold, less the one gap the
+    // first look after the restart may count.
     assert!(
-        took < grace.as_millis() as i64,
-        "the tombstone left {took} ms after the restart: the hold was started over"
+        took >= grace_ms - before - look_gap_ms,
+        "the tombstone left {took} ms after the restart, with {before} ms held before"
     );
     assert_eq!(fx.state(0), SegmentState::Lost);
-    toucher.abort();
-    let _ = toucher.await;
+    touching.store(false, std::sync::atomic::Ordering::SeqCst);
+    toucher.join().unwrap();
     assert!(path.exists(), "the file was deleted");
     stop.cancel();
     task.await.unwrap().unwrap();
