@@ -1462,7 +1462,11 @@ def scenario_network_cut(stack: Stack) -> None:
     uploader = stack.start_uploader(proxy.url, max_concurrent=1)
     if stack.args.recorder == "rec" and WINDOWS:
         stack.start_window(300)
-    rec = stack.start_recorder(84)
+    # Long enough for the slowest drain the limits allow, and then four
+    # segments of 4 s sealed while the uploader is stopped.
+    rec_secs = 60 + stack.args.max_drain_secs
+    rec = stack.start_recorder(rec_secs)
+    rec_ends = time.monotonic() + rec_secs
     session = rec.session_id()
     monitor = Monitor([direct], session)
     wait_until(lambda: (view.try_watermark(session) or {}).get("final_through", 0) >= 2, 90, "two segments to be final")
@@ -1496,12 +1500,19 @@ def scenario_network_cut(stack: Stack) -> None:
     # slot, segments sealed meanwhile may come in between, never an older
     # one before a newer one of the backlog).
     wait_until(lambda: (view.try_watermark(session) or {}).get("final_through", 0) >= len(backlog_at_restore),
-               stack.args.max_drain_secs + 30, "the backlog of the cut to be final")
+               stack.args.max_drain_secs + 5, "the backlog of the cut to be final")
+    check(rec_ends - time.monotonic() >= 4 * 4 + 8,
+          f"only {rec_ends - time.monotonic():.0f} s of the recording are left after the drain, "
+          "too few to seal four segments with the uploader stopped")
     stack.stop_uploader(uploader)
-    stopped_with = len(rec.sealed())
-    wait_until(lambda: len(rec.sealed()) >= stopped_with + 4, 60, "four segments sealed while the uploader is stopped")
+    # What the server holds once the uploader is gone; a segment sealed
+    # just before the stop may not have made it, and is held like the
+    # ones sealed after.
+    on_server = {r["index"] for r in view.segments(session) if r["state"] in ("uploaded", "verified")}
+    waiting = lambda: sorted(i for i in rec.sealed() if i not in on_server)
+    wait_until(lambda: len(waiting()) >= 4, 60, "four segments sealed that the stopped uploader holds back")
     check(rec.proc.running(), "the recording ended before the uploader came back")
-    held = sorted(i for i in rec.sealed() if i >= stopped_with)
+    held = waiting()
     uploader = stack.start_uploader(proxy.url, max_concurrent=1)
     log(f"uploader started again with segments {held} waiting")
     rec.finish(120)
