@@ -1264,6 +1264,10 @@ impl ActiveRecorder for HookedRecorder {
         (self.hooks.stop)();
         self.inner.stop()
     }
+    fn stop_because(self: Box<Self>, reason: StopReason) -> anyhow::Result<StopOutcome> {
+        (self.hooks.stop)();
+        self.inner.stop_because(reason)
+    }
 }
 
 /// A hook that blocks each call until the test lets one through.

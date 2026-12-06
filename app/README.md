@@ -244,9 +244,11 @@ the config folder, written when it changes:
 
 The record also says when the recording was last known to be meant to
 run (`confirmed_at`: written when it starts and about once an hour while
-it runs), and which session was recording (`last_session`: its id when
-it goes live, and its stop reason once the app sealed it). An intent older than seven days is not resumed, and a record
-without that time counts as old.
+it runs), and which session was recording (`last_session`: its id and
+data folder when it goes live, also when a restart that was starting is
+sealed at once, and its stop reason once the app sealed it). An intent
+older than seven days is not resumed, and a record without that time
+counts as old.
 
 At launch (`Engine::resume_on_launch`, once): no intent, nothing starts,
 and that includes the first run. An intent without consent starts nothing
@@ -257,12 +259,14 @@ event. It also logs a `session_continues` event naming the session that
 was recording, with that session's stop reason (`session_end` after a
 restart or shutdown of Windows, `app_update` after an update) or
 `interrupted` when the app ended without sealing it, the same link a
-restart after sleep writes. If three launches within ten minutes each resumed, the fourth
-does not and says why: a resume that ends the app is not repeated without
-end. A resume onto a full disk is held like any recording the disk holds
-back. A resume that fails is shown as an error; the intent stands (the
-app failed, the user did not stop), so the next launch tries again,
-within the two limits above. Stop or Quit ends it.
+restart after sleep writes. A session that recorded into another data
+folder is not linked: that folder's journal does not hold it. If three
+launches within ten minutes each resumed, the fourth does not and says
+why: a resume that ends the app is not repeated without end. A resume
+onto a full disk is held like any recording the disk holds back. A
+resume that fails is shown as an error; the intent stands (the app
+failed, the user did not stop), so the next launch tries again, within
+the two limits above. Stop or Quit ends it.
 
 ### Sign-out, restart and shutdown (`engine/src/session_end.rs`, `host/session_end.rs`)
 

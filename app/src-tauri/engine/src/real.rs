@@ -1727,10 +1727,18 @@ impl Inner {
         active.set_redaction_rules(&rules);
         active.set_input_logging(logging);
         // The session a launch would continue if this process ended now.
-        self.intent.session_live(view.id);
+        self.session_live(view.id);
         rec.view = Some(view);
         rec.active = Some(active);
         rec.state = RecorderState::Recording;
+    }
+
+    /// Session `id` records: what a launch that resumes continues
+    /// (`intent`).
+    fn session_live(&self, id: SessionId) {
+        if let Some(core) = self.core.as_ref() {
+            self.intent.session_live(id, &core.data_dir);
+        }
     }
 
     /// A start by the user.
@@ -1854,6 +1862,8 @@ impl Inner {
             let shown = {
                 let mut rec = lock(&self.rec);
                 let cancelled = rec.pending.take().is_none();
+                // Who cancelled this attempt is of no use to the next.
+                rec.cancelled_by = None;
                 rec.state = RecorderState::Idle;
                 if !cancelled {
                     rec.last_error = Some(message.clone());
@@ -1914,9 +1924,14 @@ impl Inner {
                 if rec.pending.take().is_none() {
                     // Stopped by the user (or a seal for them) while this
                     // was starting.
+                    let id = view.id;
                     rec.view = Some(view);
                     let by = rec.cancelled_by.take().unwrap_or(StoppedBy::User);
                     drop(rec);
+                    // It recorded, if only for a moment: a launch that
+                    // resumes continues this session, and the seal below
+                    // records why it ended.
+                    self.session_live(id);
                     self.finish_stop(active, guard, by);
                     return;
                 }
@@ -2154,6 +2169,7 @@ impl Inner {
                             Err(_) => Due::No,
                             Ok(permit) => {
                                 hold.in_flight = true;
+                                rec.cancelled_by = None;
                                 Due::Go(permit)
                             }
                         }
@@ -2182,6 +2198,7 @@ impl Inner {
             let shown = {
                 let mut rec = lock(&self.rec);
                 let cancelled = rec.disk_hold.take().is_none();
+                rec.cancelled_by = None;
                 rec.state = RecorderState::Idle;
                 if !cancelled {
                     rec.last_error = Some(message.clone());
@@ -2230,9 +2247,12 @@ impl Inner {
                 if rec.disk_hold.take().is_none() {
                     // Stopped by the user (or a seal for them) while this
                     // was starting.
+                    let id = view.id;
                     rec.view = Some(view);
                     let by = rec.cancelled_by.take().unwrap_or(StoppedBy::User);
                     drop(rec);
+                    // As for a restart: what a launch continues.
+                    self.session_live(id);
                     self.finish_stop(active, guard, by);
                     return;
                 }
@@ -2359,6 +2379,9 @@ impl Inner {
                             Ok(permit) => {
                                 p.charged();
                                 p.in_flight = true;
+                                // Only a stop during this attempt says
+                                // who cancelled it.
+                                rec.cancelled_by = None;
                                 Due::Go(permit)
                             }
                         }
@@ -3245,7 +3268,10 @@ impl Engine for RealEngine {
             LaunchDecision::Stay(_) => Ok(false),
             LaunchDecision::Resume => match inner.start_idle(Some(Resumed {
                 notice: RESUMED_ON_LAUNCH,
-                continues: inner.intent.continues(),
+                continues: inner
+                    .core
+                    .as_ref()
+                    .and_then(|core| inner.intent.continues(&core.data_dir)),
             })) {
                 Ok(()) => Ok(true),
                 // The user got there first.

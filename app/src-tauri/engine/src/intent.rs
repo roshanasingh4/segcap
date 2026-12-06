@@ -122,6 +122,12 @@ pub struct IntentRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastSession {
     pub id: SessionId,
+    /// The data folder it recorded into. A launch that records into
+    /// another folder does not continue it: that folder's journal does
+    /// not hold it. `None` in a record that does not say, which links
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<PathBuf>,
     /// Its stop reason once it was sealed (`session_end` when Windows
     /// ended the session, `app_update` before an update was installed).
     /// `None` while it records, so also when the app ended without
@@ -437,12 +443,16 @@ impl Intent {
         self.set(&mut state, next);
     }
 
-    /// Session `id` records now: a launch that resumes after this process
-    /// ends continues it.
-    pub fn session_live(&self, id: SessionId) {
+    /// Session `id` records now, into the data folder `data_dir`: a
+    /// launch that resumes after this process ends continues it.
+    pub fn session_live(&self, id: SessionId, data_dir: &Path) {
         let mut state = self.state();
         let next = IntentRecord {
-            last_session: Some(LastSession { id, ended: None }),
+            last_session: Some(LastSession {
+                id,
+                data_dir: Some(data_dir.to_path_buf()),
+                ended: None,
+            }),
             ..state.record.clone()
         };
         self.set(&mut state, next);
@@ -459,29 +469,36 @@ impl Intent {
         }
         let next = IntentRecord {
             last_session: Some(LastSession {
-                id,
                 ended: Some(reason.into()),
+                ..last.clone()
             }),
             ..state.record.clone()
         };
         self.set(&mut state, next);
     }
 
-    /// What a session that resumes the intent continues: the session that
-    /// recorded last and the reason it ended ([`INTERRUPTED`] when the app
-    /// ended without sealing it). `None` without an intent, or when the
-    /// record does not name one (written by a version that did not).
-    pub fn continues(&self) -> Option<(SessionId, String)> {
+    /// What a session that resumes the intent into the data folder
+    /// `data_dir` continues: the session that recorded last and the
+    /// reason it ended ([`INTERRUPTED`] when the app ended without sealing
+    /// it). `None` without an intent, when the record does not name one
+    /// (written by a version that did not), or when that session recorded
+    /// into another data folder.
+    pub fn continues(&self, data_dir: &Path) -> Option<(SessionId, String)> {
         let state = self.state();
         if !state.record.recording {
             return None;
         }
-        state.record.last_session.as_ref().map(|last| {
-            (
-                last.id,
-                last.ended.clone().unwrap_or_else(|| INTERRUPTED.into()),
-            )
-        })
+        state
+            .record
+            .last_session
+            .as_ref()
+            .filter(|last| last.data_dir.as_deref() == Some(data_dir))
+            .map(|last| {
+                (
+                    last.id,
+                    last.ended.clone().unwrap_or_else(|| INTERRUPTED.into()),
+                )
+            })
     }
 
     /// A resume did not get a recording going: the one at launch, or
@@ -609,8 +626,9 @@ mod tests {
     fn a_resumed_launch_knows_the_session_it_continues_and_why_it_ended() {
         let dir = tempfile::tempdir().unwrap();
         let first = SessionId::new();
+        let data = dir.path().join("data");
         let intent = Intent::load(dir.path());
-        intent.session_live(first);
+        intent.session_live(first, &data);
         intent.started(NOW);
         // Windows restarts: the seal records why the session ended.
         intent.hold(NOW + 10, true);
@@ -619,21 +637,24 @@ mod tests {
         intent.session_ended(SessionId::new(), "requested");
         let launch = Intent::load(dir.path());
         assert_eq!(launch.at_launch(true, NOW + 60), LaunchDecision::Resume);
-        assert_eq!(launch.continues(), Some((first, "session_end".into())));
+        assert_eq!(launch.continues(&data), Some((first, "session_end".into())));
 
         // That session records and the power fails: never sealed.
         let second = SessionId::new();
-        launch.session_live(second);
+        launch.session_live(second, &data);
         launch.started(NOW + 61);
         let launch = Intent::load(dir.path());
         assert_eq!(launch.at_launch(true, NOW + 120), LaunchDecision::Resume);
-        assert_eq!(launch.continues(), Some((second, INTERRUPTED.into())));
+        assert_eq!(launch.continues(&data), Some((second, INTERRUPTED.into())));
+        // A launch that records into another data folder continues
+        // nothing: the session is not in that folder's journal.
+        assert_eq!(launch.continues(&dir.path().join("elsewhere")), None);
 
         // Without an intent there is nothing to continue, and a stop by
         // the user forgets the session.
         launch.cleared();
-        assert_eq!(launch.continues(), None);
-        assert_eq!(Intent::load(dir.path()).continues(), None);
+        assert_eq!(launch.continues(&data), None);
+        assert_eq!(Intent::load(dir.path()).continues(&data), None);
         // A record from before the field existed resumes without a link.
         std::fs::write(
             dir.path().join(INTENT_FILE),
@@ -642,7 +663,7 @@ mod tests {
         .unwrap();
         let old = Intent::load(dir.path());
         assert_eq!(old.at_launch(true, NOW + 5), LaunchDecision::Resume);
-        assert_eq!(old.continues(), None);
+        assert_eq!(old.continues(&data), None);
     }
 
     #[test]

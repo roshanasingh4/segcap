@@ -1105,6 +1105,84 @@ fn the_session_after_a_crash_continues_the_one_it_cut_off() {
 }
 
 #[test]
+fn a_restart_sealed_while_it_was_starting_is_what_the_next_launch_continues() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let (slow, start) = Gate::new();
+    let e = h.hooked_engine(Hooks {
+        start,
+        ..Hooks::default()
+    });
+    let starter = {
+        let e = e.clone();
+        thread::spawn(move || e.start_recording())
+    };
+    slow.wait_entered();
+    slow.open();
+    starter.join().unwrap().unwrap();
+    let first = h.session().id;
+
+    // The display is lost and the restart begins; starting the recorder
+    // takes longer than the seal for an update waits.
+    h.session()
+        .fail_with(StopReason::DeviceLost, "the graphics device was reset");
+    wait_state(&e, RecorderState::Resuming);
+    h.fake.awake_for(2);
+    wait_for("the restart to begin", || {
+        slow.entered.load(Ordering::SeqCst) == 2
+    });
+    h.gate.begin_install().unwrap();
+    let sealed = seal_before_install(&e, Duration::from_millis(300));
+    assert!(!sealed.idle);
+    // The restart gets its recorder after all: the new session is sealed
+    // at once, for the update.
+    slow.open();
+    wait_state(&e, RecorderState::Idle);
+    let second = h.session();
+    assert_ne!(second.id, first);
+    assert_eq!(*second.asked.lock().unwrap(), Some(StopReason::AppUpdate));
+    assert_eq!(
+        continues(&e, second.id),
+        (first.to_string(), "device_lost".to_owned())
+    );
+    assert!(lock(&e.inner.rec).cancelled_by.is_none());
+
+    // After the update the launch continues the session that was sealed
+    // for it, not the one the display loss ended.
+    let e = h.relaunch(Arc::into_inner(e).unwrap());
+    assert!(matches!(e.resume_on_launch(), Ok(true)));
+    let third = h.session().id;
+    assert_ne!(third, second.id);
+    assert_eq!(
+        continues(&e, third),
+        (second.id.to_string(), "app_update".to_owned())
+    );
+}
+
+#[test]
+fn a_launch_into_another_data_folder_continues_nothing() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    let first = h.session().id;
+    // The power fails, and the next launch records into another folder.
+    let other = h.data_dir().with_file_name("other-data");
+    h.write_settings(|s| {
+        s.data_dir = other.to_string_lossy().into_owned();
+        s.startup.resume_recording = true;
+    });
+    let e = h.relaunch(e);
+    assert!(matches!(e.resume_on_launch(), Ok(true)));
+    let second = h.session().id;
+    assert_ne!(second, first);
+    let core = e.inner.core.as_ref().unwrap();
+    assert_ne!(core.data_dir, h.data_dir());
+    // The session before is not in this folder's journal: no link to it.
+    assert!(session_events(&core.reads, second, "session_continues").is_empty());
+}
+
+#[test]
 fn a_launch_after_a_stop_by_the_user_continues_nothing() {
     let mut h = Harness::new();
     h.consent_to_resume();
