@@ -544,3 +544,50 @@ jobs:
         working-directory: app/src-tauri
         run: cargo test --locked -p segcap-app-engine
 
+  # The tray app as a user drives it (scripts/ci-tray.ps1): a debug build
+  # of the real app (real engine, real recorder), started on the runner's
+  # desktop and driven through its notification area icon (found with UI
+  # Automation), its menu (read with the Win32 menu calls, since UI
+  # Automation shows it empty) and its window, with synthetic mouse and
+  # key input. Checked on disk after every step: the journal, the segment
+  # files and settings.json. Covers start, Stop, the pause shortcut,
+  # Show, the window closed while recording, a second instance and Quit
+  # while recording; the list is in app/README.md ("Covered by CI").
+  tray-windows:
+    name: tray app (windows, UI Automation)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: tray
+          workspaces: |
+            app/src-tauri
+            .
+      # A debug build with the UI embedded (as `tauri build` does it), no
+      # installer.
+      - name: Build the app
+        working-directory: app
+        run: npm ci && npx tauri build --debug --no-bundle --ci -- --locked
+      - name: Build segcap-sim
+        run: cargo build --release -p segcap-core --bin segcap-sim
+      - name: Drive the tray
+        timeout-minutes: 15
+        shell: powershell
+        run: scripts/ci-tray.ps1 -Fresh -Out "$env:RUNNER_TEMP\segcap-tray"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: tray-windows
+          path: ${{ runner.temp }}/segcap-tray
+          retention-days: 14
