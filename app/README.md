@@ -725,7 +725,8 @@ After every step it checks the journal, the segment files and
 - "Quit segcap" while recording exits with code 0, the journal says
   stopped with every segment sealed, crash recovery finds nothing to
   repair, and the tray icon goes away; after a second launch and a
-  recording, a second Quit does the same.
+  recording, a second Quit exits with code 0 and every session is
+  stopped and sealed.
 
 The `audio-windows` job (`scripts/ci-audio.ps1`) installs a virtual
 audio device (Scream) on the runner, which has none, and records with
