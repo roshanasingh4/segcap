@@ -25,6 +25,28 @@ test("a pasted path becomes a rule for its file name", () => {
   }
   assert.deepEqual(parseRule("C:\\Apps\\msedge.exe: [InPrivate]"), { exe: "msedge.exe", title: "[InPrivate]" });
   assert.deepEqual(parseRule('"C:\\Apps\\msedge.exe":a: b'), { exe: "msedge.exe", title: "a: b" });
+  // In single quotes, as a shell writes a path, and as a file URL, as a browser does.
+  for (const line of [
+    "'C:\\Program Files\\1Password\\app\\8\\1Password.exe'",
+    "'1Password.exe'",
+    "file:///C:/Program%20Files/1Password/app/8/1Password.exe",
+    "FILE:///C:/Program Files/1Password/app/8/1Password.exe",
+    "file://server/share/tools/1Password.exe",
+    "file:/C:/1Password.exe",
+    '"file:///C:/Program%20Files/1Password/app/8/1Password.exe"',
+  ]) {
+    assert.deepEqual(parseRule(line), { exe: "1Password.exe" }, line);
+  }
+  assert.deepEqual(parseRule("file:///C:/Apps/My%20App/my%20app%C3%A9.exe: Private"), { exe: "my app\u00e9.exe", title: "Private" });
+  assert.deepEqual(parseRule("'C:\\Apps\\msedge.exe': [InPrivate]"), { exe: "msedge.exe", title: "[InPrivate]" });
+  // A percent sign that is not an escape stays.
+  assert.deepEqual(parseRule("file:///C:/x/100%.exe"), { exe: "100%.exe" });
+  assert.deepEqual(parseRule("file:///C:/x/a%FFb.exe"), { exe: "a%FFb.exe" });
+  // A program that is called "file" is still a program.
+  assert.deepEqual(parseRule("file: notes"), { exe: "file", title: "notes" });
+  // What no file name contains is kept as written, and the engine refuses the rule with a message.
+  assert.deepEqual(parseRule("a?.exe"), { exe: "a?.exe" });
+  assert.deepEqual(parseRule("<app>.exe"), { exe: "<app>.exe" });
   // A path that names no file gives an empty name, which the engine refuses.
   assert.deepEqual(parseRule("C:\\Program Files\\App\\"), { exe: "" });
 });

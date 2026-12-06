@@ -4,35 +4,73 @@
  */
 import type { AppRule, RedactionReason } from "./types";
 
-const isSeparator = (c: string | undefined) => c === "\\" || c === "/";
-
 /** What follows the last path separator; the text itself when it has none. */
 function fileName(path: string): string {
   return path.slice(Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/")) + 1).trim();
 }
 
+const isQuote = (c: string | undefined) => c === '"' || c === "'";
+
+/** What follows `file:` and its slashes when `text` is a file URL, otherwise null. */
+function fileUrl(text: string): string | null {
+  return /^file:\//i.test(text) ? text.slice(5).replace(/^\/+/, "") : null;
+}
+
+/** `%20` and the like put back, as in a URL. Left as it is when that does not give text. */
+function percentDecoded(text: string): string {
+  const bytes: number[] = [];
+  const raw = new TextEncoder().encode(text);
+  for (let i = 0; i < raw.length; i++) {
+    const hex = raw[i] === 0x25 && i + 2 < raw.length ? String.fromCharCode(raw[i + 1], raw[i + 2]) : "";
+    if (/^[0-9a-f]{2}$/i.test(hex)) {
+      bytes.push(parseInt(hex, 16));
+      i += 2;
+    } else {
+      bytes.push(raw[i]);
+    }
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
+  } catch {
+    return text;
+  }
+}
+
+/** The file name a rule is about, from a file name, a path or a file URL, possibly still in quotes. */
+function programName(written: string): string {
+  let program = written.trim();
+  if (isQuote(program[0])) {
+    const q = program[0];
+    program = (program.endsWith(q) && program.length > 1 ? program.slice(1, -1) : program.slice(1)).trim();
+  }
+  const url = fileUrl(program);
+  return url === null ? fileName(program) : percentDecoded(fileName(url)).trim();
+}
+
 /**
  * One rule from one line: `program.exe`, or `program.exe: text in the window title`.
- * A pasted path, quoted or not, is reduced to its file name; the colon after a
- * drive letter is part of the path. Mirrors AppRule::parse in segcap-core.
+ * A pasted path is reduced to its file name: in double quotes (Explorer's "Copy as
+ * path"), in single quotes (a shell) or as a file URL (a browser). The colon after a
+ * drive letter or after `file` is part of the path. Mirrors AppRule::parse in segcap-core.
  */
 export function parseRule(text: string): AppRule {
   const line = text.trim();
   let program: string;
   let title: string;
-  if (line.startsWith('"')) {
-    // "Copy as path" puts the path in double quotes.
-    const end = line.indexOf('"', 1);
+  if (isQuote(line[0])) {
+    const end = line.indexOf(line[0], 1);
     program = end < 0 ? line.slice(1) : line.slice(1, end);
     const rest = end < 0 ? "" : line.slice(end + 1).trimStart();
     title = rest.startsWith(":") ? rest.slice(1) : rest;
   } else {
-    const from = /^[a-z]:/i.test(line) && isSeparator(line[2]) ? 2 : 0;
+    const url = fileUrl(line);
+    let from = url === null ? 0 : line.length - url.length;
+    if (/^[a-z]:[\\/]/i.test(line.slice(from))) from += 2;
     const at = line.indexOf(":", from);
     program = at < 0 ? line : line.slice(0, at);
     title = at < 0 ? "" : line.slice(at + 1);
   }
-  const exe = fileName(program.trim());
+  const exe = programName(program);
   title = title.trim();
   return title ? { exe, title } : { exe };
 }
