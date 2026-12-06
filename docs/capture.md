@@ -398,7 +398,7 @@ front:
   starts, looks up the frames that exist, and then looks up every frame
   that the frame host creates or shows (`EVENT_OBJECT_CREATE`,
   `EVENT_OBJECT_SHOW`) as soon as it has its id. The frame is shown some
-  tens of milliseconds before it is in front (30 to 80 ms on the
+  tens of milliseconds before it is in front (30 to 95 ms on the
   runner), and the lookup made then is not held up by the application's
   start. Between frames it reads the manifests of every main package
   registered for this user, the system's own applications included (as
@@ -477,8 +477,9 @@ On the runner, before and after this change:
 
 | Surface | Before | After |
 | --- | --- | --- |
-| Settings, first start | 1,466 ms black | no blackout (named from its package in 20 to 118 ms) |
-| Settings, second start | 400 ms black | no blackout (named in 1 to 20 ms) |
+| Settings, first start | 1,466 ms black | no blackout (named from its package in 20 to 118 ms; once 445 ms, 266 ms black) |
+| Settings, first start, read ahead | (as above) | no blackout (named in 0.2 to 9 ms when in front, from the lookup made when the frame was shown; every manifest read when the recording started, about 40 in 18 ms) |
+| Settings, second start | 400 ms black | no blackout (named in 1 to 20 ms; read ahead: 0.2 to 2.5 ms) |
 | Notification centre | 300 ms black | no blackout (no foreground window for about 220 to 245 ms, the windows on the screen judged in 0.3 to 0.4 ms) |
 | Every other program and surface | no blackout | no blackout |
 | Settings with `SystemSettings.exe` blocked | (not checked) | black from the first frame it was in front: 0 of about 720 frames show Settings (in the control, without the rule, about 75 of 565 do) |
