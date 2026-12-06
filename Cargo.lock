@@ -3020,6 +3020,7 @@ dependencies = [
  "clap",
  "hex",
  "hyper-util",
+ "reqwest",
  "s3s",
  "segcap-core",
  "segcap-server",

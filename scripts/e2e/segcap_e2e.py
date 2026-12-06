@@ -559,7 +559,7 @@ class Stack:
         (self.faults / name).write_text(str(times))
 
     def start_server(self, port: int | None = None, dashboard: Path | None = None,
-                     db_url: str | None = None) -> int:
+                     db_url: str | None = None, extra_env: dict | None = None) -> int:
         port = port or free_port()
         env = {
             "DATABASE_URL": db_url or self.db_url,
@@ -580,6 +580,7 @@ class Stack:
         }
         if dashboard:
             env["SEGCAP_DASHBOARD_DIR"] = str(dashboard)
+        env.update(extra_env or {})
         proc = self.spawn(f"server-{port}", [self.exe("segcap-server")], env)
         self.servers[port] = proc
 
@@ -1197,7 +1198,11 @@ def one_complete_per_object(stack: Stack, sessions: list[str]) -> None:
         check(not twice, f"segment objects uploaded more than once: {twice}")
 
 
+_reported = [False]
+
+
 def report(title: str, facts: dict) -> None:
+    _reported[0] = True
     summary(f"| {title} | " + ", ".join(f"{k} {v}" for k, v in facts.items()) + " |")
 
 
@@ -1681,13 +1686,16 @@ def scenario_load(stack: Stack) -> None:
     a = stack.args
     stack.prepare_source()
     stack.start_store()
-    ports = [stack.start_server(), stack.start_server()]
+    # Devices enrol from addresses of their own, as behind a load
+    # balancer (the server limits enrolment per client address).
+    behind_proxy = {"SEGCAP_TRUSTED_PROXY": "true"}
+    ports = [stack.start_server(extra_env=behind_proxy), stack.start_server(extra_env=behind_proxy)]
     bases = [f"http://127.0.0.1:{p}" for p in ports]
     sampler = Sampler({f"server-{p}": stack.servers[p] for p in ports}, 0.5)
     out = stack.out / "load.json"
     argv = [stack.exe("segcap-e2e"), "load", "--devices", str(a.devices), "--sessions", str(a.sessions),
             "--segments", str(a.segments), "--h264", stack.source[0], "--aac", stack.source[1], "--out", out,
-            "--timeout-secs", "600"]
+            "--timeout-secs", "600", "--forwarded-for"]
     for b in bases:
         argv += ["--server", b]
     load = stack.spawn("load", argv, {"SEGCAP_E2E_ENROLL_KEY": ENROLL_KEY})
@@ -1896,10 +1904,15 @@ def main() -> int:
         t0 = time.monotonic()
         recorder = args.recorder
         stack = None
+        _reported[0] = False
+        row_at = len(_summary_lines)
         try:
             stack = Stack(args, name)
             SCENARIOS[name](stack)
             log(f"=== {name}: ok in {time.monotonic() - t0:.0f} s")
+            if not _reported[0]:
+                # Before the sections the scenario wrote, in the table.
+                _summary_lines.insert(row_at, f"| {name} | ok in {time.monotonic() - t0:.0f} s, details below |")
         except Failure as e:
             failed.append(name)
             log(f"=== {name}: FAILED: {e}")

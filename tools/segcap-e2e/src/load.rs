@@ -40,9 +40,17 @@ pub struct Args {
     #[arg(long)]
     enroll_key: Option<String>,
     /// Simulated devices. The server limits enrolment to a burst of 10
-    /// per client address and instance.
+    /// per client address and instance: more than that needs
+    /// `--forwarded-for`.
     #[arg(long, default_value_t = 8)]
     devices: u32,
+    /// Enrol every device from an address of its own, as devices behind
+    /// a load balancer are: the enrolment request carries
+    /// `X-Forwarded-For: 10.77.x.y`, which the server reads only with
+    /// `SEGCAP_TRUSTED_PROXY=true`. Every other request goes through the
+    /// product's API client unchanged.
+    #[arg(long)]
+    forwarded_for: bool,
     /// Sessions per device, one after the other.
     #[arg(long, default_value_t = 2)]
     sessions: u32,
@@ -165,6 +173,44 @@ fn note(shared: &Shared, kind: &'static str, since: Instant) {
 }
 
 /// Run one request, time it, and turn a failure into an error of the run.
+/// `POST /v1/devices` as `segcap_uploader::enroll` sends it, plus an
+/// `X-Forwarded-For` header naming the device's own address.
+async fn enroll_from(
+    server: &str,
+    enroll_key: &str,
+    name: &str,
+    from: &str,
+) -> anyhow::Result<segcap_uploader::Enrollment> {
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        device_id: String,
+        token: String,
+    }
+    let resp = reqwest::Client::new()
+        .post(format!("{server}/v1/devices"))
+        .bearer_auth(enroll_key)
+        .header("X-Forwarded-For", from)
+        .timeout(Duration::from_secs(30))
+        .json(&json!({"name": name, "os_version": "segcap-e2e load"}))
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!(
+            "server returned {status}: {}",
+            body.chars().take(200).collect::<String>()
+        );
+    }
+    // A success body holds a token: never copied into an error.
+    anyhow::ensure!(status.as_u16() == 201, "expected 201 Created, got {status}");
+    let a: Answer = resp.json().await.context("enrolment answer")?;
+    Ok(segcap_uploader::Enrollment {
+        device_id: a.device_id,
+        token: a.token,
+    })
+}
+
 async fn timed<T, E: std::fmt::Display>(
     shared: &Shared,
     kind: &'static str,
@@ -391,17 +437,29 @@ pub async fn run(a: Args) -> anyhow::Result<bool> {
         let (shared, template, servers) = (shared.clone(), template.clone(), servers.clone());
         let enroll_key = enroll_key.clone();
         let sessions = a.sessions;
+        let forwarded_for = a.forwarded_for;
         tasks.spawn(async move {
             let home = &servers[d as usize % servers.len()];
             let name = format!("load-device-{d}");
-            let Some(e) = timed(
-                &shared,
-                "enroll",
-                &name,
-                enroll(home, &enroll_key, &name, "segcap-e2e load"),
-            )
-            .await
-            else {
+            let enrolled = if forwarded_for {
+                let from = format!("10.77.{}.{}", d / 256, d % 256);
+                timed(
+                    &shared,
+                    "enroll",
+                    &name,
+                    enroll_from(home, &enroll_key, &name, &from),
+                )
+                .await
+            } else {
+                timed(
+                    &shared,
+                    "enroll",
+                    &name,
+                    enroll(home, &enroll_key, &name, "segcap-e2e load"),
+                )
+                .await
+            };
+            let Some(e) = enrolled else {
                 return;
             };
             for s in 0..sessions {

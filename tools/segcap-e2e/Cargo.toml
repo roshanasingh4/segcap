@@ -26,3 +26,5 @@ segcap-server = { path = "../../server", features = ["testing"] }
 s3s = "0.17"
 async-trait = "0.1"
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
+# Plain HTTP to localhost only (enrolment with a forwarded address).
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
