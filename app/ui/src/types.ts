@@ -28,6 +28,36 @@ export interface RecoveryReport {
   recovered_at: string;
 }
 
+/** Why uploads wait although there is a server. Mirrors engine/src/uploads.rs. */
+export type UploadWait = "needs_enrollment";
+
+export interface UploadsStatus {
+  waiting: UploadWait | null;
+  /** The sentence that goes with `waiting`. */
+  message: string | null;
+  /** The server no longer accepts this device: enroll again to upload. */
+  needs_enrollment: boolean;
+  /** Sessions the server refuses for this device; their segments stay on this PC. */
+  refused_sessions: number;
+}
+
+/** Which disk limit holds the recording back. Mirrors engine/src/disk.rs. */
+export type DiskBlock = "disk_low" | "backlog_full";
+
+export interface StorageStatus {
+  /** Free space of the data volume; null when the volume does not say. */
+  free_bytes: number | null;
+  min_free_bytes: number;
+  /** null when there is no limit. */
+  backlog_quota_bytes: number | null;
+  blocked: DiskBlock | null;
+  /** While blocked: what is the matter and what happens next. */
+  message: string | null;
+}
+
+/** Whether the recorder window is left out of recordings ("visible": this Windows cannot). */
+export type SelfCapture = "excluded" | "visible" | "failed" | "unsupported";
+
 export interface Status {
   state: RecorderState;
   session_id: string | null;
@@ -53,6 +83,7 @@ export interface Status {
   verified_segments: number;
   /** Why uploads are not getting through right now. */
   upload_error: string | null;
+  uploads: UploadsStatus;
   /** Backlog segments with a file that is not in the data folder; they wait for it. */
   waiting_for_files_segments: number;
   /** Segments uploaded without their input events: the events file was gone. */
@@ -72,11 +103,13 @@ export interface Status {
   device_name: string;
   /** Set while a data folder or server change waits for a restart: where and for whom recording continues. */
   restart_required: string | null;
+  storage: StorageStatus;
   recovery: RecoveryReport | null;
   /** The simulated engine is running: nothing is captured or uploaded. */
   simulated: boolean;
   /** The pause shortcut is registered with the OS and works from any app. */
   hotkey_registered: boolean;
+  self_capture: SelfCapture;
 }
 
 /**
@@ -103,6 +136,20 @@ export interface RedactionRules {
 export type EncoderPreference = "auto" | "hardware" | "software";
 export type CaptureMethod = "auto" | "graphics_capture" | "desktop_duplication";
 
+export interface StorageSettings {
+  /** Recording is held while the data volume has less than this free. 1 to 1024. */
+  min_free_gb: number;
+  /** Recording is held while more than this waits to upload. 0 is no limit. */
+  backlog_quota_gb: number;
+}
+
+export interface StartupSettings {
+  /** Start with Windows, in the tray. */
+  autostart: boolean;
+  /** Consent: start recording again at launch if a recording was cut off. */
+  resume_recording: boolean;
+}
+
 export interface Settings {
   server_url: string;
   fps: number;
@@ -113,6 +160,8 @@ export interface Settings {
   capture_method: CaptureMethod;
   audio: boolean;
   data_dir: string;
+  storage: StorageSettings;
+  startup: StartupSettings;
   input_logging: boolean;
   record_window_titles: boolean;
   pause_hotkey: string;

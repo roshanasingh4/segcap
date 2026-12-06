@@ -1,6 +1,7 @@
 import { h, replace } from "../dom";
 import { bytes, plural, rate, timecode } from "../format";
 import type { App, View } from "../main";
+import { resumingLine, selfCaptureNote, uploadsNote } from "../notes";
 import { isBusy, transportCommand, transportNotice } from "../transport";
 import { inputLoggingLine } from "../redaction";
 import type { RedactionReason, SegmentState, Status } from "../types";
@@ -77,7 +78,9 @@ export function recorderView(app: App): View {
   const notes = h("p", { class: "priv-warn", hidden: true });
   // What is being left out of the recording right now.
   const redacting = h("p", { class: "priv-warn redacting", role: "status", hidden: true });
-  const transport = h("section", { class: "unit transport", "aria-label": "Recording" }, recKey, h("div", { class: "readout" }, tc, tcLive, sub, redacting, notes));
+  // Said only when this window can end up in the recording.
+  const selfNote = h("p", { class: "priv-warn", hidden: true });
+  const transport = h("section", { class: "unit transport", "aria-label": "Recording" }, recKey, h("div", { class: "readout" }, tc, tcLive, sub, redacting, notes, selfNote));
 
   /* Overhead */
   const cpu = meter("CPU");
@@ -100,6 +103,8 @@ export function recorderView(app: App): View {
   const backlog = h("span", { class: "num" });
   const upRate = h("span", { class: "num" });
   const upError = h("p", { class: "priv-warn", hidden: true });
+  // Why uploads wait, when it is something the user can act on.
+  const upNote = h("p", { class: "priv-warn", hidden: true });
   // Segments whose files are not where they were sealed. Each row shows
   // only while there is something to say.
   const fileRow = (label: string) => {
@@ -128,6 +133,7 @@ export function recorderView(app: App): View {
     h("div", { class: "unit-head" }, h("h2", { class: "unit-title" }, "Segments"), segTitle),
     strip,
     h("dl", { class: "pairs" }, backlogLabel, h("dd", null, backlog, upRate), waiting.dt, waiting.dd, noEvents.dt, noEvents.dd, keptFiles.dt, keptFiles.dd),
+    upNote,
     upError,
   );
 
@@ -273,7 +279,7 @@ export function recorderView(app: App): View {
     sub.textContent = recording
       ? `Writing segment ${s.current_segment ?? 0}. Closing this window keeps recording in the tray.`
       : resuming
-        ? `${s.resuming ?? "Restarting the recording"}. Everything recorded so far is saved; a new session starts on its own. Press Stop to leave it stopped.`
+        ? resumingLine(s)
         : s.state === "stopping"
         ? "Saving the last segment."
         : s.last_error || s.restart_required
@@ -290,6 +296,9 @@ export function recorderView(app: App): View {
     redacting.hidden = !leftOut;
     // Only on a change: a status arrives twice a second.
     if (redacting.textContent !== leftOut) redacting.textContent = leftOut;
+    const self = selfCaptureNote(s);
+    selfNote.hidden = !self;
+    selfNote.textContent = self ?? "";
 
     cpu.set(s.cpu_percent);
     gpu.set(s.gpu_percent);
@@ -328,6 +337,9 @@ export function recorderView(app: App): View {
       s.lost_files_kept,
       `${one(s.lost_files_kept, "lost segment has its file", "lost segments have their files")} back. Kept on this PC, not uploaded.`,
     );
+    const note = uploadsNote(s);
+    upNote.hidden = !note;
+    if (note) replace(upNote, `${note.text} `, note.enroll ? h("button", { class: "link", type: "button", onclick: () => app.go("enroll") }, "Enroll again") : null);
     upError.hidden = !(s.enrolled && s.upload_error);
     if (s.enrolled && s.upload_error) upError.textContent = `Uploads are not getting through and will be retried: ${s.upload_error}`;
 

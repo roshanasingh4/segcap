@@ -31,6 +31,8 @@ export class PreviewBackend implements Backend {
     capture_method: "auto",
     audio: true,
     data_dir: "C:\\Users\\editor\\AppData\\Local\\segcap-data",
+    storage: { min_free_gb: 5, backlog_quota_gb: 50 },
+    startup: { autostart: false, resume_recording: false },
     input_logging: true,
     record_window_titles: true,
     pause_hotkey: "Ctrl+Shift+F9",
@@ -218,6 +220,7 @@ export class PreviewBackend implements Backend {
       uploaded_bytes: 0,
       verified_segments: 0,
       upload_error: null,
+      uploads: { waiting: null, message: null, needs_enrollment: false, refused_sessions: 0 },
       waiting_for_files_segments: this.files ? 2 : 0,
       events_lost_segments: this.files ? 3 : 0,
       events_files_returned: this.files ? 1 : 0,
@@ -228,9 +231,17 @@ export class PreviewBackend implements Backend {
       enrolled: this.enrolled,
       device_name: this.enrolled ? "EDIT-BAY-04" : "",
       restart_required: null,
+      storage: {
+        free_bytes: 412 * 2 ** 30,
+        min_free_bytes: this.settings.storage.min_free_gb * 2 ** 30,
+        backlog_quota_bytes: this.settings.storage.backlog_quota_gb ? this.settings.storage.backlog_quota_gb * 2 ** 30 : null,
+        blocked: null,
+        message: null,
+      },
       recovery: this.recovery,
       simulated: true,
       hotkey_registered: this.hotkeyOk,
+      self_capture: "excluded",
     };
   }
 
@@ -277,6 +288,8 @@ export class PreviewBackend implements Backend {
         if (![15, 24, 30, 60].includes(s.fps)) throw { code: "invalid", message: "Frame rate must be 15, 24, 30 or 60 fps." };
         if (!s.data_dir.trim()) throw { code: "invalid", message: "Choose a data folder for segments and the journal." };
         if (!/^([a-z]:\\|\\\\|\/)/i.test(s.data_dir.trim())) throw { code: "invalid", message: "Enter the data folder as a full path, for example C:\\Users\\you\\AppData\\Local\\segcap-data." };
+        if (!Number.isInteger(s.storage.min_free_gb) || s.storage.min_free_gb < 1 || s.storage.min_free_gb > 1024) throw { code: "invalid", message: "Keep between 1 and 1024 GB of the disk free." };
+        if (!Number.isInteger(s.storage.backlog_quota_gb) || s.storage.backlog_quota_gb < 0 || s.storage.backlog_quota_gb > 16384) throw { code: "invalid", message: "Set the backlog limit between 1 and 16384 GB, or 0 for no limit." };
         if (!s.pause_hotkey.trim()) throw { code: "invalid", message: "Set a shortcut for pausing input logging, for example Ctrl+Shift+F9." };
         if (s.redaction.allow_only && !s.redaction.allowlist.length) throw { code: "invalid", message: "Add at least one program to record, or turn off recording only listed programs: with an empty list nothing would be recorded." };
         if (s.pause_hotkey !== this.settings.pause_hotkey) this.hotkeyOk = true;

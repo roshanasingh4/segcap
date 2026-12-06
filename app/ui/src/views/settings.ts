@@ -150,6 +150,14 @@ export function settingsView(app: App): View {
       if (combo) hotkey.value = combo;
     });
     const dataDir = h("input", { class: "field", type: "text", value: s.data_dir, spellcheck: false, autocomplete: "off" });
+    const minFree = h("input", { class: "field", type: "number", min: "1", max: "1024", step: "1", inputMode: "numeric", value: String(s.storage.min_free_gb) });
+    const quota = h("input", { class: "field", type: "number", min: "0", max: "16384", step: "1", inputMode: "numeric", value: String(s.storage.backlog_quota_gb) });
+    const autostart = toggle("Start segcap when I sign in to Windows", s.startup.autostart, "Starts in the tray, without this window. It does not start a recording unless the next option is on.");
+    const resume = toggle(
+      "Resume recording after a restart",
+      s.startup.resume_recording,
+      "If a recording was running when Windows shut down, segcap was updated or the PC lost power, recording starts again the next time segcap starts. Stop and Quit end a recording for good.",
+    );
 
     const server = h(
       "div",
@@ -192,7 +200,11 @@ export function settingsView(app: App): View {
         allowOnly.row,
         allowedRow,
       ),
-      h("fieldset", null, h("legend", null, "Storage"), field("Data folder", dataDir, "Segments and the journal stay here until the server has verified them. The folder can be changed only while nothing is recording; restart segcap to record into the new folder. Segments still waiting to upload stay in the old folder and are no longer uploaded; segcap asks before leaving them there. A folder that holds recordings for a different server cannot be chosen.")),
+      h("fieldset", null, h("legend", null, "Storage"), field("Data folder", dataDir, "Segments and the journal stay here until the server has verified them. The folder can be changed only while nothing is recording; restart segcap to record into the new folder. Segments still waiting to upload stay in the old folder and are no longer uploaded; segcap asks before leaving them there. A folder that holds recordings for a different server cannot be chosen."),
+        h("div", { class: "pair-fields" }, field("Keep free, GB", minFree), field("Backlog limit, GB", quota)),
+        h("p", { class: "help" }, "Recording is held, with everything recorded kept, while the disk has less than this free or more than the limit waits to upload. It starts again on its own when there is room. A backlog limit of 0 means no limit."),
+      ),
+      h("fieldset", null, h("legend", null, "Startup"), autostart.row, resume.row),
       confirm,
       error,
       h("div", { class: "form-actions" }, save, h("button", { class: "key quiet", type: "button", onclick: () => app.go("recorder") }, "Cancel")),
@@ -209,6 +221,15 @@ export function settingsView(app: App): View {
     const submit = async (confirmed: boolean) => {
       error.hidden = true;
       closeConfirm();
+      const gb = (input: HTMLInputElement) => (/^\d+$/.test(input.value.trim()) ? Number(input.value.trim()) : null);
+      const minFreeGb = gb(minFree);
+      const quotaGb = gb(quota);
+      if (minFreeGb === null || quotaGb === null) {
+        error.textContent = "Enter the disk limits as whole numbers of GB.";
+        error.hidden = false;
+        (minFreeGb === null ? minFree : quota).focus();
+        return;
+      }
       save.disabled = true;
       const next: Settings = {
         ...s,
@@ -228,6 +249,8 @@ export function settingsView(app: App): View {
           // Kept while the mode is off, so turning it on again finds the list.
           allowlist: rulesFromText(allowed.value),
         },
+        storage: { min_free_gb: minFreeGb, backlog_quota_gb: quotaGb },
+        startup: { autostart: autostart.input.checked, resume_recording: resume.input.checked },
       };
       try {
         s = await app.backend.invoke("save_settings", confirmed ? { settings: next, confirmAbandonBacklog: true } : { settings: next });
