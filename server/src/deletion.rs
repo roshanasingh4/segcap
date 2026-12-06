@@ -87,7 +87,10 @@ pub fn step_application_name(server: Option<&str>, token: &str) -> String {
         Some(name) => format!("{name} deletion step"),
         None => STEP_APPLICATION_NAME.to_owned(),
     };
-    // Postgres turns anything but printable ASCII into '?'.
+    // Postgres rewrites anything but printable ASCII in an
+    // application_name ('?' before 16, an escape such as \xc3 from 16 on),
+    // so the name is made printable ASCII here and the exact match on it
+    // holds whatever the server version.
     let base: String = base
         .chars()
         .map(|c| {
@@ -983,9 +986,8 @@ async fn work(state: &AppState, job: &Job) -> anyhow::Result<()> {
 /// longer than [`STATEMENT_TIMEOUT`]. The lease renewals and the release
 /// stay on the server's pool, out of reach of anything the step waits
 /// for. Needs a direct connection or a pooler in session mode, as the
-/// guarded deletes do. Also returns the backend ids of the connections
-/// it opened, for [`work_renewing`] to end them should the step be
-/// dropped.
+/// guarded deletes do. Every connection carries `name`, by which
+/// [`end_step_connections`] ends them should the step be dropped.
 fn step_pool(state: &AppState, name: String) -> sqlx::PgPool {
     let ms = |d: Duration| d.as_millis().clamp(1, i32::MAX as u128).to_string();
     let lock = ms(state.config.deletion_lock_wait);
@@ -1285,8 +1287,9 @@ mod tests {
         let long = step_application_name(Some(&"x".repeat(80)), &token);
         assert!(long.len() <= 63, "{long}");
         assert!(long.ends_with(&format!(" {token}")), "{long}");
-        // Postgres would turn this into '?'; the server's part does so
-        // first, so the byte count above is the one Postgres keeps.
+        // Postgres would rewrite this; the server's part is made printable
+        // ASCII first, so the name and its byte count are the ones
+        // Postgres keeps.
         assert!(step_application_name(Some("caf\u{e9}"), &token).starts_with("caf? "));
     }
 
