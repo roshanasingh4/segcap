@@ -37,6 +37,8 @@ pub struct Config {
     pub limits: Limits,
     pub storage: StorageConfig,
     pub ledger: crate::ledger::LedgerConfig,
+    /// Run the deletion worker in this process (`SEGCAP_DELETION_WORKER`).
+    pub deletion_worker: bool,
 }
 
 /// What the storage job may do (`SEGCAP_STORAGE_JOB`).
@@ -644,6 +646,11 @@ impl Config {
         Ok(Self {
             storage,
             ledger,
+            deletion_worker: match opt("SEGCAP_DELETION_WORKER").as_deref() {
+                None | Some("on") => true,
+                Some("off") => false,
+                Some(other) => bail!("SEGCAP_DELETION_WORKER must be on or off, got {other:?}"),
+            },
             database_url: req("DATABASE_URL")?,
             s3: S3Config {
                 endpoint: opt("S3_ENDPOINT"),

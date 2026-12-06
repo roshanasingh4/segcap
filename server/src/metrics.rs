@@ -389,6 +389,22 @@ pub async fn render(state: &AppState) -> sqlx::Result<String> {
         );
     }
     ledger(state, &mut out).await?;
+    let (open, oldest): (i64, Option<f64>) = sqlx::query_as(
+        "SELECT count(*), EXTRACT(EPOCH FROM now() - min(created_at))::float8
+           FROM deletions WHERE state IN ('pending', 'sweeping')",
+    )
+    .fetch_one(&state.db)
+    .await?;
+    let _ = writeln!(
+        out,
+        "# HELP segcap_deletions_open Deletions asked for and not completed yet.\n\
+         # TYPE segcap_deletions_open gauge\n\
+         segcap_deletions_open {open}\n\
+         # HELP segcap_deletions_oldest_open_seconds Age of the oldest deletion that is not completed.\n\
+         # TYPE segcap_deletions_oldest_open_seconds gauge\n\
+         segcap_deletions_oldest_open_seconds {}",
+        oldest.unwrap_or(0.0).max(0.0)
+    );
     let _ = writeln!(
         out,
         "# HELP segcap_http_requests_total API requests answered, by method, route and status.\n\

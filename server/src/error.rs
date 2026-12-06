@@ -186,6 +186,9 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// What the `sessions_refuse_deleted` trigger raises.
+pub const SESSION_DELETED_SQLSTATE: &str = "SC410";
+
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
         match e {
@@ -199,6 +202,16 @@ impl From<sqlx::Error> for ApiError {
                     retry_after: Some(POOL_RETRY_AFTER_SECS),
                     ..Self::unavailable("the database is busy; retry later")
                 }
+            }
+            // The session's id carries a tombstone (the insert trigger of
+            // migration 0010), or its row went away under a request that
+            // was writing to it: only a deletion removes sessions.
+            sqlx::Error::Database(d)
+                if d.code().as_deref() == Some(SESSION_DELETED_SQLSTATE)
+                    || (d.code().as_deref() == Some("23503")
+                        && matches!(d.table(), Some("segments" | "session_events"))) =>
+            {
+                Self::session_deleted()
             }
             e => Self::internal(format_args!("database: {e}")),
         }

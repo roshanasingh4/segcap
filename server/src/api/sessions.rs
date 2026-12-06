@@ -151,7 +151,11 @@ pub async fn set_state(
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    let (owner, current, count) = row.ok_or_else(|| ApiError::not_found("session not found"))?;
+    let Some((owner, current, count)) = row else {
+        // Not found, or deleted: the same answer every device route gives.
+        check_owner(&mut *tx, id, auth.device_id).await?;
+        return Err(ApiError::not_found("session not found"));
+    };
     if owner != auth.device_id {
         return Err(ApiError::forbidden("session belongs to another device"));
     }

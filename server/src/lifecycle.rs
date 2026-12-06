@@ -446,6 +446,10 @@ pub struct RunStats {
     pub unknown: Tally,
     /// Multipart uploads in progress under `uploads/`.
     pub multipart_uploads: u64,
+    /// Objects and multipart uploads of sessions an administrator's
+    /// deletion is still removing (`crate::deletion`). Left to it: not
+    /// judged, not counted as unexplained.
+    pub being_deleted: u64,
     /// Found removable in this run (in a dry run: what would be removed).
     /// For aborted uploads the bytes are those of their parts.
     pub eligible: BTreeMap<String, Tally>,
@@ -1148,6 +1152,9 @@ fn age_at(now: DateTime<Utc>, t: Option<DateTime<Utc>>) -> Option<Duration> {
 /// listed objects.
 struct SessionView {
     exists: bool,
+    /// The session was deleted on request and the deletion has not
+    /// finished sweeping its keys.
+    being_deleted: bool,
     device: Option<Uuid>,
     now: DateTime<Utc>,
     segs: HashMap<u32, SegFacts>,
@@ -1198,11 +1205,14 @@ impl<'a> Cx<'a> {
         indexes: Option<&[i32]>,
     ) -> sqlx::Result<SessionView> {
         let db = &self.state.db;
-        let (now, device): (DateTime<Utc>, Option<Uuid>) =
-            sqlx::query_as("SELECT now(), (SELECT device_id FROM sessions WHERE id = $1)")
-                .bind(session)
-                .fetch_one(db)
-                .await?;
+        let (now, device, being_deleted): (DateTime<Utc>, Option<Uuid>, bool) = sqlx::query_as(
+            "SELECT now(), (SELECT device_id FROM sessions WHERE id = $1),
+                    EXISTS (SELECT 1 FROM deleted_sessions
+                             WHERE session_id = $1 AND swept_at IS NULL)",
+        )
+        .bind(session)
+        .fetch_one(db)
+        .await?;
         let rows: Vec<SegDbRow> = match indexes {
             Some(indexes) => {
                 sqlx::query_as(&format!(
@@ -1224,6 +1234,7 @@ impl<'a> Cx<'a> {
         };
         Ok(SessionView {
             exists: device.is_some(),
+            being_deleted,
             device,
             now,
             segs: rows
@@ -1255,6 +1266,10 @@ impl<'a> Cx<'a> {
                 let view = self
                     .session_view(session, Some(&[parsed.index as i32]))
                     .await?;
+                if view.being_deleted {
+                    self.stats.being_deleted += 1;
+                    continue;
+                }
                 let decision = decide_multipart(
                     view.exists,
                     view.segs.get(&parsed.index),
@@ -1533,6 +1548,10 @@ impl<'a> Cx<'a> {
         let view = self
             .session_view(session, (!verified).then_some(indexes.as_slice()))
             .await?;
+        if view.being_deleted {
+            self.stats.being_deleted += group.len() as u64;
+            return Ok(());
+        }
         for (obj, parsed) in group {
             self.stop_if_shutting_down()?;
             let age = age_at(view.now, obj.last_modified);

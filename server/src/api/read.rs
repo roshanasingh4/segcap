@@ -650,7 +650,12 @@ pub async fn session_segments(
         .bind(id)
         .fetch_optional(&state.db)
         .await?;
-    let owner = owner.ok_or_else(|| ApiError::not_found("session not found"))?;
+    let Some(owner) = owner else {
+        if let ViewerOrDevice::Device(device) = auth {
+            super::check_owner(&state.db, id, device).await?;
+        }
+        return Err(ApiError::not_found("session not found"));
+    };
     if let ViewerOrDevice::Device(device) = auth {
         if device != owner {
             return Err(ApiError::forbidden("session belongs to another device"));

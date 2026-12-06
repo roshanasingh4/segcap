@@ -1,6 +1,7 @@
 //! HTTP routes. The contract is `docs/api.md`.
 
 pub mod config;
+pub mod deletion;
 mod devices;
 pub mod ledger;
 pub mod read;
@@ -68,16 +69,20 @@ pub fn parse_index(raw: u64) -> ApiResult<u32> {
 }
 
 /// Ensure `device` owns `session`: 404 if it does not exist, 403 if another
-/// device created it.
+/// device created it, 403 `session_deleted` if it was deleted.
 pub async fn check_owner<'e, E>(db: E, session: Uuid, device: Uuid) -> ApiResult<()>
 where
     E: sqlx::PgExecutor<'e>,
 {
-    let owner: Option<Uuid> = sqlx::query_scalar("SELECT device_id FROM sessions WHERE id = $1")
-        .bind(session)
-        .fetch_optional(db)
-        .await?;
+    let (owner, deleted_for): (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT (SELECT device_id FROM sessions WHERE id = $1),
+                (SELECT device_id FROM deleted_sessions WHERE session_id = $1)",
+    )
+    .bind(session)
+    .fetch_one(db)
+    .await?;
     match owner {
+        None if deleted_for == Some(device) => Err(ApiError::session_deleted()),
         None => Err(ApiError::not_found("session not found")),
         Some(o) if o != device => Err(ApiError::forbidden("session belongs to another device")),
         Some(_) => Ok(()),
@@ -168,6 +173,9 @@ pub fn router(state: AppState) -> Router {
             get(watermark::session_watermark),
         )
         .route("/watermarks", get(watermark::feed))
+        .route("/admin/deletions", post(deletion::request))
+        .route("/deletions", get(deletion::list))
+        .route("/deletions/{id}", get(deletion::get))
         .route("/ledger/sessions", get(ledger::sessions))
         .route("/ledger/sessions/{session_id}", get(ledger::session))
         .route("/ledger/devices", get(ledger::devices))

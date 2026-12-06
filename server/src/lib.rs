@@ -7,6 +7,7 @@
 pub mod api;
 pub mod auth;
 pub mod config;
+pub mod deletion;
 pub mod error;
 pub mod jobs;
 pub mod ledger;
@@ -135,6 +136,7 @@ pub async fn serve(
     let listener_task = watermark::spawn_listener(&state, shutdown.clone());
     let storage_job = lifecycle::spawn(&state, shutdown.clone());
     let ledger_worker = ledger::spawn(&state, shutdown.clone());
+    let deletion_worker = deletion::spawn(&state, shutdown.clone());
     let closing = state.closing.clone();
     let app: Router = api::router(state);
     let addr = listener.local_addr()?;
@@ -173,6 +175,12 @@ pub async fn serve(
     let _ = listener_task.await;
     // The ledger worker finishes the session it is on (one transaction).
     if let Some(w) = ledger_worker {
+        let _ = w.await;
+    }
+    // A deletion stopped between two objects is taken up again when its
+    // lease runs out: every step can be repeated.
+    if let Some(w) = deletion_worker {
+        w.abort();
         let _ = w.await;
     }
     // A run in progress stops before its next object and records what

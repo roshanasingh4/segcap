@@ -351,6 +351,8 @@ impl TestServer {
             limits: opts.limits,
             storage: opts.storage,
             ledger: opts.ledger,
+            // Tests run [`crate::deletion::run_until_idle`] themselves.
+            deletion_worker: false,
         };
         let state = AppState::new(config, db, opts.prober);
         state

@@ -1,0 +1,880 @@
+//! Deleting a session or a device's data, against Postgres and a local
+//! object store: what goes, what stays (the ledger, the audit record,
+//! the tombstone), and each thing that could go wrong in between
+//! (uploads in flight, a late presigned PUT, a verifier's leftover
+//! copy, the storage job, a worker that dies, two workers at once).
+
+mod common;
+
+use common::*;
+use reqwest::Method;
+use segcap_core::model::SessionId;
+use segcap_server::deletion;
+use segcap_server::ledger;
+use segcap_server::lifecycle::{self, Mode, Policy, RunOutcome, MARKER_KEY};
+use segcap_server::testing::{TestOptions, TestServer, ADMIN_TOKEN};
+use serde_json::{json, Value};
+use std::time::Duration;
+use uuid::Uuid;
+
+fn ago(hours: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() - chrono::Duration::hours(hours)
+}
+
+/// Every key in the bucket except the deployment marker, sorted.
+async fn bucket(srv: &TestServer) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut token = None;
+    loop {
+        let (page, next) = srv.state.storage.list_objects("", token).await.unwrap();
+        keys.extend(page.into_iter().map(|o| o.key).filter(|k| k != MARKER_KEY));
+        match next {
+            Some(t) => token = Some(t),
+            None => break,
+        }
+    }
+    keys.sort();
+    keys
+}
+
+async fn keys_of(srv: &TestServer, sid: SessionId) -> Vec<String> {
+    let id = sid.to_string();
+    bucket(srv)
+        .await
+        .into_iter()
+        .filter(|k| k.contains(&id))
+        .collect()
+}
+
+async fn multipart_uploads(srv: &TestServer) -> usize {
+    srv.state
+        .storage
+        .list_multipart_uploads("", None)
+        .await
+        .unwrap()
+        .0
+        .len()
+}
+
+async fn count(srv: &TestServer, sql: &str, id: Uuid) -> i64 {
+    sqlx::query_scalar(sql)
+        .bind(id)
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap()
+}
+
+async fn ask(admin: &Api, body: Value) -> (reqwest::StatusCode, Value) {
+    admin.post("/v1/admin/deletions", body).await
+}
+
+fn session_request(sid: SessionId, dry_run: bool) -> Value {
+    json!({"scope": "session", "session_id": sid, "actor": "maria",
+           "reason": "asked for by the person recorded", "dry_run": dry_run})
+}
+
+/// Make every deletion that waits for its last sweep due now.
+async fn presigned_urls_have_expired(srv: &TestServer) {
+    sqlx::query("UPDATE deletions SET not_before = now() WHERE state = 'sweeping'")
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dry_run_counts_records_the_request_and_removes_nothing() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let admin = Api::new(&srv, ADMIN_TOKEN);
+    let viewer = Api::viewer(&srv);
+    let (device_id, token) = srv.enroll("A").await;
+    let dev = Api::new(&srv, &token);
+    let sid = SessionId::new();
+    record(&dev, sid, ago(3), 16, 0, &[Input::Human; 2]).await;
+    ledger::run_until_idle(&srv.state).await.unwrap();
+    let before = bucket(&srv).await;
+    assert_eq!(before.len(), 4);
+
+    // Only the admin token asks, and it has to say whether it means it.
+    assert_eq!(ask(&viewer, session_request(sid, true)).await.0, 401);
+    assert_eq!(ask(&dev, session_request(sid, true)).await.0, 401);
+    let mut vague = session_request(sid, true);
+    vague.as_object_mut().unwrap().remove("dry_run");
+    let (st, _) = ask(&admin, vague).await;
+    assert!(st == 400 || st == 422, "{st}");
+    for bad in [
+        json!({"scope": "session", "actor": "m", "reason": "r", "dry_run": true}),
+        json!({"scope": "session", "session_id": sid, "device_id": device_id,
+               "actor": "m", "reason": "r", "dry_run": true}),
+        json!({"scope": "device", "session_id": sid, "actor": "m", "reason": "r", "dry_run": true}),
+        json!({"scope": "session", "session_id": sid, "actor": "", "reason": "r", "dry_run": true}),
+        json!({"scope": "session", "session_id": sid, "actor": "m", "reason": "", "dry_run": true}),
+    ] {
+        let (st, v) = ask(&admin, bad.clone()).await;
+        assert!(st == 400 || st == 422, "{bad}: {st} {v}");
+    }
+    assert_eq!(
+        ask(&admin, session_request(SessionId::new(), true)).await.0,
+        404
+    );
+
+    let (st, v) = ask(&admin, session_request(sid, true)).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(
+        (v["state"].as_str(), v["dry_run"].as_bool()),
+        (Some("preview"), Some(true))
+    );
+    assert_eq!(v["found"]["sessions"], 1);
+    assert_eq!(v["found"]["segments"], 2);
+    assert!(v["found"]["stored_bytes"].as_i64().unwrap() > 0);
+    assert_eq!(v["found"]["ledger_payable_seconds"], 120.0);
+    let (st, d) = ask(
+        &admin,
+        json!({"scope": "device", "device_id": device_id, "actor": "maria",
+               "reason": "looking", "dry_run": true}),
+    )
+    .await;
+    assert_eq!(st, 200, "{d}");
+    assert_eq!(d["found"], v["found"]);
+
+    // Nothing happened, however long a worker looks.
+    assert_eq!(deletion::run_until_idle(&srv.state).await.unwrap(), 0);
+    assert_eq!(bucket(&srv).await, before);
+    assert_eq!(viewer.get(&format!("/v1/sessions/{sid}")).await.0, 200);
+    assert_eq!(
+        dev.get(&format!("/v1/sessions/{sid}/segments/0")).await.0,
+        200
+    );
+    // Both requests are on record, for the viewer too.
+    let (st, list) = viewer.get("/v1/deletions").await;
+    assert_eq!(st, 200, "{list}");
+    let list = list["deletions"].as_array().unwrap().clone();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[1]["actor"], "maria");
+    assert_eq!(list[1]["reason"], "asked for by the person recorded");
+    assert_eq!(
+        viewer.get(&format!("/v1/deletions/{}", v["id"])).await.1["state"],
+        "preview"
+    );
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_session_loses_rows_and_objects_keeps_its_ledger_and_takes_nothing_more() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let admin = Api::new(&srv, ADMIN_TOKEN);
+    let viewer = Api::viewer(&srv);
+    let (device_id, token) = srv.enroll("A").await;
+    let dev = Api::new(&srv, &token);
+    let (sid, other) = (SessionId::new(), SessionId::new());
+    record(&dev, sid, ago(5), 16, 0, &[Input::Human, Input::Injected]).await;
+    record(&dev, other, ago(2), 17, 0, &[Input::Human]).await;
+    ledger::run_until_idle(&srv.state).await.unwrap();
+
+    // An upload of segment 2 is under way: a multipart upload is open,
+    // its events file is in place, and the client holds presigned URLs.
+    let (data, info) = segment(sid, 2, LEDGER_FRAGMENTS, 16);
+    let events = events_jsonl();
+    let base = format!("/v1/sessions/{sid}/segments/2");
+    let (st, start) = dev
+        .post(
+            &format!("{base}/uploads"),
+            start_body(&info, &events, 5 * MIB),
+        )
+        .await;
+    assert_eq!(st, 200, "{start}");
+    put_bytes(start["events_url"].as_str().unwrap(), events.clone()).await;
+    assert_eq!(multipart_uploads(&srv).await, 1);
+    // Verified copies of two segments, and the events file just put.
+    assert_eq!(keys_of(&srv, sid).await.len(), 5);
+    let others_keys = keys_of(&srv, other).await;
+
+    let (st, d) = ask(&admin, session_request(sid, false)).await;
+    assert_eq!(st, 202, "{d}");
+    assert_eq!(d["state"], "pending");
+    let id = d["id"].as_i64().unwrap();
+    // Asking twice does not queue it twice.
+    assert_eq!(ask(&admin, session_request(sid, false)).await.0, 409);
+
+    assert_eq!(deletion::run_until_idle(&srv.state).await.unwrap(), 1);
+    let (_, d) = viewer.get(&format!("/v1/deletions/{id}")).await;
+    assert_eq!(d["state"], "sweeping");
+    assert!(!d["last_sweep_due_at"].is_null());
+    assert_eq!(d["removed"]["sessions"], 1);
+    assert_eq!(d["removed"]["segments"], 3);
+    assert_eq!(d["removed"]["objects"], 5);
+    assert_eq!(d["removed"]["multipart_uploads"], 1);
+
+    // Rows and objects are gone, in both key spaces; the other session
+    // of the device is as it was.
+    for table in [
+        "sessions WHERE id",
+        "segments WHERE session_id",
+        "segment_facts WHERE session_id",
+    ] {
+        assert_eq!(
+            count(&srv, &format!("SELECT count(*) FROM {table} = $1"), sid.0).await,
+            0,
+            "{table}"
+        );
+    }
+    assert!(keys_of(&srv, sid).await.is_empty());
+    assert_eq!(multipart_uploads(&srv).await, 0);
+    assert_eq!(keys_of(&srv, other).await, others_keys);
+    assert_eq!(viewer.get(&format!("/v1/sessions/{sid}")).await.0, 404);
+    assert_eq!(viewer.get(&format!("/v1/sessions/{other}")).await.0, 200);
+
+    // The recorder carries on: everything it tries is refused with the
+    // code that tells it to stop for good.
+    let refused = |r: (reqwest::StatusCode, Value)| {
+        assert_eq!(r.0, 403, "{}", r.1);
+        assert_eq!(r.1["error"], "session_deleted", "{}", r.1);
+    };
+    let parts = json!([{"part_number": 1, "etag": "\"x\""}]);
+    refused(
+        dev.post(
+            &format!("{base}/complete"),
+            json!({"upload_id": start["upload_id"], "parts": parts}),
+        )
+        .await,
+    );
+    refused(
+        dev.post(
+            &format!("{base}/uploads"),
+            start_body(&info, &events, 5 * MIB),
+        )
+        .await,
+    );
+    refused(
+        dev.put(&format!("/v1/sessions/{sid}"), json!(meta_at(sid, ago(5))))
+            .await,
+    );
+    refused(
+        dev.post(
+            &format!("/v1/sessions/{sid}/state"),
+            json!({"state": "stopped", "segment_count": 3}),
+        )
+        .await,
+    );
+    refused(dev.get(&format!("/v1/sessions/{sid}/segments/0")).await);
+    // Another device cannot take the id over either, and learns nothing
+    // from upload routes.
+    let (_, token) = srv.enroll("B").await;
+    let stranger = Api::new(&srv, &token);
+    refused(
+        stranger
+            .put(&format!("/v1/sessions/{sid}"), json!(meta_at(sid, ago(5))))
+            .await,
+    );
+    assert_eq!(
+        stranger
+            .post(
+                &format!("{base}/uploads"),
+                start_body(&info, &events, 5 * MIB)
+            )
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        count(&srv, "SELECT count(*) FROM sessions WHERE id = $1", sid.0).await,
+        0
+    );
+
+    // A presigned URL issued before the deletion still works at the
+    // store until it expires: the client's late PUT lands.
+    put_bytes(start["events_url"].as_str().unwrap(), events.clone()).await;
+    let _ = data;
+    assert_eq!(keys_of(&srv, sid).await.len(), 1);
+    // The last sweep waits for the URLs to expire.
+    assert_eq!(deletion::run_until_idle(&srv.state).await.unwrap(), 0);
+    presigned_urls_have_expired(&srv).await;
+    assert_eq!(deletion::run_until_idle(&srv.state).await.unwrap(), 1);
+    assert!(keys_of(&srv, sid).await.is_empty());
+    let (_, d) = viewer.get(&format!("/v1/deletions/{id}")).await;
+    assert_eq!(d["state"], "completed");
+    assert_eq!(d["removed"]["objects"], 6);
+    assert!(!d["completed_at"].is_null());
+    assert_eq!(
+        count(
+            &srv,
+            "SELECT count(*) FROM deleted_sessions WHERE session_id = $1 AND swept_at IS NOT NULL",
+            sid.0
+        )
+        .await,
+        1
+    );
+    // Still refused afterwards.
+    refused(
+        dev.put(&format!("/v1/sessions/{sid}"), json!(meta_at(sid, ago(5))))
+            .await,
+    );
+    assert_eq!(ask(&admin, session_request(sid, false)).await.0, 409);
+
+    // The ledger: numbers and entries stay, marked deleted; what it
+    // showed of the recording is gone; it takes no more changes.
+    let (st, l) = viewer.get(&format!("/v1/ledger/sessions/{sid}")).await;
+    assert_eq!(st, 200, "{l}");
+    assert!(!l["deleted_at"].is_null());
+    assert_eq!(l["accepted_seconds"], 60.0);
+    assert_eq!(l["rejected_by_reason"], json!({"injected": 60.0}));
+    assert_eq!(l["signals"], json!([]));
+    let entries = l["entry_list"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["kind"], "deletion");
+    assert_eq!(entries[0]["actor"], "maria");
+    assert_eq!(entries[0]["reason"], "asked for by the person recorded");
+    assert_eq!(entries[0]["accepted_delta_seconds"], 0.0);
+    assert_eq!(entries[1]["kind"], "assessment");
+    let (st, _) = admin
+        .post(
+            &format!("/v1/admin/ledger/sessions/{sid}/adjustments"),
+            json!({"delta_seconds": 5, "actor": "maria", "reason": "x"}),
+        )
+        .await;
+    assert_eq!(st, 409);
+    ledger::mark_dirty(&srv.state.db, sid.0).await.unwrap();
+    ledger::run_until_idle(&srv.state).await.unwrap();
+    assert_eq!(
+        count(
+            &srv,
+            "SELECT count(*) FROM ledger_entries WHERE session_id = $1",
+            sid.0
+        )
+        .await,
+        2
+    );
+    // The device's sums still hold the session's accepted time.
+    let (_, dl) = viewer.get(&format!("/v1/ledger/devices/{device_id}")).await;
+    assert_eq!(dl["accepted_seconds"], 120.0);
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_never_assessed_still_gets_its_deletion_entry() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let admin = Api::new(&srv, ADMIN_TOKEN);
+    let (_, token) = srv.enroll("A").await;
+    let dev = Api::new(&srv, &token);
+    let sid = SessionId::new();
+    record(&dev, sid, ago(5), 16, 0, &[Input::Human]).await;
+    assert_eq!(ask(&admin, session_request(sid, false)).await.0, 202);
+    deletion::run_until_idle(&srv.state).await.unwrap();
+    // The ledger worker comes by afterwards and finds nothing to do.
+    ledger::run_until_idle(&srv.state).await.unwrap();
+    let (_, l) = Api::viewer(&srv)
+        .get(&format!("/v1/ledger/sessions/{sid}"))
+        .await;
+    assert!(!l["deleted_at"].is_null(), "{l}");
+    assert_eq!(l["accepted_seconds"], 0.0);
+    assert_eq!(l["entry_list"].as_array().unwrap().len(), 1);
+    assert_eq!(l["entry_list"][0]["kind"], "deletion");
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verifier_in_flight_and_its_leftover_copy_do_not_survive() {
+    // No background verification: the queued job is run by hand.
+    let Some(srv) = TestServer::start_with(TestOptions {
+        verify_workers: 0,
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let admin = Api::new(&srv, ADMIN_TOKEN);
+    let (_, token) = srv.enroll("A").await;
+    let dev = Api::new(&srv, &token);
+    let sid = SessionId::new();
+    dev.register(sid).await;
+    let (data, info) = segment(sid, 0, 2, 16);
+    dev.upload(&data, &info, &events_jsonl()).await;
+    assert_eq!(
+        keys_of(&srv, sid).await.len(),
+        2,
+        "uploaded, not verified yet"
+    );
+    let jobs = |srv: &TestServer| {
+        let db = srv.state.db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM jobs")
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(jobs(&srv).await, 1);
+
+    assert_eq!(ask(&admin, session_request(sid, false)).await.0, 202);
+    // Two workers at once.
+    let (a, b) = tokio::join!(
+        deletion::run_until_idle(&srv.state),
+        deletion::run_until_idle(&srv.state)
+    );
+    assert_eq!(a.unwrap() + b.unwrap(), 1, "one of them did the step, once");
+    assert_eq!(
+        jobs(&srv).await,
+        0,
+        "the queued verification went with the session"
+    );
+    assert!(!segcap_server::jobs::run_one(&srv.state).await.unwrap());
+    assert!(keys_of(&srv, sid).await.is_empty());
+
+    // A verifier that had already read the row would notice the session
+    // is gone and drop its verdict; a copy it made a moment earlier can
+    // remain. The last sweep takes it.
+    let leftover = format!("verified/{sid}/0123456789abcdef/seg_000000.mp4");
+    srv.state
+        .storage
+        .put_bytes(&leftover, "video/mp4", data.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        segcap_server::verify::verify_segment(&srv.state, sid.0, 0)
+            .await
+            .unwrap(),
+        segcap_server::verify::Verdict::Skipped
+    );
+    presigned_urls_have_expired(&srv).await;
+    let (a, b) = tokio::join!(
+        deletion::run_until_idle(&srv.state),
+        deletion::run_until_idle(&srv.state)
+    );
+    assert_eq!(a.unwrap() + b.unwrap(), 1);
+    assert!(bucket(&srv).await.is_empty());
+    let (_, d) = Api::viewer(&srv).get("/v1/deletions").await;
+    assert_eq!(d["deletions"][0]["state"], "completed");
+    assert_eq!(d["deletions"][0]["removed"]["objects"], 3);
+    srv.stop().await;
+}
+
+fn guarded_policy() -> Policy {
+    let d = segcap_server::config::StorageConfig::default();
+    let day = Duration::from_secs(86_400);
+    Policy {
+        orphan_copy_min_age: d.orphan_copy_min_age,
+        // One unexplained copy would stop an enforcing run.
+        max_orphan_copies: 0,
+        max_orphan_copy_percent: 0,
+        orphan_min_age: day,
+        multipart_max_age: 7 * day,
+        failed_grace: 3 * day,
+        retention_video: None,
+        retention_events: None,
+        max_deletes: 1000,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_storage_job_leaves_a_session_that_is_being_deleted_to_the_deletion() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let id = lifecycle::deployment(&srv.state.db).await.unwrap().id;
+    lifecycle::adopt_bucket(&srv.state, id).await.unwrap();
+    let admin = Api::new(&srv, ADMIN_TOKEN);
+    let (_, token) = srv.enroll("A").await;
+    let dev = Api::new(&srv, &token);
+    let (sid, kept) = (SessionId::new(), SessionId::new());
+    record(&dev, sid, ago(5), 16, 0, &[Input::Human; 2]).await;
+    record(&dev, kept, ago(2), 17, 0, &[Input::Human]).await;
+    assert_eq!(ask(&admin, session_request(sid, false)).await.0, 202);
+    // The worker dies right after the rows are gone: four verified
+    // copies sit in the bucket without a row.
+    let deletion_id: i64 = sqlx::query_scalar("SELECT id FROM deletions")
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    deletion::rows_step(&srv.state, deletion_id).await.unwrap();
+    assert_eq!(keys_of(&srv, sid).await.len(), 4);
+    for key in bucket(&srv).await {
+        srv.age_object(&key, Duration::from_secs(400 * 86_400));
+    }
+
+    // An enforcing run with the breaker at its tightest: the copies are
+    // not unexplained, nothing trips, nothing of either session goes.
+    let before = bucket(&srv).await;
+    let stats = match lifecycle::run_now(&srv.state, Mode::Enforce, &guarded_policy())
+        .await
+        .unwrap()
+    {
+        RunOutcome::Ran(report) => report.stats,
+        other => panic!("the job did not run: {other:?}"),
+    };
+    assert_eq!(stats.being_deleted, 4);
+    assert_eq!(stats.unexplained_copies.objects, 0);
+    assert!(stats.removed.is_empty(), "{:?}", stats.removed);
+    assert_eq!(bucket(&srv).await, before);
+
+    // The next worker finishes the deletion.
+    presigned_urls_have_expired(&srv).await;
+    assert_eq!(deletion::run_until_idle(&srv.state).await.unwrap(), 1);
+    assert!(keys_of(&srv, sid).await.is_empty());
+    assert_eq!(keys_of(&srv, kept).await.len(), 2);
+    let stats = match lifecycle::run_now(&srv.state, Mode::Enforce, &guarded_policy())
+        .await
+        .unwrap()
+    {
+        RunOutcome::Ran(report) => report.stats,
+        other => panic!("the job did not run: {other:?}"),
+    };
+    assert_eq!(stats.being_deleted, 0);
+    assert_eq!(keys_of(&srv, kept).await.len(), 2);
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_cut_short_at_any_step_is_finished_by_the_next_worker() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let db = &srv.state.db;
+    let admin = Api::new(&srv, ADMIN_TOKEN);
+    let (device_id, token) = srv.enroll("A").await;
+    let dev = Api::new(&srv, &token);
+    let sessions = [SessionId::new(), SessionId::new(), SessionId::new()];
+    for (i, sid) in sessions.iter().enumerate() {
+        record(
+            &dev,
+            *sid,
+            ago(9 - 2 * i as i64),
+            16 + i as u32,
+            0,
+            &[Input::Human],
+        )
+        .await;
+    }
+    let (st, d) = ask(
+        &admin,
+        json!({"scope": "device", "device_id": device_id, "actor": "maria",
+               "reason": "left the project", "dry_run": false}),
+    )
+    .await;
+    assert_eq!(st, 202, "{d}");
+    let id = d["id"].as_i64().unwrap();
+    assert_eq!(d["found"]["sessions"], 3);
+
+    // A worker holds it: nobody else starts.
+    sqlx::query("UPDATE deletions SET lease_until = now() + interval '5 minutes', lease_token = gen_random_uuid()")
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(deletion::run_until_idle(&srv.state).await.unwrap(), 0);
+    // It removed one session's rows and died. Its lease runs out.
+    assert!(
+        deletion::delete_session_rows(db, id, sessions[1].0, "maria", "left the project")
+            .await
+            .unwrap()
+    );
+    assert_eq!(bucket(&srv).await.len(), 6);
+    sqlx::query("UPDATE deletions SET lease_until = now() - interval '1 second'")
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(deletion::run_until_idle(&srv.state).await.unwrap(), 1);
+    assert_eq!(
+        count(
+            &srv,
+            "SELECT count(*) FROM sessions WHERE device_id = $1",
+            device_id
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &srv,
+            "SELECT count(*) FROM devices WHERE id = $1",
+            device_id
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &srv,
+            "SELECT count(*) FROM deleted_sessions WHERE device_id = $1",
+            device_id
+        )
+        .await,
+        3
+    );
+    assert!(
+        bucket(&srv).await.is_empty(),
+        "the first sweep covers every session"
+    );
+
+    // The next worker dies in the middle of the last sweep: one
+    // tombstone swept, the deletion not completed. Running the step
+    // again finishes it and counts nothing twice.
+    srv.state
+        .storage
+        .put_bytes(
+            &format!("uploads/{}/seg_000009.mp4", sessions[2]),
+            "video/mp4",
+            vec![1, 2, 3],
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE deleted_sessions SET swept_at = now() WHERE session_id = $1")
+        .bind(sessions[0].0)
+        .execute(db)
+        .await
+        .unwrap();
+    presigned_urls_have_expired(&srv).await;
+    assert_eq!(deletion::run_until_idle(&srv.state).await.unwrap(), 1);
+    assert!(bucket(&srv).await.is_empty());
+    let (_, d) = Api::viewer(&srv).get(&format!("/v1/deletions/{id}")).await;
+    assert_eq!(d["state"], "completed");
+    assert_eq!(
+        d["removed"],
+        json!({"sessions": 3, "segments": 3, "objects": 7, "bytes": d["removed"]["bytes"],
+                                   "multipart_uploads": 0, "device": true})
+    );
+    assert_eq!(
+        count(
+            &srv,
+            "SELECT count(*) FROM deleted_sessions WHERE device_id = $1 AND swept_at IS NULL",
+            device_id
+        )
+        .await,
+        0
+    );
+    // A completed deletion is never taken up again.
+    assert_eq!(deletion::run_until_idle(&srv.state).await.unwrap(), 0);
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_device_locks_it_out_and_touches_nothing_of_another() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let admin = Api::new(&srv, ADMIN_TOKEN);
+    let viewer = Api::viewer(&srv);
+    let (dev_a, token) = srv.enroll("A").await;
+    let a = Api::new(&srv, &token);
+    let (dev_b, token) = srv.enroll("B").await;
+    let b = Api::new(&srv, &token);
+    let (a1, a2, b1) = (SessionId::new(), SessionId::new(), SessionId::new());
+    record(&a, a1, ago(9), 16, 0, &[Input::Human]).await;
+    record(&a, a2, ago(7), 17, 0, &[Input::Human]).await;
+    record(&b, b1, ago(5), 18, 0, &[Input::Human]).await;
+    ledger::run_until_idle(&srv.state).await.unwrap();
+    let (st, _) = admin
+        .call(
+            Method::PUT,
+            &format!("/v1/admin/config/devices/{dev_a}"),
+            Some(json!({"config": {"killed": true}, "actor": "maria", "reason": "leaving"})),
+        )
+        .await;
+    assert_eq!(st, 200);
+    let b_keys = keys_of(&srv, b1).await;
+
+    assert_eq!(ask(&admin, json!({"scope": "device", "device_id": Uuid::new_v4(), "actor": "m", "reason": "r", "dry_run": false})).await.0, 404);
+    let body = json!({"scope": "device", "device_id": dev_a, "actor": "maria",
+                      "reason": "left the project", "dry_run": false});
+    let (st, d) = ask(&admin, body.clone()).await;
+    assert_eq!(st, 202, "{d}");
+    deletion::run_until_idle(&srv.state).await.unwrap();
+
+    // The device's token is dead; the other device works as before.
+    assert_eq!(a.get(&format!("/v1/sessions/{a1}/segments/0")).await.0, 401);
+    assert_eq!(
+        a.put(
+            &format!("/v1/sessions/{}", SessionId::new()),
+            json!(meta(SessionId::new()))
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(b.get(&format!("/v1/sessions/{b1}/segments/0")).await.0, 200);
+    assert_eq!(keys_of(&srv, b1).await, b_keys);
+    assert_eq!(bucket(&srv).await, b_keys);
+    assert_eq!(
+        count(&srv, "SELECT count(*) FROM devices WHERE id = $1", dev_a).await,
+        0
+    );
+    assert_eq!(
+        count(&srv, "SELECT count(*) FROM devices WHERE id = $1", dev_b).await,
+        1
+    );
+    // Its configuration goes; the trail of who set it stays.
+    assert_eq!(
+        count(
+            &srv,
+            "SELECT count(*) FROM remote_config WHERE device_id = $1",
+            dev_a
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &srv,
+            "SELECT count(*) FROM remote_config_audit WHERE device_id = $1",
+            dev_a
+        )
+        .await,
+        1
+    );
+    // Both ledgers are closed, with their numbers.
+    for sid in [a1, a2] {
+        let (_, l) = viewer.get(&format!("/v1/ledger/sessions/{sid}")).await;
+        assert!(!l["deleted_at"].is_null());
+        assert_eq!(l["accepted_seconds"], 60.0);
+    }
+    let (_, l) = viewer.get(&format!("/v1/ledger/sessions/{b1}")).await;
+    assert!(l["deleted_at"].is_null());
+    let (_, dl) = viewer.get(&format!("/v1/ledger/devices/{dev_a}")).await;
+    assert_eq!(
+        (dl["accepted_seconds"].as_f64(), dl["name"].is_null()),
+        (Some(120.0), true)
+    );
+
+    // Asked again, during or after: refused, with the deletion's number.
+    let (st, v) = ask(&admin, body).await;
+    assert_eq!(st, 409, "{v}");
+    presigned_urls_have_expired(&srv).await;
+    deletion::run_until_idle(&srv.state).await.unwrap();
+    let (_, list) = viewer
+        .get(&format!("/v1/deletions?device_id={dev_a}"))
+        .await;
+    let done = &list["deletions"][0];
+    assert_eq!(
+        (done["state"].as_str(), done["scope"].as_str()),
+        (Some("completed"), Some("device"))
+    );
+    assert_eq!(done["removed"]["sessions"], 2);
+    assert_eq!(done["removed"]["device"], true);
+    assert_eq!(done["removed"]["objects"], 4);
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_record_of_a_deletion_and_its_tombstones_cannot_be_removed() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let db = &srv.state.db;
+    let admin = Api::new(&srv, ADMIN_TOKEN);
+    let (device_id, token) = srv.enroll("A").await;
+    let dev = Api::new(&srv, &token);
+    let sid = SessionId::new();
+    record(&dev, sid, ago(5), 16, 0, &[Input::Human]).await;
+    let (st, _) = ask(
+        &admin,
+        json!({"scope": "device", "device_id": device_id, "actor": "maria",
+               "reason": "left the project", "dry_run": false}),
+    )
+    .await;
+    assert_eq!(st, 202);
+    deletion::run_until_idle(&srv.state).await.unwrap();
+    for statement in [
+        "DELETE FROM deletions",
+        "TRUNCATE deletions CASCADE",
+        "DELETE FROM deleted_sessions",
+        "TRUNCATE deleted_sessions",
+        "DELETE FROM deleted_devices",
+        "TRUNCATE deleted_devices",
+    ] {
+        let err = sqlx::query(statement).execute(db).await.unwrap_err();
+        assert!(
+            err.to_string().contains("never removed"),
+            "{statement}: {err}"
+        );
+    }
+    // A row for the deleted id cannot be put back, whatever inserts it.
+    let (other, _) = srv.enroll("B").await;
+    let err = sqlx::query(
+        "INSERT INTO sessions (id, device_id, meta, started_at, width, height, fps,
+                               video_codec, encoder_name, hardware_encoder, segment_target_hns)
+         VALUES ($1, $2, '{}'::jsonb, now(), 1, 1, 1, 'h264', 'x', false, 1)",
+    )
+    .bind(sid.0)
+    .bind(other)
+    .execute(db)
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("was deleted"), "{err}");
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registration_racing_the_deletion_never_brings_the_session_back() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let admin = Api::new(&srv, ADMIN_TOKEN);
+    let (_, token) = srv.enroll("A").await;
+    let dev = std::sync::Arc::new(Api::new(&srv, &token));
+    for round in 0..12 {
+        let sid = SessionId::new();
+        dev.register(sid).await;
+        let (st, d) = ask(&admin, session_request(sid, false)).await;
+        assert_eq!(st, 202, "{d}");
+        // The recorder registers the id again and again (as it does
+        // when it believes the server lost the session) while the
+        // worker removes it.
+        let again = {
+            let dev = dev.clone();
+            tokio::spawn(async move {
+                let mut answers = Vec::new();
+                for _ in 0..6 {
+                    answers.push(
+                        dev.put(&format!("/v1/sessions/{sid}"), json!(meta(sid)))
+                            .await,
+                    );
+                }
+                answers
+            })
+        };
+        if round % 2 == 0 {
+            tokio::task::yield_now().await;
+        }
+        deletion::run_until_idle(&srv.state).await.unwrap();
+        let answers = again.await.unwrap();
+        // Each answer is "there it is" (before) or "deleted" (after),
+        // and once it was "deleted" it stays that.
+        let mut deleted = false;
+        for (st, v) in &answers {
+            if deleted || *st != 200 {
+                assert_eq!(
+                    (st.as_u16(), v["error"].as_str()),
+                    (403, Some("session_deleted")),
+                    "{v}"
+                );
+                deleted = true;
+            }
+        }
+        assert_eq!(
+            count(
+                &srv,
+                "SELECT count(*) FROM deleted_sessions WHERE session_id = $1",
+                sid.0
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(&srv, "SELECT count(*) FROM sessions WHERE id = $1", sid.0).await,
+            0,
+            "round {round}"
+        );
+        let (st, v) = dev
+            .put(&format!("/v1/sessions/{sid}"), json!(meta(sid)))
+            .await;
+        assert_eq!(
+            (st.as_u16(), v["error"].as_str()),
+            (403, Some("session_deleted"))
+        );
+    }
+    srv.stop().await;
+}
