@@ -6,13 +6,14 @@ import "./styles.css";
 import { connect, type Backend } from "./backend";
 import { h, replace, svg } from "./dom";
 import { bytes } from "./format";
+import { firstView, leaveEnrollment, type ViewName } from "./start";
 import type { BacklogAtRisk, CommandError, Status } from "./types";
 import { enrollView } from "./views/enroll";
 import { recorderView } from "./views/recorder";
 import { sessionsView } from "./views/sessions";
 import { settingsView } from "./views/settings";
 
-export type ViewName = "recorder" | "settings" | "enroll" | "sessions";
+export type { ViewName };
 
 export interface View {
   el: HTMLElement;
@@ -87,6 +88,10 @@ async function boot() {
 
   let view: View | null = null;
   let current: ViewName = "recorder";
+  // Whether the page on show was opened by the user. False only for the
+  // first view chosen when the window loads; every later navigation comes
+  // from the user.
+  let openedByUser = true;
   let barTimer = 0;
   // The first view does not steal focus; later navigations move it.
   let navigated = false;
@@ -97,6 +102,7 @@ async function boot() {
     go(name) {
       view?.destroy?.();
       current = name;
+      openedByUser = true;
       view = name === "settings" ? settingsView(app) : name === "enroll" ? enrollView(app) : name === "sessions" ? sessionsView(app) : recorderView(app);
       replace(body, view.el);
       view.update?.(app.status);
@@ -116,8 +122,7 @@ async function boot() {
       show(message, false);
     },
     async refresh() {
-      app.status = await backend.invoke("get_status");
-      paint();
+      follow(await backend.invoke("get_status"));
     },
   };
   bar.hidden = true;
@@ -146,10 +151,16 @@ async function boot() {
 
   navBtn.addEventListener("click", () => app.go(current === "recorder" ? "settings" : "recorder"));
 
-  await backend.listen("status", (s) => {
+  // A new status. A window that is on the enrollment page only because it
+  // opened there shows a recording that starts meanwhile (from the tray, or
+  // resumed at launch after the page loaded).
+  function follow(s: Status) {
     app.status = s;
-    paint();
-  });
+    if (leaveEnrollment(current, s, openedByUser)) app.go("recorder");
+    else paint();
+  }
+
+  await backend.listen("status", (s) => follow(s));
   await backend.listen("recovery_report", () => void app.refresh());
   await backend.listen("error", (e) => app.fail(e));
   await backend.listen("segment_sealed", () => void app.refresh());
@@ -174,8 +185,10 @@ async function boot() {
 
   const q = new URLSearchParams(location.search);
   const start = q.get("view") as ViewName | null;
-  // Enrolled but waiting for a restart is not a first run.
-  app.go(!app.status.enrolled && !app.status.restart_required ? "enroll" : start ?? "recorder");
+  app.go(firstView(app.status, start));
+  openedByUser = false;
+  // The status may have changed while the first view was built.
+  follow(app.status);
 }
 
 void boot();
