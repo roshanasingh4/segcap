@@ -1288,14 +1288,17 @@ fn an_answer_that_never_comes_counts_as_called_off() {
     let e = Arc::new(h.engine());
     e.start_recording().unwrap();
     let first = h.session().id;
+    // Long enough that the seal and the status read below finish well
+    // inside it on a slow machine: the tick before it runs out must find
+    // it not yet overdue.
     let limits = SessionEndLimits {
-        answer_wait: Duration::from_millis(300),
+        answer_wait: Duration::from_secs(2),
         ..SessionEndLimits::default()
     };
     let (mut end, reported) = session_end(&h, &e, limits);
     let block = FakeBlock::default();
     let look_again = end.query(&block).expect("a timer for the answer");
-    assert!(look_again <= Duration::from_millis(300));
+    assert!(look_again <= Duration::from_secs(2));
     assert_eq!(e.status().state, RecorderState::Idle);
     // Not yet overdue: starts stay refused.
     end.tick(&block);
@@ -1303,7 +1306,7 @@ fn an_answer_that_never_comes_counts_as_called_off() {
 
     // Windows never says how it ended. The gate opens again and the
     // recording goes on, instead of "Windows is signing out" for ever.
-    thread::sleep(Duration::from_millis(350));
+    thread::sleep(Duration::from_millis(2100));
     assert_eq!(end.tick(&block), None, "nothing left to watch");
     assert_eq!(h.gate.leaving(), None);
     assert_eq!(e.status().state, RecorderState::Recording);
