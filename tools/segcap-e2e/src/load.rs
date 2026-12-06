@@ -172,7 +172,6 @@ fn note(shared: &Shared, kind: &'static str, since: Instant) {
         .push(ms);
 }
 
-/// Run one request, time it, and turn a failure into an error of the run.
 /// `POST /v1/devices` as `segcap_uploader::enroll` sends it, plus an
 /// `X-Forwarded-For` header naming the device's own address.
 async fn enroll_from(
@@ -211,6 +210,7 @@ async fn enroll_from(
     })
 }
 
+/// Run one request, time it, and turn a failure into an error of the run.
 async fn timed<T, E: std::fmt::Display>(
     shared: &Shared,
     kind: &'static str,
