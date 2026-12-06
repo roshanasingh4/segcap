@@ -40,6 +40,7 @@ use crate::engine::{
     RecoveryReport, SegmentSealed, SegmentTile, Settings, Status,
 };
 use crate::host::{Host, SystemHost};
+use crate::intent::{self, Intent, LaunchDecision, NoResume};
 use crate::restart::{self, Clocks, PendingRestart, RestartBudget, RestartPolicy};
 use crate::shell::{ExitGate, Leaving, StartPermit};
 use crate::store::{self, TokenStore};
@@ -285,6 +286,8 @@ struct Inner {
     restart_policy: RestartPolicy,
     gate: Arc<ExitGate>,
     host: Arc<dyn Host>,
+    /// Whether a recording is meant to be running, kept across launches.
+    intent: Intent,
     /// The last look at the disk (see [`Inner::read_disk`]).
     disk: Mutex<DiskFacts>,
     settings: Mutex<Settings>,
@@ -438,6 +441,16 @@ enum StoppedBy {
     /// The monitor, because the disk is under its floor or the backlog
     /// over its quota. The pipeline was healthy.
     Disk(DiskBlock),
+}
+
+/// Said by a session that the launch started.
+const RESUMED_ON_LAUNCH: &str =
+    "Recording resumed when segcap started: it was running when segcap last ended.";
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 const START_INTERNAL_ERROR: &str = "Recording could not start: internal error";
@@ -950,8 +963,10 @@ impl RealEngine {
             }
         }
 
+        let autostart = settings.startup.autostart;
         let inner = Arc::new(Inner {
             sink,
+            intent: Intent::load(&parts.config_dir),
             config_dir: parts.config_dir,
             tokens: parts.tokens,
             backend: parts.recorder,
@@ -996,6 +1011,13 @@ impl RealEngine {
             let _swap = lock(&inner.uploader_swap);
             if let Err(err) = inner.start_uploader(&e.server_url, &token) {
                 notices.push(format!("Uploads could not start: {err:#}."));
+            }
+        }
+        // The Run value follows the setting: an app that was moved or
+        // reinstalled elsewhere is found again at the next sign-in.
+        if let Err(why) = inner.host.set_autostart(autostart) {
+            if autostart {
+                notices.push(why);
             }
         }
         if !notices.is_empty() {
@@ -1555,6 +1577,13 @@ impl Inner {
 
     /// A start by the user.
     fn start_by_user(self: &Arc<Self>) -> EngineResult<()> {
+        self.start_idle(None)
+    }
+
+    /// Starts a recording from idle. `resumed` is set when it is the
+    /// launch that starts it ([`Engine::resume_on_launch`]): the sentence
+    /// the session shows about it.
+    fn start_idle(self: &Arc<Self>, resumed: Option<&'static str>) -> EngineResult<()> {
         let core = self.core()?;
         let settings;
         {
@@ -1591,9 +1620,20 @@ impl Inner {
         let guard = TransitionGuard::arm(self, START_INTERNAL_ERROR);
         self.emit(EngineEvent::StateChanged);
         match self.launch(core, &settings) {
-            Ok((active, view)) => {
+            Ok((active, mut view)) => {
+                if let Some(notice) = resumed {
+                    view.continued = Some(notice.into());
+                    let _ = core.journal.log_event(
+                        view.id,
+                        "resumed_on_launch",
+                        &serde_json::json!({ "at": now_rfc3339() }),
+                    );
+                }
                 self.go_live(&mut lock(&self.rec), active, view);
                 guard.disarm();
+                // From here on the recording is meant to run until the
+                // user stops it.
+                self.intent.started();
                 self.refresh_tiles();
                 // A new session to register with the server.
                 self.notify_uploader();
@@ -1940,6 +1980,13 @@ impl Inner {
     /// read) ends this pass, not the monitor: the next pass runs as usual.
     fn tick(self: &Arc<Self>, n: u32) {
         let _ = catch_unwind(AssertUnwindSafe(|| self.tick_pass(n)));
+        // A recording that ended for good on its own takes the intent to
+        // record with it (see `intent`). One that waits to restart is
+        // `resuming`, not idle, and one sealed because the app is on its
+        // way out is held.
+        if self.gate.leaving().is_none() && lock(&self.rec).state == RecorderState::Idle {
+            self.intent.idle();
+        }
     }
 
     fn tick_pass(self: &Arc<Self>, n: u32) {
@@ -2006,7 +2053,7 @@ impl Inner {
                         Due::Held(block)
                     } else {
                         match self.gate.enter_start() {
-                            Err(Leaving::Installing) => Due::No,
+                            Err(Leaving::Installing | Leaving::SessionEnding) => Due::No,
                             Err(Leaving::Quitting) => Due::Cancelled,
                             // A suspend notice after which the machine
                             // never slept is not the expected kind: it
@@ -2776,63 +2823,86 @@ impl Engine for RealEngine {
     }
 
     fn stop_recording(&self) -> EngineResult<()> {
+        // A stop made for the user (before an install, at the end of the
+        // Windows session) keeps the intent to record; their own stop
+        // ends it, and so does a stop while they quit.
+        let keep = self.inner.intent.before_stop(self.inner.gate.leaving());
+        let stopped = self.stop_now();
+        // An internal error is still a stop: the recording has ended.
+        if !keep && !matches!(stopped, Err(EngineFailure::Busy(_))) {
+            self.inner.intent.cleared();
+        }
+        stopped
+    }
+
+    fn resume_on_launch(&self) -> EngineResult<bool> {
         let inner = &self.inner;
-        let active = {
-            let mut rec = lock(&inner.rec);
-            match rec.state {
-                RecorderState::Recording => {}
-                RecorderState::Resuming => {
-                    // The user's stop wins over a pending restart. One
-                    // that is being attempted right now cannot be
-                    // interrupted: it finds its restart gone, seals
-                    // whatever it started and goes idle.
-                    let in_flight = rec.pending.take().is_some_and(|p| p.in_flight)
-                        | rec.disk_hold.take().is_some_and(|hold| hold.in_flight);
-                    rec.last_error = None;
-                    rec.state = if in_flight {
-                        RecorderState::Stopping
-                    } else {
-                        RecorderState::Idle
-                    };
-                    drop(rec);
-                    inner.emit(EngineEvent::StateChanged);
-                    return Ok(());
-                }
-                RecorderState::Idle => return Err(EngineFailure::Busy("Not recording.".into())),
-                RecorderState::Starting => {
-                    return Err(EngineFailure::Busy(
-                        "Recording is still starting. Try again in a moment.".into(),
-                    ))
-                }
-                // The recorder ended on its own and the monitor is saving
-                // what it recorded. The stop is remembered: whatever ended
-                // the recorder, nothing restarts after it.
-                RecorderState::Stopping if rec.monitor_sealing => {
-                    rec.stop_requested = true;
-                    return Ok(());
-                }
-                RecorderState::Stopping => {
-                    return Err(EngineFailure::Busy(
-                        "The recording is already being saved.".into(),
-                    ))
+        let consent = lock(&inner.settings).startup.resume_recording;
+        let failed = |message: String| {
+            inner.intent.resume_failed();
+            {
+                let mut rec = lock(&inner.rec);
+                if rec.state == RecorderState::Idle {
+                    rec.last_error = Some(message.clone());
                 }
             }
-            let Some(active) = rec.active.take() else {
-                rec.state = RecorderState::Idle;
-                return Err(EngineFailure::Busy("Not recording.".into()));
-            };
-            rec.state = RecorderState::Stopping;
-            active
+            inner.emit(EngineEvent::StateChanged);
+            Err(EngineFailure::Internal(message))
         };
-        // Armed before anything else can fail: `stopping` never sticks.
-        let guard = TransitionGuard::arm(inner, STOP_INTERNAL_ERROR);
-        inner.emit(EngineEvent::StateChanged);
-        match inner.finish_stop(active, guard, StoppedBy::User).message {
-            None => Ok(()),
-            Some(message) => Err(EngineFailure::Internal(message)),
+        match inner.intent.at_launch(consent, unix_now()) {
+            LaunchDecision::Stay(NoResume::TooManyResumes) => failed(format!(
+                "Recording was not resumed: the last {} starts of segcap each resumed it and ended soon after. Press Record to start.",
+                intent::MAX_RESUMES
+            )),
+            LaunchDecision::Stay(_) => Ok(false),
+            LaunchDecision::Resume => match inner.start_idle(Some(RESUMED_ON_LAUNCH)) {
+                Ok(()) => Ok(true),
+                // The user got there first.
+                Err(EngineFailure::Busy(_))
+                    if lock(&inner.rec).state != RecorderState::Idle =>
+                {
+                    Ok(true)
+                }
+                // No room on the disk: held like a recording the disk
+                // stopped, and started when there is room.
+                Err(EngineFailure::Storage(message)) => {
+                    let Some(block) = inner.disk_block() else {
+                        return failed(format!("Recording was not resumed. {message}"));
+                    };
+                    {
+                        let mut rec = lock(&inner.rec);
+                        if rec.state != RecorderState::Idle {
+                            return Ok(true);
+                        }
+                        rec.disk_hold = Some(DiskHold {
+                            block,
+                            previous: None,
+                            in_flight: false,
+                        });
+                        rec.state = RecorderState::Resuming;
+                        rec.last_error = None;
+                    }
+                    inner.intent.started();
+                    inner.emit(EngineEvent::Error(EngineError {
+                        code: block.code().into(),
+                        message,
+                    }));
+                    inner.emit(EngineEvent::StateChanged);
+                    Ok(true)
+                }
+                Err(e) => failed(format!("Recording was not resumed. {e}")),
+            },
         }
     }
 
+    fn shutdown(&self) {
+        // Quitting is the user saying "no more", whatever was sealed for
+        // them before.
+        if self.inner.gate.leaving() == Some(Leaving::Quitting) {
+            self.inner.intent.cleared();
+        }
+        self.shutdown_now();
+    }
     fn set_input_logging(&self, enabled: bool) -> EngineResult<()> {
         self.inner.change_input_logging(|_| enabled).map(|_| ())
     }
@@ -2860,6 +2930,21 @@ impl Engine for RealEngine {
         // bitrate, encoder, capture method, audio and window titles apply
         // from the next session; the data folder from the next start.
         let mut came_back = false;
+        // The Run value is written before the setting is stored, and put
+        // back if the save is refused: the two do not stay apart. What a
+        // failed write of the settings file leaves behind is put right at
+        // the next launch.
+        let autostart_was = lock(&inner.settings).startup.autostart;
+        let autostart = settings.startup.autostart;
+        if autostart != autostart_was {
+            let mut checked = settings.clone();
+            checked.server_url = lock(&inner.settings).server_url.clone();
+            validate_settings(&checked)?;
+            inner
+                .host
+                .set_autostart(autostart)
+                .map_err(EngineFailure::Internal)?;
+        }
         let saved = inner.update_settings(
             false,
             |current| {
@@ -2880,7 +2965,11 @@ impl Engine for RealEngine {
                 }
                 FolderChange::Leaves(left) => *lock(&inner.pending_leave) = Some(left),
             },
-        )?;
+        );
+        if saved.is_err() && autostart != autostart_was {
+            let _ = inner.host.set_autostart(autostart_was);
+        }
+        let saved = saved?;
         let saved = saved.map_err(|e| {
             EngineFailure::Internal(format!("The settings could not be saved: {e:#}"))
         })?;
@@ -3006,8 +3095,68 @@ impl Engine for RealEngine {
     fn dismiss_recovery(&self) {
         *lock(&self.inner.recovery) = None;
     }
+}
 
-    fn shutdown(&self) {
+impl RealEngine {
+    fn stop_now(&self) -> EngineResult<()> {
+        let inner = &self.inner;
+        let active = {
+            let mut rec = lock(&inner.rec);
+            match rec.state {
+                RecorderState::Recording => {}
+                RecorderState::Resuming => {
+                    // The user's stop wins over a pending restart. One
+                    // that is being attempted right now cannot be
+                    // interrupted: it finds its restart gone, seals
+                    // whatever it started and goes idle.
+                    let in_flight = rec.pending.take().is_some_and(|p| p.in_flight)
+                        | rec.disk_hold.take().is_some_and(|hold| hold.in_flight);
+                    rec.last_error = None;
+                    rec.state = if in_flight {
+                        RecorderState::Stopping
+                    } else {
+                        RecorderState::Idle
+                    };
+                    drop(rec);
+                    inner.emit(EngineEvent::StateChanged);
+                    return Ok(());
+                }
+                RecorderState::Idle => return Err(EngineFailure::Busy("Not recording.".into())),
+                RecorderState::Starting => {
+                    return Err(EngineFailure::Busy(
+                        "Recording is still starting. Try again in a moment.".into(),
+                    ))
+                }
+                // The recorder ended on its own and the monitor is saving
+                // what it recorded. The stop is remembered: whatever ended
+                // the recorder, nothing restarts after it.
+                RecorderState::Stopping if rec.monitor_sealing => {
+                    rec.stop_requested = true;
+                    return Ok(());
+                }
+                RecorderState::Stopping => {
+                    return Err(EngineFailure::Busy(
+                        "The recording is already being saved.".into(),
+                    ))
+                }
+            }
+            let Some(active) = rec.active.take() else {
+                rec.state = RecorderState::Idle;
+                return Err(EngineFailure::Busy("Not recording.".into()));
+            };
+            rec.state = RecorderState::Stopping;
+            active
+        };
+        // Armed before anything else can fail: `stopping` never sticks.
+        let guard = TransitionGuard::arm(inner, STOP_INTERNAL_ERROR);
+        inner.emit(EngineEvent::StateChanged);
+        match inner.finish_stop(active, guard, StoppedBy::User).message {
+            None => Ok(()),
+            Some(message) => Err(EngineFailure::Internal(message)),
+        }
+    }
+
+    fn shutdown_now(&self) {
         self.inner.shutdown.store(true, Ordering::Release);
         let _swap = lock(&self.inner.uploader_swap);
         // An uploader that does not end in time is cancelled all the same

@@ -9,5 +9,6 @@
 //! "unknown" or "unsupported", so the app builds and its tests run on
 //! Linux CI.
 
+pub mod autostart;
 pub mod disk;
 pub mod window;

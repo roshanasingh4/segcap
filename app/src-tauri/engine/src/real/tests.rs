@@ -300,6 +300,10 @@ impl RecorderBackend for FakeBackend {
 #[derive(Default)]
 struct FakeHost {
     free: Mutex<Option<u64>>,
+    /// Every "start with Windows" the engine asked for, in order.
+    autostart: Mutex<Vec<bool>>,
+    /// The next such request fails.
+    autostart_fails: AtomicBool,
 }
 
 impl FakeHost {
@@ -311,6 +315,14 @@ impl FakeHost {
 impl crate::host::Host for FakeHost {
     fn free_space(&self, _dir: &Path) -> Option<u64> {
         *self.free.lock().unwrap()
+    }
+
+    fn set_autostart(&self, wanted: bool) -> Result<(), String> {
+        if self.autostart_fails.load(Ordering::SeqCst) {
+            return Err("Starting segcap with Windows could not be switched.".into());
+        }
+        self.autostart.lock().unwrap().push(wanted);
+        Ok(())
     }
 }
 

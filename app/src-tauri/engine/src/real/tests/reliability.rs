@@ -484,3 +484,369 @@ fn an_enrollment_without_its_token_asks_to_enroll_again() {
     assert!(!e.status().uploads.needs_enrollment);
     assert!(e.status().enrolled);
 }
+
+/* ------------------------------------------------------------------ */
+/* The intent to record, across launches                               */
+/* ------------------------------------------------------------------ */
+
+impl Harness {
+    /// The process ended (however) and the app is started again: the
+    /// engine is dropped without a word and a new one opens the same
+    /// folders behind a new exit gate.
+    fn relaunch(&mut self, e: RealEngine) -> RealEngine {
+        drop(e);
+        self.gate = Arc::new(ExitGate::default());
+        let mut next = self.engine();
+        // The old monitor thread may hold the data folder a moment longer.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while next.inner.core.is_none() {
+            assert!(Instant::now() < deadline, "the data folder stayed busy");
+            drop(next);
+            thread::sleep(Duration::from_millis(20));
+            next = self.engine();
+        }
+        next
+    }
+
+    fn consent_to_resume(&self) {
+        self.write_settings(|s| s.startup.resume_recording = true);
+    }
+
+    fn intent_on_disk(&self) -> bool {
+        crate::intent::Intent::load(&self.config_dir()).recording()
+    }
+}
+
+#[test]
+fn a_first_launch_never_starts_recording() {
+    let h = Harness::new();
+    h.consent_to_resume();
+    let e = h.engine();
+    assert!(matches!(e.resume_on_launch(), Ok(false)));
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert_eq!(h.fake.starts(), 0);
+    assert!(h.errors().is_empty());
+}
+
+#[test]
+fn a_recording_cut_off_by_a_crash_resumes_at_launch_with_consent() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    let first = h.session().id;
+    h.session().seal();
+    assert!(h.intent_on_disk(), "written when the recording starts");
+
+    // The power fails. The next launch starts recording again.
+    let e = h.relaunch(e);
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert!(matches!(e.resume_on_launch(), Ok(true)));
+    let st = e.status();
+    assert_eq!(st.state, RecorderState::Recording);
+    assert_eq!(h.fake.starts(), 2);
+    let second = h.session().id;
+    assert_ne!(second, first, "a new session");
+    assert!(
+        st.notices
+            .iter()
+            .any(|n| n.contains("resumed when segcap started")),
+        "{:?}",
+        st.notices
+    );
+    let core = e.inner.core.as_ref().unwrap();
+    assert_eq!(
+        session_events(&core.reads, second, "resumed_on_launch").len(),
+        1
+    );
+    // Asked again (it is not), the launch does not start a second one.
+    assert!(matches!(e.resume_on_launch(), Ok(false)));
+    assert_eq!(h.fake.starts(), 2);
+
+    // The user stops it. The launch after that starts nothing.
+    e.stop_recording().unwrap();
+    assert!(!h.intent_on_disk());
+    let e = h.relaunch(e);
+    assert!(matches!(e.resume_on_launch(), Ok(false)));
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert_eq!(h.fake.starts(), 2);
+}
+
+#[test]
+fn nothing_resumes_without_consent_and_later_consent_does_not_revive_it() {
+    let mut h = Harness::new();
+    let e = h.engine();
+    assert!(!e.settings().startup.resume_recording, "off by default");
+    e.start_recording().unwrap();
+    let e = h.relaunch(e);
+    assert!(matches!(e.resume_on_launch(), Ok(false)));
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert_eq!(h.fake.starts(), 1);
+    assert!(!h.intent_on_disk(), "the intent is dropped by that launch");
+
+    // The user switches resuming on a week later and restarts the app:
+    // the recording from last week does not come back.
+    h.consent_to_resume();
+    let e = h.relaunch(e);
+    assert!(matches!(e.resume_on_launch(), Ok(false)));
+    assert_eq!(h.fake.starts(), 1);
+}
+
+#[test]
+fn quitting_ends_the_intent() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = Arc::new(h.engine());
+    e.start_recording().unwrap();
+    // Quit from the tray while recording: seal, then shut down.
+    assert!(h.gate.begin_quit());
+    assert!(seal_before_quit(&e, Duration::from_secs(20)));
+    e.shutdown();
+    assert!(!h.intent_on_disk());
+    let e = h.relaunch(Arc::into_inner(e).unwrap());
+    assert!(matches!(e.resume_on_launch(), Ok(false)));
+    assert_eq!(h.fake.starts(), 1);
+}
+
+#[test]
+fn a_recording_sealed_for_an_update_resumes_after_the_restart() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = Arc::new(h.engine());
+    e.start_recording().unwrap();
+    // The installer closes the gate and seals; then it replaces the app.
+    h.gate.begin_install().unwrap();
+    let sealed = seal_before_install(&e, Duration::from_secs(20));
+    assert!(sealed.idle && sealed.ended_recording);
+    // Idle, and the monitor looks: the intent stands.
+    e.tick_now();
+    assert_eq!(e.status().state, RecorderState::Idle);
+    assert!(h.intent_on_disk());
+
+    // The new version starts and goes on recording.
+    let e = h.relaunch(Arc::into_inner(e).unwrap());
+    assert!(matches!(e.resume_on_launch(), Ok(true)));
+    assert_eq!(e.status().state, RecorderState::Recording);
+    assert_eq!(h.fake.starts(), 2);
+}
+
+#[test]
+fn a_given_up_install_leaves_the_intent_to_the_user() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = Arc::new(h.engine());
+    e.start_recording().unwrap();
+    h.gate.begin_install().unwrap();
+    let sealed = seal_before_install(&e, Duration::from_secs(20));
+    // Given up: the recording goes on (`resume_after_install`), and the
+    // user then stops it. Nothing is resumed by the next launch.
+    h.gate.end_install();
+    assert!(matches!(
+        resume_after_install(&*e, &h.gate, sealed),
+        Ok(true)
+    ));
+    e.tick_now();
+    assert!(h.intent_on_disk());
+    e.stop_recording().unwrap();
+    e.tick_now();
+    assert!(!h.intent_on_disk());
+    let e = h.relaunch(Arc::into_inner(e).unwrap());
+    assert!(matches!(e.resume_on_launch(), Ok(false)));
+    assert_eq!(h.fake.starts(), 2);
+}
+
+#[test]
+fn a_recording_that_ended_for_good_on_its_own_is_not_resumed() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    // A failure a restart would repeat: the engine goes idle with an
+    // error and the user is the one to start again.
+    h.session()
+        .fail_with(StopReason::Error, "encoder: device removed");
+    wait_state(&e, RecorderState::Idle);
+    e.tick_now();
+    assert!(!h.intent_on_disk());
+    let e = h.relaunch(e);
+    assert!(matches!(e.resume_on_launch(), Ok(false)));
+    assert_eq!(h.fake.starts(), 1);
+
+    // The same when the restart budget runs out: ten minutes of attempts
+    // that all fail.
+    e.start_recording().unwrap();
+    h.session()
+        .fail_with(StopReason::DisplayLost, "the monitor is gone");
+    wait_state(&e, RecorderState::Resuming);
+    e.tick_now();
+    assert!(h.intent_on_disk(), "kept while a restart is pending");
+    *h.fake.refuse.lock().unwrap() = Some("no monitor is attached".into());
+    let starts = h.fake.starts();
+    h.fake.awake_for(2);
+    wait_for("an attempt", || h.fake.starts() > starts);
+    h.fake.awake_for(600);
+    wait_state(&e, RecorderState::Idle);
+    e.tick_now();
+    assert!(!h.intent_on_disk());
+    *h.fake.refuse.lock().unwrap() = None;
+    let starts = h.fake.starts();
+    let e = h.relaunch(e);
+    assert!(matches!(e.resume_on_launch(), Ok(false)));
+    assert_eq!(h.fake.starts(), starts);
+}
+
+#[test]
+fn a_recording_waiting_to_restart_when_the_app_dies_is_resumed() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    // The PC goes to sleep, and never wakes this process up again.
+    h.session()
+        .fail_with(StopReason::Suspend, "the system is suspending");
+    wait_state(&e, RecorderState::Resuming);
+    e.tick_now();
+    let e = h.relaunch(e);
+    assert!(matches!(e.resume_on_launch(), Ok(true)));
+    assert_eq!(e.status().state, RecorderState::Recording);
+}
+
+#[test]
+fn resumes_that_keep_ending_the_app_are_given_up() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let mut e = h.engine();
+    e.start_recording().unwrap();
+    // The app dies right after every resume (a driver that crashes the
+    // process when capture starts, say).
+    for launch in 1..=crate::intent::MAX_RESUMES as u32 {
+        e = h.relaunch(e);
+        assert!(matches!(e.resume_on_launch(), Ok(true)), "launch {launch}");
+        assert_eq!(h.fake.starts(), 1 + launch);
+    }
+    let starts = h.fake.starts();
+    e = h.relaunch(e);
+    let refused = e.resume_on_launch().unwrap_err().to_string();
+    assert!(refused.contains("Recording was not resumed"), "{refused}");
+    assert_eq!(h.fake.starts(), starts, "nothing was started");
+    let st = e.status();
+    assert_eq!(st.state, RecorderState::Idle);
+    assert_eq!(st.last_error.as_deref(), Some(refused.as_str()));
+    // The user can start by hand, as the message says.
+    e.start_recording().unwrap();
+    assert!(e.status().last_error.is_none());
+}
+
+#[test]
+fn a_resume_onto_a_full_disk_waits_for_room() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    h.host.set_free_gb(100);
+    let e = h.engine();
+    e.start_recording().unwrap();
+    h.host.set_free_gb(3);
+    let e = h.relaunch(e);
+    assert!(matches!(e.resume_on_launch(), Ok(true)));
+    let st = e.status();
+    assert_eq!(st.state, RecorderState::Resuming);
+    assert_eq!(st.resuming.as_deref(), Some("Waiting for free disk space"));
+    assert_eq!(h.fake.starts(), 1);
+    e.tick_now();
+    assert!(h.intent_on_disk());
+    assert!(h.errors().iter().any(|e| e.code == "disk_low"));
+
+    h.host.set_free_gb(100);
+    e.tick_now();
+    wait_state(&e, RecorderState::Recording);
+    assert_eq!(h.fake.starts(), 2);
+}
+
+#[test]
+fn a_resume_that_cannot_start_says_so_and_is_not_repeated() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    *h.fake.refuse.lock().unwrap() = Some("no monitor is attached".into());
+    let e = h.relaunch(e);
+    let refused = e.resume_on_launch().unwrap_err().to_string();
+    assert!(
+        refused.starts_with("Recording was not resumed."),
+        "{refused}"
+    );
+    assert!(refused.contains("no monitor is attached"), "{refused}");
+    assert_eq!(e.status().last_error.as_deref(), Some(refused.as_str()));
+    assert!(!h.intent_on_disk());
+    *h.fake.refuse.lock().unwrap() = None;
+    let starts = h.fake.starts();
+    let e = h.relaunch(e);
+    assert!(matches!(e.resume_on_launch(), Ok(false)));
+    assert_eq!(h.fake.starts(), starts);
+}
+
+/* ------------------------------------------------------------------ */
+/* Starting with Windows                                               */
+/* ------------------------------------------------------------------ */
+
+#[test]
+fn the_run_value_follows_the_setting() {
+    let mut h = Harness::new();
+    let e = h.engine();
+    let asked = |h: &Harness| h.host.autostart.lock().unwrap().clone();
+    // At launch the value is made to match the setting, which is off.
+    assert_eq!(asked(&h), vec![false]);
+    assert!(!e.settings().startup.autostart, "off by default");
+
+    let mut s = e.settings();
+    s.startup.autostart = true;
+    let saved = e.save_settings(s.clone(), false).unwrap();
+    assert!(saved.startup.autostart);
+    assert_eq!(asked(&h), vec![false, true]);
+    // Saving something else does not write it again.
+    s.fps = 24;
+    e.save_settings(s.clone(), false).unwrap();
+    assert_eq!(asked(&h), vec![false, true]);
+
+    // The next launch writes it again: the app may have moved.
+    let e = h.relaunch(e);
+    assert_eq!(asked(&h), vec![false, true, true]);
+
+    // Windows refuses the write: the save fails and the setting stays.
+    h.host.autostart_fails.store(true, Ordering::SeqCst);
+    s.startup.autostart = false;
+    let refused = e.save_settings(s.clone(), false).unwrap_err();
+    assert!(matches!(refused, EngineFailure::Internal(_)), "{refused}");
+    assert!(e.settings().startup.autostart);
+    h.host.autostart_fails.store(false, Ordering::SeqCst);
+
+    // A save that is refused for another reason puts the value back.
+    s.fps = 100_000;
+    assert!(e.save_settings(s, false).is_err());
+    assert!(e.settings().startup.autostart);
+    assert_eq!(asked(&h).last(), Some(&true));
+}
+
+#[test]
+fn a_launch_that_is_already_quitting_starts_nothing() {
+    let mut h = Harness::new();
+    h.consent_to_resume();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    let e = h.relaunch(e);
+    // Quit is clicked before the launch gets to resuming.
+    assert!(h.gate.begin_quit());
+    assert!(matches!(
+        crate::shell::resume_on_launch(&e, &h.gate),
+        Ok(false)
+    ));
+    assert_eq!(h.fake.starts(), 1);
+    // Quitting ends the intent, as it does while recording.
+    e.shutdown();
+    assert!(!h.intent_on_disk());
+    let e = h.relaunch(e);
+    assert!(matches!(
+        crate::shell::resume_on_launch(&e, &h.gate),
+        Ok(false)
+    ));
+    assert_eq!(h.fake.starts(), 1);
+}

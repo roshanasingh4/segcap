@@ -14,6 +14,9 @@ pub enum Leaving {
     Quitting,
     /// An update is being installed; the app restarts when it works.
     Installing,
+    /// Windows is ending the session (sign-out, restart, shutdown), or
+    /// asking whether it may.
+    SessionEnding,
 }
 
 impl Leaving {
@@ -24,6 +27,7 @@ impl Leaving {
             Self::Installing => {
                 "segcap is installing an update. Start recording again after the restart."
             }
+            Self::SessionEnding => "Windows is signing out or shutting down.",
         }
     }
 }
@@ -55,6 +59,7 @@ impl Leaving {
 pub struct ExitGate {
     quitting: AtomicBool,
     installing: AtomicBool,
+    session_ending: AtomicBool,
     starts: AtomicUsize,
 }
 
@@ -73,6 +78,8 @@ impl ExitGate {
     pub fn leaving(&self) -> Option<Leaving> {
         if self.quitting.load(Ordering::SeqCst) {
             Some(Leaving::Quitting)
+        } else if self.session_ending.load(Ordering::SeqCst) {
+            Some(Leaving::SessionEnding)
         } else if self.installing.load(Ordering::SeqCst) {
             Some(Leaving::Installing)
         } else {
@@ -90,10 +97,14 @@ impl ExitGate {
     }
 
     /// An install starts. Refused while quitting (the quit installs a
-    /// downloaded update itself) and while another install runs.
+    /// downloaded update itself), while Windows ends the session, and
+    /// while another install runs.
     pub fn begin_install(&self) -> Result<(), Leaving> {
         if self.quitting() {
             return Err(Leaving::Quitting);
+        }
+        if self.session_ending.load(Ordering::SeqCst) {
+            return Err(Leaving::SessionEnding);
         }
         if self.installing.swap(true, Ordering::SeqCst) {
             return Err(Leaving::Installing);
@@ -105,6 +116,18 @@ impl ExitGate {
     /// app is quitting by now.
     pub fn end_install(&self) {
         self.installing.store(false, Ordering::SeqCst);
+    }
+
+    /// Windows asks to end the session: no recording starts from here
+    /// on. False if it already was ending.
+    pub fn begin_session_end(&self) -> bool {
+        !self.session_ending.swap(true, Ordering::SeqCst)
+    }
+
+    /// The end of the session was called off (another program, or the
+    /// user, cancelled the shutdown): recordings may start again.
+    pub fn end_session_end(&self) {
+        self.session_ending.store(false, Ordering::SeqCst);
     }
 
     /// Asks to start a recording. Hold the permit until the start
@@ -587,6 +610,20 @@ pub fn resume_after_install<E: Engine + ?Sized>(
             Err(e) => Err(e),
         },
         // Quitting, or the next install has begun: either seals for itself.
+        Err(_) => Ok(false),
+    }
+}
+
+/// At launch: starts recording again if a recording was cut off when the
+/// app last ended and the user agreed to that (see [`crate::intent`]).
+/// Goes through the gate like every start: if the app is already on its
+/// way out, nothing starts.
+pub fn resume_on_launch<E: Engine + ?Sized>(
+    engine: &E,
+    gate: &Arc<ExitGate>,
+) -> EngineResult<bool> {
+    match gate.enter_start() {
+        Ok(_permit) => engine.resume_on_launch(),
         Err(_) => Ok(false),
     }
 }

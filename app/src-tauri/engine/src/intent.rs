@@ -1,0 +1,449 @@
+//! Whether a recording was meant to be running when the app last ended,
+//! and whether the next launch may start it again.
+//!
+//! A recording that the user started and never stopped is an intent that
+//! outlives the process: the PC restarts for an update, the user signs
+//! out, the power fails. With the user's consent
+//! ([`StartupSettings::resume_recording`], off by default) the next launch
+//! starts recording again, in a new session.
+//!
+//! The intent is one small file, `intent.json`, in the config folder. It
+//! is written when the intent changes, not when the app exits, so it is
+//! also right after a crash.
+//!
+//! What sets and clears it:
+//!
+//! - a recording the user starts sets it, once the recorder runs;
+//! - Stop clears it, from the window, the tray or the shortcut, and so
+//!   does quitting the app: both are the user saying "no more";
+//! - a stop made *for* the user keeps it: sealing before an update is
+//!   installed ([`Leaving::Installing`]) or before Windows ends the
+//!   session ([`Leaving::SessionEnding`]). The app is expected back;
+//! - a recording that is waiting to restart on its own (after sleep,
+//!   after the disk filled) keeps it: the state is `resuming`, not idle;
+//! - a recording that ended for good on its own clears it: the restart
+//!   budget ran out, or the failure was one a restart does not fix. The
+//!   user was shown an error and is the one to start again.
+//!
+//! At launch [`launch_decision`] decides once. Without an intent (and
+//! that includes the first run, which has no file) nothing starts.
+//! Without consent nothing starts and the intent is dropped, so consent
+//! given later never revives an old one. And a resume that keeps ending
+//! the app is not repeated without end: after [`MAX_RESUMES`] resumes
+//! within [`RESUME_WINDOW_SECS`] the intent is dropped and the user is
+//! told.
+
+use crate::shell::Leaving;
+use crate::store::write_atomic;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// The file in the config folder.
+pub const INTENT_FILE: &str = "intent.json";
+
+/// How many launches in a row may resume a recording within
+/// [`RESUME_WINDOW_SECS`].
+pub const MAX_RESUMES: usize = 3;
+
+/// The window [`MAX_RESUMES`] is counted in: ten minutes.
+pub const RESUME_WINDOW_SECS: i64 = 600;
+
+/// What the user chose about launches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartupSettings {
+    /// Start segcap when the user signs in to Windows, in the tray.
+    pub autostart: bool,
+    /// Consent: if a recording was running when segcap last ended
+    /// without the user stopping it, start recording again at launch.
+    pub resume_recording: bool,
+}
+
+/// What is kept between launches.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntentRecord {
+    /// A recording was started by the user and not stopped by them.
+    pub recording: bool,
+    /// When launches resumed a recording, as Unix seconds, newest last.
+    /// Only the last few are kept.
+    pub resumes: Vec<i64>,
+}
+
+/// Why a launch does not start recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoResume {
+    /// Nothing was recording when the app last ended, or the user had
+    /// stopped it. The first run is this case.
+    NotRecording,
+    /// A recording was cut off, but the user has not agreed to resuming.
+    NoConsent,
+    /// Too many launches in a row resumed: resuming seems to be what
+    /// ends the app.
+    TooManyResumes,
+}
+
+/// What a launch does about the recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchDecision {
+    Resume,
+    Stay(NoResume),
+}
+
+/// Decides at launch. `now` is in Unix seconds.
+pub fn launch_decision(record: &IntentRecord, consent: bool, now: i64) -> LaunchDecision {
+    if !record.recording {
+        return LaunchDecision::Stay(NoResume::NotRecording);
+    }
+    if !consent {
+        return LaunchDecision::Stay(NoResume::NoConsent);
+    }
+    let recent = record
+        .resumes
+        .iter()
+        // A clock set back does not make an old resume recent for ever:
+        // one "from the future" is not counted.
+        .filter(|&&at| at <= now && now - at < RESUME_WINDOW_SECS)
+        .count();
+    if recent >= MAX_RESUMES {
+        return LaunchDecision::Stay(NoResume::TooManyResumes);
+    }
+    LaunchDecision::Resume
+}
+
+/// The record after a launch decided `decision` at `now`: a resume is
+/// counted, anything else drops the intent.
+pub fn after_launch(record: &IntentRecord, decision: LaunchDecision, now: i64) -> IntentRecord {
+    match decision {
+        LaunchDecision::Resume => {
+            let mut resumes: Vec<i64> = record
+                .resumes
+                .iter()
+                .copied()
+                .filter(|&at| at <= now && now - at < RESUME_WINDOW_SECS)
+                .collect();
+            resumes.push(now);
+            IntentRecord {
+                recording: true,
+                resumes,
+            }
+        }
+        // The resumes are kept while the intent is dropped for too many
+        // of them, so the count is not forgotten by the refusal itself.
+        LaunchDecision::Stay(NoResume::TooManyResumes) => IntentRecord {
+            recording: false,
+            resumes: record.resumes.clone(),
+        },
+        LaunchDecision::Stay(_) => IntentRecord::default(),
+    }
+}
+
+/// Whether a stop made while the app is `leaving` keeps the intent: it
+/// does when the stop is made for the user, not by them.
+pub fn stop_keeps_intent(leaving: Option<Leaving>) -> bool {
+    matches!(leaving, Some(Leaving::Installing | Leaving::SessionEnding))
+}
+
+#[derive(Debug)]
+struct State {
+    record: IntentRecord,
+    /// The recorder may be idle although the intent stands: the launch
+    /// decided to resume and the start is on its way, or the recording
+    /// was sealed for an install or the end of the session.
+    held: bool,
+    /// The launch has decided; it decides once.
+    launched: bool,
+}
+
+/// The intent, in memory and on disk.
+#[derive(Debug)]
+pub struct Intent {
+    path: PathBuf,
+    state: Mutex<State>,
+}
+
+impl Intent {
+    /// Reads the file. A missing or unreadable one is "nothing was
+    /// recording": an intent is never made up.
+    pub fn load(config_dir: &Path) -> Self {
+        let path = config_dir.join(INTENT_FILE);
+        let record = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            state: Mutex::new(State {
+                record,
+                held: false,
+                launched: false,
+            }),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Writes the record. Called with the state locked, so the file
+    /// always holds the latest record. A failure is not fatal: the
+    /// intent then is as the file says, which errs towards not resuming
+    /// only when the write that failed was the one that set it.
+    fn store(&self, record: &IntentRecord) {
+        let written = serde_json::to_vec_pretty(record)
+            .map_err(anyhow::Error::from)
+            .and_then(|json| write_atomic(&self.path, &json, false));
+        if let Err(e) = written {
+            eprintln!("could not write {}: {e:#}", self.path.display());
+        }
+    }
+
+    fn set(&self, state: &mut State, record: IntentRecord) {
+        if state.record != record {
+            self.store(&record);
+            state.record = record;
+        }
+    }
+
+    /// Whether a recording is meant to be running.
+    pub fn recording(&self) -> bool {
+        self.state().record.recording
+    }
+
+    /// The launch's decision. Made once per process: asked again, the
+    /// answer is to stay as it is.
+    pub fn at_launch(&self, consent: bool, now: i64) -> LaunchDecision {
+        let mut state = self.state();
+        if std::mem::replace(&mut state.launched, true) {
+            return LaunchDecision::Stay(NoResume::NotRecording);
+        }
+        let decision = launch_decision(&state.record, consent, now);
+        let next = after_launch(&state.record, decision, now);
+        state.held = decision == LaunchDecision::Resume;
+        self.set(&mut state, next);
+        decision
+    }
+
+    /// A recording the user asked for is running.
+    pub fn started(&self) {
+        let mut state = self.state();
+        state.held = false;
+        let next = IntentRecord {
+            recording: true,
+            resumes: state.record.resumes.clone(),
+        };
+        self.set(&mut state, next);
+    }
+
+    /// A stop is about to be made while the app is `leaving`. Returns
+    /// whether the intent is kept; if so it is protected from
+    /// [`Self::idle`] at once, before the recorder goes idle.
+    pub fn before_stop(&self, leaving: Option<Leaving>) -> bool {
+        let keep = stop_keeps_intent(leaving);
+        if keep {
+            self.state().held = true;
+        }
+        keep
+    }
+
+    /// The user's own stop, or their quit: the intent is over.
+    pub fn cleared(&self) {
+        let mut state = self.state();
+        state.held = false;
+        let next = IntentRecord {
+            recording: false,
+            resumes: state.record.resumes.clone(),
+        };
+        self.set(&mut state, next);
+    }
+
+    /// The monitor found the recorder idle while the app is not leaving.
+    /// Unless the intent is held, a recording that was meant to run has
+    /// ended for good on its own, and the intent with it.
+    pub fn idle(&self) {
+        let mut state = self.state();
+        if state.held || !state.record.recording {
+            return;
+        }
+        let next = IntentRecord {
+            recording: false,
+            resumes: state.record.resumes.clone(),
+        };
+        self.set(&mut state, next);
+    }
+
+    /// The launch's resume did not get a recording going.
+    pub fn resume_failed(&self) {
+        self.cleared();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn recording(resumes: &[i64]) -> IntentRecord {
+        IntentRecord {
+            recording: true,
+            resumes: resumes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn the_first_run_never_resumes() {
+        // No file: the default record, whatever the consent.
+        let first = IntentRecord::default();
+        for consent in [false, true] {
+            assert_eq!(
+                launch_decision(&first, consent, NOW),
+                LaunchDecision::Stay(NoResume::NotRecording)
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let intent = Intent::load(dir.path());
+        assert!(!intent.recording());
+        assert_eq!(
+            intent.at_launch(true, NOW),
+            LaunchDecision::Stay(NoResume::NotRecording)
+        );
+    }
+
+    #[test]
+    fn a_cut_off_recording_resumes_only_with_consent() {
+        assert_eq!(
+            launch_decision(&recording(&[]), false, NOW),
+            LaunchDecision::Stay(NoResume::NoConsent)
+        );
+        assert_eq!(
+            launch_decision(&recording(&[]), true, NOW),
+            LaunchDecision::Resume
+        );
+    }
+
+    #[test]
+    fn a_launch_without_consent_drops_the_intent() {
+        // Consent given later must not revive a recording from long ago.
+        let dir = tempfile::tempdir().unwrap();
+        Intent::load(dir.path()).started();
+        let second = Intent::load(dir.path());
+        assert!(second.recording());
+        assert_eq!(
+            second.at_launch(false, NOW),
+            LaunchDecision::Stay(NoResume::NoConsent)
+        );
+        assert!(!second.recording());
+        let third = Intent::load(dir.path());
+        assert_eq!(
+            third.at_launch(true, NOW + 5),
+            LaunchDecision::Stay(NoResume::NotRecording)
+        );
+    }
+
+    #[test]
+    fn resumes_that_keep_ending_the_app_stop_after_three() {
+        let dir = tempfile::tempdir().unwrap();
+        Intent::load(dir.path()).started();
+        // Three launches a minute apart resume; none ends with a stop
+        // (the app dies each time).
+        for i in 0..MAX_RESUMES as i64 {
+            let launch = Intent::load(dir.path());
+            assert_eq!(launch.at_launch(true, NOW + 60 * i), LaunchDecision::Resume);
+        }
+        let fourth = Intent::load(dir.path());
+        assert_eq!(
+            fourth.at_launch(true, NOW + 60 * MAX_RESUMES as i64),
+            LaunchDecision::Stay(NoResume::TooManyResumes)
+        );
+        assert!(!fourth.recording(), "the intent is dropped with it");
+        // And it stays dropped: the next launch has nothing to resume.
+        let fifth = Intent::load(dir.path());
+        assert_eq!(
+            fifth.at_launch(true, NOW + 60 * 5),
+            LaunchDecision::Stay(NoResume::NotRecording)
+        );
+    }
+
+    #[test]
+    fn old_resumes_do_not_count() {
+        // Three resumes, but spread over days: each restart of the PC.
+        let old = recording(&[NOW - 3 * 86_400, NOW - 2 * 86_400, NOW - 86_400]);
+        assert_eq!(launch_decision(&old, true, NOW), LaunchDecision::Resume);
+        let next = after_launch(&old, LaunchDecision::Resume, NOW);
+        assert_eq!(next.resumes, vec![NOW], "only recent ones are kept");
+        // A clock that was set back: resumes "from the future" are not
+        // counted and not kept.
+        let future = recording(&[NOW + 100, NOW + 200, NOW + 300]);
+        assert_eq!(launch_decision(&future, true, NOW), LaunchDecision::Resume);
+        assert_eq!(
+            after_launch(&future, LaunchDecision::Resume, NOW).resumes,
+            vec![NOW]
+        );
+    }
+
+    #[test]
+    fn the_launch_decides_once() {
+        let dir = tempfile::tempdir().unwrap();
+        Intent::load(dir.path()).started();
+        let intent = Intent::load(dir.path());
+        assert_eq!(intent.at_launch(true, NOW), LaunchDecision::Resume);
+        assert_eq!(
+            intent.at_launch(true, NOW),
+            LaunchDecision::Stay(NoResume::NotRecording)
+        );
+    }
+
+    #[test]
+    fn a_stop_by_the_user_clears_and_a_stop_for_the_user_keeps() {
+        assert!(!stop_keeps_intent(None));
+        assert!(!stop_keeps_intent(Some(Leaving::Quitting)));
+        assert!(stop_keeps_intent(Some(Leaving::Installing)));
+        assert!(stop_keeps_intent(Some(Leaving::SessionEnding)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let intent = Intent::load(dir.path());
+        intent.started();
+        // Sealed for an install: idle, but the intent stands, also when
+        // the monitor looks.
+        assert!(intent.before_stop(Some(Leaving::Installing)));
+        intent.idle();
+        assert!(intent.recording());
+        assert!(Intent::load(dir.path()).recording(), "and it is on disk");
+        // The install was given up and the recording started again; now
+        // the user stops it.
+        intent.started();
+        assert!(!intent.before_stop(None));
+        intent.cleared();
+        assert!(!intent.recording());
+        assert!(!Intent::load(dir.path()).recording());
+    }
+
+    #[test]
+    fn a_recording_that_ended_on_its_own_takes_the_intent_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let intent = Intent::load(dir.path());
+        intent.started();
+        intent.idle();
+        assert!(!intent.recording());
+        assert!(!Intent::load(dir.path()).recording());
+    }
+
+    #[test]
+    fn an_unreadable_file_is_no_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(INTENT_FILE), b"{ not json").unwrap();
+        assert!(!Intent::load(dir.path()).recording());
+        // Unknown fields from a later version are ignored, missing ones
+        // default.
+        std::fs::write(
+            dir.path().join(INTENT_FILE),
+            br#"{"recording": true, "later": 1}"#,
+        )
+        .unwrap();
+        let intent = Intent::load(dir.path());
+        assert!(intent.recording());
+        assert_eq!(intent.at_launch(true, NOW), LaunchDecision::Resume);
+    }
+}

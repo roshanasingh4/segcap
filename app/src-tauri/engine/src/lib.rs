@@ -9,6 +9,7 @@
 //! * [`binding`]: which server a data folder's recordings belong to.
 //! * [`disk`]: the free space floor and the backlog quota.
 //! * [`host`]: the facts about the machine the engine acts on.
+//! * [`intent`]: whether a recording was meant to be running, across launches.
 //! * [`restart`]: when a recording that was interrupted starts again.
 //! * [`shell`]: pure helpers for the tray and for quitting.
 //! * [`uploads`]: why uploads wait, as the status says it.
@@ -20,6 +21,7 @@ pub mod binding;
 pub mod disk;
 pub mod engine;
 pub mod host;
+pub mod intent;
 pub mod real;
 pub mod restart;
 pub mod shell;

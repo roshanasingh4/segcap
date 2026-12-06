@@ -12,8 +12,8 @@ use segcap_app_engine::engine::{
 };
 use segcap_app_engine::real::RealEngine;
 use segcap_app_engine::shell::{
-    seal_before_quit, tray_click, tray_menu, tray_toggle_enabled, tray_toggle_label, tray_tooltip,
-    ExitGate, StatusPusher, TrayMenu,
+    resume_on_launch, seal_before_quit, tray_click, tray_menu, tray_toggle_enabled,
+    tray_toggle_label, tray_tooltip, ExitGate, StatusPusher, TrayMenu,
 };
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -582,6 +582,27 @@ fn spawn_status_loop(app: AppHandle) {
         .expect("spawn status loop");
 }
 
+/// Once per launch: a recording that was cut off when the app last ended
+/// starts again, if the user agreed to that in Settings. Off the main
+/// thread, since starting a recorder takes a moment. A resume that was
+/// due and did not happen is said in the window.
+fn spawn_resume_on_launch(app: AppHandle) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if let Err(e) = resume_on_launch(&*state.engine, &state.gate) {
+            let _ = app.emit(
+                "error",
+                engine::EngineError {
+                    code: "resume".into(),
+                    message: e.to_string(),
+                },
+            );
+            show_main(&app);
+        }
+        push_status(&app);
+    });
+}
+
 fn event_sink(app: AppHandle) -> EventSink {
     // Events can fire before the webview listens; the UI also reads
     // `status.recovery` on load, so the recovery banner is never missed.
@@ -611,16 +632,21 @@ pub fn run() {
         );
         return;
     }
+    let autostart = engine::is_autostart_launch(std::env::args().skip(1));
     let builder = tauri::Builder::default()
         // Must be the first plugin: a second launch focuses this window and exits.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            show_main(app)
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            // Windows starting the app a second time at sign-in is not
+            // the user asking for the window.
+            if !engine::is_autostart_launch(argv.iter().skip(1)) {
+                show_main(app)
+            }
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build());
     // The updater plugin, only in a build that updates itself.
     updater::plugin(builder)
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
             // The simulated recorder only when asked for, at build time
             // (`--features mock-engine`) or run time (SEGCAP_MOCK=1). The
@@ -661,6 +687,12 @@ pub fn run() {
             }
             refresh_tray(&handle, &handle.state::<AppState>().status());
             spawn_status_loop(handle.clone());
+            // Started by Windows at sign-in (`--autostart`): stay in the
+            // tray. The window is shown when the user asks for it.
+            if !autostart {
+                show_main(&handle);
+            }
+            spawn_resume_on_launch(handle.clone());
             updater::spawn_loop(handle);
             Ok(())
         })

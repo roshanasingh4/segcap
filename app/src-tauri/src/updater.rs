@@ -430,6 +430,7 @@ fn install_now(app: &AppHandle) -> CmdResult<()> {
             match why {
                 Leaving::Quitting => "segcap is already quitting.",
                 Leaving::Installing => "The update is already being installed.",
+                Leaving::SessionEnding => "Windows is signing out or shutting down.",
             },
         ));
     }

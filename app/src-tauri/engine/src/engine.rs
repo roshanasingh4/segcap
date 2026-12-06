@@ -12,7 +12,9 @@
 //! while recording, so engines do not need to push it.
 
 use crate::disk::{StorageSettings, StorageStatus};
+use crate::intent::StartupSettings;
 use crate::uploads::UploadsStatus;
+pub use segcap_capture::host::autostart::is_autostart_launch;
 pub use segcap_capture::host::window::{exclude_from_capture, SelfCapture};
 use segcap_core::model::{Hns, SegmentIndex, SegmentState, SessionState, HNS_PER_SEC};
 use segcap_core::redaction::{RedactionReason, RedactionRules};
@@ -212,6 +214,9 @@ pub struct Settings {
     pub data_dir: String,
     /// How much of the disk the recorder may use: see [`crate::disk`].
     pub storage: StorageSettings,
+    /// Starting with Windows, and resuming a recording that was cut off:
+    /// see [`crate::intent`].
+    pub startup: StartupSettings,
     pub input_logging: bool,
     /// Store foreground window titles in focus events. Titles can include
     /// document and file names.
@@ -236,6 +241,7 @@ impl Default for Settings {
             audio: true,
             data_dir: default_data_dir().to_string_lossy().into_owned(),
             storage: StorageSettings::default(),
+            startup: StartupSettings::default(),
             input_logging: true,
             record_window_titles: true,
             pause_hotkey: "Ctrl+Shift+F9".into(),
@@ -482,6 +488,14 @@ pub trait Engine: Send + Sync + 'static {
     fn recent_sessions(&self) -> Vec<RecentSession>;
     /// Clear the recovery banner.
     fn dismiss_recovery(&self);
+    /// Called once when the app has started: starts recording again if a
+    /// recording was cut off when the app last ended and the user agreed
+    /// to resuming (`Settings::startup`, see [`crate::intent`]). Returns
+    /// whether a recording is now running or waiting to run. Never
+    /// starts anything on a first run.
+    fn resume_on_launch(&self) -> EngineResult<bool> {
+        Ok(false)
+    }
     /// Called once when the app quits, after any recording was stopped:
     /// stop background work (uploads resume on the next launch).
     fn shutdown(&self) {}
