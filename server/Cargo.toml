@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 # aws-sdk-s3 sets the floor; the s3s test fake needs 1.96.
 rust-version = "1.96"
+# Built from this repository only; never published to crates.io.
+publish = false
 
 [lib]
 name = "segcap_server"

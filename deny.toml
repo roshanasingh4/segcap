@@ -1,0 +1,93 @@
+# cargo-deny: licenses, advisories, banned and duplicate crates, sources.
+#
+#   cargo deny --all-features check
+#   (cd app/src-tauri && cargo deny --config ../../deny.toml --all-features check)
+#
+# Runs in CI (ci.yml, job "supply chain") for the server workspace and for
+# the app's workspace. docs/testing.md says what each part checks.
+
+[graph]
+# The product ships for Windows (recorder, tray app) and Linux (server
+# container); macOS-only crates are never built.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = true
+
+[advisories]
+# Every advisory in the RustSec database fails the check: vulnerabilities,
+# unsound crates, yanked versions, and unmaintained crates that this
+# project depends on directly or through another crate. An advisory that
+# does not apply is listed in `ignore` with the reason, never silenced in
+# CI.
+version = 2
+yanked = "deny"
+unmaintained = "all"
+ignore = [
+    # SQLite before 3.54 can return stale page-cache bytes when it opens a
+    # database together with a crafted -wal file of another page size.
+    # The only SQLite database is the recorder's journal, which it creates
+    # itself in the user's own data directory: whoever can plant a crafted
+    # -wal file there already runs as that user. The fix (rusqlite 0.41,
+    # libsqlite3-sys 0.39) cannot be taken yet: sqlx 0.8 pins
+    # libsqlite3-sys 0.30 through its optional SQLite driver, and Cargo
+    # allows one `links = "sqlite3"` crate per lockfile. Remove this entry
+    # with the move to sqlx 0.9.
+    { id = "RUSTSEC-2026-0459", reason = "journal is written only by the recorder in the user's own data directory; blocked on sqlx 0.9" },
+    # chrono is unmaintained, with no safe upgrade. It is used for
+    # timestamps in the server and through sqlx's chrono feature; moving
+    # to jiff or time is a change of its own.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known vulnerability; replacement is a separate change" },
+]
+
+[licenses]
+version = 2
+# Permissive licenses only: everything here can be shipped inside an MIT
+# licensed binary. MPL-2.0 is file-level copyleft (changes to those files
+# would have to be shared); the project uses such crates unmodified.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+]
+confidence-threshold = 0.93
+unused-allowed-license = "allow"
+
+[licenses.private]
+# The project's own crates are not published; their license is checked
+# like any other.
+ignore = false
+
+[bans]
+# Two versions of one crate are allowed (the ecosystem is in the middle
+# of several major upgrades) but reported.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    # OpenSSL: the project uses rustls everywhere, so that the Windows
+    # binaries need no OpenSSL DLLs and the server image no libssl.
+    { crate = "openssl-sys", reason = "use rustls" },
+    { crate = "native-tls", reason = "use rustls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

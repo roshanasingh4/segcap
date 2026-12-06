@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+# Built from this repository only; never published to crates.io.
+publish = false
 
 [dependencies]
 anyhow.workspace = true
