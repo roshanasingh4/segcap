@@ -228,134 +228,115 @@ impl StatusPusher {
     }
 }
 
-/// What a click on the tray's toggle item asks for. It follows from what
-/// the item read, never from the state of the recorder at the click.
+/// The tray has one menu per thing its first item means, and the app
+/// swaps the whole menu when the recorder's state changes. The meaning of
+/// an item never changes.
+///
+/// A label can be behind the recorder: the status reaches the tray a
+/// moment after the state changes, and a menu that is open keeps showing
+/// what it was opened with. If one item were relabelled from "Stopping..."
+/// to "Start recording", a click on the old label would arrive under the
+/// same id as a click on the new one, and nothing could tell them apart.
+/// With an item per meaning, the id of a click says what the item read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayIntent {
-    /// The item read "Start recording".
+pub enum TrayMenu {
+    /// "Start recording".
     Start,
-    /// The item read "Stop recording", with or without a restart pending,
-    /// or "Stopping...".
+    /// "Stop recording", "Stop recording (restart pending)" or
+    /// "Stopping...": one item, relabelled. All three mean stop.
     Stop,
-    /// The item read "Starting...", or it changed to "Start recording"
-    /// only a moment ago: a click means nothing.
+    /// "Starting...", disabled.
+    Starting,
+}
+
+impl TrayMenu {
+    pub const ALL: [TrayMenu; 3] = [TrayMenu::Start, TrayMenu::Stop, TrayMenu::Starting];
+
+    /// The id of this menu's first item, as menu events report it.
+    pub fn item_id(self) -> &'static str {
+        match self {
+            TrayMenu::Start => "toggle-start",
+            TrayMenu::Stop => "toggle-stop",
+            TrayMenu::Starting => "toggle-starting",
+        }
+    }
+
+    /// The menu whose first item has this id.
+    pub fn of_item(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|menu| menu.item_id() == id)
+    }
+}
+
+/// The menu the tray shows in `state`.
+pub fn tray_menu(state: RecorderState) -> TrayMenu {
+    match state {
+        RecorderState::Idle => TrayMenu::Start,
+        RecorderState::Recording | RecorderState::Resuming | RecorderState::Stopping => {
+            TrayMenu::Stop
+        }
+        RecorderState::Starting => TrayMenu::Starting,
+    }
+}
+
+/// What a click on a tray item leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    Start,
+    Stop,
     Nothing,
 }
 
-/// What a click on the item means while it shows `state`.
-pub fn tray_intent(state: RecorderState) -> TrayIntent {
-    match state {
-        RecorderState::Idle => TrayIntent::Start,
-        RecorderState::Recording | RecorderState::Resuming | RecorderState::Stopping => {
-            TrayIntent::Stop
-        }
-        RecorderState::Starting => TrayIntent::Nothing,
-    }
-}
-
-/// How long the item must have read "Start recording" before a click on
-/// it starts one. The label changes under the pointer when a recording
-/// ends: a click that was aimed at "Stop recording" or "Stopping..." and
-/// lands just after the change must not start a new recording.
-pub const TRAY_START_SETTLE: Duration = Duration::from_millis(750);
-
-/// What the tray's toggle item reads right now, as last set, and since
-/// when. The click handler asks this, not the engine, what was clicked.
-#[derive(Debug)]
-pub struct TrayShown {
-    shown: Mutex<(TrayIntent, Instant)>,
-}
-
-impl Default for TrayShown {
-    /// The item is built reading "Start recording".
-    fn default() -> Self {
-        Self {
-            shown: Mutex::new((TrayIntent::Start, Instant::now())),
-        }
-    }
-}
-
-impl TrayShown {
-    /// The item was set to the label of `state`.
-    pub fn set(&self, state: RecorderState) {
-        self.set_at(state, Instant::now());
-    }
-
-    fn set_at(&self, state: RecorderState, now: Instant) {
-        let intent = tray_intent(state);
-        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
-        // The same request under another label ("Stop recording", then
-        // "Stopping...") is not a change.
-        if shown.0 != intent {
-            *shown = (intent, now);
-        }
-    }
-
-    /// The item was clicked: what for.
-    pub fn clicked(&self) -> TrayIntent {
-        self.clicked_at(Instant::now())
-    }
-
-    fn clicked_at(&self, now: Instant) -> TrayIntent {
-        let (intent, since) = *self.shown.lock().unwrap_or_else(|e| e.into_inner());
-        match intent {
-            TrayIntent::Start if now.saturating_duration_since(since) < TRAY_START_SETTLE => {
-                TrayIntent::Nothing
-            }
-            intent => intent,
-        }
-    }
-}
-
-/// Acts on a click on the tray's toggle item. `intent` is what the item
-/// asked for when it was clicked ([`TrayShown::clicked`]).
+/// Decides what a click on the first item of menu `clicked` does while
+/// the recorder is in `state`. The item decides what can happen at all;
+/// the state only decides whether it still has to.
 ///
-/// The item's label can be behind the recorder: the status reaches the
-/// tray a moment after the state changes, and an open menu may keep the
-/// label it was opened with. So the click is never interpreted by the
-/// state of the recorder alone:
-///
-/// - an item that read "Stop recording" or "Stopping..." can only stop. A
-///   stop is sent while there is a recording to end, also while one is
-///   being saved: the recorder may have ended on its own and be about to
-///   restart, and only the engine knows; it remembers the stop and
-///   nothing restarts. If the recording is over by now, or is being saved
-///   because the user stopped it (the engine answers busy), the click got
-///   what it asked for and nothing is sent or reported. It never starts
-///   a recording;
-/// - an item that read "Start recording" can only start, and only while
-///   the recorder is idle. If a recording is running or starting by now
-///   (started from the window, or restarted on its own), that is what the
-///   click asked for: nothing is sent, and above all no stop.
-pub fn tray_toggle<E: Engine + ?Sized>(
+/// - The stop item can only stop. A stop is sent while there is a
+///   recording to end, also while one is being saved: the recorder may
+///   have ended on its own and be about to restart, and only the engine
+///   knows; it remembers the stop and nothing restarts. If the recording
+///   is over by now, the click got what it asked for and nothing is sent.
+///   It never starts a recording.
+/// - The start item can only start, and only while the recorder is idle.
+///   If a recording is running or starting by now (started from the
+///   window, or restarted on its own), that is what the click asked for:
+///   nothing is sent, and above all no stop.
+/// - The "Starting..." item does nothing.
+pub fn tray_action(clicked: TrayMenu, state: RecorderState) -> TrayAction {
+    match (clicked, state) {
+        (TrayMenu::Start, RecorderState::Idle) => TrayAction::Start,
+        (
+            TrayMenu::Stop,
+            RecorderState::Recording | RecorderState::Resuming | RecorderState::Stopping,
+        ) => TrayAction::Stop,
+        (TrayMenu::Start | TrayMenu::Stop | TrayMenu::Starting, _) => TrayAction::Nothing,
+    }
+}
+
+/// Acts on a click on the first item of menu `clicked`: see
+/// [`tray_action`]. A start goes through the exit gate. A stop that the
+/// engine refuses as busy is no error: the recording is over, or it is
+/// being saved because the user stopped it.
+pub fn tray_click<E: Engine + ?Sized>(
     engine: &E,
     gate: &Arc<ExitGate>,
-    intent: TrayIntent,
+    clicked: TrayMenu,
 ) -> EngineResult<()> {
-    let state = engine.status().state;
-    match (intent, state) {
-        (TrayIntent::Nothing, _) => Ok(()),
-        (
-            TrayIntent::Stop,
-            RecorderState::Recording | RecorderState::Resuming | RecorderState::Stopping,
-        ) => match engine.stop_recording() {
-            // The state moved under the click: stopped already, or
-            // being saved.
+    match tray_action(clicked, engine.status().state) {
+        TrayAction::Nothing => Ok(()),
+        TrayAction::Stop => match engine.stop_recording() {
             Err(EngineFailure::Busy(_)) => Ok(()),
             other => other,
         },
-        (TrayIntent::Stop, RecorderState::Idle | RecorderState::Starting) => Ok(()),
         // Starting is not allowed while the app quits or installs an
         // update.
-        (TrayIntent::Start, RecorderState::Idle) => match gate.enter_start() {
+        TrayAction::Start => match gate.enter_start() {
             Ok(_permit) => engine.start_recording(),
             Err(why) => Err(EngineFailure::Busy(why.message().into())),
         },
-        (TrayIntent::Start, _) => Ok(()),
     }
 }
 
-/// The text of the tray's toggle item.
+/// The text of the first item of the tray menu for `state`.
 pub fn tray_toggle_label(state: RecorderState) -> &'static str {
     match state {
         RecorderState::Recording => "Stop recording",
@@ -366,9 +347,10 @@ pub fn tray_toggle_label(state: RecorderState) -> &'static str {
     }
 }
 
-/// Whether the tray's toggle item can be clicked. Everything that stops
-/// can, and such a click can only stop: see [`tray_toggle`]. A start cannot while one is under way, and
-/// the simulated recorder insists on enrollment (the real one also works
+/// Whether the first item of the tray menu for this status can be
+/// clicked. Everything that stops can, and such a click can only stop:
+/// see [`tray_action`]. A start cannot while one is under way, and the
+/// simulated recorder insists on enrollment (the real one also works
 /// without a server; recordings then stay on this PC).
 pub fn tray_toggle_enabled(status: &Status) -> bool {
     match status.state {
@@ -902,19 +884,94 @@ mod tests {
         )
     }
 
+    const STATES: [RecorderState; 5] = [
+        RecorderState::Idle,
+        RecorderState::Starting,
+        RecorderState::Recording,
+        RecorderState::Stopping,
+        RecorderState::Resuming,
+    ];
+
     #[test]
-    fn the_tray_toggle_starts_stops_and_respects_the_gate() {
+    fn every_tray_item_has_one_meaning_in_every_state() {
+        use RecorderState::*;
+        // Every item with every state of the recorder at the click.
+        for state in STATES {
+            // The start item starts from idle and does nothing otherwise.
+            assert_eq!(
+                tray_action(TrayMenu::Start, state),
+                if state == Idle {
+                    TrayAction::Start
+                } else {
+                    TrayAction::Nothing
+                },
+                "start item, {state:?}"
+            );
+            // The stop item stops what there is to stop, and nothing else.
+            assert_eq!(
+                tray_action(TrayMenu::Stop, state),
+                if matches!(state, Recording | Stopping | Resuming) {
+                    TrayAction::Stop
+                } else {
+                    TrayAction::Nothing
+                },
+                "stop item, {state:?}"
+            );
+            assert_eq!(
+                tray_action(TrayMenu::Starting, state),
+                TrayAction::Nothing,
+                "starting item, {state:?}"
+            );
+            // And for no state at all: the stop item never starts, the
+            // start item never stops.
+            assert_ne!(tray_action(TrayMenu::Stop, state), TrayAction::Start);
+            assert_ne!(tray_action(TrayMenu::Start, state), TrayAction::Stop);
+        }
+    }
+
+    #[test]
+    fn the_tray_menu_follows_the_state_and_its_ids_are_distinct() {
+        use RecorderState::*;
+        assert_eq!(tray_menu(Idle), TrayMenu::Start);
+        assert_eq!(tray_menu(Starting), TrayMenu::Starting);
+        for state in [Recording, Stopping, Resuming] {
+            assert_eq!(tray_menu(state), TrayMenu::Stop);
+        }
+        // The menu shown in a state is the one whose item acts in it (or
+        // the disabled one).
+        for state in STATES {
+            let shown = tray_menu(state);
+            assert_eq!(
+                tray_action(shown, state) == TrayAction::Nothing,
+                shown == TrayMenu::Starting
+            );
+        }
+        for menu in TrayMenu::ALL {
+            assert_eq!(TrayMenu::of_item(menu.item_id()), Some(menu));
+            for other in TrayMenu::ALL {
+                assert_eq!(menu.item_id() == other.item_id(), menu == other);
+            }
+        }
+        // The ids of the items every menu shares, and the id the single
+        // relabelled item used to have, are none of them.
+        for id in ["show", "quit", "toggle", ""] {
+            assert_eq!(TrayMenu::of_item(id), None);
+        }
+    }
+
+    #[test]
+    fn the_tray_items_start_stop_and_respect_the_gate() {
         let engine = demo_engine();
         let gate = Arc::new(ExitGate::default());
-        tray_toggle(&engine, &gate, TrayIntent::Start).unwrap();
+        tray_click(&engine, &gate, TrayMenu::Start).unwrap();
         assert_eq!(engine.status().state, RecorderState::Recording);
-        tray_toggle(&engine, &gate, TrayIntent::Stop).unwrap();
+        tray_click(&engine, &gate, TrayMenu::Stop).unwrap();
         assert_eq!(engine.status().state, RecorderState::Idle);
         // No start while an update is being installed, and the permit of
         // the refused start is not kept.
         gate.begin_install().unwrap();
         assert!(matches!(
-            tray_toggle(&engine, &gate, TrayIntent::Start),
+            tray_click(&engine, &gate, TrayMenu::Start),
             Err(EngineFailure::Busy(_))
         ));
         assert_eq!(engine.status().state, RecorderState::Idle);
@@ -922,74 +979,48 @@ mod tests {
     }
 
     #[test]
-    fn a_click_on_an_item_that_read_stop_never_starts_a_recording() {
+    fn a_click_on_the_stop_item_never_starts_a_recording() {
         let engine = demo_engine();
         let gate = Arc::new(ExitGate::default());
-        // The item read "Stopping..." or "Stop recording" when it was
-        // clicked; the save finished a moment before, so the recorder is
-        // idle by now.
-        for shown in [
-            RecorderState::Stopping,
-            RecorderState::Recording,
-            RecorderState::Resuming,
-        ] {
-            assert_eq!(tray_intent(shown), TrayIntent::Stop);
+        // The menu was opened while it read "Stopping..." or "Stop
+        // recording"; the save finished before the click, so the recorder
+        // is idle by now. Clicked at once and clicked a minute later are
+        // the same click: it has the stop item's id.
+        for _ in 0..3 {
             assert_eq!(engine.status().state, RecorderState::Idle);
-            tray_toggle(&engine, &gate, tray_intent(shown)).unwrap();
-            assert_eq!(engine.status().state, RecorderState::Idle, "{shown:?}");
-            assert!(engine.status().session_id.is_none(), "{shown:?}");
+            tray_click(&engine, &gate, TrayMenu::Stop).unwrap();
+            assert_eq!(engine.status().state, RecorderState::Idle);
+            assert!(engine.status().session_id.is_none());
         }
-        // "Starting..." means nothing, whatever the recorder does.
-        assert_eq!(tray_intent(RecorderState::Starting), TrayIntent::Nothing);
-        tray_toggle(&engine, &gate, TrayIntent::Nothing).unwrap();
+        // "Starting..." does nothing, whatever the recorder does.
+        tray_click(&engine, &gate, TrayMenu::Starting).unwrap();
         assert_eq!(engine.status().state, RecorderState::Idle);
         engine.start_recording().unwrap();
-        tray_toggle(&engine, &gate, TrayIntent::Nothing).unwrap();
+        tray_click(&engine, &gate, TrayMenu::Starting).unwrap();
         assert_eq!(engine.status().state, RecorderState::Recording);
         assert!(gate.wait_for_starts(Duration::ZERO));
     }
 
     #[test]
-    fn a_click_on_an_item_that_read_start_never_stops_a_recording() {
+    fn a_click_on_the_start_item_never_stops_a_recording() {
         let engine = demo_engine();
         let gate = Arc::new(ExitGate::default());
-        // The item still read "Start recording"; a recording was started
-        // from the window meanwhile. It is what the click asked for.
+        // The menu was opened while it read "Start recording"; a recording
+        // was started from the window before the click. It is what the
+        // click asked for.
         engine.start_recording().unwrap();
         let session = engine.status().session_id;
         assert!(session.is_some());
-        tray_toggle(&engine, &gate, TrayIntent::Start).unwrap();
+        tray_click(&engine, &gate, TrayMenu::Start).unwrap();
         let st = engine.status();
         assert_eq!(st.state, RecorderState::Recording);
         assert_eq!(st.session_id, session, "not stopped, not started again");
-    }
-
-    #[test]
-    fn the_tray_item_is_clicked_for_what_it_read() {
-        let ms = Duration::from_millis;
-        // Built reading "Start recording"; it has to have read that for a
-        // moment before a click starts anything.
-        let shown = TrayShown::default();
-        let t0 = Instant::now();
-        assert_eq!(shown.clicked_at(t0 + ms(10)), TrayIntent::Nothing);
-        assert_eq!(shown.clicked_at(t0 + TRAY_START_SETTLE), TrayIntent::Start);
-        // A status that repeats the label does not start the wait over.
-        shown.set_at(RecorderState::Idle, t0 + ms(5_000));
-        assert_eq!(shown.clicked_at(t0 + ms(5_001)), TrayIntent::Start);
-
-        // Recording, then being saved: a stop at once, under either label.
-        shown.set_at(RecorderState::Recording, t0 + ms(6_000));
-        assert_eq!(shown.clicked_at(t0 + ms(6_000)), TrayIntent::Stop);
-        shown.set_at(RecorderState::Stopping, t0 + ms(7_000));
-        assert_eq!(shown.clicked_at(t0 + ms(7_001)), TrayIntent::Stop);
-        // The save ends and the label turns to "Start recording" under
-        // the pointer: a click aimed at "Stopping..." starts nothing.
-        shown.set_at(RecorderState::Idle, t0 + ms(8_000));
-        assert_eq!(shown.clicked_at(t0 + ms(8_100)), TrayIntent::Nothing);
-        assert_eq!(shown.clicked_at(t0 + ms(9_000)), TrayIntent::Start);
-
-        shown.set_at(RecorderState::Starting, t0 + ms(10_000));
-        assert_eq!(shown.clicked_at(t0 + ms(20_000)), TrayIntent::Nothing);
+        // A deliberate start right after a stop is a start: nothing waits.
+        tray_click(&engine, &gate, TrayMenu::Stop).unwrap();
+        tray_click(&engine, &gate, TrayMenu::Start).unwrap();
+        let st = engine.status();
+        assert_eq!(st.state, RecorderState::Recording);
+        assert_ne!(st.session_id, session);
     }
 
     /// Records, and answers a stop in an awkward way.

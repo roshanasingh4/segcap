@@ -84,17 +84,23 @@ About section shows).
   (also if the stop fails: crash recovery covers it next launch). A second
   Quit while that runs is ignored.
 - **Tray menu:** Start recording / Stop recording, Show segcap, Quit segcap.
-  The toggle reads "Starting..." or "Stopping..." while a change is under
-  way. It is disabled while a recording starts. While one is being saved
-  it still sends a stop: the recorder may have ended on its own and be
-  about to restart, and the stop keeps it stopped. A click is taken for
-  what the item read (`shell::TrayShown`), not for what the recorder is
-  doing by the time the click is handled: an item that read "Stop
-  recording" or "Stopping..." can only stop, and does nothing if the
-  recording is already over; an item that read "Start recording" can only
-  start, does nothing if a recording is running by then, and must have
-  read that for 750 ms, so a click aimed at "Stopping..." that lands just
-  after the label changed starts nothing. Left
+  The first item reads "Starting..." or "Stopping..." while a change is
+  under way. It is disabled while a recording starts. While one is being
+  saved it still sends a stop: the recorder may have ended on its own and
+  be about to restart, and the stop keeps it stopped.
+  There is one menu per meaning of that item, built once and kept for
+  the life of the app (`shell::TrayMenu`): a start menu (item id
+  `toggle-start`), a stop menu (`toggle-stop`, whose item is relabelled
+  between "Stop recording", "Stop recording (restart pending)" and
+  "Stopping...", which all mean stop) and a "Starting..." menu with the
+  item disabled. Show and Quit are the same two items in all three. A
+  state change attaches another menu to the icon; no item ever changes
+  its meaning. A click is acted on by its id (`shell::tray_action`): the
+  stop item can only stop, and does nothing if the recording is already
+  over; the start item can only start, only while the recorder is idle,
+  and does nothing if a recording is running by then. So a menu that was
+  opened while it read "Stopping..." cannot start a recording, however
+  late it is clicked. Left
   click shows the window. The tooltip shows the state, for example
   `segcap: recording 00:24:13`, `segcap: stopped, uploading 3 segments` or,
   with no server, `segcap: not recording, 3 segments on this PC`.
@@ -377,6 +383,32 @@ in `engine/src/real/tests.rs` run the engine on any platform with a fake recorde
 that seals real journal rows and files. Capture itself only works on
 Windows; elsewhere `start_recording` returns the capture crate's
 "unsupported platform" error and everything else works.
+
+## To verify on Windows
+
+The tests run on any platform with a fake recorder and without the
+window toolkit. What they cannot show, and what has not been run on a
+Windows build for this change:
+
+- **A click in a tray menu that was opened before the menu changed.**
+  Open the tray menu while recording and leave it open, stop the
+  recording from the window, wait until the window shows it stopped, then
+  click the item that still reads "Stop recording" or "Stopping...".
+  Expected: nothing starts. The same with the menu opened while idle, a
+  recording started from the window, and a click on "Start recording":
+  the recording keeps running.
+  This rests on two things read in the sources of the tray libraries
+  (tray-icon 0.27.0, muda 0.22.2), not on a run: attaching another menu
+  (`TrayIcon::set_menu`) leaves an open popup tracking the menu it was
+  opened with, and a click is resolved by the item's own command id in
+  the menu attached at that moment, so a click on an item of the
+  earlier menu finds no item and raises no event. If it did raise one,
+  it would carry that item's id and `shell::tray_action` would still
+  refuse to start from the stop item; that part is tested.
+- **Show and Quit in such a menu** still work: both items are in every
+  menu.
+- **The label of the stop item** follows "Stop recording", "Stopping..."
+  and "Stop recording (restart pending)" while the stop menu is attached.
 
 ## Checks
 

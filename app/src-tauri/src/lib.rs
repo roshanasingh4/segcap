@@ -12,8 +12,8 @@ use segcap_app_engine::engine::{
 };
 use segcap_app_engine::real::RealEngine;
 use segcap_app_engine::shell::{
-    seal_before_quit, tray_toggle, tray_toggle_enabled, tray_toggle_label, tray_tooltip, ExitGate,
-    StatusPusher, TrayShown,
+    seal_before_quit, tray_click, tray_menu, tray_toggle_enabled, tray_toggle_label, tray_tooltip,
+    ExitGate, StatusPusher, TrayMenu,
 };
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -31,9 +31,6 @@ const MAIN: &str = "main";
 struct AppState {
     engine: Arc<dyn Engine>,
     tray: Mutex<Option<TrayHandles>>,
-    /// What the tray's toggle item reads, as last set. A click is taken
-    /// for what the item said, not for what the recorder is doing by then.
-    tray_shown: TrayShown,
     /// The pause shortcut currently registered with the OS, if any.
     hotkey: Mutex<Option<String>>,
     /// Closed while the app quits or installs an update: no recording
@@ -58,10 +55,25 @@ impl AppState {
     }
 }
 
+/// The tray icon and its menus. There is one menu per meaning of the
+/// first item (start, stop, "Starting..."), all built once and kept for
+/// the life of the app: a state change attaches another menu instead of
+/// relabelling an item, so the id of a click always says what the item
+/// read, and no menu is destroyed while it may be open. See
+/// `shell::TrayMenu`.
 #[derive(Clone)]
 struct TrayHandles {
     icon: TrayIcon,
-    toggle: MenuItem<tauri::Wry>,
+    start_menu: Menu<tauri::Wry>,
+    stop_menu: Menu<tauri::Wry>,
+    starting_menu: Menu<tauri::Wry>,
+    /// "Start recording": only ever enabled or disabled.
+    start: MenuItem<tauri::Wry>,
+    /// "Stop recording", "Stop recording (restart pending)" or
+    /// "Stopping...": relabelled, since all three mean stop.
+    stop: MenuItem<tauri::Wry>,
+    /// The menu attached to the icon right now.
+    attached: Arc<Mutex<TrayMenu>>,
 }
 
 /// Error shape returned to the UI: `{ "code": "...", "message": "..." }`.
@@ -292,10 +304,31 @@ fn refresh_tray(app: &AppHandle, status: &Status) {
         return;
     };
     let _ = t.icon.set_tooltip(Some(tray_tooltip(status)));
-    if t.toggle.set_text(tray_toggle_label(status.state)).is_ok() {
-        app.state::<AppState>().tray_shown.set(status.state);
+    // The item of the menu for this state is brought up to date first,
+    // then that menu is attached if another one is. An item keeps its
+    // meaning: the start item is only enabled or disabled, the stop item
+    // only changes between labels that all mean stop.
+    let wanted = tray_menu(status.state);
+    let menu = match wanted {
+        TrayMenu::Start => {
+            let _ = t.start.set_enabled(tray_toggle_enabled(status));
+            &t.start_menu
+        }
+        TrayMenu::Stop => {
+            let _ = t.stop.set_text(tray_toggle_label(status.state));
+            &t.stop_menu
+        }
+        TrayMenu::Starting => &t.starting_menu,
+    };
+    // Statuses are pushed one at a time (`StatusPusher`), so two threads
+    // never race to attach. A menu that is open stays open with the items
+    // it has; its clicks no longer belong to the attached menu.
+    // The lock is not held across the tray call, which waits for the main
+    // thread.
+    let attached = *t.attached.lock().unwrap_or_else(|e| e.into_inner());
+    if attached != wanted && t.icon.set_menu(Some(menu.clone())).is_ok() {
+        *t.attached.lock().unwrap_or_else(|e| e.into_inner()) = wanted;
     }
-    let _ = t.toggle.set_enabled(tray_toggle_enabled(status));
 }
 
 /// Pushes the current status to the tray and the window, unless it is
@@ -314,11 +347,11 @@ fn push_status(app: &AppHandle) {
     );
 }
 
-fn toggle_recording(app: &AppHandle) {
-    // Taken now, on the thread the click arrived on: what the item read.
-    // An item that read "Stopping..." or "Stop recording" can only stop,
-    // also if the recorder is idle by the time the click is acted on.
-    let intent = app.state::<AppState>().tray_shown.clicked();
+/// A click on the first item of tray menu `clicked`. What it may do is
+/// decided by the item (`shell::tray_action`): the stop item can only
+/// stop, the start item can only start, whatever the recorder is doing by
+/// the time the click is handled.
+fn tray_item_clicked(app: &AppHandle, clicked: TrayMenu) {
     let engine = app.state::<AppState>().engine.clone();
     let gate = app.state::<AppState>().gate.clone();
     let app = app.clone();
@@ -326,7 +359,7 @@ fn toggle_recording(app: &AppHandle) {
         // A stop goes out in every state that has a recording to end, also
         // one the monitor is saving after an interruption: the engine
         // remembers the stop and does not restart.
-        if let Err(e) = tray_toggle(&*engine, &gate, intent) {
+        if let Err(e) = tray_click(&*engine, &gate, clicked) {
             let _ = app.emit(
                 "error",
                 engine::EngineError {
@@ -341,20 +374,32 @@ fn toggle_recording(app: &AppHandle) {
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    let toggle = MenuItem::with_id(app, "toggle", "Start recording", true, None::<&str>)?;
+    let item = |menu: TrayMenu, state: RecorderState, enabled: bool| {
+        let text = tray_toggle_label(state);
+        MenuItem::with_id(app, menu.item_id(), text, enabled, None::<&str>)
+    };
+    let start = item(TrayMenu::Start, RecorderState::Idle, true)?;
+    let stop = item(TrayMenu::Stop, RecorderState::Recording, true)?;
+    let starting = item(TrayMenu::Starting, RecorderState::Starting, false)?;
+    // Shared by the three menus: they mean the same in each.
     let show = MenuItem::with_id(app, "show", "Show segcap", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit segcap", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&toggle, &show, &sep, &quit_item])?;
+    let start_menu = Menu::with_items(app, &[&start, &show, &sep, &quit_item])?;
+    let stop_menu = Menu::with_items(app, &[&stop, &show, &sep, &quit_item])?;
+    let starting_menu = Menu::with_items(app, &[&starting, &show, &sep, &quit_item])?;
     let mut builder = TrayIconBuilder::with_id("segcap")
         .tooltip("segcap: not recording")
-        .menu(&menu)
+        .menu(&start_menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "toggle" => toggle_recording(app),
             "show" => show_main(app),
             "quit" => quit_app(app),
-            _ => {}
+            id => {
+                if let Some(clicked) = TrayMenu::of_item(id) {
+                    tray_item_clicked(app, clicked);
+                }
+            }
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
@@ -370,7 +415,15 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         builder = builder.icon(icon.clone());
     }
     let icon = builder.build(app)?;
-    *app.state::<AppState>().tray.lock().unwrap() = Some(TrayHandles { icon, toggle });
+    *app.state::<AppState>().tray.lock().unwrap() = Some(TrayHandles {
+        icon,
+        start_menu,
+        stop_menu,
+        starting_menu,
+        start,
+        stop,
+        attached: Arc::new(Mutex::new(TrayMenu::Start)),
+    });
     Ok(())
 }
 
@@ -562,7 +615,6 @@ pub fn run() {
             app.manage(AppState {
                 engine,
                 tray: Mutex::new(None),
-                tray_shown: TrayShown::default(),
                 hotkey: Mutex::new(None),
                 gate,
                 exit: Mutex::new(()),
