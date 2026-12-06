@@ -34,6 +34,13 @@
 //! Nothing here emits an application name or a window title. The last
 //! window that was judged is remembered, in memory only, so that the same
 //! window is not judged again for every video frame.
+//!
+//! The diagnostic log (`tracing`, target `segcap_capture::redaction`)
+//! gets one line when a redaction starts and one when it ends: the
+//! reason, the scope, for `unknown_app` why the window could not be
+//! judged ([`UnknownCause`]), and how long it lasted. Never a program
+//! name, a window title, a key or a pointer position: the log is read by
+//! people the recording's redactions are also meant for.
 
 use segcap_core::model::{Hns, InputEvent, InputEventKind, HNS_PER_MS, HNS_PER_SEC};
 use segcap_core::redaction::{RedactionReason, RedactionRules, RedactionScope, WindowInfo};
@@ -105,6 +112,157 @@ pub fn may_be_short_name(file_name: &str) -> bool {
     file_name.contains('~')
 }
 
+/// The package family and the application id in an AppUserModelID
+/// (`Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`). `None` for an ID
+/// that does not name a packaged application.
+pub fn split_app_user_model_id(id: &str) -> Option<(&str, &str)> {
+    let (family, app) = id.trim().split_once('!')?;
+    (!family.is_empty() && !app.is_empty() && !app.contains('!')).then_some((family, app))
+}
+
+/// The file name of the executable that the package manifest `xml`
+/// (`AppxManifest.xml`) gives for the application `app_id`:
+/// `CalculatorApp.exe` for `<Application Id="App"
+/// Executable="CalculatorApp.exe" ...>`. `None` when the manifest has no
+/// such application or it names no executable (an application hosted by
+/// another program).
+///
+/// This is what a rule names, and what the application's own process
+/// reports as its file name once it runs: it lets the window of a Store
+/// application be judged from the moment its frame exists, before the
+/// application has put anything into it.
+pub fn manifest_executable(xml: &str, app_id: &str) -> Option<String> {
+    let mut rest = xml;
+    while let Some(at) = rest.find("<") {
+        rest = &rest[at + 1..];
+        // Comments and CDATA sections are not markup: an `Application`
+        // that was commented out does not count.
+        let skipped =
+            [("!--", "-->"), ("![CDATA[", "]]>")]
+                .into_iter()
+                .find_map(|(open, close)| {
+                    let inner = rest.strip_prefix(open)?;
+                    Some(
+                        inner
+                            .find(close)
+                            .map_or("", |end| &inner[end + close.len()..]),
+                    )
+                });
+        if let Some(after) = skipped {
+            rest = after;
+            continue;
+        }
+        // The element name, with any namespace prefix.
+        let name_len = rest
+            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .unwrap_or(rest.len());
+        let name = &rest[..name_len];
+        let local = name.rsplit(':').next().unwrap_or(name);
+        if local != "Application" {
+            continue;
+        }
+        let tag = &rest[name_len..];
+        let tag = &tag[..tag_end(tag)];
+        let attr = |wanted: &str| {
+            xml_attributes(tag)
+                .find(|(k, _)| *k == wanted)
+                .map(|(_, v)| v)
+        };
+        if attr("Id").is_some_and(|id| id.eq_ignore_ascii_case(app_id)) {
+            let exe = attr("Executable")?;
+            let exe = xml_unescape(&exe);
+            let file = exe.rsplit(['\\', '/']).next().unwrap_or(&exe).trim();
+            return (!file.is_empty()).then(|| file.to_string());
+        }
+    }
+    None
+}
+
+/// The version in a package full name
+/// (`Microsoft.WindowsCalculator_11.2502.2.0_x64__8wekyb3d8bbwe`), as four
+/// numbers to compare. `None` when the name does not have that form.
+pub fn package_version(full_name: &str) -> Option<[u16; 4]> {
+    let mut parts = full_name.split('_');
+    let (_name, version) = (parts.next()?, parts.next()?);
+    let mut v = [0u16; 4];
+    let mut fields = version.split('.');
+    for slot in &mut v {
+        *slot = fields.next()?.parse().ok()?;
+    }
+    fields.next().is_none().then_some(v)
+}
+
+/// Which executable an application is, when its family has several
+/// packages registered (an update that is being installed, packages for
+/// two architectures, resource packages): `candidates` are each package's
+/// full name and what its manifest names for the application. The
+/// package with the highest version decides; packages without the
+/// application (resource packages) are left aside. `None`, so the window
+/// stays unresolved, when packages of that version disagree or a version
+/// cannot be read: guessing could give a blocked application an allowed
+/// name.
+pub fn choose_package_executable<'a>(
+    candidates: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Option<String> {
+    let mut best: Option<([u16; 4], &str)> = None;
+    let mut disagree = false;
+    for (full_name, exe) in candidates {
+        let Some(exe) = exe else { continue };
+        let version = package_version(full_name)?;
+        match best {
+            Some((v, _)) if v > version => {}
+            Some((v, e)) if v == version => disagree |= !e.eq_ignore_ascii_case(exe),
+            _ => {
+                best = Some((version, exe));
+                disagree = false;
+            }
+        }
+    }
+    let (_, exe) = best.filter(|_| !disagree)?;
+    Some(exe.to_string())
+}
+
+/// Where a start tag ends: the first `>` outside a quoted value.
+fn tag_end(tag: &str) -> usize {
+    let mut quote = None;
+    for (i, c) in tag.char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, '>') => return i,
+            _ => {}
+        }
+    }
+    tag.len()
+}
+
+/// The `name="value"` pairs of a start tag, values not yet unescaped.
+fn xml_attributes(tag: &str) -> impl Iterator<Item = (&str, String)> {
+    let mut rest = tag;
+    std::iter::from_fn(move || loop {
+        let eq = rest.find('=')?;
+        let name = rest[..eq].trim().rsplit(char::is_whitespace).next()?.trim();
+        let after = rest[eq + 1..].trim_start();
+        let q = after.chars().next()?;
+        if q != '"' && q != '\'' {
+            rest = after;
+            continue;
+        }
+        let end = after[1..].find(q)?;
+        let value = after[1..1 + end].to_string();
+        rest = &after[end + 2..];
+        return Some((name, value));
+    })
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
 /// Keys tracked as held down; more than a keyboard can report at once.
 const MAX_HELD_KEYS: usize = 64;
 
@@ -123,10 +281,74 @@ pub enum Foreground<'a> {
     /// is called a redaction for [`NO_FOREGROUND_GRACE`]; after that it is
     /// [`Foreground::Unknown`], whatever the rules are.
     Unresolved,
+    /// There has been no foreground window for longer than
+    /// [`NO_FOREGROUND_GRACE`], and every window that can be seen on the
+    /// screen was judged instead ([`Redactor::judge_on_screen`]): `None`
+    /// when all of them may be recorded, else the reason the first one
+    /// that may not gives. The shell takes about half a second to bring
+    /// some of its flyouts to the front, with no window in front
+    /// meanwhile; what is on the screen then is what decides.
+    OnScreen(OnScreenVerdict),
     /// The input desktop is not the one the recorder runs on: a UAC
     /// prompt, Ctrl+Alt+Del or the lock screen.
     SecureDesktop,
     Window(WindowInfo<'a>),
+}
+
+/// The rules' verdict on the windows that can be seen
+/// ([`Redactor::judge_on_screen`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnScreenVerdict {
+    /// `None` when all of them may be recorded.
+    pub reason: Option<RedactionReason>,
+    /// How many windows were judged. None at all is
+    /// [`RedactionReason::UnknownApp`].
+    pub windows: usize,
+}
+
+impl OnScreenVerdict {
+    /// All windows judged, none in the way.
+    pub const CLEAR: Self = Self {
+        reason: None,
+        windows: 1,
+    };
+}
+
+/// Why the window in front could not be judged, for the diagnostic log.
+/// Says nothing about the window itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnknownCause {
+    /// Nothing had been looked at yet.
+    NotLookedAt,
+    /// There was no foreground window for longer than
+    /// [`NO_FOREGROUND_GRACE`].
+    NoForegroundWindow,
+    /// There was a window whose program was still being found out (a
+    /// Store application's frame, a short file name) for longer than
+    /// [`NO_FOREGROUND_GRACE`].
+    NotIdentifiedYet,
+    /// The program behind the window cannot be named (Windows refuses its
+    /// executable name).
+    NoProgramName,
+    /// There was no foreground window, and the program of a window that
+    /// could be seen on the screen could not be named.
+    UnnamedWindowOnScreen,
+    /// There was no foreground window, and no window could be seen on the
+    /// screen either.
+    NoWindowsOnScreen,
+}
+
+impl UnknownCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotLookedAt => "not_looked_at",
+            Self::NoForegroundWindow => "no_foreground_window",
+            Self::NotIdentifiedYet => "not_identified_yet",
+            Self::NoProgramName => "no_program_name",
+            Self::UnnamedWindowOnScreen => "unnamed_window_on_screen",
+            Self::NoWindowsOnScreen => "no_windows_on_screen",
+        }
+    }
 }
 
 /// What the video thread does with the frame slot it is about to fill.
@@ -321,6 +543,10 @@ pub struct Redactor {
     judged: Option<Judged>,
     /// The open redaction.
     span: Option<RedactionReason>,
+    /// When the open redaction started, for the diagnostic log.
+    span_start: Hns,
+    /// Why the window in front cannot be judged, while that is so.
+    unknown: Option<UnknownCause>,
     /// The last time input was counted instead of recorded.
     last_redacted_input: Hns,
     /// Time of the latest event written.
@@ -358,6 +584,8 @@ impl Redactor {
             holding: false,
             judged: None,
             span: None,
+            span_start: 0,
+            unknown: None,
             last_redacted_input: 0,
             last_event: 0,
             clear_since: None,
@@ -405,8 +633,22 @@ impl Redactor {
 
     fn start_span(&mut self, reason: RedactionReason, t: Hns, out: &mut Vec<InputEvent>) {
         self.span = Some(reason);
+        self.span_start = t;
         self.clearing = None;
         self.spans += 1;
+        let cause = match reason {
+            RedactionReason::UnknownApp => {
+                self.unknown.unwrap_or(UnknownCause::NotLookedAt).as_str()
+            }
+            _ => "",
+        };
+        tracing::info!(
+            reason = reason.as_str(),
+            scope = reason.scope().as_str(),
+            cause,
+            t_ms = t / HNS_PER_MS,
+            "redaction started"
+        );
         self.last_event = self.last_event.max(t);
         out.push(InputEvent {
             t_hns: t,
@@ -432,6 +674,13 @@ impl Redactor {
         self.flush_marker(t, out);
         self.clearing = None;
         if let Some(reason) = self.span.take() {
+            tracing::info!(
+                reason = reason.as_str(),
+                scope = reason.scope().as_str(),
+                lasted_ms = (t - self.span_start).max(0) / HNS_PER_MS,
+                t_ms = t / HNS_PER_MS,
+                "redaction ended"
+            );
             self.last_event = self.last_event.max(t);
             out.push(InputEvent {
                 t_hns: t,
@@ -552,12 +801,23 @@ impl Redactor {
             // focus counts as unknown, whatever was answered meanwhile.
             self.focus.invalidate(t, false);
         }
+        self.unknown = match foreground {
+            Foreground::None => Some(UnknownCause::NoForegroundWindow),
+            Foreground::Unresolved => Some(UnknownCause::NotIdentifiedYet),
+            Foreground::Unknown => Some(UnknownCause::NoProgramName),
+            Foreground::OnScreen(v) if v.windows == 0 => Some(UnknownCause::NoWindowsOnScreen),
+            Foreground::OnScreen(_) => Some(UnknownCause::UnnamedWindowOnScreen),
+            _ => None,
+        };
         self.app = match foreground {
-            Foreground::None | Foreground::Unresolved => {
+            Foreground::None | Foreground::Unresolved | Foreground::OnScreen(_) => {
                 let since = since.unwrap_or(t);
                 self.no_foreground_since = Some(since);
                 if first || t - since >= NO_FOREGROUND_GRACE {
-                    Some(RedactionReason::UnknownApp)
+                    match foreground {
+                        Foreground::OnScreen(verdict) if !first => verdict.reason,
+                        _ => Some(RedactionReason::UnknownApp),
+                    }
                 } else {
                     // The verdict on the window that was there stands,
                     // for what was already seen of the screen. Nothing
@@ -574,6 +834,40 @@ impl Redactor {
             self.focus.invalidate(t, false);
         }
         self.reconcile(t, out);
+    }
+
+    /// There has been no foreground window for longer than
+    /// [`NO_FOREGROUND_GRACE`] at `t`: what is on the screen is judged
+    /// instead ([`Foreground::OnScreen`]).
+    pub fn no_foreground_grace_over(&self, t: Hns) -> bool {
+        self.no_foreground_since
+            .is_some_and(|since| t - since >= NO_FOREGROUND_GRACE)
+    }
+
+    /// The verdict of the rules on every window that can be seen, for
+    /// [`Foreground::OnScreen`]: `None` when all of them may be recorded,
+    /// else the reason of the first that may not. A window whose program
+    /// could not be named (an empty `exe`) is
+    /// [`RedactionReason::UnknownApp`], and so is a screen with no window
+    /// at all.
+    pub fn judge_on_screen<'w>(
+        &self,
+        windows: impl IntoIterator<Item = WindowInfo<'w>>,
+    ) -> OnScreenVerdict {
+        let mut judged = 0;
+        for w in windows {
+            judged += 1;
+            if let Some(reason) = self.rules.verdict(Some(&w)) {
+                return OnScreenVerdict {
+                    reason: Some(reason),
+                    windows: judged,
+                };
+            }
+        }
+        OnScreenVerdict {
+            reason: (judged == 0).then_some(RedactionReason::UnknownApp),
+            windows: judged,
+        }
     }
 
     /// The verdict of the rules on a window. The same window is asked
@@ -895,6 +1189,123 @@ mod tests {
     }
 
     #[test]
+    fn an_app_user_model_id_names_a_package_family_and_an_application() {
+        assert_eq!(
+            split_app_user_model_id("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+            Some(("Microsoft.WindowsCalculator_8wekyb3d8bbwe", "App"))
+        );
+        // Desktop programs set IDs of their own, without a package.
+        assert_eq!(split_app_user_model_id("Microsoft.Windows.Explorer"), None);
+        assert_eq!(split_app_user_model_id("!App"), None);
+        assert_eq!(split_app_user_model_id("Family!"), None);
+    }
+
+    #[test]
+    fn the_manifest_names_the_executable_of_the_application() {
+        // Shortened from Calculator's AppxManifest.xml.
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" IgnorableNamespaces="uap">
+  <Identity Name="Microsoft.WindowsCalculator" Publisher="CN=Microsoft Corporation" Version="11.2502.2.0" ProcessorArchitecture="x64" />
+  <Applications>
+    <Application Id="Widget" Executable="Helper\Widget.exe" EntryPoint="Widget.App" />
+    <Application Id="App" Executable="CalculatorApp.exe" EntryPoint="CalculatorApp.App">
+      <uap:VisualElements DisplayName="ms-resource:AppStoreName" Description="x &gt; y" />
+    </Application>
+  </Applications>
+</Package>"#;
+        assert_eq!(
+            manifest_executable(xml, "App").as_deref(),
+            Some("CalculatorApp.exe")
+        );
+        // A path in the package: the file name is what a rule names.
+        assert_eq!(
+            manifest_executable(xml, "widget").as_deref(),
+            Some("Widget.exe")
+        );
+        assert_eq!(manifest_executable(xml, "Other"), None);
+    }
+
+    #[test]
+    fn an_application_without_an_executable_is_not_named() {
+        let hosted = r#"<Applications><uap10:Application Id='App' uap10:HostId="Python" uap10:Parameters="app.py"/></Applications>"#;
+        assert_eq!(manifest_executable(hosted, "App"), None);
+        // Prefixed elements count; quotes of either kind, a `>` inside a
+        // value and entities are handled.
+        let odd = r#"<m:Application Note="a > b" Id='App' Executable='Tom&amp;Jerry.exe'>"#;
+        assert_eq!(
+            manifest_executable(odd, "App").as_deref(),
+            Some("Tom&Jerry.exe")
+        );
+        assert_eq!(manifest_executable("", "App"), None);
+        assert_eq!(
+            manifest_executable("<Application Id=\"App\" Executable=", "App"),
+            None
+        );
+    }
+
+    #[test]
+    fn of_several_packages_the_newest_one_names_the_application() {
+        let old = "Contoso.Notes_1.9.0.0_x64__abcdefghjkmnp";
+        let new = "Contoso.Notes_1.10.0.0_x64__abcdefghjkmnp";
+        let arm = "Contoso.Notes_1.10.0.0_arm64__abcdefghjkmnp";
+        let res = "Contoso.Notes_1.10.0.0_neutral_split.scale-200_abcdefghjkmnp";
+        assert_eq!(package_version(new), Some([1, 10, 0, 0]));
+        assert_eq!(package_version("Contoso.Notes"), None);
+        assert_eq!(package_version("Contoso.Notes_1.2.3_x64__p"), None);
+        // An update renamed the executable: the newer package decides,
+        // whatever order the packages come in.
+        for order in [
+            [(old, Some("Notes.exe")), (new, Some("NotesApp.exe"))],
+            [(new, Some("NotesApp.exe")), (old, Some("Notes.exe"))],
+        ] {
+            assert_eq!(
+                choose_package_executable(order).as_deref(),
+                Some("NotesApp.exe")
+            );
+        }
+        // Resource packages do not have the application.
+        assert_eq!(
+            choose_package_executable([(res, None), (new, Some("NotesApp.exe"))]).as_deref(),
+            Some("NotesApp.exe")
+        );
+        // Two packages of the same version that agree, and that do not.
+        assert_eq!(
+            choose_package_executable([(new, Some("NotesApp.exe")), (arm, Some("notesapp.EXE"))])
+                .as_deref(),
+            Some("NotesApp.exe")
+        );
+        assert_eq!(
+            choose_package_executable([(new, Some("NotesApp.exe")), (arm, Some("Other.exe"))]),
+            None
+        );
+        // A version that cannot be read, and nothing at all.
+        assert_eq!(
+            choose_package_executable([("odd", Some("Odd.exe")), (new, Some("NotesApp.exe"))]),
+            None
+        );
+        assert_eq!(choose_package_executable([(res, None)]), None);
+    }
+
+    /// An application in a comment or a CDATA section is not one: only the
+    /// one in the markup names the executable.
+    #[test]
+    fn applications_in_comments_do_not_count() {
+        let xml = r#"<Applications>
+  <!-- <Application Id="App" Executable="Old.exe"> -->
+  <![CDATA[ <Application Id="App" Executable="Cdata.exe"> ]]>
+  <!--><Application Id="App" Executable="Tricky.exe"/>-->
+  <Application Id="App" Executable="New.exe"/>
+</Applications>"#;
+        assert_eq!(manifest_executable(xml, "App").as_deref(), Some("New.exe"));
+        // Only commented out: no application.
+        let gone = r#"<!-- <Application Id="App" Executable="Old.exe"/> -->"#;
+        assert_eq!(manifest_executable(gone, "App"), None);
+        // A comment that never ends hides the rest.
+        let open = r#"<!-- <Application Id="App" Executable="Old.exe"/>"#;
+        assert_eq!(manifest_executable(open, "App"), None);
+    }
+
+    #[test]
     fn nothing_is_clear_before_the_first_observation() {
         let mut r = Redactor::new(RedactionRules::default(), true, true);
         let mut out = Vec::new();
@@ -1105,6 +1516,90 @@ mod tests {
         r.observe_foreground(550 * MS, Foreground::None, false, &mut out);
         assert_eq!(kinds(&out), vec![started(RedactionReason::UnknownApp)]);
         assert_eq!(r.video_gate(), VideoGate::Black { fresh_after: None });
+    }
+
+    /// The shell opening a flyout: no window in front for about half a
+    /// second. After the grace the windows on the screen are judged; when
+    /// all of them may be recorded nothing is blacked out, when one may
+    /// not (or cannot be named) the video is black as before.
+    #[test]
+    fn without_a_foreground_window_what_is_on_the_screen_decides() {
+        let mut r = clear_redactor(true);
+        let mut out = Vec::new();
+        r.observe_foreground(100 * MS, Foreground::None, true, &mut out);
+        assert!(!r.no_foreground_grace_over(299 * MS));
+        assert!(r.no_foreground_grace_over(300 * MS));
+        let shell = [
+            WindowInfo::new("explorer.exe", "Taskbar"),
+            WindowInfo::new("ShellExperienceHost.exe", "Notification Centre"),
+            WindowInfo::new("Resolve.exe", "Project 7"),
+        ];
+        let seen = r.judge_on_screen(shell);
+        assert_eq!(seen.reason, None);
+        r.observe_foreground(300 * MS, Foreground::OnScreen(seen), false, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(r.video_gate(), VideoGate::Show);
+        // The flyout takes the front.
+        let flyout = WindowInfo::new("ShellExperienceHost.exe", "Notification Centre");
+        r.observe_foreground(480 * MS, Foreground::Window(flyout), true, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(r.video_gate(), VideoGate::Show);
+
+        // A blocked program in sight while nothing is in front.
+        let mut r = clear_redactor(true);
+        r.observe_foreground(100 * MS, Foreground::None, true, &mut out);
+        let with_vault = [
+            WindowInfo::new("explorer.exe", "Taskbar"),
+            WindowInfo::new("1Password.exe", SECRET_TITLE),
+        ];
+        let seen = r.judge_on_screen(with_vault);
+        assert_eq!(seen.reason, Some(RedactionReason::BlockedApp));
+        r.observe_foreground(300 * MS, Foreground::OnScreen(seen), false, &mut out);
+        assert_eq!(kinds(&out), vec![started(RedactionReason::BlockedApp)]);
+        out.clear();
+
+        // A window on the screen whose program cannot be named, or no
+        // window at all: unknown.
+        let mut r = clear_redactor(true);
+        r.observe_foreground(100 * MS, Foreground::None, true, &mut out);
+        let unnamed = [
+            WindowInfo::new("explorer.exe", "Taskbar"),
+            WindowInfo::new("", ""),
+        ];
+        let seen = r.judge_on_screen(unnamed);
+        assert_eq!(seen.reason, Some(RedactionReason::UnknownApp));
+        let nothing = r.judge_on_screen([]);
+        assert_eq!(nothing.reason, Some(RedactionReason::UnknownApp));
+        assert_eq!(nothing.windows, 0);
+        r.observe_foreground(300 * MS, Foreground::OnScreen(seen), false, &mut out);
+        assert_eq!(kinds(&out), vec![started(RedactionReason::UnknownApp)]);
+        assert_eq!(r.video_gate(), VideoGate::Black { fresh_after: None });
+        assert_eq!(r.unknown, Some(UnknownCause::UnnamedWindowOnScreen));
+        // The log tells the two apart.
+        r.observe_foreground(400 * MS, Foreground::OnScreen(nothing), false, &mut out);
+        assert_eq!(r.unknown, Some(UnknownCause::NoWindowsOnScreen));
+        assert_eq!(r.video_gate(), VideoGate::Black { fresh_after: None });
+
+        // Within the grace the last frame is held, whatever is seen.
+        let mut r = clear_redactor(true);
+        out.clear();
+        r.observe_foreground(
+            100 * MS,
+            Foreground::OnScreen(OnScreenVerdict::CLEAR),
+            true,
+            &mut out,
+        );
+        assert_eq!(r.video_gate(), VideoGate::Hold);
+        assert!(out.is_empty());
+        // And a first look with nothing in front is unknown.
+        let mut r = Redactor::new(RedactionRules::default(), true, true);
+        r.observe_foreground(
+            0,
+            Foreground::OnScreen(OnScreenVerdict::CLEAR),
+            true,
+            &mut out,
+        );
+        assert_eq!(kinds(&out), vec![started(RedactionReason::UnknownApp)]);
     }
 
     /// The frame of a Store application before its content exists, or an

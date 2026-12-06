@@ -14,12 +14,42 @@
 //! - the input desktop is only looked at when there is no foreground
 //!   window.
 //!
-//! A file name that may be a short ("8.3") one is made a long name with
-//! `GetLongPathNameW`. That is a file system query and can take as long
-//! as a network drive takes, so it is made on the focus probe thread
-//! with the lock released, and only for a name with a tilde in it. Until
-//! the answer is there the window counts as not yet judged
-//! ([`Foreground::Unresolved`]).
+//! Two answers need more than that, and are found out on a thread of
+//! their own (`segcap-identify`) with the lock released. Until they are
+//! there the window counts as not yet judged ([`Foreground::Unresolved`]):
+//!
+//! - a file name that may be a short ("8.3") one is made a long name with
+//!   `GetLongPathNameW`, a file system query that can take as long as a
+//!   network drive takes. Only for a name with a tilde in it;
+//! - the frame of a Store application (`ApplicationFrameHost.exe`) shows
+//!   the application's own window only once the application has drawn
+//!   it, which takes from a few hundred milliseconds to seconds after
+//!   the frame came to the front. The frame carries the application's
+//!   AppUserModelID from the start; the package it names says which
+//!   executable the application is (`AppxManifest.xml`), and that is what
+//!   the rules judge until the application's window is in the frame.
+//!   Each package's manifest is read once (a package's full name includes
+//!   its version, so an update is read afresh); when the family has
+//!   several packages the newest decides, and packages that disagree
+//!   leave the window unresolved.
+//!
+//! While there is no foreground window for longer than
+//! [`crate::redaction::NO_FOREGROUND_GRACE`] (the shell takes about half a
+//! second to bring some flyouts to the front), every top-level window
+//! that can be seen is judged instead ([`Foreground::OnScreen`]): shown,
+//! not minimised, not cloaked, with an area on the virtual screen.
+//! Enumerating them and opening their processes is more than a look at
+//! one window, so it is done outside the lock, by the video thread for
+//! every frame slot and by the audio thread at most every
+//! [`ON_SCREEN_RESCAN`], and only while there is no foreground window. The
+//! input hooks never do it: they use the last collection if it is at most
+//! [`ON_SCREEN_FRESH`] old, and otherwise count the screen as unknown.
+//!
+//! The identify thread is woken as soon as a window that cannot be judged
+//! yet is seen, and does nothing else, so its answer comes within a
+//! couple of milliseconds: well inside the
+//! [`crate::redaction::NO_FOREGROUND_GRACE`] in which nothing is blacked
+//! out.
 //!
 //! The one question that needs a call into another process, "is the
 //! keyboard focus in a password field", is asked through UI Automation on
@@ -34,21 +64,30 @@
 use crate::clock::SessionClock;
 use crate::gate::SinkMsg;
 use crate::redaction::{
-    may_be_short_name, title_read, AudioGate, Foreground, InputVerdict, Redactor, TitleRead,
+    choose_package_executable, manifest_executable, may_be_short_name, split_app_user_model_id,
+    title_read, AudioGate, Foreground, InputVerdict, OnScreenVerdict, Redactor, TitleRead,
     VideoGate, FOCUS_SETTLE, TITLE_BUFFER_START,
 };
 use crate::stats::{redaction_code, Counters};
 use crate::winerr::ComGuard;
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use segcap_core::model::{Hns, InputEvent, InputEventKind, HNS_PER_MS};
-use segcap_core::redaction::{is_app_frame_host, RedactionRules, WindowInfo};
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use segcap_core::redaction::{is_app_frame_host, RedactionReason, RedactionRules, WindowInfo};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use windows::core::BOOL;
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, PROPERTYKEY, RECT,
+};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Storage::FileSystem::GetLongPathNameW;
+use windows::Win32::Storage::Packaging::Appx::{
+    GetPackagePathByFullName, GetPackagesByPackageFamily,
+};
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToString};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
@@ -61,10 +100,12 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowLongW, GetWindowThreadProcessId, InternalGetWindowText, GA_ROOTOWNER, GUITHREADINFO,
-    GWL_STYLE,
+    EnumWindows, FindWindowExW, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    InternalGetWindowText, IsIconic, IsWindowVisible, GA_ROOTOWNER, GUITHREADINFO, GWL_STYLE,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 /// How often the focus is asked about when nothing prompted a question.
@@ -74,6 +115,30 @@ const FOCUS_POLL: Duration = Duration::from_millis(200);
 /// Well inside [`crate::redaction::FOCUS_FRESH`]; an application that
 /// does not answer in this time counts as "unknown".
 const UIA_TIMEOUT_MS: u32 = 400;
+/// How often the identify thread looks again at a frame whose
+/// application it could not name yet (its AppUserModelID is not set yet).
+const IDENTIFY_RETRY: Duration = Duration::from_millis(10);
+/// After this long without an answer, looking again that often is not
+/// worth it: the frame is black by now, and is looked at with every
+/// wake-up and every [`IDENTIFY_IDLE`].
+const IDENTIFY_RETRY_FOR: Duration = Duration::from_secs(2);
+/// A package manifest that could not be read is not read again for this
+/// long (the identify thread looks at a frame every [`IDENTIFY_RETRY`]).
+const MANIFEST_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// How long the identify thread sleeps when nothing waits for it.
+const IDENTIFY_IDLE: Duration = Duration::from_millis(200);
+/// `System.AppUserModel.ID`, {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3} 5.
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
+/// Windows on the screen collected longer ago than this are not used: the
+/// screen then counts as unknown. The video thread collects them for
+/// every frame slot, so this is only reached when it is held up.
+const ON_SCREEN_FRESH: Hns = 150 * HNS_PER_MS;
+/// The audio thread reads every few milliseconds; it collects the windows
+/// on the screen at most this often.
+const ON_SCREEN_RESCAN: Hns = 20 * HNS_PER_MS;
 /// `ES_PASSWORD`: an edit control that shows dots.
 const ES_PASSWORD: u32 = 0x0020;
 
@@ -171,6 +236,138 @@ fn hosted_pid(frame: HWND, host_pid: u32) -> Option<u32> {
     None
 }
 
+/// The AppUserModelID of a window, from its shell property store: for a
+/// Store application's frame, the ID of the application shown in it.
+/// `None` when the window has none (yet).
+fn window_app_id(hwnd: HWND) -> Option<String> {
+    // SAFETY: COM is initialised on the calling thread; the PROPVARIANT is
+    // cleared after it was read into a buffer of known length.
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+        let mut value = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
+        let mut buf = [0u16; 512];
+        let read = PropVariantToString(&value, &mut buf);
+        let _ = PropVariantClear(&mut value);
+        read.ok()?;
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let id = String::from_utf16_lossy(&buf[..n]);
+        (!id.is_empty()).then_some(id)
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The packages of `family` registered for this user (usually one): each
+/// one's full name, which includes its version, and its install folder.
+fn family_packages(family: &str) -> Vec<(String, String)> {
+    let family = wide(family);
+    let mut count = 0u32;
+    let mut len = 0u32;
+    // SAFETY: sizes first, then buffers of those sizes; the returned
+    // pointers point into `buf`, which outlives their use.
+    unsafe {
+        let first =
+            GetPackagesByPackageFamily(PCWSTR(family.as_ptr()), &mut count, None, &mut len, None);
+        if (first != ERROR_INSUFFICIENT_BUFFER && first != ERROR_SUCCESS) || count == 0 {
+            return Vec::new();
+        }
+        let mut names = vec![PWSTR::null(); count as usize];
+        let mut buf = vec![0u16; len as usize];
+        if GetPackagesByPackageFamily(
+            PCWSTR(family.as_ptr()),
+            &mut count,
+            Some(names.as_mut_ptr()),
+            &mut len,
+            Some(PWSTR(buf.as_mut_ptr())),
+        ) != ERROR_SUCCESS
+        {
+            return Vec::new();
+        }
+        let mut packages = Vec::new();
+        for name in names.iter().take(count as usize) {
+            let Ok(full_name) = name.to_string() else {
+                continue;
+            };
+            let mut plen = 0u32;
+            let _ = GetPackagePathByFullName(PCWSTR(name.0), &mut plen, None);
+            if plen == 0 {
+                continue;
+            }
+            let mut path = vec![0u16; plen as usize];
+            if GetPackagePathByFullName(PCWSTR(name.0), &mut plen, Some(PWSTR(path.as_mut_ptr())))
+                == ERROR_SUCCESS
+            {
+                let n = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+                packages.push((full_name, String::from_utf16_lossy(&path[..n])));
+            }
+        }
+        packages
+    }
+}
+
+/// What the manifest of one package says about one application, kept by
+/// [`packaged_executable`].
+#[derive(Clone)]
+enum ManifestAnswer {
+    /// The executable it names, or that it names none (a resource
+    /// package, an application hosted by another program). A package
+    /// full name includes the version, so this never goes stale: an update
+    /// is another package.
+    Read(Option<String>),
+    /// The manifest could not be read, at this time. Asked again after
+    /// [`MANIFEST_RETRY_AFTER`].
+    Failed(Instant),
+}
+
+/// The executable's file name of the packaged application with this
+/// AppUserModelID, from the manifests of its family's packages (see
+/// [`choose_package_executable`]). Each package's manifest is read once
+/// per application for the life of the process; one that could not be
+/// read is not asked about again for [`MANIFEST_RETRY_AFTER`]. Reads
+/// files: never call it with the state lock held.
+fn packaged_executable(app_id: &str) -> Option<String> {
+    static KNOWN: OnceLock<Mutex<HashMap<(String, String), ManifestAnswer>>> = OnceLock::new();
+    let known = KNOWN.get_or_init(Default::default);
+    let (family, app) = split_app_user_model_id(app_id)?;
+    let packages = family_packages(family);
+    if packages.is_empty() {
+        return None;
+    }
+    let mut answers: Vec<(String, Option<String>)> = Vec::with_capacity(packages.len());
+    for (full_name, folder) in packages {
+        let key = (full_name.clone(), app.to_ascii_lowercase());
+        let cached = known
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .cloned();
+        let exe = match cached {
+            Some(ManifestAnswer::Read(exe)) => exe,
+            Some(ManifestAnswer::Failed(at)) if at.elapsed() < MANIFEST_RETRY_AFTER => return None,
+            _ => {
+                let manifest = std::path::Path::new(&folder).join("AppxManifest.xml");
+                let answer = match std::fs::read_to_string(manifest) {
+                    Ok(xml) => ManifestAnswer::Read(manifest_executable(&xml, app)),
+                    Err(_) => ManifestAnswer::Failed(Instant::now()),
+                };
+                known
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(key, answer.clone());
+                match answer {
+                    ManifestAnswer::Read(exe) => exe,
+                    // Without every manifest the choice could be wrong.
+                    ManifestAnswer::Failed(_) => return None,
+                }
+            }
+        };
+        answers.push((full_name, exe));
+    }
+    choose_package_executable(answers.iter().map(|(n, e)| (n.as_str(), e.as_deref())))
+}
+
 /// Read the title of `hwnd` into `out`, growing `buf` until it fits.
 /// True when the title may be longer than what was read. No message is
 /// sent to the window; a title that cannot be read comes back empty.
@@ -196,6 +393,120 @@ fn read_title(hwnd: HWND, buf: &mut Vec<u16>, out: &mut String) -> bool {
         );
         return cut;
     }
+}
+
+/// The top-level windows that can be seen right now, topmost first: shown,
+/// not minimised, not cloaked by the window manager (a window on another
+/// virtual desktop, a suspended Store application, a shell surface that
+/// is closed), and with an area on the virtual screen. No message is sent
+/// to any window.
+fn windows_on_screen() -> Vec<HWND> {
+    unsafe extern "system" fn collect(hwnd: HWND, list: LPARAM) -> BOOL {
+        // SAFETY: `list` is the vector passed below, alive for the call.
+        unsafe { (*(list.0 as *mut Vec<HWND>)).push(hwnd) };
+        true.into()
+    }
+    let mut all: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only pushes to the vector it is given.
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut all as *mut Vec<HWND> as isize)) };
+    // SAFETY: plain queries.
+    let screen = unsafe {
+        let (x, y) = (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+        );
+        RECT {
+            left: x,
+            top: y,
+            right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    };
+    all.retain(|&hwnd| {
+        // SAFETY: plain queries on window handles; stale ones fail, and a
+        // window that cannot be asked counts as visible.
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return false;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_err() {
+                return false;
+            }
+            let inside = r.right.min(screen.right) > r.left.max(screen.left)
+                && r.bottom.min(screen.bottom) > r.top.max(screen.top);
+            if !inside {
+                return false;
+            }
+            let mut cloaked = 0u32;
+            let asked = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            !(asked.is_ok() && cloaked != 0)
+        }
+    });
+    all
+}
+
+/// A window that could be seen while there was no foreground window.
+struct OnScreenWindow {
+    /// Empty when the program cannot be named.
+    exe: String,
+    title: String,
+    title_cut: bool,
+}
+
+/// The windows on the screen at one moment.
+struct OnScreen {
+    /// Session time read before they were collected.
+    at: Hns,
+    windows: Vec<OnScreenWindow>,
+    took_us: u64,
+}
+
+/// The program name of a window on the screen: empty when it cannot be
+/// named (the rules then call it unknown). The frame of a Store
+/// application is named by the application's window in it, and a short
+/// file name is not used. Nothing is kept between calls, so a process id
+/// that is used again is never taken for the program it was.
+fn on_screen_name(hwnd: HWND, pid: u32) -> String {
+    let name = file_name(&image_path(pid)).to_string();
+    if is_app_frame_host(&name) {
+        return hosted_pid(hwnd, pid)
+            .map(|hosted| file_name(&image_path(hosted)).to_string())
+            .filter(|n| !may_be_short_name(n))
+            .unwrap_or_default();
+    }
+    if may_be_short_name(&name) {
+        return String::new();
+    }
+    name
+}
+
+/// Every window that can be seen ([`windows_on_screen`]), named. Enumerates
+/// windows and opens processes: never call it with the state lock held.
+fn collect_on_screen() -> Vec<OnScreenWindow> {
+    let mut buf = Vec::new();
+    windows_on_screen()
+        .into_iter()
+        .filter_map(|hwnd| {
+            let mut pid = 0u32;
+            // SAFETY: valid out pointer; a window that is gone gives 0.
+            if unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) } == 0 || pid == 0 {
+                return None;
+            }
+            let mut title = String::new();
+            let title_cut = read_title(hwnd, &mut buf, &mut title);
+            Some(OnScreenWindow {
+                exe: on_screen_name(hwnd, pid),
+                title,
+                title_cut,
+            })
+        })
+        .collect()
 }
 
 /// The window at the root of the owner chain of `hwnd`, when that is
@@ -318,20 +629,56 @@ struct Exe {
     /// frame host the packaged application shown in it.
     app_pid: u32,
     /// `name` may be a short ("8.3") name: the path to ask the file
-    /// system about, which the focus probe thread does.
+    /// system about, which the identify thread does.
     short_path: Option<String>,
+    /// A window of the frame host: the host's own path. Until the
+    /// application's own window is found in it, the frame is looked into
+    /// again at every look.
+    frame: Option<String>,
+    /// The identify thread was asked about the frame's application, and
+    /// when.
+    asked: Option<Instant>,
+    /// The application's own window is in the frame, but its process
+    /// cannot be read: what the package says is not trusted over the
+    /// process that is actually there, so the window is not judged.
+    hosted_unreadable: bool,
 }
 
 impl Exe {
-    /// The frame of a packaged application whose content window has not
-    /// been found (yet).
+    /// A frame whose application's own window has not been found (yet).
+    fn hosted_pending(&self) -> bool {
+        self.frame.is_some() && self.app_pid == self.pid
+    }
+
+    /// A frame of a packaged application that has no name for the rules
+    /// yet: neither its window nor its package said which it is.
     fn empty_frame(&self) -> bool {
-        self.app_pid == self.pid && is_app_frame_host(&self.name)
+        self.hosted_pending() && is_app_frame_host(&self.name)
     }
 
     /// The window cannot be judged by the rules yet.
     fn unresolved(&self) -> bool {
-        self.short_path.is_some() || self.empty_frame()
+        self.short_path.is_some() || self.empty_frame() || self.hosted_unreadable
+    }
+
+    /// The name and process of the application in a frame, from its own
+    /// window in the frame, if that is there now.
+    fn find_hosted(&mut self, hwnd: HWND) {
+        let Some(hosted) = hosted_pid(hwnd, self.pid) else {
+            return;
+        };
+        let path = image_path(hosted);
+        // An application process that cannot be read (it is protected, or
+        // has just exited) is unknown, whatever its package said: the
+        // package names the application the frame was opened for, the
+        // process is what is shown in it now.
+        self.hosted_unreadable = path.is_empty();
+        if path.is_empty() {
+            return;
+        }
+        self.name = file_name(&path).to_string();
+        self.short_path = may_be_short_name(&self.name).then_some(path);
+        self.app_pid = hosted;
     }
 }
 
@@ -354,6 +701,13 @@ struct State {
     pending: bool,
     /// The control that had the keyboard focus at the last look.
     last_focus: isize,
+    /// Since when there has been no foreground window.
+    nothing_since: Option<Hns>,
+    /// The windows on the screen, collected outside the lock by the video
+    /// and audio threads while there is no foreground window.
+    on_screen: Option<OnScreen>,
+    /// The last verdict on the screen, to log only its changes.
+    on_screen_verdict: Option<OnScreenVerdict>,
     own_desktop: Option<String>,
     /// Time of the last call; the redactor never sees time run backwards
     /// when two threads read the clock on either side of the lock.
@@ -380,55 +734,74 @@ impl State {
     /// read.
     fn find_exe(&mut self, hwnd: HWND, pid: u32) -> bool {
         let key = hwnd.0 as isize;
-        let known = self
-            .exe
-            .as_ref()
-            .is_some_and(|e| e.hwnd == key && e.pid == pid);
-        // A frame whose application could not be found yet is asked
-        // about again: its window appears a moment after the frame.
-        let empty_frame = known && self.exe.as_ref().is_some_and(Exe::empty_frame);
-        if known && !empty_frame {
+        if let Some(e) = self.exe.as_mut().filter(|e| e.hwnd == key && e.pid == pid) {
+            // A frame whose application's window was not found yet is
+            // looked into again: that window appears a while after the
+            // frame.
+            if e.hosted_pending() {
+                e.find_hosted(hwnd);
+            }
             return true;
         }
-        let mut path = if empty_frame {
-            self.exe.take().map(|e| e.name).unwrap_or_default()
-        } else {
-            image_path(pid)
-        };
+        let path = image_path(pid);
         if path.is_empty() {
             self.exe = None;
             return false;
         }
-        let mut app_pid = pid;
-        if is_app_frame_host(file_name(&path)) {
-            // The frame host shows the windows of packaged applications.
-            // A rule names the application, so look for it. Until it is
-            // found the window is not judged at all (`Exe::unresolved`).
-            if let Some(hosted) = hosted_pid(hwnd, pid) {
-                let hosted_path = image_path(hosted);
-                if !hosted_path.is_empty() {
-                    path = hosted_path;
-                    app_pid = hosted;
-                }
-            }
-        }
         let name = file_name(&path).to_string();
-        let short_path = may_be_short_name(&name).then_some(path);
-        self.exe = Some(Exe {
+        let frame = is_app_frame_host(&name).then(|| path.clone());
+        let mut exe = Exe {
             hwnd: key,
             pid,
+            short_path: may_be_short_name(&name).then_some(path),
             name,
-            app_pid,
-            short_path,
-        });
+            app_pid: pid,
+            frame,
+            asked: None,
+            hosted_unreadable: false,
+        };
+        if exe.frame.is_some() {
+            // The frame host shows the windows of packaged applications.
+            // A rule names the application, so look for it. Until it is
+            // found, here or by its package, the window is not judged at
+            // all (`Exe::unresolved`).
+            exe.short_path = None;
+            exe.find_hosted(hwnd);
+        }
+        self.exe = Some(exe);
         true
     }
 
-    /// The path the focus probe thread should look up, and the window it
-    /// is for.
+    /// The path the identify thread should look up, and the window it is
+    /// for.
     fn short_name_wanted(&self) -> Option<(isize, u32, String)> {
         let e = self.exe.as_ref()?;
         Some((e.hwnd, e.pid, e.short_path.clone()?))
+    }
+
+    /// The frame whose application the identify thread should name from
+    /// its package: one that has no name yet and was not asked about in
+    /// the last `again`.
+    fn frame_app_wanted(&mut self, again: Duration) -> Option<(isize, u32)> {
+        let e = self.exe.as_mut().filter(|e| e.empty_frame())?;
+        if e.asked.is_some_and(|at| at.elapsed() < again) {
+            return None;
+        }
+        e.asked = Some(Instant::now());
+        Some((e.hwnd, e.pid))
+    }
+
+    /// The answer to [`State::frame_app_wanted`]: the executable the
+    /// frame's package names for its application.
+    fn frame_app_answered(&mut self, hwnd: isize, pid: u32, exe: Option<String>) {
+        let Some(e) = self.exe.as_mut() else { return };
+        if e.hwnd != hwnd || e.pid != pid || !e.empty_frame() {
+            // Another window by now, or its own window was found.
+            return;
+        }
+        if let Some(exe) = exe.filter(|x| !x.is_empty()) {
+            e.name = exe;
+        }
     }
 
     /// The answer to [`State::short_name_wanted`]. Without one the name
@@ -494,6 +867,38 @@ impl State {
         (Seen::Window, key, pid)
     }
 
+    /// The rules' verdict on the windows on the screen
+    /// ([`Foreground::OnScreen`]), if they were collected after there was
+    /// last a foreground window and not longer than [`ON_SCREEN_FRESH`]
+    /// before `t`. `None` otherwise: then nothing in front counts as
+    /// unknown, as it did before anything was collected.
+    fn judge_on_screen(&mut self, t: Hns) -> Option<OnScreenVerdict> {
+        let since = self.nothing_since?;
+        let seen = self
+            .on_screen
+            .as_ref()
+            .filter(|s| s.at >= since && t - s.at <= ON_SCREEN_FRESH)?;
+        let verdict = self
+            .redactor
+            .judge_on_screen(seen.windows.iter().map(|w| WindowInfo {
+                exe: &w.exe,
+                title: &w.title,
+                title_cut: w.title_cut,
+                owner_title: None,
+            }));
+        if self.on_screen_verdict != Some(verdict) {
+            self.on_screen_verdict = Some(verdict);
+            tracing::debug!(
+                windows = seen.windows.len(),
+                unnamed = seen.windows.iter().filter(|w| w.exe.is_empty()).count(),
+                verdict = verdict.reason.map_or("clear", RedactionReason::as_str),
+                took_us = seen.took_us,
+                "no foreground window: judged the windows on the screen"
+            );
+        }
+        Some(verdict)
+    }
+
     /// Look at the foreground and tell the redactor. True when the focus
     /// may have moved since the last look.
     fn observe(&mut self, t: Hns) -> bool {
@@ -501,9 +906,21 @@ impl State {
         let changed = hwnd != self.last_hwnd || pid != self.last_pid;
         self.last_hwnd = hwnd;
         self.last_pid = pid;
+        let on_screen = if matches!(seen, Seen::None) {
+            self.nothing_since.get_or_insert(t);
+            self.redactor
+                .no_foreground_grace_over(t)
+                .then(|| self.judge_on_screen(t))
+                .flatten()
+        } else {
+            self.nothing_since = None;
+            self.on_screen = None;
+            self.on_screen_verdict = None;
+            None
+        };
         let exe = self.exe.as_ref().map(|e| e.name.as_str());
         let foreground = match (seen, exe) {
-            (Seen::None, _) => Foreground::None,
+            (Seen::None, _) => on_screen.map_or(Foreground::None, Foreground::OnScreen),
             (Seen::Secure, _) => Foreground::SecureDesktop,
             (Seen::Unresolved, _) => Foreground::Unresolved,
             (Seen::Window, Some(exe)) => Foreground::Window(WindowInfo {
@@ -556,6 +973,16 @@ pub struct RedactionShared {
     screen: AtomicBool,
     /// Wakes the focus probe thread.
     kick: Sender<()>,
+    /// Wakes the identify thread.
+    identify: Sender<()>,
+    /// Its end of that channel, until the thread is started.
+    identify_rx: Mutex<Option<Receiver<()>>>,
+    /// There was no foreground window at the last look: the video and
+    /// audio threads collect the windows on the screen before they take
+    /// the lock.
+    nothing_in_front: AtomicBool,
+    /// When the audio thread last collected them.
+    last_scan: AtomicI64,
 }
 
 impl RedactionShared {
@@ -569,6 +996,7 @@ impl RedactionShared {
         clock: SessionClock,
     ) -> (Arc<Self>, Receiver<()>) {
         let (kick, kicked) = bounded(1);
+        let (identify, identify_rx) = bounded(1);
         let shared = Arc::new(Self {
             state: Mutex::new(State {
                 redactor: Redactor::new(rules, true, keys_logging),
@@ -582,6 +1010,9 @@ impl RedactionShared {
                 last_pid: 0,
                 pending: false,
                 last_focus: 0,
+                nothing_since: None,
+                on_screen: None,
+                on_screen_verdict: None,
                 own_desktop: None,
                 last_t: 0,
                 out: Vec::new(),
@@ -592,6 +1023,10 @@ impl RedactionShared {
             clock,
             screen: AtomicBool::new(true),
             kick,
+            identify,
+            identify_rx: Mutex::new(Some(identify_rx)),
+            nothing_in_front: AtomicBool::new(false),
+            last_scan: AtomicI64::new(i64::MIN),
         });
         (shared, kicked)
     }
@@ -600,6 +1035,36 @@ impl RedactionShared {
         if st.observe(t) {
             self.kick();
         }
+        if st.pending {
+            // A window that cannot be judged yet: the identify thread
+            // finds out what it is. Full means it is awake already.
+            let _ = self.identify.try_send(());
+        }
+    }
+
+    /// While there is no foreground window: the windows on the screen,
+    /// collected here, without the lock (it enumerates windows and opens
+    /// processes). Only the video and audio threads do this; the input
+    /// hooks use what they collected, or count the screen as unknown.
+    /// `always`: also when the last collection is recent (the video thread,
+    /// so that a frame is only shown on a judgement made after it was
+    /// taken).
+    fn scan_screen(&self, always: bool) -> Option<OnScreen> {
+        if !self.nothing_in_front.load(Relaxed) {
+            return None;
+        }
+        let at = self.clock.now();
+        if !always && at - self.last_scan.load(Relaxed) < ON_SCREEN_RESCAN {
+            return None;
+        }
+        self.last_scan.store(at, Relaxed);
+        let started = Instant::now();
+        let windows = collect_on_screen();
+        Some(OnScreen {
+            at,
+            windows,
+            took_us: started.elapsed().as_micros() as u64,
+        })
     }
 
     fn kick(&self) {
@@ -642,6 +1107,8 @@ impl RedactionShared {
             self.counters.input_events_dropped.fetch_add(1, Relaxed);
         }
         self.screen.store(st.redactor.screen_redacted(), Relaxed);
+        self.nothing_in_front
+            .store(st.nothing_since.is_some(), Relaxed);
         self.counters
             .redaction
             .store(redaction_code(st.redactor.active()), Relaxed);
@@ -687,7 +1154,10 @@ impl RedactionShared {
     /// newest frame from the capture source: any frame it holds is older
     /// than this look at the foreground.
     pub fn video_gate(&self) -> (VideoGate, Hns) {
+        // Collected after the frame was taken, like the look below.
+        let seen = self.scan_screen(true);
         self.with(|st, t| {
+            st.on_screen = seen.or(st.on_screen.take());
             self.observed(st, t);
             (st.redactor.video_gate(), t)
         })
@@ -702,7 +1172,9 @@ impl RedactionShared {
     /// For the audio thread, once per read: look at the foreground and
     /// say which packets must be silent (see [`AudioGate`]).
     pub fn audio_gate(&self) -> AudioGate {
+        let seen = self.scan_screen(false);
         self.with(|st, t| {
+            st.on_screen = seen.or(st.on_screen.take());
             self.observed(st, t);
             st.redactor.audio_gate(t)
         })
@@ -811,6 +1283,106 @@ fn focused_is_password(uia: &IUIAutomation) -> Option<bool> {
 /// is in a password field, a few times per second and whenever something
 /// may have moved the focus, for as long as keys are being logged.
 pub fn run_focus_probe(shared: Arc<RedactionShared>, kicked: Receiver<()>, stop: Arc<AtomicBool>) {
+    // The answers that are slow to get have a thread of their own, so
+    // that they never wait for UI Automation, which can take up to
+    // `UIA_TIMEOUT_MS` for an application that is starting.
+    let identify_rx = shared
+        .identify_rx
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    let identify = identify_rx.and_then(|rx| {
+        let (shared, stop) = (shared.clone(), stop.clone());
+        std::thread::Builder::new()
+            .name("segcap-identify".into())
+            .spawn(move || run_identify(shared, rx, stop))
+            .inspect_err(|e| {
+                tracing::error!(error = %e, "the identify thread could not be started; Store applications and short file names are judged only once their windows say what they are")
+            })
+            .ok()
+    });
+    run_focus_queries(&shared, kicked, &stop);
+    if let Some(h) = identify {
+        // It checks the stop flag at least every `IDENTIFY_IDLE`, unless a
+        // file system query holds it up (a network drive): then it is left
+        // to end by itself.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !h.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if h.is_finished() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// The identify thread: long file names, and the application in a Store
+/// application's frame, as soon as a window that needs one is in front.
+fn run_identify(shared: Arc<RedactionShared>, kicked: Receiver<()>, stop: Arc<AtomicBool>) {
+    // The shell's window property store is a COM object.
+    let _com = ComGuard::mta();
+    // The frame being asked about again, and since when.
+    let mut retrying: Option<(isize, u32, Instant)> = None;
+    while !stop.load(Relaxed) {
+        let wait = match retrying {
+            Some((_, _, since)) if since.elapsed() < IDENTIFY_RETRY_FOR => IDENTIFY_RETRY,
+            _ => IDENTIFY_IDLE,
+        };
+        match kicked.recv_timeout(wait) {
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if stop.load(Relaxed) {
+            break;
+        }
+        // A name that may be a short one: ask the file system, and look
+        // at the window again with the answer.
+        if let Some((hwnd, pid, path)) = shared.with(|st, _| st.short_name_wanted()) {
+            let long = long_file_name(&path);
+            shared.with(|st, t| {
+                st.short_name_answered(hwnd, pid, &path, long);
+                shared.observed(st, t);
+            });
+        }
+        // A frame without a name: its package says which application it
+        // shows.
+        let again = match retrying {
+            Some((_, _, since)) if since.elapsed() < IDENTIFY_RETRY_FOR => IDENTIFY_RETRY,
+            _ => IDENTIFY_IDLE,
+        };
+        let Some((hwnd, pid)) = shared.with(|st, _| st.frame_app_wanted(again)) else {
+            if shared.with(|st, _| st.exe.as_ref().is_none_or(|e| !e.empty_frame())) {
+                retrying = None;
+            }
+            continue;
+        };
+        let asked = Instant::now();
+        let id = window_app_id(HWND(hwnd as *mut _));
+        let has_id = id.is_some();
+        let exe = id.and_then(|id| packaged_executable(&id));
+        let named = exe.is_some();
+        if retrying.is_none() || named {
+            tracing::debug!(
+                has_app_id = has_id,
+                named,
+                took_us = asked.elapsed().as_micros() as u64,
+                "a Store application's frame without its window: named from its package"
+            );
+        }
+        shared.with(|st, t| {
+            st.frame_app_answered(hwnd, pid, exe);
+            shared.observed(st, t);
+        });
+        retrying = match retrying {
+            _ if named => None,
+            Some((h, p, since)) if h == hwnd && p == pid => Some((h, p, since)),
+            _ => Some((hwnd, pid, Instant::now())),
+        };
+    }
+}
+
+/// The focus queries of [`run_focus_probe`].
+fn run_focus_queries(shared: &Arc<RedactionShared>, kicked: Receiver<()>, stop: &AtomicBool) {
     let _com = ComGuard::mta();
     let uia = create_automation();
     if uia.is_none() {
@@ -830,15 +1402,6 @@ pub fn run_focus_probe(shared: Arc<RedactionShared>, kicked: Receiver<()>, stop:
         }
         if stop.load(Relaxed) {
             break;
-        }
-        // A name that may be a short one: ask the file system, with the
-        // lock released, and look at the window again with the answer.
-        if let Some((hwnd, pid, path)) = shared.with(|st, _| st.short_name_wanted()) {
-            let long = long_file_name(&path);
-            shared.with(|st, t| {
-                st.short_name_answered(hwnd, pid, &path, long);
-                shared.observed(st, t);
-            });
         }
         let begin = shared.with(|st, t| {
             st.redactor

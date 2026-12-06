@@ -323,10 +323,12 @@ jobs:
       # (docs/capture.md, "Identifying the window in front"): programs
       # that are not on the list are started over a plain window,
       # switched to and closed, and no unknown_app blackout may last
-      # longer than 100 ms. A gate: the script fails when it could not
-      # bring at least three programs to the front.
+      # longer than 100 ms. Then the other direction: with
+      # SystemSettings.exe on the list, no decoded frame may show
+      # Settings. A gate: the script fails when it could not bring at
+      # least three programs, or Settings, to the front.
       - name: Window switching
-        timeout-minutes: 6
+        timeout-minutes: 8
         shell: powershell
         run: scripts/ci-switch.ps1 -Out "$env:RUNNER_TEMP\segcap-ci\switch"
       # Software-encoder overhead baseline (see docs/benchmark.md). There is no

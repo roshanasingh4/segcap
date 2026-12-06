@@ -208,11 +208,14 @@ impl Loopback {
         let dev = default_render()?;
         let id = device_id(&dev)?;
         let name = device_name(&dev).unwrap_or_else(|| id.clone());
+        // Logs and errors name the endpoint by its tag: the device's name
+        // usually contains its owner's name.
+        let tag = endpoint_tag(&id);
         // SAFETY: plain COM calls; the mix format is freed after Initialize.
         unsafe {
             let client: IAudioClient = dev
                 .Activate(CLSCTX_ALL, None)
-                .with_ctx(|| format!("IMMDevice::Activate(IAudioClient) on {name:?}"))?;
+                .with_ctx(|| format!("IMMDevice::Activate(IAudioClient) on {tag}"))?;
             let p = client.GetMixFormat().ctx("IAudioClient::GetMixFormat")?;
             let parsed = parse_mix_format(p);
             let init = client.Initialize(
@@ -227,7 +230,7 @@ impl Loopback {
             let format = parsed?;
             init.with_ctx(|| {
                 format!(
-                    "IAudioClient::Initialize(shared, LOOPBACK, 200 ms, {} Hz {} ch {:?}) on {name:?}",
+                    "IAudioClient::Initialize(shared, LOOPBACK, 200 ms, {} Hz {} ch {:?}) on {tag}",
                     format.rate, format.channels, format.sample
                 )
             })?;
@@ -235,7 +238,7 @@ impl Loopback {
                 .GetService()
                 .ctx("IAudioClient::GetService(IAudioCaptureClient)")?;
             tracing::info!(
-                device = %name,
+                endpoint = %tag,
                 rate = format.rate,
                 channels = format.channels,
                 sample = ?format.sample,
@@ -725,7 +728,7 @@ impl AudioThread {
         };
         let source = loopback.as_ref().map_or_else(
             || "silence (no output device)".to_string(),
-            |l| l.name.clone(),
+            |l| format!("loopback of {}", endpoint_tag(&l.id)),
         );
         let _ = ready.send(Ok(format!("{source} via {}", encoder.name)));
         let Ok((clock, redaction)) = go.recv() else {
@@ -812,7 +815,7 @@ impl AudioThread {
         let mut lb = loopback;
         if let Some(l) = &lb {
             if let Err(e) = l.start() {
-                tracing::warn!(device = %l.name, error = %format!("{e:#}"), "could not start loopback capture; filling silence");
+                tracing::warn!(endpoint = %endpoint_tag(&l.id), error = %format!("{e:#}"), "could not start loopback capture; filling silence");
                 lb = None;
             }
         }
@@ -848,9 +851,9 @@ impl AudioThread {
                     Ok(n) => got = n,
                     Err(e) => {
                         if is_device_gone(&e) {
-                            tracing::warn!(device = %l.name, "audio endpoint invalidated (unplugged or disabled); filling silence until an endpoint is available");
+                            tracing::warn!(endpoint = %endpoint_tag(&l.id), "audio endpoint invalidated (unplugged or disabled); filling silence until an endpoint is available");
                         } else {
-                            tracing::warn!(device = %l.name, error = %hr_error("IAudioCaptureClient read", &e), "loopback read failed; reopening");
+                            tracing::warn!(endpoint = %endpoint_tag(&l.id), error = %hr_error("IAudioCaptureClient read", &e), "loopback read failed; reopening");
                         }
                         lost = Some(l.name.clone());
                     }
@@ -874,7 +877,7 @@ impl AudioThread {
                     let opening = Instant::now();
                     match Loopback::open().and_then(|l| l.start().map(|_| l)) {
                         Ok(l) => {
-                            tracing::info!(device = %l.name, took_ms = opening.elapsed().as_millis() as u64, "audio endpoint attached; loopback capture (re)started");
+                            tracing::info!(endpoint = %endpoint_tag(&l.id), took_ms = opening.elapsed().as_millis() as u64, "audio endpoint attached; loopback capture (re)started");
                             self.endpoint_event(&clock, AudioEndpointState::Restored, Some(&l));
                             reopen_log.reset();
                             reopen_failures = 0;
