@@ -76,8 +76,13 @@ of the previous release upgrades:
   revisions: no file of the base may be changed, renamed or removed (sqlx
   records each file's checksum and refuses a database whose files changed),
   and new files must be numbered after the old ones. In CI the base is the
-  pull request's target branch, or on main the previous commit (the
-  previous canary), plus the newest stable and dev release tags.
+  pull request's target branch, or on a push the commit the branch was at
+  before the push (the previous commit for a new branch), plus the newest
+  stable and dev release tags other than one at HEAD. A force push that
+  rewrites a migration nobody has released fails the check when the
+  commit before the push is still reachable from another branch or tag
+  (the clone then has it and compares with it); without such a ref the
+  check falls back to the previous commit.
 
   ```sh
   python3 scripts/ci/check_migrations.py --self-test
