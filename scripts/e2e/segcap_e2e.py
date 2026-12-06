@@ -1446,8 +1446,10 @@ def scenario_kill_server(stack: Stack) -> None:
 def scenario_network_cut(stack: Stack) -> None:
     """Take the network between the uploader and the server away while the
     recording goes on: the backlog grows on the device and nothing reaches
-    the server; when the network is back the backlog drains oldest first
-    and the session completes."""
+    the server; when the network is back the backlog drains promptly and
+    the session completes. Then the uploader is stopped while the
+    recording goes on and started again: the live session's backlog must
+    go newest segment first."""
     stack.start_store()
     port = stack.start_server()
     direct = f"http://127.0.0.1:{port}"
@@ -1455,12 +1457,12 @@ def scenario_network_cut(stack: Stack) -> None:
     proxy = Proxy([port])
     stack.proxies.append(proxy)
     stack.enroll(direct)
-    # One segment at a time, so that "oldest first" can be read off the
-    # server's upload times.
+    # One segment at a time, so that the order of uploads can be read off
+    # the store's log.
     uploader = stack.start_uploader(proxy.url, max_concurrent=1)
     if stack.args.recorder == "rec" and WINDOWS:
-        stack.start_window(240)
-    rec = stack.start_recorder(44)
+        stack.start_window(300)
+    rec = stack.start_recorder(84)
     session = rec.session_id()
     monitor = Monitor([direct], session)
     wait_until(lambda: (view.try_watermark(session) or {}).get("final_through", 0) >= 2, 90, "two segments to be final")
@@ -1484,6 +1486,24 @@ def scenario_network_cut(stack: Stack) -> None:
     restored_at = time.time()
     backlog_at_restore = set(rec.sealed())
     log(f"network back after {cut_secs:.0f} s, backlog {peak} segments")
+
+    # Live lane, newest first (crates/segcap-uploader, "Upload slots are
+    # split in two lanes"). After a cut every segment of the backlog has
+    # failed and waits on a retry timer of its own, so the order of that
+    # drain says little. A stopped uploader keeps no timers: started again
+    # with a backlog of the session being recorded, it must upload the
+    # newest segment first and the rest in descending order (with one
+    # slot, segments sealed meanwhile may come in between, never an older
+    # one before a newer one of the backlog).
+    wait_until(lambda: (view.try_watermark(session) or {}).get("final_through", 0) >= len(backlog_at_restore),
+               stack.args.max_drain_secs + 30, "the backlog of the cut to be final")
+    stack.stop_uploader(uploader)
+    stopped_with = len(rec.sealed())
+    wait_until(lambda: len(rec.sealed()) >= stopped_with + 4, 60, "four segments sealed while the uploader is stopped")
+    check(rec.proc.running(), "the recording ended before the uploader came back")
+    held = sorted(i for i in rec.sealed() if i >= stopped_with)
+    uploader = stack.start_uploader(proxy.url, max_concurrent=1)
+    log(f"uploader started again with segments {held} waiting")
     rec.finish(120)
     stack.stop_window()
     view.wait_complete(session, 180)
@@ -1505,11 +1525,20 @@ def scenario_network_cut(stack: Stack) -> None:
     check(drained <= stack.args.max_drain_secs,
           f"the backlog of {len(backlog_at_restore)} segments took {drained:.0f} s to reach the server "
           f"after the network came back (limit {stack.args.max_drain_secs} s)")
-    late = {i: utc_seconds(rows[i]["uploaded_at"]) - seen[i] for i in seen if i not in backlog_at_restore}
+    late = {i: utc_seconds(rows[i]["uploaded_at"]) - seen[i] for i in seen
+            if i not in backlog_at_restore and i not in held}
     slow = {i: round(d, 1) for i, d in late.items() if d > stack.args.max_live_lag_secs}
     check(not slow, f"segments sealed after the network came back waited this long (s) to be uploaded: {slow}")
+    order = []
+    for e in stack.store_log("complete_multipart_upload"):
+        m = re.search(r"/seg_(\d+)\.mp4$", e["key"])
+        if e["ok"] and m and int(m.group(1)) in held and int(m.group(1)) not in order:
+            order.append(int(m.group(1)))
+    check(order == sorted(held, reverse=True),
+          f"the live session's backlog {held} was uploaded in the order {order}, not newest first")
     last = stack.stop_uploader(uploader)
     check(last["backlog_segments"] == 0, "the uploader stopped with a backlog")
+    facts.update(live_backlog_order=",".join(map(str, order)))
     facts.update(cut_seconds=round(cut_secs), backlog_peak=peak, final_through_during_cut=during["final_through"],
                  backlog_drained_secs=round(drained, 1),
                  live_upload_lag_max_secs=round(max(late.values(), default=0.0), 1))
