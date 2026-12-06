@@ -20,22 +20,51 @@ use sqlx::{ConnectOptions, Connection, Executor};
 use std::str::FromStr;
 use uuid::Uuid;
 
-/// A new, empty database; its name.
-async fn create_database(admin: &PgConnectOptions) -> String {
-    let name = format!("segcap_test_mig_{}", Uuid::new_v4().simple());
-    let mut conn = admin.connect().await.expect("connect TEST_DATABASE_URL");
-    conn.execute(format!("CREATE DATABASE {name}").as_str())
-        .await
-        .expect("create database");
-    conn.close().await.ok();
-    name
+/// A new, empty database, dropped again when the value goes away, also
+/// when a test panics before it is done with it.
+struct TempDatabase {
+    admin: PgConnectOptions,
+    name: String,
 }
 
-async fn drop_database(admin: &PgConnectOptions, name: &str) {
-    if let Ok(mut conn) = admin.connect().await {
-        let _ = conn
-            .execute(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)").as_str())
-            .await;
+impl TempDatabase {
+    async fn create(admin: &PgConnectOptions) -> Self {
+        let name = format!("segcap_test_mig_{}", Uuid::new_v4().simple());
+        let mut conn = admin.connect().await.expect("connect TEST_DATABASE_URL");
+        conn.execute(format!("CREATE DATABASE {name}").as_str())
+            .await
+            .expect("create database");
+        conn.close().await.ok();
+        Self {
+            admin: admin.clone(),
+            name,
+        }
+    }
+}
+
+impl Drop for TempDatabase {
+    fn drop(&mut self) {
+        let admin = self.admin.clone();
+        let name = std::mem::take(&mut self.name);
+        // From a thread with a runtime of its own: `Drop` cannot be async
+        // and runs inside the test's runtime, where blocking is not
+        // allowed.
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                if let Ok(mut conn) = admin.connect().await {
+                    let _ = conn
+                        .execute(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)").as_str())
+                        .await;
+                }
+            });
+        })
+        .join();
     }
 }
 
@@ -84,9 +113,9 @@ fn migrations_are_numbered_in_order() {
 async fn upgrades_from_every_earlier_schema() {
     let Some(admin) = admin() else { return };
     for n in 0..=MIGRATOR.migrations.len() {
-        let db = create_database(&admin).await;
-        migrate_first(&admin, &db, n).await;
-        let srv = TestServer::start_on_database(&db, TestOptions::default())
+        let db = TempDatabase::create(&admin).await;
+        migrate_first(&admin, &db.name, n).await;
+        let srv = TestServer::start_on_database(&db.name, TestOptions::default())
             .await
             .unwrap();
         let viewer = Api::viewer(&srv);
@@ -119,7 +148,6 @@ async fn upgrades_from_every_earlier_schema() {
         // Running them again changes nothing.
         MIGRATOR.run(&srv.state.db).await.expect("migrations again");
         srv.stop().await;
-        drop_database(&admin, &db).await;
     }
 }
 
@@ -129,8 +157,8 @@ async fn upgrades_from_every_earlier_schema() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn data_of_the_first_schema_survives_the_upgrade() {
     let Some(admin) = admin() else { return };
-    let db = create_database(&admin).await;
-    migrate_first(&admin, &db, 1).await;
+    let db = TempDatabase::create(&admin).await;
+    migrate_first(&admin, &db.name, 1).await;
 
     let device = Uuid::new_v4();
     // The shape of a device token: "sct_" and 43 characters of base64url.
@@ -145,7 +173,7 @@ async fn data_of_the_first_schema_survives_the_upgrade() {
     {
         let pool = PgPoolOptions::new()
             .max_connections(1)
-            .connect_with(admin.clone().database(&db))
+            .connect_with(admin.clone().database(&db.name))
             .await
             .unwrap();
         // As the server of schema 1 wrote them: a device enrolled a month
@@ -193,7 +221,7 @@ async fn data_of_the_first_schema_survives_the_upgrade() {
         pool.close().await;
     }
 
-    let srv = TestServer::start_on_database(&db, TestOptions::default())
+    let srv = TestServer::start_on_database(&db.name, TestOptions::default())
         .await
         .unwrap();
     let viewer = Api::viewer(&srv);
@@ -225,5 +253,4 @@ async fn data_of_the_first_schema_survives_the_upgrade() {
     assert_eq!(st, 200, "{v}");
 
     srv.stop().await;
-    drop_database(&admin, &db).await;
 }
