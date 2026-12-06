@@ -157,9 +157,13 @@ checks every byte (2 workers per instance here).
   the nightly runs with the real recorder, which report anything the
   hosted runner does not allow (a window that cannot take the
   foreground) as not checked.
-- **Two dependency advisories are accepted**, each with its reason in
-  `deny.toml`: the SQLite bundled for the recorder's journal (the fix
-  needs a newer sqlx first) and chrono being unmaintained.
+- **Dependency advisories accepted**, each with its reason in
+  `deny.toml`: the SQLite bundled for the recorder's journal
+  (RUSTSEC-2026-0459; the fixed rusqlite needs the server moved to
+  sqlx 0.9, which exists, with about 36 dynamic SQL strings to wrap and 4
+  borrow errors to fix) and chrono being unmaintained. cargo audit, which
+  reads the whole lockfile, also accepts RUSTSEC-2023-0071 for rsa, which
+  is there only through sqlx's MySQL driver and is never built.
 - **The load test is a smoke test** on one machine, not a capacity
   figure.
 
