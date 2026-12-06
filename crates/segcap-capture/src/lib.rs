@@ -25,7 +25,8 @@
 //!   [`RecorderHandle::stop`], which seals the last segment and returns a
 //!   [`RecorderSummary`]. What a session contains: `docs/capture.md`.
 //! - [`redaction`]: what capture-time redaction blacks out or leaves out,
-//!   as plain decisions (`docs/privacy.md`).
+//!   as plain decisions (`docs/privacy.md`); [`store_app`]: what is kept
+//!   and read ahead to name Store applications from their packages.
 //! - [`host`]: facts about the machine the tray app acts on (free disk
 //!   space, network cost and battery, autostart, sign-out, proxies,
 //!   priority, the recorder's own window).
@@ -54,6 +55,7 @@ pub mod redaction;
 pub mod stall;
 pub mod stats;
 pub mod stop;
+pub mod store_app;
 pub mod timeline;
 
 #[cfg(windows)]

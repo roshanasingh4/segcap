@@ -33,6 +33,16 @@
 //!   several packages the newest decides, and packages that disagree
 //!   leave the window unresolved.
 //!
+//! The first such lookup in a process is the slow one: it loads the
+//! shell's property store and the package APIs and reads the manifest
+//! from the disk. So a third thread (`segcap-read-ahead`) does that before
+//! a frame is in front: once at the start, and for every frame the frame
+//! host creates or shows (`EVENT_OBJECT_CREATE`, `EVENT_OBJECT_SHOW`) as
+//! soon as it has its AppUserModelID. It fills the manifests the identify
+//! thread reads from ([`crate::store_app`]) and decides nothing: the frame
+//! in front is still named only by the lookup made for it, from its own
+//! AppUserModelID and the packages registered at that moment.
+//!
 //! While there is no foreground window for longer than
 //! [`crate::redaction::NO_FOREGROUND_GRACE`] (the shell takes about half a
 //! second to bring some flyouts to the front), every top-level window
@@ -64,16 +74,17 @@
 use crate::clock::SessionClock;
 use crate::gate::SinkMsg;
 use crate::redaction::{
-    choose_package_executable, manifest_executable, may_be_short_name, split_app_user_model_id,
-    title_read, AudioGate, Foreground, InputVerdict, OnScreenVerdict, Redactor, TitleRead,
-    VideoGate, FOCUS_SETTLE, TITLE_BUFFER_START,
+    may_be_short_name, split_app_user_model_id, title_read, AudioGate, Foreground, InputVerdict,
+    OnScreenVerdict, Redactor, TitleRead, VideoGate, FOCUS_SETTLE, TITLE_BUFFER_START,
 };
 use crate::stats::{redaction_code, Counters};
+use crate::store_app::{ManifestCache, ManifestLookup, ManifestUse, ReadAhead};
 use crate::winerr::ComGuard;
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use segcap_core::model::{Hns, InputEvent, InputEventKind, HNS_PER_MS};
 use segcap_core::redaction::{is_app_frame_host, RedactionReason, RedactionRules, WindowInfo};
-use std::collections::{HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -98,14 +109,18 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, SetWinEventHook, UnhookWinEvent,
+    HWINEVENTHOOK,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    InternalGetWindowText, IsIconic, IsWindowVisible, GA_ROOTOWNER, GUITHREADINFO, GWL_STYLE,
+    DispatchMessageW, EnumWindows, FindWindowExW, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetGUIThreadInfo, GetShellWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindowVisible,
+    MsgWaitForMultipleObjects, PeekMessageW, CHILDID_SELF, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW,
+    GA_ROOTOWNER, GUITHREADINFO, GWL_STYLE, MSG, OBJID_WINDOW, PM_REMOVE, QS_ALLINPUT,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 /// How often the focus is asked about when nothing prompted a question.
@@ -122,9 +137,6 @@ const IDENTIFY_RETRY: Duration = Duration::from_millis(10);
 /// worth it: the frame is black by now, and is looked at with every
 /// wake-up and every [`IDENTIFY_IDLE`].
 const IDENTIFY_RETRY_FOR: Duration = Duration::from_secs(2);
-/// A package manifest that could not be read is not read again for this
-/// long (the identify thread looks at a frame every [`IDENTIFY_RETRY`]).
-const MANIFEST_RETRY_AFTER: Duration = Duration::from_secs(5);
 /// How long the identify thread sleeps when nothing waits for it.
 const IDENTIFY_IDLE: Duration = Duration::from_millis(200);
 /// `System.AppUserModel.ID`, {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3} 5.
@@ -307,65 +319,46 @@ fn family_packages(family: &str) -> Vec<(String, String)> {
     }
 }
 
-/// What the manifest of one package says about one application, kept by
-/// [`packaged_executable`].
-#[derive(Clone)]
-enum ManifestAnswer {
-    /// The executable it names, or that it names none (a resource
-    /// package, an application hosted by another program). A package
-    /// full name includes the version, so this never goes stale: an update
-    /// is another package.
-    Read(Option<String>),
-    /// The manifest could not be read, at this time. Asked again after
-    /// [`MANIFEST_RETRY_AFTER`].
-    Failed(Instant),
+/// The manifests read so far, by this process's sessions together: a
+/// package full name includes its version, so what they say never goes
+/// stale.
+fn manifests() -> &'static ManifestCache {
+    static KNOWN: OnceLock<ManifestCache> = OnceLock::new();
+    KNOWN.get_or_init(ManifestCache::new)
+}
+
+/// How the lookup of one packaged application went: the answer, and for
+/// the log where the time went.
+#[derive(Default)]
+struct PackageLookup {
+    /// The family's packages registered for this user.
+    packages: usize,
+    /// Time `GetPackagesByPackageFamily` and `GetPackagePathByFullName`
+    /// took, in microseconds.
+    packages_us: u64,
+    manifest: ManifestLookup,
 }
 
 /// The executable's file name of the packaged application with this
-/// AppUserModelID, from the manifests of its family's packages (see
-/// [`choose_package_executable`]). Each package's manifest is read once
-/// per application for the life of the process; one that could not be
-/// read is not asked about again for [`MANIFEST_RETRY_AFTER`]. Reads
-/// files: never call it with the state lock held.
-fn packaged_executable(app_id: &str) -> Option<String> {
-    static KNOWN: OnceLock<Mutex<HashMap<(String, String), ManifestAnswer>>> = OnceLock::new();
-    let known = KNOWN.get_or_init(Default::default);
-    let (family, app) = split_app_user_model_id(app_id)?;
+/// AppUserModelID, from the manifests of its family's packages as they are
+/// registered now (see [`ManifestCache::executable`]). Reads files: never
+/// call it with the state lock held.
+fn packaged_executable(app_id: &str, why: ManifestUse) -> PackageLookup {
+    let mut out = PackageLookup::default();
+    let Some((family, app)) = split_app_user_model_id(app_id) else {
+        return out;
+    };
+    let started = Instant::now();
     let packages = family_packages(family);
+    out.packages = packages.len();
+    out.packages_us = started.elapsed().as_micros() as u64;
     if packages.is_empty() {
-        return None;
+        return out;
     }
-    let mut answers: Vec<(String, Option<String>)> = Vec::with_capacity(packages.len());
-    for (full_name, folder) in packages {
-        let key = (full_name.clone(), app.to_ascii_lowercase());
-        let cached = known
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&key)
-            .cloned();
-        let exe = match cached {
-            Some(ManifestAnswer::Read(exe)) => exe,
-            Some(ManifestAnswer::Failed(at)) if at.elapsed() < MANIFEST_RETRY_AFTER => return None,
-            _ => {
-                let manifest = std::path::Path::new(&folder).join("AppxManifest.xml");
-                let answer = match std::fs::read_to_string(manifest) {
-                    Ok(xml) => ManifestAnswer::Read(manifest_executable(&xml, app)),
-                    Err(_) => ManifestAnswer::Failed(Instant::now()),
-                };
-                known
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(key, answer.clone());
-                match answer {
-                    ManifestAnswer::Read(exe) => exe,
-                    // Without every manifest the choice could be wrong.
-                    ManifestAnswer::Failed(_) => return None,
-                }
-            }
-        };
-        answers.push((full_name, exe));
-    }
-    choose_package_executable(answers.iter().map(|(n, e)| (n.as_str(), e.as_deref())))
+    out.manifest = manifests().executable(&packages, app, why, Instant::now(), |folder| {
+        std::fs::read_to_string(std::path::Path::new(folder).join("AppxManifest.xml")).ok()
+    });
+    out
 }
 
 /// Read the title of `hwnd` into `out`, growing `buf` until it fits.
@@ -1301,12 +1294,22 @@ pub fn run_focus_probe(shared: Arc<RedactionShared>, kicked: Receiver<()>, stop:
             })
             .ok()
     });
+    let read_ahead = {
+        let stop = stop.clone();
+        std::thread::Builder::new()
+            .name("segcap-read-ahead".into())
+            .spawn(move || run_read_ahead(stop))
+            .inspect_err(|e| {
+                tracing::warn!(error = %e, "the read-ahead thread could not be started; Store applications are named from their packages when they come to the front")
+            })
+            .ok()
+    };
     run_focus_queries(&shared, kicked, &stop);
-    if let Some(h) = identify {
-        // It checks the stop flag at least every `IDENTIFY_IDLE`, unless a
-        // file system query holds it up (a network drive): then it is left
-        // to end by itself.
-        let deadline = Instant::now() + Duration::from_millis(500);
+    // Both check the stop flag at least every `IDENTIFY_IDLE`, unless a
+    // file system query holds them up (a network drive): then they are
+    // left to end by themselves.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    for h in [identify, read_ahead].into_iter().flatten() {
         while !h.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1316,11 +1319,200 @@ pub fn run_focus_probe(shared: Arc<RedactionShared>, kicked: Receiver<()>, stop:
     }
 }
 
+/// The class of the frame windows of `ApplicationFrameHost.exe`.
+const APP_FRAME_CLASS: &str = "ApplicationFrameWindow";
+
+/// Whether `hwnd` is a frame of a Store application, by its class. No
+/// message is sent to the window.
+fn is_app_frame_window(hwnd: HWND) -> bool {
+    let mut class = [0u16; 64];
+    // SAFETY: the buffer and its length go together; a stale handle gives 0.
+    let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    String::from_utf16_lossy(&class[..n]) == APP_FRAME_CLASS
+}
+
+/// The frames of Store applications that exist now.
+fn app_frames() -> Vec<HWND> {
+    let class = wide(APP_FRAME_CLASS);
+    let mut frames = Vec::new();
+    let mut after = None;
+    // There are a few dozen at most.
+    for _ in 0..1024 {
+        // SAFETY: a plain query of the top-level windows by class name.
+        let Some(frame) =
+            unsafe { FindWindowExW(None, after, PCWSTR(class.as_ptr()), PCWSTR::null()) }
+                .ok()
+                .filter(|f| !f.is_invalid())
+        else {
+            break;
+        };
+        frames.push(frame);
+        after = Some(frame);
+    }
+    frames
+}
+
+thread_local! {
+    /// Frames the WinEvent callback of the read-ahead thread saw created or
+    /// shown, for that thread's loop to look at.
+    static SHOWN_FRAMES: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe extern "system" fn frame_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let _ = std::panic::catch_unwind(|| {
+        if (event == EVENT_OBJECT_CREATE || event == EVENT_OBJECT_SHOW)
+            && id_object == OBJID_WINDOW.0
+            && id_child == CHILDID_SELF as i32
+            && !hwnd.is_invalid()
+            && is_app_frame_window(hwnd)
+        {
+            SHOWN_FRAMES.with(|f| f.borrow_mut().push(hwnd.0 as isize));
+        }
+    });
+}
+
+/// What it takes to name a Store application from its package, done before
+/// one comes to the front: on a hosted runner the first lookup in a fresh
+/// process took 25 to 108 ms, and once 445 ms, which is longer than the
+/// grace before an unidentified window is blacked out. Most of it is paid
+/// once per process (loading the shell's property store and the package
+/// APIs, which may start the system's package service) or once per
+/// package (reading its manifest from the disk).
+///
+/// At the start: the property store and the package query are used once,
+/// and the packages of the frames that exist are read. Then every frame
+/// the frame host creates or shows is read as soon as it has its
+/// AppUserModelID, which is usually before it is in front. What is read
+/// goes into the same [`ManifestCache`] the identify thread uses; nothing
+/// here decides anything about a window (see [`crate::store_app`]).
+fn run_read_ahead(stop: Arc<AtomicBool>) {
+    let _com = ComGuard::mta();
+    let started = Instant::now();
+    // SAFETY: a plain query; a null handle just has no property store.
+    let _ = window_app_id(unsafe { GetShellWindow() });
+    let app_id_us = started.elapsed().as_micros() as u64;
+    let queried = Instant::now();
+    // A family that is not installed: the query is made all the same.
+    let _ = family_packages("segcap.warmup_0000000000000");
+    let packages_us = queried.elapsed().as_micros() as u64;
+    let mut ahead = ReadAhead::new();
+    let frames = app_frames();
+    for &frame in &frames {
+        ahead.shown(frame.0 as isize, Instant::now());
+    }
+    let seen = look_at_frames(&mut ahead);
+    tracing::debug!(
+        app_id_us,
+        packages_us,
+        frames = frames.len(),
+        read_ahead = seen.frames,
+        named = seen.named,
+        manifests_read = seen.manifests_read,
+        took_us = started.elapsed().as_micros() as u64,
+        "Store application lookup warmed up"
+    );
+    // SAFETY: out-of-context: the callback runs on this thread, while it
+    // pumps messages below; unhooked before the thread ends.
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_CREATE,
+            EVENT_OBJECT_SHOW,
+            None,
+            Some(frame_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if hook.is_invalid() {
+        tracing::debug!("SetWinEventHook(EVENT_OBJECT_CREATE..SHOW) failed; Store application packages are read when they come to the front");
+        return;
+    }
+    let mut msg = MSG::default();
+    while !stop.load(Relaxed) {
+        let wait = if ahead.is_waiting() {
+            IDENTIFY_RETRY
+        } else {
+            IDENTIFY_IDLE
+        };
+        // SAFETY: no handles; wakes for any message to this thread.
+        let _ =
+            unsafe { MsgWaitForMultipleObjects(None, false, wait.as_millis() as u32, QS_ALLINPUT) };
+        // SAFETY: the messages of this thread, dispatched to the callback.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            // SAFETY: a message just taken from this thread's queue.
+            unsafe { DispatchMessageW(&msg) };
+        }
+        let now = Instant::now();
+        for frame in SHOWN_FRAMES.with(|f| std::mem::take(&mut *f.borrow_mut())) {
+            ahead.shown(frame, now);
+        }
+        if ahead.is_waiting() {
+            let seen = look_at_frames(&mut ahead);
+            if seen.frames > 0 {
+                tracing::debug!(
+                    frames = seen.frames,
+                    named = seen.named,
+                    manifests_read = seen.manifests_read,
+                    took_us = seen.took_us,
+                    "a Store application's package read ahead"
+                );
+            }
+        }
+    }
+    // SAFETY: installed above on this thread, removed once.
+    let _ = unsafe { UnhookWinEvent(hook) };
+}
+
+/// What [`look_at_frames`] did.
+#[derive(Default)]
+struct FramesSeen {
+    /// Frames whose package was looked up.
+    frames: u32,
+    /// Of them, the ones it named an executable for.
+    named: u32,
+    /// Manifests read from the disk for them.
+    manifests_read: u32,
+    took_us: u64,
+}
+
+/// Look at the frames that are waiting: look up the package of each one
+/// that has its AppUserModelID now.
+fn look_at_frames(ahead: &mut ReadAhead<isize>) -> FramesSeen {
+    let started = Instant::now();
+    let mut seen = FramesSeen::default();
+    for frame in ahead.due() {
+        let id = window_app_id(HWND(frame as *mut _));
+        if ahead.looked(frame, id.as_deref(), Instant::now()) {
+            let lookup = id
+                .map(|id| packaged_executable(&id, ManifestUse::ReadAhead))
+                .unwrap_or_default();
+            seen.frames += 1;
+            seen.named += u32::from(lookup.manifest.exe.is_some());
+            seen.manifests_read += lookup.manifest.read;
+        }
+    }
+    seen.took_us = started.elapsed().as_micros() as u64;
+    seen
+}
+
 /// The identify thread: long file names, and the application in a Store
 /// application's frame, as soon as a window that needs one is in front.
 fn run_identify(shared: Arc<RedactionShared>, kicked: Receiver<()>, stop: Arc<AtomicBool>) {
     // The shell's window property store is a COM object.
     let _com = ComGuard::mta();
+    // Its first use on a thread loads and sets up what it needs; done now,
+    // not when the first frame waits for it (see `run_read_ahead`).
+    // SAFETY: a plain query; a null handle just has no property store.
+    let _ = window_app_id(unsafe { GetShellWindow() });
     // The frame being asked about again, and since when.
     let mut retrying: Option<(isize, u32, Instant)> = None;
     while !stop.load(Relaxed) {
@@ -1358,14 +1550,23 @@ fn run_identify(shared: Arc<RedactionShared>, kicked: Receiver<()>, stop: Arc<At
         };
         let asked = Instant::now();
         let id = window_app_id(HWND(hwnd as *mut _));
+        let app_id_us = asked.elapsed().as_micros() as u64;
         let has_id = id.is_some();
-        let exe = id.and_then(|id| packaged_executable(&id));
+        let lookup = id
+            .map(|id| packaged_executable(&id, ManifestUse::Decide))
+            .unwrap_or_default();
+        let exe = lookup.manifest.exe;
         let named = exe.is_some();
         if retrying.is_none() || named {
             tracing::debug!(
                 has_app_id = has_id,
                 named,
                 took_us = asked.elapsed().as_micros() as u64,
+                app_id_us,
+                packages = lookup.packages,
+                packages_us = lookup.packages_us,
+                manifests_read = lookup.manifest.read,
+                manifest_us = lookup.manifest.read_us,
                 "a Store application's frame without its window: named from its package"
             );
         }
@@ -1435,5 +1636,53 @@ fn run_focus_queries(shared: &Arc<RedactionShared>, kicked: Receiver<()>, stop: 
             }
         }
         shared.with(|st, t| st.redactor.focus_answer(query, t, secure, &mut st.out));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shell_window_is_not_a_store_frame() {
+        // SAFETY: a plain query.
+        let shell = unsafe { GetShellWindow() };
+        assert!(!is_app_frame_window(shell));
+        for frame in app_frames() {
+            assert!(is_app_frame_window(frame));
+        }
+    }
+
+    #[test]
+    fn a_family_that_is_not_installed_has_no_packages() {
+        let _com = ComGuard::mta();
+        assert!(family_packages("segcap.warmup_0000000000000").is_empty());
+        let none = packaged_executable("segcap.warmup_0000000000000!App", ManifestUse::Decide);
+        assert_eq!((none.packages, none.manifest.exe), (0, None));
+        let bad = packaged_executable("not an application id", ManifestUse::Decide);
+        assert_eq!((bad.packages, bad.manifest.exe), (0, None));
+    }
+
+    #[test]
+    fn a_frame_read_ahead_is_named_the_same_way_when_it_is_in_front() {
+        let _com = ComGuard::mta();
+        let mut ahead = ReadAhead::new();
+        let frames = app_frames();
+        for &frame in &frames {
+            ahead.shown(frame.0 as isize, Instant::now());
+        }
+        let seen = look_at_frames(&mut ahead);
+        assert!(seen.frames as usize <= frames.len());
+        for frame in frames {
+            let Some(id) = window_app_id(frame) else {
+                continue;
+            };
+            // What a window waits for comes from memory now, and is the
+            // same answer.
+            let ahead = packaged_executable(&id, ManifestUse::ReadAhead);
+            let decided = packaged_executable(&id, ManifestUse::Decide);
+            assert_eq!(decided.manifest.exe, ahead.manifest.exe);
+            assert_eq!(decided.manifest.read, 0);
+        }
     }
 }
