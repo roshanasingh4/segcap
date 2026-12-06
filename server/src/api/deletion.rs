@@ -157,10 +157,24 @@ pub async fn request(
             ))
         }
     };
+    // Already covered? Answer that before any expensive work. This read
+    // takes no lock; the locked check below is the one that decides.
+    if !req.dry_run {
+        if let Some(id) = open_deletion(db, session, device).await? {
+            return Err(already_covered(id));
+        }
+    }
+    // What would go is counted before the lock is taken. The count runs
+    // on pool connections of its own, and a request waiting for the lock
+    // holds a pool connection: counting under the lock let a burst of
+    // requests for one device hold every connection while the one holding
+    // the lock waited for a connection to count with, until the request
+    // timed out.
+    let found = deletion::find(db, session, device).await?;
     // One open deletion per target, however many ask at once: requests
-    // about one device go one after the other from here to the commit.
-    // (The table's unique indexes say the same for whatever else may
-    // insert.)
+    // about one device go one after the other from here to the commit,
+    // and nothing slow happens in between. (The table's unique indexes
+    // say the same for whatever else may insert.)
     let mut tx = db.begin().await?;
     sqlx::query(
         "SELECT pg_advisory_xact_lock(hashtextextended('segcap-deletion-request:' || $1, 0))",
@@ -169,22 +183,10 @@ pub async fn request(
     .execute(&mut *tx)
     .await?;
     if !req.dry_run {
-        let open: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM deletions
-              WHERE state IN ('pending', 'sweeping') AND device_id = $2
-                AND (scope = 'device' OR session_id = $1) LIMIT 1",
-        )
-        .bind(session)
-        .bind(device)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(id) = open {
-            return Err(ApiError::conflict(format!(
-                "deletion {id} already covers this and is still at work"
-            )));
+        if let Some(id) = open_deletion(&mut *tx, session, device).await? {
+            return Err(already_covered(id));
         }
     }
-    let found = deletion::find(db, session, device).await?;
     let id = deletion::record(
         &mut *tx,
         &Request {
@@ -211,6 +213,33 @@ pub async fn request(
         StatusCode::ACCEPTED
     };
     Ok((status, Json(load(&state, id).await?)))
+}
+
+/// An open (not dry run, not finished) deletion that already covers
+/// this session or device.
+async fn open_deletion<'e, E>(
+    exec: E,
+    session: Option<Uuid>,
+    device: Uuid,
+) -> Result<Option<i64>, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query_scalar(
+        "SELECT id FROM deletions
+          WHERE state IN ('pending', 'sweeping') AND device_id = $2
+            AND (scope = 'device' OR session_id = $1) LIMIT 1",
+    )
+    .bind(session)
+    .bind(device)
+    .fetch_optional(exec)
+    .await
+}
+
+fn already_covered(id: i64) -> ApiError {
+    ApiError::conflict(format!(
+        "deletion {id} already covers this and is still at work"
+    ))
 }
 
 #[derive(Debug, Deserialize)]
