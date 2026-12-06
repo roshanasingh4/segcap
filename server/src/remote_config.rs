@@ -11,13 +11,25 @@
 //! What the server enforces itself, whatever the client does:
 //!
 //! - `killed`: no new session and no new upload from the device
-//!   (`device_disabled`).
+//!   (`device_disabled`). The default document's switch is for every
+//!   device: a device's own document can add a kill, never lift one.
 //! - `capture_allowed = false`: no new session (`capture_not_allowed`).
+//!   Sessions that exist keep uploading what they recorded; to stop
+//!   uploads too, set `upload_allowed` or the kill switch.
 //! - `upload_allowed = false`: no new upload (`upload_not_allowed`).
 //! - `min_client_version`: no new session from a device whose last
 //!   heartbeat reported a lower `app_version` (`client_too_old`). The
 //!   version is what the client says it is; a device that reported none
-//!   is not refused.
+//!   is not refused. New sessions only, like `capture_allowed`.
+//! - `injected_input_exempt` (a device's own document only): the ledger
+//!   does not hold injected input against the device.
+//!
+//! A stored document is written strictly (an unknown field is refused,
+//! so a typo cannot look like a change that took) and read leniently
+//! (a field a newer server stored is skipped by an older one). A
+//! document that cannot be read at all refuses the device everything
+//! the kill switch would, and holds up its ledger, until it is stored
+//! again: the server does not guess what an unreadable document meant.
 //! - `apps`: recorded time with a foreground app the policy does not
 //!   allow is not accepted by the ledger (`docs/ledger.md`).
 //!
@@ -99,9 +111,52 @@ pub struct ConfigDoc {
     /// (`1.4.0`). Empty: no minimum.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_client_version: Option<String>,
+    /// In a device's own document only: input the operating system
+    /// marks as injected is not held against this device by the ledger
+    /// (`docs/ledger.md`). For devices that are driven through remote
+    /// desktop or assistive software.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injected_input_exempt: Option<bool>,
 }
 
+/// The fields of a stored document this server knows.
+const DOC_FIELDS: [&str; 7] = [
+    "capture_allowed",
+    "upload_allowed",
+    "killed",
+    "apps",
+    "max_bitrate_kbps",
+    "min_client_version",
+    "injected_input_exempt",
+];
+
 impl ConfigDoc {
+    /// Read a stored document. Fields this server does not know are
+    /// skipped; a known field of the wrong shape is an error.
+    pub fn read(stored: &serde_json::Value) -> Result<Self, serde_json::Error> {
+        let mut known = serde_json::Map::new();
+        if let Some(obj) = stored.as_object() {
+            for (k, v) in obj {
+                if !DOC_FIELDS.contains(&k.as_str()) {
+                    continue;
+                }
+                let v = match (k.as_str(), v.as_object()) {
+                    ("apps", Some(apps)) => serde_json::Value::Object(
+                        apps.iter()
+                            .filter(|(k, _)| matches!(k.as_str(), "mode" | "list"))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    ),
+                    _ => v.clone(),
+                };
+                known.insert(k.clone(), v);
+            }
+        } else {
+            return serde_json::from_value(stored.clone());
+        }
+        serde_json::from_value(serde_json::Value::Object(known))
+    }
+
     /// Check and normalize a document an administrator sent: app names
     /// trimmed and lowercased, without duplicates.
     pub fn validated(mut self) -> ApiResult<Self> {
@@ -190,6 +245,18 @@ pub struct EffectiveConfig {
     /// every device.
     #[serde(default)]
     pub killed_for_all: bool,
+    /// The ledger does not hold injected input against this device.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub injected_input_exempt: bool,
+    /// A stored document that bears on this device cannot be read.
+    /// Nothing new is accepted from it until the document is stored
+    /// again.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unreadable: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl EffectiveConfig {
@@ -197,12 +264,18 @@ impl EffectiveConfig {
         let empty = ConfigDoc::default();
         let d = default.map_or(&empty, |s| &s.config);
         let o = device.map_or(&empty, |s| &s.config);
-        let killed = o.killed.or(d.killed).unwrap_or(false);
+        // The switch for all devices wins: a device's own document can
+        // add a kill, it cannot lift the one that is on for everyone.
+        let killed_for_all = d.killed == Some(true);
+        let killed = killed_for_all || o.killed == Some(true);
         Self {
             capture_allowed: o.capture_allowed.or(d.capture_allowed).unwrap_or(true),
             upload_allowed: o.upload_allowed.or(d.upload_allowed).unwrap_or(true),
             killed,
-            killed_for_all: killed && o.killed.is_none(),
+            killed_for_all,
+            injected_input_exempt: o.injected_input_exempt == Some(true),
+            unreadable: default.is_some_and(|s| s.unreadable)
+                || device.is_some_and(|s| s.unreadable),
             apps: o
                 .apps
                 .clone()
@@ -242,23 +315,30 @@ pub struct Stored {
     pub version: i64,
     pub config: ConfigDoc,
     pub updated_at: DateTime<Utc>,
+    /// The stored document could not be read; `config` is empty.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unreadable: bool,
 }
 
-pub type StoredRow = (
-    String,
-    Option<Uuid>,
-    i64,
-    sqlx::types::Json<ConfigDoc>,
-    DateTime<Utc>,
-);
+pub type StoredRow = (String, Option<Uuid>, i64, serde_json::Value, DateTime<Utc>);
 
 pub fn stored(r: StoredRow) -> Stored {
+    let (config, unreadable) = match ConfigDoc::read(&r.3) {
+        Ok(doc) => (doc, false),
+        Err(e) => {
+            tracing::error!(scope = %r.0, version = r.2, error = %e,
+                "a stored configuration document cannot be read; it refuses everything \
+                 until it is stored again");
+            (ConfigDoc::default(), true)
+        }
+    };
     Stored {
         scope: r.0,
         device_id: r.1,
         version: r.2,
-        config: r.3 .0,
+        config,
         updated_at: r.4,
+        unreadable,
     }
 }
 
@@ -310,6 +390,14 @@ pub fn refusal(
     action: Action,
     app_version: Option<&str>,
 ) -> Option<(ErrorCode, String)> {
+    if cfg.unreadable {
+        return Some((
+            ErrorCode::DeviceDisabled,
+            "the configuration stored for this device cannot be read; nothing new is accepted \
+             until an administrator stores it again"
+                .into(),
+        ));
+    }
     if cfg.killed {
         let who = if cfg.killed_for_all {
             "recording is switched off for all devices"
@@ -417,6 +505,11 @@ pub fn check_actor_reason(actor: &str, reason: &str) -> ApiResult<(String, Strin
 pub async fn set(db: &sqlx::PgPool, device: Option<Uuid>, change: Change) -> ApiResult<Stored> {
     let (actor, reason) = check_actor_reason(&change.actor, &change.reason)?;
     let config = change.config.validated()?;
+    if device.is_none() && config.injected_input_exempt.is_some() {
+        return Err(ApiError::invalid(
+            "injected_input_exempt is set per device, not in the default document",
+        ));
+    }
     let scope = device.map_or_else(|| DEFAULT_SCOPE.to_owned(), |d| d.to_string());
     let mut tx = db.begin().await?;
     // Serializes changes of one scope, also the first one (no row yet).
@@ -470,6 +563,23 @@ pub async fn set(db: &sqlx::PgPool, device: Option<Uuid>, change: Change) -> Api
     .bind(sqlx::types::Json(&after.config))
     .execute(&mut *tx)
     .await?;
+    let was_exempt = before
+        .as_ref()
+        .is_some_and(|b| b.config.injected_input_exempt == Some(true));
+    if let Some(device) = device {
+        if was_exempt != (after.config.injected_input_exempt == Some(true)) {
+            // The ledger assesses the device's sessions again, with or
+            // without the injected rule.
+            sqlx::query(
+                "INSERT INTO ledger_dirty (session_id)
+                 SELECT id FROM sessions WHERE device_id = $1
+                 ON CONFLICT (session_id) DO UPDATE SET seq = ledger_dirty.seq + 1",
+            )
+            .bind(device)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
     tx.commit().await?;
     tracing::warn!(
         %scope,
@@ -479,6 +589,38 @@ pub async fn set(db: &sqlx::PgPool, device: Option<Uuid>, change: Change) -> Api
         "remote configuration changed"
     );
     Ok(after)
+}
+
+/// Clear the document of a device whose data was deleted, as a change
+/// like any other: the row stays (empty, one version on) and the trail
+/// gains a row. Nothing happens if the device has no document or an
+/// empty one.
+pub async fn clear_for_deleted_device(
+    db: &sqlx::PgPool,
+    device: Uuid,
+    actor: &str,
+    deletion: i64,
+) -> ApiResult<()> {
+    let has: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT config FROM remote_config WHERE device_id = $1")
+            .bind(device)
+            .fetch_optional(db)
+            .await?;
+    if has.is_none_or(|c| c == serde_json::json!({})) {
+        return Ok(());
+    }
+    set(
+        db,
+        Some(device),
+        Change {
+            config: ConfigDoc::default(),
+            actor: actor.to_owned(),
+            reason: format!("the device's data was deleted (deletion {deletion})"),
+            expected_version: None,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -496,6 +638,7 @@ mod tests {
             version,
             config: doc(json),
             updated_at: Utc::now(),
+            unreadable: false,
         }
     }
 
@@ -547,10 +690,11 @@ mod tests {
             assert_eq!(code, ErrorCode::DeviceDisabled);
             assert!(message.contains("all devices"), "{message}");
         }
-        // One device can be exempted, and one device can be killed.
-        let exempt = stored_doc(true, 1, serde_json::json!({"killed": false}));
-        let e = EffectiveConfig::resolve(Some(&all), Some(&exempt));
-        assert!(!e.killed);
+        // The switch for all devices is not lifted by a device's own
+        // document; one device can be killed on its own.
+        let own = stored_doc(true, 1, serde_json::json!({"killed": false}));
+        let e = EffectiveConfig::resolve(Some(&all), Some(&own));
+        assert!(e.killed && e.killed_for_all);
         let one = stored_doc(true, 1, serde_json::json!({"killed": true}));
         let e = EffectiveConfig::resolve(None, Some(&one));
         assert!(e.killed && !e.killed_for_all);

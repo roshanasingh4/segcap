@@ -40,3 +40,19 @@ CREATE TABLE remote_config_audit (
 );
 
 CREATE INDEX remote_config_audit_scope ON remote_config_audit (scope, id);
+
+-- The trail is append-only for everyone, not only for the server.
+CREATE FUNCTION remote_config_audit_append_only() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'remote_config_audit is append-only';
+END
+$$;
+
+CREATE TRIGGER remote_config_audit_no_change
+    BEFORE UPDATE OR DELETE ON remote_config_audit
+    FOR EACH ROW EXECUTE FUNCTION remote_config_audit_append_only();
+
+CREATE TRIGGER remote_config_audit_no_truncate
+    BEFORE TRUNCATE ON remote_config_audit
+    FOR EACH STATEMENT EXECUTE FUNCTION remote_config_audit_append_only();

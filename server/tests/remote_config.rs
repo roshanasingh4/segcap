@@ -474,14 +474,20 @@ async fn the_kill_switch_refuses_new_sessions_and_new_uploads_of_one_device() {
     assert_eq!(try_start(&bad, bad_session, 1).await.0, 200);
 }
 
+/// The switch for all devices is the emergency stop. A device's own
+/// document can add a kill; it cannot lift the one that is on for
+/// everyone, or a single stale or mistaken document would keep a device
+/// recording through a stop that was meant for all.
 #[tokio::test]
-async fn the_kill_switch_for_all_devices_can_exempt_one() {
+async fn the_kill_switch_for_all_devices_cannot_be_lifted_for_one() {
     let Some(srv) = TestServer::start().await else {
         return;
     };
     let (_, a) = device(&srv, "a").await;
     let (b_id, b) = device(&srv, "b").await;
     let (st, _, a_session) = try_register(&a).await;
+    assert_eq!(st, 200);
+    let (st, _, b_session) = try_register(&b).await;
     assert_eq!(st, 200);
     set_default(&srv, json!({"killed": true})).await;
     set_device(&srv, b_id, json!({"killed": false})).await;
@@ -497,13 +503,172 @@ async fn the_kill_switch_for_all_devices_can_exempt_one() {
     // A device that enrolls while the switch is on is refused as well.
     let (_, late) = device(&srv, "late").await;
     assert_eq!(try_register(&late).await.0, 403);
-    // The exempted one records.
-    let (st, _, b_session) = try_register(&b).await;
-    assert_eq!(st, 200);
-    assert_eq!(try_start(&b, b_session, 0).await.0, 200);
+    // The one whose own document says "not killed" is refused like the
+    // rest, and is told the switch is on for all.
+    let (st, v, _) = try_register(&b).await;
+    assert_eq!(st, 403, "{v}");
+    assert_eq!(v["error"], "device_disabled");
+    assert!(
+        v["message"].as_str().unwrap().contains("all devices"),
+        "{v}"
+    );
+    assert_eq!(try_start(&b, b_session, 0).await.0, 403);
+    let (_, c) = b.get("/v1/config").await;
+    assert_eq!(
+        (
+            c["config"]["killed"].as_bool(),
+            c["config"]["killed_for_all"].as_bool()
+        ),
+        (Some(true), Some(true)),
+        "{c}"
+    );
     let text = metrics(&srv).await;
     assert_eq!(metric(&text, "segcap_config_kill_switch_all"), 1.0);
     assert_eq!(metric(&text, "segcap_config_kill_switch_devices"), 0.0);
+
+    // Switched on again for all: the device's document counts again,
+    // and it can still add a kill of its own.
+    set_default(&srv, json!({})).await;
+    assert_eq!(try_start(&b, b_session, 0).await.0, 200);
+    set_device(&srv, b_id, json!({"killed": true})).await;
+    assert_eq!(try_start(&b, b_session, 1).await.0, 403);
+    assert_eq!(try_start(&a, a_session, 0).await.0, 200);
+}
+
+/// A document written by a newer server version (after a rollback, or
+/// while two versions run side by side) may hold a field this version
+/// does not know. Reading it must not fail: what this version does know
+/// in it, the kill switch above all, still applies. Writing stays
+/// strict.
+#[tokio::test]
+async fn a_stored_document_with_an_unknown_field_is_still_read_and_enforced() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let (id, dev) = device(&srv, "a").await;
+    let (st, _, sid) = try_register(&dev).await;
+    assert_eq!(st, 200);
+    set_device(&srv, id, json!({"killed": true})).await;
+    set_default(&srv, json!({"max_bitrate_kbps": 900})).await;
+    let n = sqlx::query(
+        "UPDATE remote_config SET config = config || '{\"a_later_field\": {\"x\": 1}}'::jsonb",
+    )
+    .execute(&srv.state.db)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(n, 2);
+
+    let (st, v, _) = try_register(&dev).await;
+    assert_eq!(st, 403, "{v}");
+    assert_eq!(v["error"], "device_disabled");
+    assert_eq!(try_start(&dev, sid, 0).await.0, 403);
+    let (st, c) = dev.get("/v1/config").await;
+    assert_eq!(st, 200, "{c}");
+    assert_eq!(c["config"]["killed"], true);
+    assert_eq!(c["config"]["max_bitrate_kbps"], 900);
+    assert!(c["config"].get("unreadable").is_none(), "{c}");
+    let (st, list) = admin(&srv).get("/v1/admin/config").await;
+    assert_eq!(st, 200, "{list}");
+
+    // The write path refuses what it does not know.
+    let (st, v) = admin(&srv)
+        .put(
+            &format!("/v1/admin/config/devices/{id}"),
+            json!({"config": {"a_later_field": 1}, "actor": "ops", "reason": "test"}),
+        )
+        .await;
+    assert!(st == 400 || st == 422, "{st} {v}");
+}
+
+/// A stored document this version cannot read at all (a known field of
+/// the wrong type) must not turn into "no configuration": that would
+/// lift a kill. And it must not be a 500, which a recorder retries as a
+/// passing fault. The device is refused, clearly, until the document is
+/// stored again; the ledger does not assess under a policy it cannot
+/// read.
+#[tokio::test]
+async fn a_stored_document_that_cannot_be_read_refuses_the_device_and_is_no_server_error() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let (id, dev) = device(&srv, "a").await;
+    let (_, other) = device(&srv, "b").await;
+    let (st, _, sid) = try_register(&dev).await;
+    assert_eq!(st, 200);
+    assert_eq!(try_start(&dev, sid, 0).await.0, 200);
+    set_device(&srv, id, json!({"killed": true})).await;
+    sqlx::query(
+        "UPDATE remote_config SET config = '{\"killed\": \"yes\"}'::jsonb WHERE device_id = $1",
+    )
+    .bind(id)
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
+
+    let (st, v, _) = try_register(&dev).await;
+    assert_eq!(st, 403, "{v}");
+    assert_eq!(v["error"], "device_disabled");
+    assert!(
+        v["message"].as_str().unwrap().contains("cannot be read"),
+        "{v}"
+    );
+    let (st, v) = try_start(&dev, sid, 1).await;
+    assert_eq!(st, 403, "{v}");
+    assert_eq!(v["error"], "device_disabled");
+    // The device can still ask what applies to it, and is told.
+    let (st, c) = dev.get("/v1/config").await;
+    assert_eq!(st, 200, "{c}");
+    assert_eq!(c["config"]["unreadable"], true);
+    // Another device is not touched by it.
+    assert_eq!(try_register(&other).await.0, 200);
+    // The administrator can still list and repair.
+    let (st, list) = admin(&srv).get("/v1/admin/config").await;
+    assert_eq!(st, 200, "{list}");
+
+    set_device(&srv, id, json!({})).await;
+    assert_eq!(try_start(&dev, sid, 1).await.0, 200);
+    assert_eq!(try_register(&dev).await.0, 200);
+
+    // The same for the default document: every device is refused.
+    set_default(&srv, json!({"killed": false})).await;
+    sqlx::query("UPDATE remote_config SET config = '{\"apps\": 7}'::jsonb WHERE scope = 'default'")
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    for d in [&dev, &other] {
+        let (st, v, _) = try_register(d).await;
+        assert_eq!(st, 403, "{v}");
+        assert_eq!(v["error"], "device_disabled");
+    }
+    set_default(&srv, json!({})).await;
+    assert_eq!(try_register(&other).await.0, 200);
+}
+
+/// The trail of changes takes rows and nothing else.
+#[tokio::test]
+async fn the_audit_trail_of_configuration_changes_cannot_be_rewritten() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let (id, _) = device(&srv, "a").await;
+    set_device(&srv, id, json!({"killed": true})).await;
+    set_default(&srv, json!({"killed": false})).await;
+    let db = &srv.state.db;
+    for sql in [
+        "UPDATE remote_config_audit SET actor = 'someone else'",
+        "UPDATE remote_config_audit SET reason = reason",
+        "DELETE FROM remote_config_audit",
+        "TRUNCATE remote_config_audit",
+    ] {
+        let err = sqlx::query(sql).execute(db).await.unwrap_err();
+        assert!(err.to_string().contains("append-only"), "{sql}: {err}");
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM remote_config_audit WHERE actor = 'ops'")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
 }
 
 #[tokio::test]
