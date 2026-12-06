@@ -54,9 +54,10 @@ pub const PRIORITY_LIVE: i16 = 0;
 pub const PRIORITY_BACKFILL: i16 = 1;
 
 /// Queue the verification of one segment. Segments of a session that is
-/// recording right now go to the live class, which is claimed first, so a
-/// device working through a large backlog never delays anyone's live
-/// stream (its own included).
+/// recording right now go to the live class, which each claim round tries
+/// first (see [`claim`]), so a device working through a large backlog
+/// holds up anyone's live stream (its own included) by at most one
+/// backfill turn.
 pub async fn enqueue_verify(
     tx: &mut Transaction<'_, Postgres>,
     payload: &VerifyPayload,
@@ -105,6 +106,14 @@ pub struct Job {
 /// until a job is claimed, both are empty, or the candidates have stayed
 /// out of reach for [`CLAIM_PATIENCE`]: rows held by a transaction that
 /// does not end, which no claim can take.
+///
+/// Live comes first within each round, not overall: a backfill turn that
+/// has begun runs to its end, so a live job that becomes claimable during
+/// it (a new job, or a held row let go) waits for that turn to claim or
+/// to end, at most one [`CLASS_TURN`], and is then the first thing the
+/// next round tries. Without contention a turn is a single statement, so
+/// the wait is that one statement, and a live job that appears while the
+/// backfill statement runs can see one backfill job claimed before it.
 pub async fn claim(db: &sqlx::PgPool) -> sqlx::Result<Option<Job>> {
     claim_until(db, &CancellationToken::new()).await
 }
