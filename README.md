@@ -1,6 +1,31 @@
 # segcap
 
-Crash-resilient segmented screen capture for Windows. Work in progress.
+segcap records a Windows PC's screen, sound and input for hours at a
+time and gets every second of it to a server, intact or accounted for.
+The recorder captures one monitor at its native size (up to 4096x2304,
+so 4K included) at 60 fps by default, encodes H.264 and AAC, and cuts
+the stream into fragmented MP4 segments of about 4 seconds. A SQLite
+journal records every segment's state, so after a crash or power loss
+the unsealed tail is salvaged to its last whole fragment or marked lost,
+never dropped silently. The uploader sends each segment straight to
+S3-compatible object storage through presigned multipart URLs and
+resumes an interrupted upload under the same upload id. The server
+verifies every segment (size, SHA-256, a full MP4 scan, the events
+file), advances the session's processed watermark (the number of
+leading segments that are final) and serves that prefix as an
+append-only HLS playlist to the dashboard. A storage job removes what
+nothing needs any more and applies retention, and `segcap-sim export`
+packages a session as a training dataset.
+
+**Status.** The server, the uploader, the segmenter, journal and crash
+recovery and the dashboard and recorder UI logic are tested in CI on
+Linux and Windows. The end-to-end and chaos scenarios run on Linux for
+every change and nightly on Windows with the real recorder; native
+capture also runs on a hosted Windows runner with the software encoder
+for every change. Still needing a real Windows machine: recording overhead
+with a hardware encoder (see "Measurements") and the tray app
+behaviours listed in
+[app/README.md, "To verify on Windows"](app/README.md#to-verify-on-windows).
 
 ## Interface
 
