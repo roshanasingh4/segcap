@@ -252,6 +252,31 @@ behaviour restarts it when the JSON summary says `"restartable": true`.
 The summary's `slept_secs` is above zero when the machine slept around
 the end of the session.
 
+## The machine around the recording
+
+`segcap_capture::host` holds the Windows calls that are not capture
+itself but decide whether a recording survives an ordinary working week.
+Each module is a thin wrapper; what to do with the answers is decided in
+the app's engine and in the uploader, where it is tested without
+Windows. The behaviour is described in
+[`app/README.md`](../app/README.md#running-unattended).
+
+| Module | Windows API | Used for |
+| --- | --- | --- |
+| `host::disk` | `GetDiskFreeSpaceExW` | Free space of the data volume, for the floor under which recording is held |
+| `host::window` | `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`, `RtlGetVersion` | Keeping the recorder's own window out of the video (Windows 10 2004 and later) |
+| `host::autostart` | `HKCU\...\Run` | Starting with Windows, in the tray |
+| `host::session_end` | `WM_QUERYENDSESSION`, `WM_ENDSESSION`, `ShutdownBlockReasonCreate` | Sealing the open segment before sign-out or shutdown |
+| `host::proxy` | `WinHttpGetIEProxyConfigForCurrentUser`, `WinHttpGetProxyForUrl` | The user's proxy settings, and evaluating a setup script |
+
+On other platforms every one of them answers "not available" and
+nothing is held, excluded or registered.
+
+A recorder window that is excluded from capture is invisible to both
+capture paths: the frame shows what is behind it. On Windows builds
+before 19041 the window is recorded like any other window; see the
+limitations below.
+
 ## Encoder selection and CPU budget
 
 A hardware H.264 encoder on the capture adapter is preferred; the
@@ -287,6 +312,10 @@ size is kept; only the frame rate is limited then.
   to the recorder as typing into an elevated window, so a UAC prompt that
   is typed into leaves an `input_blind` / `input_restored` pair in the
   log, and nothing else.
+- **The recorder window is recorded on Windows 10 before version 2004.**
+  Those builds cannot leave a window out of a capture. The app says so
+  while its window is open; closing the window to the tray keeps it out.
+  The tray menu is recorded on every build while it is open.
 - **Pen pressure and tilt are not captured.** Pen and touch input appear
   as the mouse events Windows synthesises from them.
 - **Windows 10 capture border and cursor.** Windows.Graphics.Capture

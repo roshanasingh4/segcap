@@ -148,21 +148,175 @@ About section shows).
 - **Window titles** are recorded by default and can be turned off in
   Settings; titles often contain document names.
 
+## Running unattended
+
+What the app does when nobody is watching it. Each rule is a plain
+function in the engine crate with tests; the Windows calls behind them
+are in `crates/segcap-capture/src/host/`.
+
+### Disk space (`engine/src/disk.rs`)
+
+Two limits in Settings, Storage:
+
+- **Keep free** (`storage.min_free_gb`, default 5): recording is held
+  while the volume of the data folder has less than this free.
+- **Backlog limit** (`storage.backlog_quota_gb`, default 50, 0 for none):
+  recording is held while more than this waits on this PC to be uploaded.
+
+A recording that crosses a limit is stopped the way Stop stops it: the
+open segment is sealed and nothing is deleted. The state becomes
+`resuming` with `Status.storage.blocked` set (`disk_low` or
+`backlog_full`) and `Status.storage.message` saying how much is free and
+what makes room. The disk is looked at every two seconds. Recording
+starts again on its own, in a new session that names the one it
+continues, once there is room to spare: a quarter of the floor (at least
+1 GB) above the floor, or the backlog back under 90 % of its limit. Stop
+ends the hold. A start by hand is refused with code `storage` while a
+limit is crossed. A volume that does not report its free space is never
+held for the floor.
+
+### A device the server no longer accepts (`segcap-uploader/src/auth.rs`)
+
+When the server answers 401 to the device token, or 403 to a heartbeat,
+the uploader stops sending requests about sessions and segments. It
+keeps a single heartbeat as a probe, after 1 minute and then with
+growing pauses up to 15 minutes. Recording continues and every segment
+stays on this PC. `Status.uploads.needs_enrollment` is true, the window
+says "This device needs to be enrolled again" with an "Enroll again"
+button, the tray tooltip says the same, and one `error` event with code
+`needs_enrollment` is sent.
+
+Enrolling again with the same server keeps the data folder and its
+backlog; uploads start again with the new token. One limit is on the
+server's side: enrolling creates a new device, and sessions the server
+already holds under the old device are refused for the new one (403).
+Their segments stay on this PC and are offered again every hour;
+`Status.uploads.refused_sessions` counts those sessions and the window
+says so. Sessions the server had not seen yet, and everything recorded
+afterwards, upload normally.
+
+### The recorder window in the recording (`host/window.rs`)
+
+On Windows 10 version 2004 (build 19041) and later the app window is
+excluded from every capture (`SetWindowDisplayAffinity` with
+`WDA_EXCLUDEFROMCAPTURE`): the user sees it, the recording shows the
+desktop behind it. On older builds the flag does not exist; the window is
+then recorded like any other while it is open, `Status.self_capture` is
+`visible` and the window says so. The older `WDA_MONITOR` is not used:
+it would put a black rectangle into the video. The tray menu is a system
+popup and is recorded on every build.
+
+### Starting with Windows, and resuming (`engine/src/intent.rs`, `host/autostart.rs`)
+
+Both are off by default, in Settings, Startup.
+
+- **Start segcap when I sign in to Windows** (`startup.autostart`) writes
+  the value `segcap` under
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` with the command
+  `"<path to segcap-app.exe>" --autostart`. A launch with `--autostart`
+  opens no window; the app is in the tray. The value is written again at
+  every launch, so it follows an app that was moved. Switching the entry
+  off in Task Manager's Startup tab keeps working: that switch lives in
+  a different key, which segcap does not touch.
+- **Resume recording after a restart** (`startup.resume_recording`) is
+  the consent to start recording at launch when a recording was running
+  as segcap last ended and the user had not stopped it.
+
+Whether a recording was meant to be running is kept in `intent.json` in
+the config folder, written when it changes:
+
+| What happens | The intent to record |
+| --- | --- |
+| The user starts a recording and it runs | set |
+| Stop (window, tray), or Quit | cleared |
+| Sealed before an update is installed | kept |
+| Sealed because Windows ends the session | kept |
+| Waiting to restart (after sleep, a full disk) | kept |
+| Ended on its own for good (error, restart budget used up) | cleared |
+| Crash, power loss | kept (the file is already written) |
+
+At launch (`Engine::resume_on_launch`, once): no intent, nothing starts,
+and that includes the first run. An intent without consent starts nothing
+and is dropped, so switching the option on later does not bring back a
+recording from last week. With consent a new session starts, says
+"Recording resumed when segcap started", and logs a `resumed_on_launch`
+event. If three launches within ten minutes each resumed, the fourth
+does not and says why: a resume that ends the app is not repeated without
+end. A resume onto a full disk is held like any recording the disk holds
+back. A resume that fails is shown as an error and not tried again.
+
+### Sign-out, restart and shutdown (`engine/src/session_end.rs`, `host/session_end.rs`)
+
+A hidden top-level window receives `WM_QUERYENDSESSION` and
+`WM_ENDSESSION`. Windows allows about five seconds for each.
+
+1. On the question, no new recording can start any more and the open
+   recording is sealed on a thread of its own. The answer waits for that
+   for up to 3 s. A seal normally takes well under a second, and then
+   nothing else happens: Windows is never asked to wait.
+2. Only if the seal is still running after 3 s is a shutdown block
+   reason created ("Saving the last seconds of the recording."), which
+   the Windows shutdown screen shows.
+3. On "the session ends" the seal gets up to 4 s more. Then the reason
+   is destroyed, sealed or not. It is never held longer than the seal
+   runs.
+4. Anything not sealed by then is repaired at the next launch by crash
+   recovery, exactly as after a power loss.
+
+If the shutdown is called off, recording starts again in a new session.
+The intent to record is kept through a shutdown, so with the consent
+above the next launch goes on recording. The same two messages are sent
+when an installer closes the app through the Restart Manager.
+
+### Proxies and inspected HTTPS (`segcap-uploader/src/proxy.rs`, `host/proxy.rs`)
+
+The proxy is chosen per request, in this order:
+
+1. `HTTPS_PROXY` (for an `https://` server), `HTTP_PROXY`, `ALL_PROXY`,
+   with `NO_PROXY` for hosts that go direct (names match their
+   subdomains; `host:port` and `*` work; CIDR ranges do not). Lower-case
+   names win. If any of the three is set, the Windows settings are not
+   used.
+2. Windows "Use setup script" (PAC) and "Automatically detect settings"
+   (WPAD). WinHTTP evaluates them (`WinHttpGetProxyForUrl`), once per
+   host, cached for five minutes. Only the scheme, host and port are
+   passed to the script, never the path of a presigned URL.
+3. Windows "Use a proxy server", including per-protocol entries
+   (`http=...;https=...`) and the exception list (`*.corp.example`,
+   `10.*`, `<local>`).
+4. No proxy.
+
+`localhost`, `127.0.0.0/8` and `::1` always go direct. The Windows
+settings are read at launch and again once a minute.
+
+Supported: `http://` and `https://` proxies, without sign-in or with a
+user and password in the proxy address (basic). Not supported: SOCKS
+proxies (ignored, with a notice), proxies that require NTLM or Kerberos
+sign-in (the error names it when the proxy answers 407), and a setup
+script on a platform other than Windows.
+
+TLS certificates are verified with the Windows certificate store. A
+network that inspects HTTPS works when its root certificate is installed
+there. When it is not, the upload error and the enrollment error say
+that the certificate is not trusted on this PC and what to install,
+instead of a bare "network error". Certificate checks cannot be switched
+off.
+
 ## Commands
 
 Invoked from the UI with `invoke(name, args)`. Argument keys are camelCase
 on the JS side (Tauri converts them). Errors reject with
-`{ "code": "invalid" | "busy" | "network" | "internal" | "needs_confirmation", "message": "..." }`;
+`{ "code": "invalid" | "busy" | "network" | "internal" | "storage" | "needs_confirmation", "message": "..." }`;
 `message` is written for the user.
 
 | Command | Args | Returns | Notes |
 | --- | --- | --- | --- |
 | `get_status` | | `Status` | Cheap; also pushed as the `status` event |
-| `start_recording` | | `Status` | Works without a server (recordings stay on this PC); `busy` if one is running, or while the app quits or installs an update |
+| `start_recording` | | `Status` | Works without a server (recordings stay on this PC); `busy` if one is running, or while the app quits, installs an update or Windows shuts down; `storage` while a disk limit is crossed |
 | `stop_recording` | | `Status` | Seals the open segment; uploads continue |
 | `set_input_logging` | `{ enabled }` | `Status` | Video keeps recording |
 | `get_settings` | | `Settings` | |
-| `save_settings` | `{ settings, confirmAbandonBacklog? }` | `Settings` | Validates, registers a changed pause shortcut, persists; keeps `server_url` |
+| `save_settings` | `{ settings, confirmAbandonBacklog? }` | `Settings` | Validates, registers a changed pause shortcut, writes or removes the Run value when `startup.autostart` changed, persists; keeps `server_url` |
 | `enroll` | `{ serverUrl, enrollKey, confirmAbandonBacklog? }` | `Enrollment` | `POST /v1/devices`; the key is not stored; one at a time |
 | `list_recent_sessions` | | `RecentSession[]` | Last 5 |
 | `open_dashboard` | `{ sessionId? }` | `null` | Opens `<server>/#/s/<id>` in the browser |
@@ -418,6 +572,59 @@ Windows build for this change:
   menu.
 - **The label of the stop item** follows "Stop recording", "Stopping..."
   and "Stop recording (restart pending)" while the stop menu is attached.
+
+- **Disk limits.** With the floor set above the free space of the data
+  volume, Record is refused with the free space in the message. Fill the
+  volume during a recording: within about two seconds the recording is
+  sealed, the window says how much is free, and it starts again after
+  space is freed. `GetDiskFreeSpaceExW` on a network share and on a
+  volume with user quotas reports what the user may use.
+- **Enrolling again.** Delete the device row on the server (or change
+  its token) while recording: the window offers "Enroll again", no
+  further session requests reach the server (one heartbeat at growing
+  intervals does), and after enrolling the backlog uploads, except
+  sessions the server already held under the old device, which are
+  counted as refused.
+- **The window is not in the recording.** On Windows 10 2004 or later
+  and on Windows 11, record with the app window open over other
+  content and play the segment: the desktop behind the window is in the
+  video, with both capture methods (Windows Graphics Capture and Desktop
+  Duplication). On Windows 10 1909 or older the window is recorded and
+  the app says so. Whether the excluded window leaves any trace (a
+  shadow, a border) has not been looked at.
+- **Start with Windows.** Switch the option on, sign out and in: segcap
+  is in the tray with no window, and Task Manager's Startup tab lists
+  it. Switch it off: the Run value is gone. With the option on, disable
+  the entry in Task Manager: segcap does not start and does not re-enable
+  itself.
+- **Resume after a restart.** With the consent on, start a recording and
+  restart Windows from the Start menu: after sign-in (with autostart on)
+  a new session records and says it resumed. Repeat with the consent
+  off: nothing records. Repeat after pressing Stop first: nothing
+  records. Kill the process from Task Manager while recording and start
+  it by hand: it resumes, and crash recovery reports the cut segment.
+- **Shutdown seals the recording.** Restart Windows while recording and
+  check after the next launch that no recovery banner appears and the
+  last segment of the session is sealed with its checksum. Whether the
+  hidden window receives `WM_QUERYENDSESSION` in a packaged build, and
+  whether Windows shows the block reason for a window that is never
+  visible, has not been run. Start a shutdown with an unsaved document
+  open in another program and cancel it: recording goes on in a new
+  session.
+- **An update while recording was intended.** Install an update from
+  the window while idle after a recording was sealed for it; the new
+  version resumes with the consent on. The NSIS installer closes the app
+  through the Restart Manager in some cases, which arrives as the same
+  session-end messages; that path has not been run.
+- **Proxies.** With a manual proxy in Windows settings, with a setup
+  script, with WPAD, and with `HTTPS_PROXY` set: enrolling and uploading
+  work, and requests to object storage take the proxy the script gives
+  for that host. `WinHttpGetProxyForUrl` has not been run here; how long
+  it blocks on a network without WPAD is not known (the answer is cached
+  for five minutes per host). A proxy that wants NTLM gives the sign-in
+  message. Behind an HTTPS inspecting proxy whose root is in the Windows
+  store uploads work; with the root missing the error names the
+  certificate.
 
 What the recorder leaves out ([docs/privacy.md](../docs/privacy.md)) is
 decided by code that is tested on any platform, from what a thin layer
