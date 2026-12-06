@@ -1309,15 +1309,12 @@ mod tests {
         prepare_with(plan.clone(), &target, timeout).await;
         assert!(at.elapsed() >= timeout, "{:?}", at.elapsed());
         // The next request does not wait for the same hung lookup, and
-        // goes out with the old answer.
+        // goes out with the old answer. Its own timeout is long, so it can
+        // only come back early by not waiting at all.
         assert!(plan.lookup_given_up(&target));
         let at = Instant::now();
-        prepare_with(plan.clone(), &target, timeout).await;
-        assert!(
-            at.elapsed() < Duration::from_millis(250),
-            "{:?}",
-            at.elapsed()
-        );
+        prepare_with(plan.clone(), &target, Duration::from_secs(10)).await;
+        assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
         let (proxy, source) = plan.route_known(&target);
         assert_eq!(proxy.unwrap().as_str(), "http://pac.corp:8080/");
         assert_eq!(source, Source::AutoConfig);
@@ -1345,12 +1342,12 @@ mod tests {
             async move { prepare_with(plan, &target, timeout).await }
         });
         tokio::time::sleep(Duration::from_millis(150)).await;
-        // Joins half way: goes out when the first gives up, not after
-        // a full wait of its own.
+        // Joins half way with a long timeout of its own: it can only come
+        // back early because the first request gave up.
         let at = Instant::now();
-        prepare_with(plan.clone(), &target, timeout).await;
+        prepare_with(plan.clone(), &target, Duration::from_secs(10)).await;
         let waited = at.elapsed();
-        assert!(waited < Duration::from_millis(280), "{waited:?}");
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
         first.await.unwrap();
         open(&release.0);
     }
@@ -1379,18 +1376,14 @@ mod tests {
             began.elapsed()
         );
         // The requests after the timeout do not wait, and start nothing.
-        // (The bound is loose: a stalled runner must not fail it, and
-        // waiting would take the whole 300 ms.)
+        // Their own timeout is long, so each can only come back early by
+        // not waiting at all.
         for i in 0..20 {
             let target = url(&format!("https://storage.example/later/{i}"));
             assert!(plan.lookup_given_up(&target));
             let at = Instant::now();
-            prepare_with(plan.clone(), &target, timeout).await;
-            assert!(
-                at.elapsed() < Duration::from_millis(250),
-                "{:?}",
-                at.elapsed()
-            );
+            prepare_with(plan.clone(), &target, Duration::from_secs(10)).await;
+            assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(asked.load(Ordering::SeqCst), 1, "one lookup for the host");

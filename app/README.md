@@ -314,10 +314,10 @@ The proxy is chosen per request, in this order:
    (even past its time), or else as if the lookup had failed, and so do
    the requests waiting with it and the ones after it, without waiting,
    until the lookup answers (or for a minute); the answer then serves
-   later requests. There is never more than one lookup per host at a
-   time. The script is asked without the user's Windows credentials
-   first, and with them only if the server holding it asks for a
-   sign-in.
+   later requests. For the settings in force, there is never more than
+   one lookup per host at a time. The script is asked without the
+   user's Windows credentials first, and with them only if the server
+   holding it asks for a sign-in.
    A script that answers `DIRECT` means a direct connection, even with a
    manual proxy configured; only when there is no answer at all (the
    script cannot be found, fetched or run) is the manual proxy used. Only
