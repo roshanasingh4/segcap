@@ -379,8 +379,12 @@ export function recorderView(app: App): View {
     // Nothing to pause without a server, or while the server refuses the device.
     upControl.hidden = !s.enrolled || s.uploads.needs_enrollment;
     const cap = meteredCapNote(s);
-    upCap.textContent = cap ? `${cap} ` : "";
-    upPause.textContent = s.uploads.paused ? "Resume uploads" : "Pause uploads";
+    const capText = cap ? `${cap} ` : "";
+    if (upCap.textContent !== capText) upCap.textContent = capText;
+    // Only on a change: the button may have the keyboard focus, and
+    // rewriting its text twice a second makes screen readers repeat it.
+    const upPauseText = s.uploads.paused ? "Resume uploads" : "Pause uploads";
+    if (upPause.textContent !== upPauseText) upPause.textContent = upPauseText;
     upError.hidden = !(s.enrolled && s.upload_error);
     if (s.enrolled && s.upload_error) upError.textContent = `Uploads are not getting through and will be retried: ${s.upload_error}`;
 
