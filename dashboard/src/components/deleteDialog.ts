@@ -30,7 +30,7 @@ function problem(err: unknown): string {
 export function openDeleteDialog(api: Api, target: DeleteTarget, onDeleted?: (d: Deletion) => void): void {
   const what = target.scope === "session" ? "session" : "device data";
   const titleId = `del-title-${Math.random().toString(36).slice(2, 8)}`;
-  const token = h("input", { class: "field", type: "password", id: `${titleId}-token`, autocomplete: "off", spellcheck: false });
+  const token = h("input", { class: "field", type: "password", id: `${titleId}-token`, autocomplete: "new-password", spellcheck: false });
   const actor = h("input", { class: "field", type: "text", id: `${titleId}-actor`, autocomplete: "name", maxlength: "128" });
   const reason = h("input", { class: "field", type: "text", id: `${titleId}-reason`, autocomplete: "off", maxlength: "1000" });
   const typed = h("input", { class: "field tc", type: "text", id: `${titleId}-confirm`, autocomplete: "off", spellcheck: false, maxlength: "8" });
@@ -82,7 +82,7 @@ export function openDeleteDialog(api: Api, target: DeleteTarget, onDeleted?: (d:
         preview,
         h("h3", { class: "lbl" }, "This would delete"),
         h("ul", null, deletionSummary(target.scope, d.found).map((line) => h("li", null, line))),
-        h("div", { class: "dialog-row" }, h("label", { class: "lbl", for: typed.id }, "Type ", h("span", { class: "tc" }, confirmWord(target.id)), " to confirm"), typed),
+        h("div", { class: "dialog-row" }, h("label", { class: "lbl", for: typed.id }, "Type ", h("span", { class: "tc" }, confirmWord(target.id)), ", the last 8 characters of the id, to confirm"), typed),
         h("div", { class: "dialog-actions" }, deleteBtn),
       );
       preview.hidden = false;

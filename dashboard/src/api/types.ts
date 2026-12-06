@@ -345,6 +345,8 @@ export interface DeviceLedger {
   rejected_seconds: number;
   pending_seconds: number;
   sessions_with_rejections: number;
+  /** Sessions whose adjustments now outweigh their accepted time. */
+  sessions_below_zero?: number;
 }
 
 export interface LedgerList<T> {
@@ -360,6 +362,8 @@ export interface DeletionFound {
   stored_bytes: number;
   uploads_in_progress: number;
   ledger_payable_seconds: number;
+  /** Uploaded but not final: never assessed, goes with the recording. */
+  not_final_seconds?: number;
 }
 
 export interface Deletion {

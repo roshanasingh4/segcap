@@ -26,7 +26,7 @@ describe("durations", () => {
 
 describe("signals in words", () => {
   it("names every kind the server sends, and makes a label for one it does not know", () => {
-    for (const kind of ["replayed", "clock_overlap", "wall_clock", "overlap", "not_measured", "locked", "input_off", "blocked_app", "injected", "scripted", "idle", "pointer_only", "clock_anomalies"]) {
+    for (const kind of ["replayed", "clock_overlap", "wall_clock", "before_enrollment", "overlap", "not_measured", "locked", "input_off", "blocked_app", "injected", "scripted", "idle", "pointer_only", "clock_anomalies"]) {
       expect(signalLabel(kind), kind).not.toContain("_");
       expect(signalLabel(kind)[0], kind).toBe(signalLabel(kind)[0].toUpperCase());
     }
@@ -38,6 +38,15 @@ describe("signals in words", () => {
       "No input for longer than the 2 min 00 s allowance, 1 time; the longest stretch past it is 3 min 04 s. 3 min 04 s not accepted.",
     );
     expect(signalSentence(signal("injected", true, 60, { injected_events: 48, of_events: 52 }))).toBe("48 of 52 key, button and wheel events were flagged by Windows as sent by software. 1 min 00 s not accepted.");
+    expect(signalSentence(signal("injected", false, 60, { injected_events: 48, of_events: 52, exempt: true }))).toBe(
+      "48 of 52 key, button and wheel events were flagged by Windows as sent by software, over 1 min 00 s. This device is exempt from the rule. Still accepted.",
+    );
+    expect(signalSentence(signal("before_enrollment", true, 120, { segments: 2, earliest_seconds_before: 10800 }))).toBe(
+      "2 segments start before this device was enrolled, by up to 3 h 00 min. 2 min 00 s not accepted.",
+    );
+    expect(signalSentence(signal("locked", true, 4, { stretches_ended_by_input: 1 }))).toBe(
+      "The workstation was locked for 4 s. Not accepted. 1 stretch has no closing event and ends at the next input.",
+    );
     expect(signalSentence(signal("replayed", true, 120, { segments: 2 }))).toContain("2 segments have exactly the same bytes");
     expect(signalSentence(signal("replayed", true, 60, { segments: 1 }))).toContain("1 segment has exactly");
     expect(signalSentence(signal("overlap", true, 178, { sessions: 1 }))).toContain("1 earlier session of this device");
@@ -114,11 +123,14 @@ describe("deleting", () => {
     expect(missingField("t", "maria", "why")).toBeNull();
   });
 
-  it("is confirmed only by the start of the id", () => {
-    const id = "3F2A9C1E-0000-4000-8000-000000000000";
-    expect(confirmWord(id)).toBe("3f2a9c1e");
-    expect(confirmed(" 3F2A9C1E ", id)).toBe(true);
-    expect(confirmed("3f2a9c1", id)).toBe(false);
+  it("is confirmed only by the last 8 characters of the id", () => {
+    const id = "3F2A9C1E-0000-4000-8000-0000A1B2C3D4";
+    expect(confirmWord(id)).toBe("a1b2c3d4");
+    expect(confirmed(" A1B2C3D4 ", id)).toBe(true);
+    expect(confirmed("a1b2c3d", id)).toBe(false);
+    // The start of the id is shared by ids made at the same time.
+    expect(confirmed("3f2a9c1e", id)).toBe(false);
+    expect(confirmWord("3F2A9C1E-0000-4000-8000-0000FFFFFFFF")).not.toBe(confirmWord(id));
     expect(confirmed("", id)).toBe(false);
     expect(confirmed("", "")).toBe(false);
     expect(confirmed("abc", "abc")).toBe(false);
@@ -131,6 +143,11 @@ describe("deleting", () => {
     expect(session).toContain("1 upload in progress will be refused.");
     expect(session.join(" ")).toContain("The ledger keeps its entries and totals (2 h 05 min accepted)");
     expect(session[session.length - 1]).toBe("This cannot be undone.");
+    expect(session).toContain("What is final is assessed one last time before it goes.");
+    // Nothing is said about time that is not final when there is none.
+    expect(session.join(" ")).not.toContain("not final");
+    const pending = deletionSummary("session", { ...found, not_final_seconds: 185 });
+    expect(pending).toContain("3 min 05 s uploaded but not final yet is not assessed and will not be on the ledger.");
     const device = deletionSummary("device", { ...found, uploads_in_progress: 0 });
     expect(device[0]).toBe("3 sessions and the device itself. Its token stops working.");
     expect(device.join(" ")).not.toContain("in progress");

@@ -24,6 +24,7 @@ const LABELS: Record<string, string> = {
   replayed: "Replayed content",
   clock_overlap: "Time claimed twice",
   wall_clock: "Ahead of the clock",
+  before_enrollment: "Before enrollment",
   overlap: "Overlapping sessions",
   not_measured: "Input not measured",
   locked: "Screen locked",
@@ -43,6 +44,12 @@ export function signalLabel(kind: string): string {
 const n = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
 const count = (v: number, one: string, many: string) => `${v} ${v === 1 ? one : many}`;
 
+/** A lock or pause with no closing event ends at the next input: say so. */
+function endedByInput(e: Record<string, unknown>): string {
+  const k = n(e.stretches_ended_by_input);
+  return k ? ` ${k === 1 ? "1 stretch has no closing event and ends" : `${k} stretches have no closing event and end`} at the next input.` : "";
+}
+
 /** What was seen, in one or two sentences, with the server's numbers. */
 export function signalSentence(s: LedgerSignal): string {
   const e = s.evidence;
@@ -58,16 +65,21 @@ export function signalSentence(s: LedgerSignal): string {
       return `Covers the same time of day as ${count(n(e.sessions), "earlier session", "earlier sessions")} of this device. ${t} not accepted.`;
     case "not_measured":
       return `The input record of ${count(n(e.segments), "segment", "segments")} could not be read. ${t} not accepted.`;
+    case "before_enrollment":
+      return `${count(n(e.segments), "segment starts", "segments start")} before this device was enrolled, by up to ${formatSpan(n(e.earliest_seconds_before))}. ${t} not accepted.`;
     case "locked":
-      return `The workstation was locked for ${t}. Not accepted.`;
+      return `The workstation was locked for ${t}. Not accepted.${endedByInput(e)}`;
     case "input_off":
-      return `Input was not logged for ${t} (paused, or hidden from the recorder by an elevated window). Not accepted.`;
+      return `Input was not logged for ${t} (paused, or hidden from the recorder by an elevated window). Not accepted.${endedByInput(e)}`;
     case "blocked_app": {
       const apps = Array.isArray(e.apps) ? e.apps.map((a) => (a && typeof a === "object" ? String((a as Record<string, unknown>).app ?? "") : "")).filter(Boolean) : [];
       const named = apps.length ? ` (${apps.join(", ")})` : "";
       return `An application that is not allowed was in the foreground for ${t}${named}. Not accepted.`;
     }
     case "injected":
+      if (e.exempt === true) {
+        return `${n(e.injected_events)} of ${n(e.of_events)} key, button and wheel events were flagged by Windows as sent by software, over ${t}. This device is exempt from the rule. Still accepted.`;
+      }
       return `${n(e.injected_events)} of ${n(e.of_events)} key, button and wheel events were flagged by Windows as sent by software. ${t} not accepted.`;
     case "scripted":
       return `${n(e.press_gaps)} presses came at almost identical gaps of about ${n(e.mean_gap_ms)} ms. ${t} not accepted.`;
@@ -120,14 +132,20 @@ export function deletionSummary(scope: "session" | "device", f: DeletionFound): 
   if (scope === "device") lines.push(`${count(f.sessions, "session", "sessions")} and the device itself. Its token stops working.`);
   lines.push(`${count(f.segments, "segment", "segments")}: video and input files, ${formatBytes(f.stored_bytes)} stored.`);
   if (f.uploads_in_progress) lines.push(`${count(f.uploads_in_progress, "upload", "uploads")} in progress will be refused.`);
+  lines.push("What is final is assessed one last time before it goes.");
   lines.push(`The ledger keeps its entries and totals (${formatSpan(f.ledger_payable_seconds)} accepted), marked as deleted.`);
+  if (n(f.not_final_seconds) > 0) lines.push(`${formatSpan(n(f.not_final_seconds))} uploaded but not final yet is not assessed and will not be on the ledger.`);
   lines.push("This cannot be undone.");
   return lines;
 }
 
-/** What the person has to type to confirm: the start of the id. */
+/**
+ * What the person has to type to confirm: the last 8 characters of the
+ * id. Ids are time-ordered, so ids made close together share their
+ * start; their ends differ.
+ */
 export function confirmWord(id: string): string {
-  return id.slice(0, 8).toLowerCase();
+  return id.slice(-8).toLowerCase();
 }
 
 export function confirmed(typed: string, id: string): boolean {

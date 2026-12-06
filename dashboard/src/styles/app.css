@@ -1034,8 +1034,8 @@ th.c-duration {
   .ledger-sessions tr {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    gap: 4px;
-    padding: 12px;
+    gap: var(--space-1);
+    padding: var(--space-3);
     border-bottom: 1px solid var(--rule);
   }
   .ledger-devices td[data-label],
@@ -1079,12 +1079,12 @@ th.c-duration {
 .sig-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 14px;
+  gap: var(--space-1) var(--space-3);
 }
 .sig-tag {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-2);
   font-size: var(--step-s);
   white-space: nowrap;
 }
@@ -1108,7 +1108,7 @@ th.c-duration {
 .ledger-sums {
   display: grid;
   grid-template-columns: max-content 1fr;
-  gap: 4px var(--space-4);
+  gap: var(--space-1) var(--space-4);
 }
 .ledger-sums dt {
   color: var(--ink-muted);
@@ -1128,7 +1128,7 @@ th.c-duration {
   gap: var(--space-3);
 }
 .entries {
-  gap: 2px;
+  gap: calc(var(--space-1) / 2);
   font-size: var(--step-s);
 }
 .signal {
@@ -1139,25 +1139,25 @@ th.c-duration {
   max-width: 90ch;
 }
 .signal .sw {
-  margin-top: 4px;
+  margin-top: var(--space-1);
 }
 .signal-name {
   margin: 0;
   font-size: var(--step-m);
-  font-weight: 620;
+  font-weight: var(--label-weight);
 }
 .signal p {
-  margin: 2px 0 0;
+  margin: calc(var(--space-1) / 2) 0 0;
 }
 .signal-spans {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: var(--space-2);
   align-items: center;
 }
 .span-key {
   min-height: 26px;
-  padding: 0 8px;
+  padding: 0 var(--space-2);
   font-size: var(--step-xs);
 }
 .ledger-actions {
@@ -1175,7 +1175,7 @@ th.c-duration {
   width: min(520px, calc(100vw - 2 * var(--space-4)));
 }
 .dialog::backdrop {
-  background: rgb(0 0 0 / 0.45);
+  background: color-mix(in srgb, var(--panel-sunk) 72%, transparent);
 }
 .dialog-form {
   display: grid;
@@ -1188,7 +1188,7 @@ th.c-duration {
 }
 .dialog-row {
   display: grid;
-  gap: 4px;
+  gap: var(--space-1);
 }
 .dialog-row .field {
   width: 100%;
@@ -1206,7 +1206,7 @@ th.c-duration {
 }
 .dialog-preview ul {
   margin: 0;
-  padding-left: 18px;
+  padding-left: var(--space-4);
 }
 .dialog-status {
   min-height: 1.45em;
