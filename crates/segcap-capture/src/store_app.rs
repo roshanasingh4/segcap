@@ -264,15 +264,6 @@ impl<K: Copy + Eq + Hash> ReadAhead<K> {
     }
 }
 
-/// Whether the package full name
-/// (`Name_Version_Architecture_ResourceId_PublisherId`) is that of a
-/// resource package (language, scale), which has no applications: its
-/// manifest is not worth reading ahead. A name of another form is not.
-pub fn is_resource_package(full_name: &str) -> bool {
-    let parts: Vec<&str> = full_name.split('_').collect();
-    parts.len() == 5 && !parts[3].is_empty()
-}
-
 /// A frame's package lookup made ahead of time is used for the frame in
 /// front for this long after the packages were queried. The frame host
 /// shows a frame some tens of milliseconds before it brings it to the
@@ -663,15 +654,5 @@ mod tests {
             disk.read(f)
         });
         assert_eq!((r.exe.as_deref(), r.read), (Some("NotesSync.exe"), 0));
-    }
-
-    #[test]
-    fn resource_packages_are_told_apart_by_their_name() {
-        assert!(is_resource_package(
-            "Contoso.Notes_2.1.0.0_neutral_split.scale-125_8wekyb3d8bbwe"
-        ));
-        assert!(!is_resource_package(NEW));
-        assert!(!is_resource_package("Contoso.Notes_8wekyb3d8bbwe"));
-        assert!(!is_resource_package(""));
     }
 }

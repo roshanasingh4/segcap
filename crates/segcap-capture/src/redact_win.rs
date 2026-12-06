@@ -88,9 +88,7 @@ use crate::redaction::{
     OnScreenVerdict, Redactor, TitleRead, VideoGate, FOCUS_SETTLE, TITLE_BUFFER_START,
 };
 use crate::stats::{redaction_code, Counters};
-use crate::store_app::{
-    is_resource_package, FrameAnswers, ManifestCache, ManifestLookup, ManifestUse, ReadAhead,
-};
+use crate::store_app::{FrameAnswers, ManifestCache, ManifestLookup, ManifestUse, ReadAhead};
 use crate::winerr::ComGuard;
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use segcap_core::model::{Hns, InputEvent, InputEventKind, HNS_PER_MS};
@@ -1523,10 +1521,7 @@ fn run_read_ahead(stop: Arc<AtomicBool>) {
     // in the recording is named from memory even when its frame comes to
     // the front at the same moment it is shown.
     let read_started = Instant::now();
-    let mut to_read: Vec<String> = registered_packages()
-        .into_iter()
-        .filter(|name| !is_resource_package(name))
-        .collect();
+    let mut to_read = registered_packages();
     let listed = to_read.len();
     let (mut read, mut failures) = (0u32, 0u32);
     let mut msg = MSG::default();
@@ -1808,7 +1803,7 @@ mod tests {
     fn registered_packages_are_read_ahead_once() {
         let candidates: Vec<String> = registered_packages()
             .into_iter()
-            .filter(|n| !is_resource_package(n) && package_path(n).is_some())
+            .filter(|n| package_path(n).is_some())
             .collect();
         if candidates.is_empty() {
             // A system without packages for this user: nothing to read.
