@@ -106,43 +106,52 @@ pub struct Removed {
 }
 
 /// Count what deleting `session` (or every session of `device`) covers.
-pub async fn find(db: &sqlx::PgPool, session: Option<Uuid>, device: Uuid) -> sqlx::Result<Found> {
-    const WHICH: &str = "($1::UUID IS NULL AND s.device_id = $2) OR s.id = $1";
-    let (sessions, stored_bytes): (i64, i64) = sqlx::query_as(&format!(
-        "SELECT count(*), COALESCE(sum(stored_video_bytes + stored_events_bytes), 0)::bigint
-           FROM sessions s WHERE {WHICH}"
-    ))
-    .bind(session)
-    .bind(device)
-    .fetch_one(db)
-    .await?;
-    let (segments, uploads_in_progress): (i64, i64) = sqlx::query_as(&format!(
-        "SELECT count(*), count(*) FILTER (WHERE g.state = 'pending')
-           FROM segments g JOIN sessions s ON s.id = g.session_id WHERE {WHICH}"
-    ))
-    .bind(session)
-    .bind(device)
-    .fetch_one(db)
-    .await?;
-    let (payable, entries): (i64, i64) = sqlx::query_as(
-        "SELECT COALESCE(sum(accepted_hns + adjusted_hns), 0)::bigint,
-                COALESCE(sum(entries), 0)::bigint
-           FROM ledger_sessions l
-          WHERE deleted_at IS NULL
-            AND (($1::UUID IS NULL AND l.device_id = $2) OR l.session_id = $1)",
+///
+/// One statement, so one snapshot, on whatever executor the caller
+/// holds. It takes no connection of its own: a caller that holds a lock
+/// in a transaction counts in that transaction, and cannot end up
+/// waiting for a second pool connection that the requests queued behind
+/// its lock may be holding.
+pub async fn find<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    session: Option<Uuid>,
+    device: Uuid,
+) -> sqlx::Result<Found> {
+    #[allow(clippy::type_complexity)]
+    let (sessions, stored_bytes, segments, uploads_in_progress, payable, entries, not_final): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(
+        "WITH s AS (
+             SELECT id, final_through, stored_video_bytes, stored_events_bytes
+               FROM sessions s
+              WHERE ($1::UUID IS NULL AND s.device_id = $2) OR s.id = $1),
+         g AS (
+             SELECT g.state, g.idx, s.final_through,
+                    COALESCE(g.duration_hns, (g.info->>'duration_hns')::bigint, 0) AS hns
+               FROM segments g JOIN s ON s.id = g.session_id)
+         SELECT (SELECT count(*) FROM s),
+                (SELECT COALESCE(sum(stored_video_bytes + stored_events_bytes), 0)::bigint
+                   FROM s),
+                (SELECT count(*) FROM g),
+                (SELECT count(*) FILTER (WHERE state = 'pending') FROM g),
+                (SELECT COALESCE(sum(accepted_hns + adjusted_hns), 0)::bigint
+                   FROM ledger_sessions l
+                  WHERE deleted_at IS NULL
+                    AND (($1::UUID IS NULL AND l.device_id = $2) OR l.session_id = $1)),
+                (SELECT COALESCE(sum(entries), 0)::bigint
+                   FROM ledger_sessions l
+                  WHERE deleted_at IS NULL
+                    AND (($1::UUID IS NULL AND l.device_id = $2) OR l.session_id = $1)),
+                (SELECT COALESCE(sum(hns), 0)::bigint FROM g
+                  WHERE state IN ('pending', 'uploaded')
+                     OR (state = 'verified' AND idx >= final_through))",
     )
-    .bind(session)
-    .bind(device)
-    .fetch_one(db)
-    .await?;
-    let not_final: i64 = sqlx::query_scalar(&format!(
-        "SELECT COALESCE(sum(COALESCE(g.duration_hns, (g.info->>'duration_hns')::bigint, 0)),
-                         0)::bigint
-           FROM segments g JOIN sessions s ON s.id = g.session_id
-          WHERE ({WHICH})
-            AND (g.state IN ('pending', 'uploaded')
-                 OR (g.state = 'verified' AND g.idx >= s.final_through))"
-    ))
     .bind(session)
     .bind(device)
     .fetch_one(db)

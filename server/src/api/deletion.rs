@@ -164,12 +164,13 @@ pub async fn request(
             return Err(already_covered(id));
         }
     }
-    // What would go is counted before the lock is taken. The count runs
-    // on pool connections of its own, and a request waiting for the lock
-    // holds a pool connection: counting under the lock let a burst of
+    // What would go is counted before the lock is taken, on a pool
+    // connection, and a request waiting for the lock holds a pool
+    // connection: counting on the pool under the lock let a burst of
     // requests for one device hold every connection while the one holding
     // the lock waited for a connection to count with, until the request
-    // timed out.
+    // timed out. (`find` runs on the executor it is given, so a count
+    // that ever has to be under the lock goes through `&mut *tx`.)
     let found = deletion::find(db, session, device).await?;
     // One open deletion per target, however many ask at once: requests
     // about one device go one after the other from here to the commit,
