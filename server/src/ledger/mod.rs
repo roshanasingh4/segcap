@@ -1051,13 +1051,15 @@ pub async fn adjust(
         .bind(session)
         .fetch_optional(&mut *tx)
         .await?;
-        // No deletion entry (every deletion writes one, so this is not
-        // expected) or one that names no outcome: nothing says time was
-        // missed, and the ledger stays closed.
-        let (final_assessment, not_assessed) = missed.unwrap_or_default();
-        let Some(final_assessment) = final_assessment else {
+        // No deletion entry at all (every deletion writes one, so this
+        // is not expected): nothing says how the ledger was closed, and
+        // it stays closed.
+        let Some((final_assessment, not_assessed)) = missed else {
             return Err(AdjustError::Closed);
         };
+        // An entry that names no outcome was written before deletions
+        // assessed what was final first: none was run.
+        let final_assessment = final_assessment.unwrap_or_else(|| "not_run".into());
         if final_assessment == "done" && not_assessed.unwrap_or(0) <= 0 {
             return Err(AdjustError::Closed);
         }

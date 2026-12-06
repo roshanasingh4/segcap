@@ -1812,6 +1812,57 @@ async fn the_catch_up_walk_is_bounded_and_keeps_its_place() {
     srv.stop().await;
 }
 
+/// A deletion entry written before deletions assessed what was final
+/// first names no outcome: no final assessment was run, so the ledger
+/// takes adjustments, as after `not_run`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_entry_without_an_outcome_counts_as_not_run() {
+    let Some(srv) = TestServer::start().await else {
+        return;
+    };
+    let (sid, device) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO ledger_sessions (session_id, device_id, started_at, deleted_at, entries)
+         VALUES ($1, $2, now(), now(), 1)",
+    )
+    .bind(sid)
+    .bind(device)
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
+    // As the first builds with deletions wrote it.
+    sqlx::query(
+        "INSERT INTO ledger_entries
+                (session_id, device_id, seq, kind, rule_version, rule_key,
+                 accepted_delta_hns, accepted_hns, adjusted_hns, assessed_through,
+                 actor, reason, detail)
+         VALUES ($1, $2, 1, 'deletion', 1, 'k', 0, 0, 0, 0, 'maria', 'left',
+                 jsonb_build_object('deletion_id', 1))",
+    )
+    .bind(sid)
+    .bind(device)
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
+    let (st, v) = Api::new(&srv, ADMIN_TOKEN)
+        .post(
+            &format!("/v1/admin/ledger/sessions/{sid}/adjustments"),
+            json!({"delta_seconds": 5, "actor": "maria", "reason": "x", "idempotency_key": "k"}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let entry = v["entry_id"].as_i64().unwrap();
+    let detail: serde_json::Value =
+        sqlx::query_scalar("SELECT detail FROM ledger_entries WHERE id = $1")
+            .bind(entry)
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    assert_eq!(detail["after_deletion"], true, "{detail}");
+    assert_eq!(detail["final_assessment"], "not_run", "{detail}");
+    srv.stop().await;
+}
+
 /// A closed ledger with no deletion entry to say what its last
 /// assessment missed (not expected: every deletion writes one) stays
 /// closed to adjustments.

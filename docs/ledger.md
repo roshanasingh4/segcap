@@ -382,7 +382,12 @@ Deletion entries written before `incomplete` existed carry `not_run`
 in that case too: an older `not_run` entry may mean that the
 assessment ran three times and could not catch up. Its
 `final_segments_not_assessed` tells the two apart only where it is
-above 0.
+above 0. Deletion entries from the first builds with deletions carry
+neither field: no final assessment was run then, and such an entry
+counts as `not_run`
+(`a_deletion_entry_without_an_outcome_counts_as_not_run`). A deleted
+session with no deletion entry at all (not expected: every deletion
+writes one) refuses adjustments.
 
 When it is anything but `done`, final time may be missing from the
 ledger, and the recording that could show it is gone. Such a session
