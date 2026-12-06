@@ -205,6 +205,18 @@ async fn set_uploads_paused(
     Ok(state.status())
 }
 
+/// "Record without a server" on the first run. Stored with the settings,
+/// so the window does not open on the enrollment page again: not at the
+/// next launch, and not after an update or a reinstall.
+#[tauri::command]
+async fn choose_local_only(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Status> {
+    // Persists the choice (a file write), so off the main thread.
+    let engine = state.engine.clone();
+    blocking(move || engine.choose_local_only()).await?;
+    push_status(&app);
+    Ok(state.status())
+}
+
 #[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> Settings {
     state.engine.settings()
@@ -880,6 +892,7 @@ pub fn run() {
             stop_recording,
             set_input_logging,
             set_uploads_paused,
+            choose_local_only,
             take_missed_errors,
             get_settings,
             builtin_blocklist,

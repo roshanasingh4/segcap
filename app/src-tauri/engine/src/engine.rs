@@ -117,6 +117,10 @@ pub struct Status {
     /// False when no server is connected: nothing is uploaded and
     /// `backlog_*` counts segments kept on this PC.
     pub enrolled: bool,
+    /// The user chose to record without a server ("Record without a
+    /// server" on the first run): `Settings::local_only`. A window then
+    /// no longer opens on the enrollment page.
+    pub local_only: bool,
     pub device_name: String,
     /// Set while a change of data folder or server waits for a restart:
     /// one sentence saying where and for whom recording continues. Until
@@ -170,6 +174,7 @@ impl Status {
             resuming: None,
             notices: Vec::new(),
             enrolled: false,
+            local_only: settings.local_only,
             device_name: String::new(),
             restart_required: None,
             storage: StorageStatus::of(&settings.storage),
@@ -202,6 +207,14 @@ pub enum CaptureMethod {
 #[serde(default)]
 pub struct Settings {
     pub server_url: String,
+    /// The first-run choice to record without a server ("Record without a
+    /// server"). Kept in `settings.json` with everything else, so a later
+    /// update or reinstall does not ask again. A version without this
+    /// field never stored the choice, so it is asked once more after the
+    /// first update to a version that has it.
+    /// Enrolling later does not need it cleared: an enrolled device never
+    /// opens on the enrollment page.
+    pub local_only: bool,
     pub fps: u32,
     /// Video bitrate in kbit/s. `None` derives one from the screen size and
     /// frame rate.
@@ -236,6 +249,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             server_url: String::new(),
+            local_only: false,
             fps: 30,
             bitrate_kbps: None,
             segment_seconds: 4,
@@ -524,6 +538,10 @@ pub trait Engine: Send + Sync + 'static {
     /// Recording is not affected; what is recorded meanwhile stays on
     /// this PC.
     fn set_uploads_paused(&self, paused: bool) -> EngineResult<()>;
+    /// The user chose to record without a server on the first run:
+    /// stores `Settings::local_only`, so later launches, updates and
+    /// reinstalls do not open on the enrollment page again.
+    fn choose_local_only(&self) -> EngineResult<()>;
     /// Called once when the app has started: starts recording again if a
     /// recording was cut off when the app last ended and the user agreed
     /// to resuming (`Settings::startup`, see [`crate::intent`]). Returns
@@ -869,6 +887,7 @@ impl Engine for MockEngine {
             resuming: None,
             notices: Vec::new(),
             enrolled: s.enrollment.is_some(),
+            local_only: s.settings.local_only,
             device_name: s
                 .enrollment
                 .as_ref()
@@ -953,6 +972,11 @@ impl Engine for MockEngine {
         Ok(())
     }
 
+    fn choose_local_only(&self) -> EngineResult<()> {
+        self.state.lock().unwrap().settings.local_only = true;
+        Ok(())
+    }
+
     fn toggle_input_logging(&self) -> EngineResult<bool> {
         let mut s = self.state.lock().unwrap();
         s.settings.input_logging = !s.settings.input_logging;
@@ -966,6 +990,7 @@ impl Engine for MockEngine {
     fn save_settings(&self, mut settings: Settings, _confirm: bool) -> EngineResult<Settings> {
         let mut s = self.state.lock().unwrap();
         settings.server_url = s.settings.server_url.clone();
+        settings.local_only |= s.settings.local_only;
         validate_settings(&settings)?;
         s.settings = settings;
         Ok(s.settings.clone())

@@ -1356,6 +1356,9 @@ mod tests {
         fn set_uploads_paused(&self, paused: bool) -> EngineResult<()> {
             self.inner.set_uploads_paused(paused)
         }
+        fn choose_local_only(&self) -> EngineResult<()> {
+            self.inner.choose_local_only()
+        }
         fn toggle_input_logging(&self) -> EngineResult<bool> {
             self.inner.toggle_input_logging()
         }

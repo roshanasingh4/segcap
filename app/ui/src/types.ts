@@ -121,6 +121,8 @@ export interface Status {
   notices: string[];
   /** False when no server is connected: nothing uploads, backlog_* counts segments kept on this PC. */
   enrolled: boolean;
+  /** The user chose "Record without a server"; stored, so the window no longer opens on enrollment. */
+  local_only: boolean;
   device_name: string;
   /** Set while a data folder or server change waits for a restart: where and for whom recording continues. */
   restart_required: string | null;
@@ -173,6 +175,8 @@ export interface StartupSettings {
 
 export interface Settings {
   server_url: string;
+  /** The first-run choice to record without a server. Saving settings never clears it. */
+  local_only: boolean;
   fps: number;
   /** kbit/s; null derives it from the screen size and frame rate. */
   bitrate_kbps: number | null;
@@ -297,6 +301,8 @@ export interface Commands {
   set_input_logging: { args: { enabled: boolean }; result: Status };
   /** Pause or resume uploads; recording is not affected. Persisted. */
   set_uploads_paused: { args: { paused: boolean }; result: Status };
+  /** "Record without a server" on the first run. Persisted with the settings. */
+  choose_local_only: { args: undefined; result: Status };
   /** Called once when the page has loaded: errors raised while no window was open. */
   take_missed_errors: { args: undefined; result: EngineError[] };
   get_settings: { args: undefined; result: Settings };

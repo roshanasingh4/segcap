@@ -25,6 +25,7 @@ export class PreviewBackend implements Backend {
   private listeners = new Map<keyof Events, Set<(p: never) => void>>();
   private settings: Settings = {
     server_url: "",
+    local_only: false,
     fps: 30,
     bitrate_kbps: null,
     segment_seconds: 4,
@@ -240,6 +241,7 @@ export class PreviewBackend implements Backend {
       resuming: null,
       notices: [],
       enrolled: this.enrolled,
+      local_only: this.settings.local_only,
       device_name: this.enrolled ? "EDIT-BAY-04" : "",
       restart_required: null,
       storage: {
@@ -293,6 +295,9 @@ export class PreviewBackend implements Backend {
       case "set_uploads_paused":
         this.settings.uploads.paused = Boolean(a?.paused);
         return this.status();
+      case "choose_local_only":
+        this.settings.local_only = true;
+        return this.status();
       case "take_missed_errors":
         return [];
       case "get_settings":
@@ -312,7 +317,7 @@ export class PreviewBackend implements Backend {
         if (s.redaction.allow_only && !s.redaction.allowlist.length) throw { code: "invalid", message: "Add at least one program to record, or turn off recording only listed programs: with an empty list nothing would be recorded." };
         if (s.pause_hotkey !== this.settings.pause_hotkey) this.hotkeyOk = true;
         // Only enroll changes the server.
-        this.settings = { ...s, server_url: this.settings.server_url };
+        this.settings = { ...s, server_url: this.settings.server_url, local_only: s.local_only || this.settings.local_only };
         return { ...this.settings };
       }
       case "enroll": {

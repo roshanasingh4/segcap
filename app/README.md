@@ -430,6 +430,17 @@ new window is left out of recordings before it is shown.
   (`Status.redaction`) reaches a window opened in the middle of it this
   way.
 - A launch with `--autostart` creates no window at all.
+- Which page a new window opens on (`ui/src/start.ts`, unit tests): a
+  device that is not enrolled, not waiting for a restart and not
+  recording opens on the enrollment page, unless its user already chose
+  "Record without a server". That choice is stored with the settings
+  (`local_only` in `settings.json`, through `choose_local_only`), so
+  once it is made the next launch, a later update through the app and a
+  later reinstall with the NSIS installer all open on the recorder. A
+  choice made in a version without this setting was never stored, so the
+  first launch of a version that has it asks once more. Saving the
+  Settings page never clears it. Recording from the tray is not the
+  choice: such a device is still asked at the next launch.
 - The window opens at its default position each time; the position is
   not kept across a close.
 
@@ -561,6 +572,7 @@ on the JS side (Tauri converts them). Errors reject with
 | `stop_recording` | | `Status` | Seals the open segment; uploads continue |
 | `set_input_logging` | `{ enabled }` | `Status` | Video keeps recording |
 | `set_uploads_paused` | `{ paused }` | `Status` | Recording is not affected; persisted |
+| `choose_local_only` | | `Status` | "Record without a server" on the first run: sets `local_only` in `settings.json`, so the window no longer opens on the enrollment page |
 | `take_missed_errors` | | `EngineError[]` | Called once by a new window after it listens: errors raised while no window was open. Also sends the current status as a `status` event |
 | `get_settings` | | `Settings` | |
 | `save_settings` | `{ settings, confirmAbandonBacklog? }` | `Settings` | Validates, registers a changed pause shortcut, writes or removes the Run value when `startup.autostart` changed, persists; keeps `server_url` |
@@ -650,6 +662,12 @@ How releases are built, signed, rolled out and halted is in
   its uploader and tray down for it, the app restarts itself in the
   installed version (or simply exits, if it was quitting). Earlier
   failures leave the app running and the window says so.
+- **Settings survive updates.** `settings.json`, `enrollment.json`,
+  `intent.json` and `update.json` are in the config directory
+  (`%APPDATA%\segcap`), apart from the program files the installer
+  replaces. Neither the in-app update nor a reinstall with the NSIS
+  installer touches them; that includes the choice to record without a
+  server (`local_only`).
 - **`segcap-app --version`** prints, for example,
   `segcap 0.2.0-canary.57 (canary, 1a2b3c4)` and exits without opening a
   window.
@@ -938,6 +956,14 @@ Windows build for this change:
   shutdown during which the seal hangs: the "Saving the last seconds of
   the recording." reason should leave the shutdown screen after at most
   10 seconds.
+- **Record without a server, then update.** On a fresh install choose
+  "Record without a server", then install a newer build twice: once
+  from the window (Settings, About) and once by running the NSIS
+  installer over the existing install. Expected each time: the new
+  version opens on the recorder, not on the enrollment page, and
+  `%APPDATA%\segcap\settings.json` still has `"local_only": true`.
+  Not run on Windows yet; the engine and UI tests cover the stored
+  choice and the page it leads to.
 - **Proxies.** With a manual proxy in Windows settings, with a setup
   script, with WPAD, and with `HTTPS_PROXY` set: enrolling and uploading
   work, and requests to object storage take the proxy the script gives

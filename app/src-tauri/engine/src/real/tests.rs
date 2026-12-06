@@ -947,6 +947,55 @@ fn settings_round_trip_through_the_file() {
     assert_eq!(e.status().fps, 24);
 }
 
+/// "Record without a server" is a choice made once. It is kept in the
+/// settings file, so the next launch, an update and a reinstall over the
+/// old version (all of which start a new process on the same config
+/// folder) do not open on the enrollment page again.
+#[test]
+fn the_choice_to_record_without_a_server_survives_a_relaunch() {
+    let h = Harness::new();
+    let e = h.engine();
+    assert!(!e.status().local_only, "a fresh install has not chosen yet");
+    e.choose_local_only().unwrap();
+    assert!(e.status().local_only);
+    assert!(h.settings_file().contains(r#""local_only": true"#));
+    // Saving the Settings page, even from a copy read before the choice,
+    // does not take it back.
+    let mut s = e.settings();
+    s.local_only = false;
+    s.fps = 60;
+    assert!(e.save_settings(s, false).unwrap().local_only);
+    drop(e);
+
+    wait_for("the lock to be released", || {
+        InstanceLock::acquire(&h.data_dir()).is_ok()
+    });
+    let e = h.engine();
+    let st = e.status();
+    assert!(!st.enrolled);
+    assert!(
+        st.local_only,
+        "the choice is asked for again after a relaunch"
+    );
+    assert_eq!(e.settings().fps, 60);
+}
+
+/// Only the choice counts: a device that recorded from the tray without
+/// it is still not enrolled and idle at the next launch, and its window
+/// opens on the enrollment page as before.
+#[test]
+fn recording_from_the_tray_is_not_the_choice() {
+    let h = Harness::new();
+    let e = h.engine();
+    e.start_recording().unwrap();
+    e.stop_recording().unwrap();
+    drop(e);
+    wait_for("the lock to be released", || {
+        InstanceLock::acquire(&h.data_dir()).is_ok()
+    });
+    assert!(!h.engine().status().local_only);
+}
+
 #[test]
 fn input_logging_toggles_the_live_recorder_and_persists() {
     let h = Harness::new();

@@ -6,6 +6,7 @@ export function enrollView(app: App): View {
   const url = h("input", { id: "server-url", class: "field", type: "url", placeholder: "https://capture.example.com", autocomplete: "url", spellcheck: false, required: true });
   const key = h("input", { id: "enroll-key", class: "field", type: "password", autocomplete: "off", required: true, "aria-describedby": "key-help" });
   const submit = h("button", { class: "key primary wide", type: "submit" }, "Enroll this device");
+  const local = h("button", { class: "key quiet wide", type: "button", onclick: () => void recordWithoutServer() }, "Record without a server");
   const error = h("p", { class: "form-error", role: "alert", hidden: true });
   // Holds the confirmation step when moving servers would leave segments behind.
   const confirm = h("div", { hidden: true });
@@ -33,11 +34,26 @@ export function enrollView(app: App): View {
       ? h(
           "div",
           { class: "field-row" },
-          h("button", { class: "key quiet wide", type: "button", onclick: () => app.go("recorder") }, "Record without a server"),
+          local,
           h("p", { class: "help" }, "Recordings stay on this PC until you connect to a server in Settings."),
         )
       : null,
   );
+
+  // Stored with the settings, so later starts, updates and reinstalls do
+  // not open on this page again. Recording works either way: a choice
+  // that could not be stored is said, and this run goes on.
+  const recordWithoutServer = async () => {
+    // One request at a time, like the Enroll button.
+    local.disabled = true;
+    try {
+      await app.backend.invoke("choose_local_only");
+      await app.refresh();
+    } catch (err) {
+      app.fail(err);
+    }
+    app.go("recorder");
+  };
 
   const closeConfirm = () => {
     confirm.hidden = true;

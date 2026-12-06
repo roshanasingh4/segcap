@@ -3247,6 +3247,23 @@ impl Engine for RealEngine {
         })
     }
 
+    fn choose_local_only(&self) -> EngineResult<()> {
+        let saved = self.inner.update_settings(
+            true,
+            |current| {
+                let mut next = current.clone();
+                next.local_only = true;
+                Ok((next, ()))
+            },
+            |()| {},
+        )?;
+        saved.map(|_| ()).map_err(|e| {
+            EngineFailure::Internal(format!(
+                "The choice to record without a server could not be saved, so segcap asks again at the next start: {e:#}"
+            ))
+        })
+    }
+
     fn resume_on_launch(&self) -> EngineResult<bool> {
         let inner = &self.inner;
         let consent = lock(&inner.settings).startup.resume_recording;
@@ -3355,6 +3372,9 @@ impl Engine for RealEngine {
             |current| {
                 // Only `enroll` changes the server.
                 settings.server_url = current.server_url.clone();
+                // A choice made once: a copy of the settings read before it
+                // does not take it back.
+                settings.local_only |= current.local_only;
                 validate_settings(&settings)?;
                 let folder =
                     inner.check_data_dir_change(current, &settings, confirm_abandon_backlog)?;

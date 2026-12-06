@@ -8,10 +8,12 @@ export type ViewName = "recorder" | "settings" | "enroll" | "sessions";
  * tray, resumed, or started earlier with "Record without a server"): the
  * window then shows that recording, so that it shows the current state
  * and its Stop key is at hand. Enrolled but waiting for a restart is not
- * a first run either.
+ * a first run either, and neither is a device whose user already chose
+ * "Record without a server" (`local_only`, kept with the settings across
+ * restarts, updates and reinstalls).
  */
-export function firstView(s: Pick<Status, "enrolled" | "restart_required" | "state">, requested: ViewName | null): ViewName {
-  if (!s.enrolled && !s.restart_required && s.state === "idle") return "enroll";
+export function firstView(s: Pick<Status, "enrolled" | "local_only" | "restart_required" | "state">, requested: ViewName | null): ViewName {
+  if (!s.enrolled && !s.local_only && !s.restart_required && s.state === "idle") return "enroll";
   return requested ?? "recorder";
 }
 
