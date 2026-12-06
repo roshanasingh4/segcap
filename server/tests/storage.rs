@@ -164,6 +164,17 @@ async fn age_rows(srv: &TestServer, sid: SessionId, days: i32) {
     .execute(&srv.state.db)
     .await
     .unwrap();
+    // The session's watermark passed them then, too: it has not moved
+    // since.
+    sqlx::query(
+        "UPDATE sessions SET watermark_at = now() - make_interval(days => $2)
+          WHERE id = $1 AND watermark_at IS NOT NULL",
+    )
+    .bind(sid.0)
+    .bind(days)
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
 }
 
 /// Upload one segment and run its verification. Returns the upload id
@@ -1162,6 +1173,55 @@ async fn a_segment_offered_before_the_offer_time_was_recorded_counts_from_the_mi
     assert!(exists(&srv, &key).await);
 
     migrated(31).await.unwrap();
+    let stats = enforce(&srv, &both).await;
+    assert_eq!(stats.removed_objects(Reason::ExpiredVideo), 1, "{stats:?}");
+    assert!(!exists(&srv, &key).await);
+}
+
+#[tokio::test]
+async fn a_segment_without_an_offer_time_never_counts_from_before_its_sessions_watermark() {
+    let Some(srv) = server().await else { return };
+    let (_, api) = device(&srv, "a").await;
+    let sid = session(&api).await;
+    let (u0, _, _) = upload_verified(&srv, &api, sid, 0).await;
+    // As after a rollback: a process of the previous version moved the
+    // watermark over this segment and recorded no offer time. The
+    // migration ran long ago, the verdict is old, the object is old.
+    age_rows(&srv, sid, 400).await;
+    sqlx::query("UPDATE segments SET offered_at = NULL WHERE session_id = $1")
+        .bind(sid.0)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE storage_deployment SET created_at = now() - interval '400 days'")
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    age_bucket(&srv, ANCIENT).await;
+    let both = with_retention();
+    let key = verified_segment_key(sid, 0, &u0);
+    let watermark_moved = |days: i32| {
+        sqlx::query(
+            "UPDATE sessions SET watermark_at = now() - make_interval(days => $2) WHERE id = $1",
+        )
+        .bind(sid.0)
+        .bind(days)
+        .execute(&srv.state.db)
+    };
+
+    // The session's watermark moved 29 days ago. The segment was
+    // offered then at the earliest, whatever the migration time says:
+    // the 30 day window is still running.
+    watermark_moved(29).await.unwrap();
+    let stats = enforce(&srv, &both).await;
+    assert_eq!(stats.eligible_total(), 0, "{stats:?}");
+    assert!(exists(&srv, &key).await);
+
+    // A dry run, which is the select alone, agrees.
+    let dry = report(&srv, Mode::DryRun, &both).await;
+    assert_eq!(dry.stats.eligible_total(), 0, "{:?}", dry.stats);
+
+    watermark_moved(31).await.unwrap();
     let stats = enforce(&srv, &both).await;
     assert_eq!(stats.removed_objects(Reason::ExpiredVideo), 1, "{stats:?}");
     assert!(!exists(&srv, &key).await);

@@ -1072,8 +1072,13 @@ struct Cx<'a> {
     budget: u64,
     lock: RunLock,
     shutdown: &'a CancellationToken,
-    /// Offer time of a segment inside a watermark whose `offered_at` is
-    /// not set (see migration `0003`).
+    /// When the storage migration ran. A segment inside a watermark
+    /// whose `offered_at` is not set counts as offered at the later of
+    /// this and its session's `watermark_at`: before the migration no
+    /// offer time was recorded, and a process of the previous version
+    /// (a rollback, a rolling upgrade) records none either. The
+    /// session's watermark has not moved since it passed the segment
+    /// at the latest, so the fallback is never earlier than the offer.
     offered_default: DateTime<Utc>,
     /// At most `max_deletes` of them; more could not be deleted anyway.
     deferred: Vec<Deferred>,
@@ -1821,7 +1826,8 @@ impl<'a> Cx<'a> {
               WHERE g.state = 'verified' AND g.{column} IS NULL
                 AND g.verified_at < now() - make_interval(secs => $1)
                 AND g.idx < s.final_through AND g.upload_id IS NOT NULL
-                AND COALESCE(g.offered_at, $5) < now() - make_interval(secs => $1)
+                AND COALESCE(g.offered_at, GREATEST(s.watermark_at, $5))
+                    < now() - make_interval(secs => $1)
                 AND ($2::TIMESTAMPTZ IS NULL
                      OR (g.verified_at, g.session_id, g.idx) > ($2, $3, $4))
               ORDER BY g.verified_at, g.session_id, g.idx LIMIT 500"
@@ -1904,7 +1910,9 @@ impl<'a> Cx<'a> {
               WHERE session_id = $1 AND idx = $2 AND state = 'verified'
                 AND {column} IS NULL AND upload_id = $3
                 AND verified_at < now() - make_interval(secs => $4)
-                AND COALESCE(offered_at, $5) < now() - make_interval(secs => $4)
+                AND COALESCE(offered_at,
+                             GREATEST((SELECT watermark_at FROM sessions WHERE id = $1), $5))
+                    < now() - make_interval(secs => $4)
                 AND idx < (SELECT final_through FROM sessions WHERE id = $1)"
         ))
         .bind(s.session)

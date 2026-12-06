@@ -444,8 +444,12 @@ any earlier segment that is not final yet. Such a segment gets the
 whole window from the day the hole closes, however old its verdict is
 (`retention_expires_old_verified_segments_inside_the_watermark_only`).
 Segments that were inside a watermark before the server recorded offer
-times count from the moment the migration ran
-(`a_segment_offered_before_the_offer_time_was_recorded_counts_from_the_migration`).
+times count from the moment the migration ran, and a segment a process
+of the previous version offered later (no offer time on record either)
+from the moment its session's watermark last moved: the later of the
+two, in the scan and again on the locked row
+(`a_segment_offered_before_the_offer_time_was_recorded_counts_from_the_migration`,
+`a_segment_without_an_offer_time_never_counts_from_before_its_sessions_watermark`).
 
 Expiry marks the row (`video_expired_at` or `events_expired_at`), writes
 the audit row, commits, and then deletes the object. If that delete
@@ -780,12 +784,17 @@ As JSON for `PutBucketLifecycleConfiguration`:
   that legitimately accumulates more than the limits of unexplained
   copies (many failed uploads that were sent again, within 30 days)
   trips it and has to raise the limits.
-- **Rolling upgrade to this version.** A process of the previous
-  version that moves a watermark does not record the offer time. Such
-  segments count as offered when the migration ran, which is earlier
-  than their real offer by at most the time old processes kept
-  running. Do not turn on `enforce` with a retention window until every
-  instance runs this version.
+- **Rolling upgrade to this version, and rolling back.** A process of
+  the previous version that moves a watermark does not record the offer
+  time. Such a segment counts as offered at the later of two moments:
+  when the storage migration ran, and when its session's watermark last
+  moved (`sessions.watermark_at`). The second is never earlier than the
+  real offer, because the watermark passed the segment then or before
+  and has not moved since; it can be later, when the watermark moved on
+  afterwards, which only keeps the data longer
+  (`a_segment_without_an_offer_time_never_counts_from_before_its_sessions_watermark`).
+  It is still better not to turn on `enforce` with a retention window
+  until every instance runs this version.
 - **Stale `recording` sessions are not closed**, and nothing here
   deletes a session, a device or their rows. Retention removes objects,
   not rows: segment rows, client events, `storage_runs` and
