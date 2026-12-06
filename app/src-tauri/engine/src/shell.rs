@@ -614,6 +614,62 @@ pub fn resume_after_install<E: Engine + ?Sized>(
     }
 }
 
+/// Errors raised while there was no window to show them.
+///
+/// The window (and its webview) exists only while the user has it open;
+/// the recorder runs on without it. An `error` event sent meanwhile would
+/// reach nobody, so it is kept here instead and handed to the window when
+/// it next loads. Only the newest [`MissedErrors::KEPT`] are kept: the
+/// window shows one message at a time, and what matters for the state is
+/// in the status anyway.
+#[derive(Debug, Default)]
+pub struct MissedErrors {
+    state: Mutex<Missed>,
+}
+
+#[derive(Debug, Default)]
+struct Missed {
+    /// The window has loaded and listens for events.
+    listening: bool,
+    kept: std::collections::VecDeque<crate::engine::EngineError>,
+}
+
+impl MissedErrors {
+    /// How many errors are kept for the window.
+    pub const KEPT: usize = 8;
+
+    fn state(&self) -> std::sync::MutexGuard<'_, Missed> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// An error is to be shown. Returns it back when a window listens
+    /// (the caller sends it as an event); otherwise keeps it.
+    pub fn report(&self, error: crate::engine::EngineError) -> Option<crate::engine::EngineError> {
+        let mut state = self.state();
+        if state.listening {
+            return Some(error);
+        }
+        if state.kept.len() == Self::KEPT {
+            state.kept.pop_front();
+        }
+        state.kept.push_back(error);
+        None
+    }
+
+    /// The window has loaded: from now on it gets errors as events, and
+    /// here is what it missed, oldest first.
+    pub fn window_loaded(&self) -> Vec<crate::engine::EngineError> {
+        let mut state = self.state();
+        state.listening = true;
+        state.kept.drain(..).collect()
+    }
+
+    /// The window is gone.
+    pub fn window_closed(&self) {
+        self.state().listening = false;
+    }
+}
+
 /// At launch: starts recording again if a recording was cut off when the
 /// app last ended and the user agreed to that (see [`crate::intent`]).
 /// Goes through the gate like every start: if the app is already on its
@@ -633,6 +689,38 @@ mod tests {
     use super::*;
     use crate::engine::{Enrollment, MockEngine, MockOptions, RecentSession, Settings};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    #[test]
+    fn errors_raised_without_a_window_wait_for_the_next_one() {
+        let error = |n: usize| crate::engine::EngineError {
+            code: "test".into(),
+            message: format!("error {n}"),
+        };
+        let missed = MissedErrors::default();
+        // No window yet (started in the tray): kept.
+        assert!(missed.report(error(1)).is_none());
+        assert!(missed.report(error(2)).is_none());
+        // The window loads: it is handed both, in order, once.
+        let shown: Vec<String> = missed
+            .window_loaded()
+            .into_iter()
+            .map(|e| e.message)
+            .collect();
+        assert_eq!(shown, ["error 1", "error 2"]);
+        assert!(missed.window_loaded().is_empty());
+        // While it listens, errors go straight to it.
+        assert_eq!(missed.report(error(3)).unwrap().message, "error 3");
+        assert!(missed.window_loaded().is_empty());
+        // Closed again: kept again, the newest eight.
+        missed.window_closed();
+        for n in 10..10 + MissedErrors::KEPT + 3 {
+            assert!(missed.report(error(n)).is_none());
+        }
+        let shown = missed.window_loaded();
+        assert_eq!(shown.len(), MissedErrors::KEPT);
+        assert_eq!(shown[0].message, "error 13");
+        assert_eq!(shown.last().unwrap().message, "error 20");
+    }
 
     #[test]
     fn no_recording_starts_once_the_app_is_quitting() {

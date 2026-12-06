@@ -279,6 +279,8 @@ export class PreviewBackend implements Backend {
       case "set_input_logging":
         this.settings.input_logging = Boolean(a?.enabled);
         return this.status();
+      case "take_missed_errors":
+        return [];
       case "get_settings":
         return { ...this.settings };
       case "builtin_blocklist":

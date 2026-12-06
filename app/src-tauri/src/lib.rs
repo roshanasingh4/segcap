@@ -14,7 +14,7 @@ use segcap_app_engine::real::RealEngine;
 use segcap_app_engine::session_end::{self, SessionEnd, SessionEndEvent, SessionEndLimits};
 use segcap_app_engine::shell::{
     resume_on_launch, seal_before_quit, tray_click, tray_menu, tray_toggle_enabled,
-    tray_toggle_label, tray_tooltip, ExitGate, StatusPusher, TrayMenu,
+    tray_toggle_label, tray_tooltip, ExitGate, MissedErrors, StatusPusher, TrayMenu,
 };
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -51,6 +51,10 @@ struct AppState {
     /// Listens for the end of the Windows session for as long as the app
     /// runs (see `engine::session_end`).
     _session_end: Mutex<Option<session_end::SessionEndWatch>>,
+    /// Held while the window is being created: one at a time.
+    window_making: Mutex<()>,
+    /// Errors raised while no window was open, for the next one.
+    missed: MissedErrors,
 }
 
 impl AppState {
@@ -330,11 +334,73 @@ fn keep_out_of_recordings(app: &AppHandle, window: &tauri::WebviewWindow) {
     *app.state::<AppState>().self_capture.lock().unwrap() = outcome;
 }
 
+/// Shows an error in the window, now or when one next opens. The engine
+/// reports errors whether or not anybody is looking.
+fn report_error(app: &AppHandle, error: engine::EngineError) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if let Some(error) = state.missed.report(error) {
+        let _ = app.emit("error", error);
+    }
+}
+
+/// The window's page has loaded and listens: hands over the errors raised
+/// while no window was open.
+#[tauri::command]
+fn take_missed_errors(state: State<'_, AppState>) -> Vec<engine::EngineError> {
+    state.missed.window_loaded()
+}
+
+fn raise(window: &tauri::WebviewWindow) {
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
+/// Shows the window, creating it first if there is none.
+///
+/// The window and its webview only exist while the user has the window
+/// open. Closing it destroys both; the tray, the recorder and the uploads
+/// do not need them. What that frees has not been measured here, see
+/// "To verify on Windows" in app/README.md.
 fn show_main(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window(MAIN) {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
+    if let Some(window) = app.get_webview_window(MAIN) {
+        raise(&window);
+        return;
+    }
+    // Not on this thread: creating a window from a handler that runs on
+    // the main thread (a tray click) deadlocks on Windows.
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("segcap-window".into())
+        .spawn(move || {
+            let state = app.state::<AppState>();
+            let _one = state
+                .window_making
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // Two clicks in a row: the second finds the first's window.
+            if let Some(window) = app.get_webview_window(MAIN) {
+                raise(&window);
+                return;
+            }
+            let Some(config) = app.config().app.windows.iter().find(|w| w.label == MAIN) else {
+                return;
+            };
+            let built = tauri::WebviewWindowBuilder::from_config(&app, config)
+                .and_then(|builder| builder.build());
+            match built {
+                Ok(window) => {
+                    // Before it is shown, so it is never in a frame.
+                    keep_out_of_recordings(&app, &window);
+                    raise(&window);
+                }
+                Err(e) => eprintln!("the window could not be created: {e}"),
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("the window could not be created: {e}");
     }
 }
 
@@ -402,8 +468,8 @@ fn tray_item_clicked(app: &AppHandle, clicked: TrayMenu) {
         // one the monitor is saving after an interruption: the engine
         // remembers the stop and does not restart.
         if let Err(e) = tray_click(&*engine, &gate, clicked) {
-            let _ = app.emit(
-                "error",
+            report_error(
+                &app,
                 engine::EngineError {
                     code: "tray".into(),
                     message: e.to_string(),
@@ -482,7 +548,7 @@ fn quit_app(app: &AppHandle) {
         return;
     }
     if let Some(w) = app.get_webview_window(MAIN) {
-        let _ = w.hide();
+        let _ = w.destroy();
     }
     let engine = state.engine.clone();
     let app = app.clone();
@@ -516,8 +582,8 @@ fn on_pause_hotkey(app: &AppHandle, _shortcut: &Shortcut, event: ShortcutEvent) 
     tauri::async_runtime::spawn_blocking(move || {
         // One step in the engine: two presses in a row always cancel out.
         if let Err(e) = engine.toggle_input_logging() {
-            let _ = app.emit(
-                "error",
+            report_error(
+                &app,
                 engine::EngineError {
                     code: "hotkey".into(),
                     message: e.to_string(),
@@ -611,8 +677,8 @@ fn watch_session_end(
     let app = app.clone();
     let driver = SessionEnd::new(engine, gate, SessionEndLimits::default(), move |event| {
         if let SessionEndEvent::ResumeFailed(message) = event {
-            let _ = app.emit(
-                "error",
+            report_error(
+                &app,
                 engine::EngineError {
                     code: "resume".into(),
                     message,
@@ -644,8 +710,8 @@ fn spawn_resume_on_launch(app: AppHandle) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         if let Err(e) = resume_on_launch(&*state.engine, &state.gate) {
-            let _ = app.emit(
-                "error",
+            report_error(
+                &app,
                 engine::EngineError {
                     code: "resume".into(),
                     message: e.to_string(),
@@ -665,7 +731,10 @@ fn event_sink(app: AppHandle) -> EventSink {
             EngineEvent::SegmentSealed(p) => app.emit("segment_sealed", p),
             EngineEvent::UploadProgress(p) => app.emit("upload_progress", p),
             EngineEvent::RecoveryReport(p) => app.emit("recovery_report", p),
-            EngineEvent::Error(p) => app.emit("error", p),
+            EngineEvent::Error(p) => {
+                report_error(&app, p);
+                Ok(())
+            }
             EngineEvent::StateChanged => {
                 push_status(&app);
                 Ok(())
@@ -727,10 +796,9 @@ pub fn run() {
                 pushed: StatusPusher::default(),
                 self_capture: Mutex::new(SelfCapture::Unsupported),
                 _session_end: Mutex::new(session_end),
+                window_making: Mutex::new(()),
+                missed: MissedErrors::default(),
             });
-            if let Some(window) = app.get_webview_window(MAIN) {
-                keep_out_of_recordings(&handle, &window);
-            }
             app.manage(updater::Updates::new(
                 &app.package_info().version.to_string(),
             ));
@@ -753,11 +821,14 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing the window keeps segcap running in the tray.
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            // Closing the window destroys it and its webview; segcap
+            // keeps running in the tray (see `RunEvent::ExitRequested`
+            // below).
+            if let WindowEvent::Destroyed = event {
                 if window.label() == MAIN {
-                    api.prevent_close();
-                    let _ = window.hide();
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        state.missed.window_closed();
+                    }
                 }
             }
         })
@@ -767,6 +838,7 @@ pub fn run() {
             stop_recording,
             set_input_logging,
             set_uploads_paused,
+            take_missed_errors,
             get_settings,
             builtin_blocklist,
             save_settings,
@@ -778,6 +850,16 @@ pub fn run() {
             updater::check_for_updates,
             updater::install_update,
         ])
-        .run(context)
-        .expect("error while running segcap");
+        .build(context)
+        .expect("error while building segcap")
+        .run(|_app, event| {
+            // With the last window closed the app would exit. It lives in
+            // the tray instead: only an exit that was asked for (Quit, an
+            // update, both with an exit code) goes through.
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+        });
 }

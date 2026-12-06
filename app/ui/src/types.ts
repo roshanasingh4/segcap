@@ -273,6 +273,8 @@ export interface Commands {
   start_recording: { args: undefined; result: Status };
   stop_recording: { args: undefined; result: Status };
   set_input_logging: { args: { enabled: boolean }; result: Status };
+  /** Called once when the page has loaded: errors raised while no window was open. */
+  take_missed_errors: { args: undefined; result: EngineError[] };
   get_settings: { args: undefined; result: Settings };
   /** The programs that are never recorded out of the box. */
   builtin_blocklist: { args: undefined; result: AppRule[] };

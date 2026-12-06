@@ -161,6 +161,15 @@ async function boot() {
     if (current !== "settings") app.say(`Version ${announced} is ready to install. Open Settings to install it.`);
   });
 
+  // The window only exists while it is open; the recorder runs without
+  // it. What went wrong meanwhile is shown now (the bar holds one message:
+  // the newest).
+  try {
+    for (const e of await backend.invoke("take_missed_errors")) app.fail(e);
+  } catch (e) {
+    app.fail(e);
+  }
+
   const q = new URLSearchParams(location.search);
   const start = q.get("view") as ViewName | null;
   // Enrolled but waiting for a restart is not a first run.
