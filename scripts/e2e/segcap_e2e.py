@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -177,9 +178,14 @@ class Proc:
                     self.lines.append(line)
                     if line.startswith("{"):
                         try:
-                            self.events.append(json.loads(line))
+                            event = json.loads(line)
                         except ValueError:
-                            pass
+                            event = None
+                        if isinstance(event, dict):
+                            # When the driver read it (Unix time): the
+                            # same clock as the server's on this machine.
+                            event["_seen"] = time.time()
+                            self.events.append(event)
                 else:
                     self.err_lines.append(line)
 
@@ -476,6 +482,7 @@ class Stack:
         self.procs: list[Proc] = []
         self.proxies: list[Proxy] = []
         self.store: Proc | None = None
+        self.stores: list[Proc] = []  # every store process of the scenario, in order
         self.store_port = free_port()
         self.servers: dict[int, Proc] = {}
         self.window: Proc | None = None
@@ -535,21 +542,27 @@ class Stack:
             "--access-key", S3_ACCESS_KEY, "--secret-key", S3_SECRET_KEY,
             "--fault-dir", self.faults,
         ])
+        self.stores.append(self.store)
         wait_until(lambda: any(e.get("event") == "listening" for e in self.store.snapshot())
                    or not self.store.running(), 30, "the store to listen")
         check(self.store.running(), "the store exited at once:\n" + self.store.tail())
         return self.store
 
     def store_log(self, event: str) -> list[dict]:
-        return [e for e in self.store.snapshot() if e.get("event") == event]
+        """The access log of every store process this scenario ran."""
+        return [e for store in self.stores for e in store.snapshot() if e.get("event") == event]
+
+    def kill_store(self) -> None:
+        self.store.kill()
 
     def arm_fault(self, name: str, times: int) -> None:
         (self.faults / name).write_text(str(times))
 
-    def start_server(self, port: int | None = None, dashboard: Path | None = None) -> int:
+    def start_server(self, port: int | None = None, dashboard: Path | None = None,
+                     db_url: str | None = None) -> int:
         port = port or free_port()
         env = {
-            "DATABASE_URL": self.db_url,
+            "DATABASE_URL": db_url or self.db_url,
             "S3_ENDPOINT": self.store_url,
             "S3_BUCKET": BUCKET,
             "S3_ACCESS_KEY_ID": S3_ACCESS_KEY,
@@ -820,6 +833,17 @@ class View:
             return None
         return body.decode() if status == 200 else None
 
+    def ready(self) -> tuple[int, dict]:
+        """GET /readyz: status and body; (0, {}) when nothing answers."""
+        try:
+            status, _, body = http("GET", f"{self.base}/readyz", timeout=10)
+        except (OSError, urllib.error.URLError):
+            return 0, {}
+        try:
+            return status, json.loads(body)
+        except ValueError:
+            return status, {}
+
     def metrics(self) -> dict[str, float]:
         status, _, body = http("GET", f"{self.base}/metrics", VIEWER_TOKEN)
         check(status == 200, f"/metrics answered {status}")
@@ -967,6 +991,12 @@ def check_playlist(text: str, rows: list[dict]) -> dict:
     return {"fragments": len(p["entries"]) - gaps, "gap_entries": gaps}
 
 
+def utc_seconds(stamp: str) -> float:
+    """Unix time of an RFC 3339 timestamp from the server."""
+    from datetime import datetime
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+
 def run_tool(argv: list, what: str, timeout: float = 300) -> subprocess.CompletedProcess:
     try:
         r = subprocess.run([str(a) for a in argv], capture_output=True, text=True, timeout=timeout,
@@ -975,6 +1005,30 @@ def run_tool(argv: list, what: str, timeout: float = 300) -> subprocess.Complete
         raise Failure(f"{what}: no result after {timeout:.0f} s")
     check(r.returncode == 0, f"{what} failed ({r.returncode}): {r.stderr.strip()[-800:]}")
     return r
+
+
+def long_poll_until_moved(view: View, session: str, where: str, timeout: float = 60) -> int:
+    """Long polls of the watermark until final_through has moved past what
+    it was at the start (or the session is complete). docs/api.md: a long
+    poll comes back when final_through passes `after` or when anything
+    else in the answer changes, so every answer that comes back before
+    the wait is over must differ from the view it was asked against.
+    Returns how many polls it took."""
+    prev = view.watermark(session)
+    now = prev["final_through"]
+    deadline = time.monotonic() + timeout
+    polls = 0
+    while True:
+        t0 = time.monotonic()
+        w = get_json(f"{view.base}/v1/sessions/{session}/watermark?after={now}&wait=20", VIEWER_TOKEN, timeout=40)
+        took = time.monotonic() - t0
+        polls += 1
+        check(w != prev or took >= 17,
+              f"a long poll {where} came back after {took:.1f} s with nothing changed: {json.dumps(w)}")
+        if w["final_through"] > now or w["complete"]:
+            return polls
+        check(time.monotonic() < deadline, f"long polls {where} never saw the watermark move: {json.dumps(w)}")
+        prev = w
 
 
 def check_session(stack: Stack, view: View, session: str, local: dict[int, dict], *,
@@ -1363,10 +1417,7 @@ def scenario_kill_server(stack: Stack) -> None:
     log("second instance on the same database")
     # A viewer's long poll on the new instance wakes for a change the
     # other instance may have made.
-    now = through(direct_b)
-    t0 = time.monotonic()
-    w = get_json(f"{direct_b}/v1/sessions/{session}/watermark?after={now}&wait=20", VIEWER_TOKEN, timeout=40)
-    check(w["final_through"] > now, f"a long poll on the second instance came back without news after {time.monotonic() - t0:.1f} s")
+    polls = long_poll_until_moved(View(direct_b), session, "on the second instance")
     stack.kill_server(port_a)
     log("killed the first instance; the second one serves alone")
 
@@ -1382,7 +1433,8 @@ def scenario_kill_server(stack: Stack) -> None:
     check(last["backlog_segments"] == 0, "the uploader stopped with a backlog")
     check(last["verified_segments"] == len(local),
           f"the uploader saw {last['verified_segments']} of {len(local)} segments verified without being restarted")
-    facts.update(connections_through_proxy=proxy.accepted, watermark_samples=len(monitor.samples))
+    facts.update(connections_through_proxy=proxy.accepted, watermark_samples=len(monitor.samples),
+                 long_polls_on_second_instance=polls)
     report("server killed and restarted, second instance", facts)
 
 
@@ -1424,6 +1476,8 @@ def scenario_network_cut(stack: Stack) -> None:
     cut_secs = time.monotonic() - cut_at
 
     proxy.restore()
+    restored_at = time.time()
+    backlog_at_restore = set(rec.sealed())
     log(f"network back after {cut_secs:.0f} s, backlog {peak} segments")
     rec.finish(120)
     stack.stop_window()
@@ -1433,12 +1487,27 @@ def scenario_network_cut(stack: Stack) -> None:
     picture = stack.args.recorder == "sim" or stack.window_front
     facts = check_session(stack, view, session, local, state="stopped", picture=picture)
     one_complete_per_object(stack, [session])
-    rows = view.segments(session)
-    times = [r["uploaded_at"] for r in rows]
-    check(times == sorted(times), f"the backlog did not drain oldest first: uploaded_at by index is {times}")
+    # The uploader keeps one lane for the session being recorded, newest
+    # segment first, so that a backlog never holds up what is being
+    # recorded now (crates/segcap-uploader, "Upload slots are split in
+    # two lanes"). The order inside the backlog depends on each segment's
+    # retry timer and is not checked. What is checked: the backlog was
+    # gone soon after the network came back, and every segment sealed
+    # after that reached the server soon after it was sealed.
+    rows = {r["index"]: r for r in view.segments(session)}
+    seen = {int(e["index"]): e["_seen"] for e in rec.proc.snapshot() if "index" in e and "path" in e}
+    drained = max(utc_seconds(rows[i]["uploaded_at"]) for i in backlog_at_restore) - restored_at
+    check(drained <= stack.args.max_drain_secs,
+          f"the backlog of {len(backlog_at_restore)} segments took {drained:.0f} s to reach the server "
+          f"after the network came back (limit {stack.args.max_drain_secs} s)")
+    late = {i: utc_seconds(rows[i]["uploaded_at"]) - seen[i] for i in seen if i not in backlog_at_restore}
+    slow = {i: round(d, 1) for i, d in late.items() if d > stack.args.max_live_lag_secs}
+    check(not slow, f"segments sealed after the network came back waited this long (s) to be uploaded: {slow}")
     last = stack.stop_uploader(uploader)
     check(last["backlog_segments"] == 0, "the uploader stopped with a backlog")
-    facts.update(cut_seconds=round(cut_secs), backlog_peak=peak, final_through_during_cut=during["final_through"])
+    facts.update(cut_seconds=round(cut_secs), backlog_peak=peak, final_through_during_cut=during["final_through"],
+                 backlog_drained_secs=round(drained, 1),
+                 live_upload_lag_max_secs=round(max(late.values(), default=0.0), 1))
     report("network cut while recording", facts)
 
 
@@ -1480,6 +1549,129 @@ def scenario_storage_faults(stack: Stack) -> None:
     stack.stop_uploader(uploader)
     facts.update(parts_failed=2, objects_truncated=1, rejected=",".join(rejected) or "none")
     report("storage faults", facts)
+
+
+def outage_scenario(stack: Stack, view: View, uploader: Proc, rec: "Recording", session: str,
+                    server: Proc, what: str, take_away, give_back) -> dict:
+    """The common part of the outage scenarios: once two segments are
+    final, take `what` away while the recording goes on, until two more
+    segments are sealed and at least `--outage-secs` have passed (longer
+    than the server's 10 s wait for a database connection); then give it
+    back. Neither the server nor the uploader is restarted."""
+    wait_until(lambda: (view.try_watermark(session) or {}).get("final_through", 0) >= 2, 90,
+               "two segments to be final")
+    pid = server.p.pid
+    take_away()
+    t0 = time.monotonic()
+    sealed_at = len(rec.sealed())
+    log(f"{what} taken away with {sealed_at} segments sealed")
+    # docs/api.md, GET /readyz: 503, naming what is unavailable.
+    status, body = wait_until(lambda: (lambda r: r if r[0] == 503 else None)(view.ready()), 30,
+                              f"/readyz to report the {what} unavailable")
+    check(body.get(what) == "unavailable", f"/readyz during the {what} outage: {status} {body}")
+    status, _, text = http("GET", f"{view.base}/healthz", timeout=10)
+    check(status == 200, f"/healthz during the {what} outage answered {status}")
+    wait_until(lambda: len(rec.sealed()) >= sealed_at + 2 and time.monotonic() - t0 >= stack.args.outage_secs,
+               stack.args.outage_secs + 60, f"two more segments sealed during the {what} outage")
+    check(server.running() and server.p.pid == pid, f"the server died during the {what} outage:\n{server.tail()}")
+    check(uploader.running(), f"the uploader died during the {what} outage:\n{uploader.tail()}")
+    down = time.monotonic() - t0
+    give_back()
+    log(f"{what} back after {down:.0f} s")
+    t1 = time.monotonic()
+    wait_until(lambda: view.ready()[0] == 200, 60, f"/readyz to report ready again after the {what} outage")
+    ready_after = time.monotonic() - t1
+    # Long polls work again (the server listens for announcements on a
+    # new connection).
+    long_poll_until_moved(view, session, f"after the {what} outage")
+    return {"outage_secs": round(down), "ready_again_secs": round(ready_after, 1)}
+
+
+def scenario_db_outage(stack: Stack) -> None:
+    """Postgres goes away under a running server while a recording
+    uploads, for longer than the server waits for a connection, and comes
+    back. Without --db-stop-cmd the database is taken away by cutting
+    every connection between the server and Postgres (a proxy in front of
+    it); with it, Postgres itself is stopped and started (CI does that).
+    The server stays up, reports itself unready meanwhile and ready again
+    after, and the session completes with nothing lost or uploaded twice."""
+    a = stack.args
+    stack.start_store()
+    parts = urllib.parse.urlsplit(stack.db_url)
+    proxy = None
+    db_url = stack.db_url
+    if a.db_stop_cmd:
+        check(bool(a.db_start_cmd), "--db-stop-cmd needs --db-start-cmd")
+        take_away = lambda: run_tool(shlex.split(a.db_stop_cmd), "stopping Postgres", timeout=120)
+        give_back = lambda: run_tool(shlex.split(a.db_start_cmd), "starting Postgres", timeout=120)
+    else:
+        check(parts.hostname in ("localhost", "127.0.0.1"),
+              "without --db-stop-cmd the database must be on this machine (a proxy is put in front of it)")
+        proxy = Proxy([parts.port or 5432])
+        stack.proxies.append(proxy)
+        netloc = parts.netloc.rsplit("@", 1)
+        host = f"127.0.0.1:{proxy.port}"
+        db_url = urllib.parse.urlunsplit(parts._replace(netloc=f"{netloc[0]}@{host}" if len(netloc) == 2 else host))
+        take_away, give_back = proxy.cut, proxy.restore
+    port = stack.start_server(db_url=db_url)
+    base = f"http://127.0.0.1:{port}"
+    view = View(base)
+    stack.enroll(base)
+    uploader = stack.start_uploader(base)
+    if a.recorder == "rec" and WINDOWS:
+        stack.start_window(240)
+    rec = stack.start_recorder(44)
+    session = rec.session_id()
+    monitor = Monitor([base], session)
+    facts = outage_scenario(stack, view, uploader, rec, session, stack.servers[port], "postgres",
+                            take_away, give_back)
+    rec.finish(120)
+    stack.stop_window()
+    view.wait_complete(session, 180)
+    monitor.stop()
+    local = rec.sealed()
+    picture = a.recorder == "sim" or stack.window_front
+    facts.update(check_session(stack, view, session, local, state="stopped", export=False, picture=picture))
+    one_complete_per_object(stack, [session])
+    last = stack.stop_uploader(uploader)
+    check(last["backlog_segments"] == 0, "the uploader stopped with a backlog")
+    check(last["verified_segments"] == len(local),
+          f"the uploader saw {last['verified_segments']} of {len(local)} segments verified without being restarted")
+    facts["how"] = "postgres stopped" if a.db_stop_cmd else "connections cut"
+    report("database outage", facts)
+
+
+def scenario_storage_outage(stack: Stack) -> None:
+    """The object store process is killed while a recording uploads
+    (parts in flight fail, the server's bucket check fails) and started
+    again on the same directory a while later. Uploads resume, the
+    session completes, nothing is lost or uploaded twice."""
+    stack.start_store()
+    port = stack.start_server()
+    base = f"http://127.0.0.1:{port}"
+    view = View(base)
+    stack.enroll(base)
+    uploader = stack.start_uploader(base)
+    if stack.args.recorder == "rec" and WINDOWS:
+        stack.start_window(240)
+    rec = stack.start_recorder(44)
+    session = rec.session_id()
+    monitor = Monitor([base], session)
+    facts = outage_scenario(stack, view, uploader, rec, session, stack.servers[port], "bucket",
+                            stack.kill_store, stack.start_store)
+    rec.finish(120)
+    stack.stop_window()
+    view.wait_complete(session, 180)
+    monitor.stop()
+    local = rec.sealed()
+    picture = stack.args.recorder == "sim" or stack.window_front
+    facts.update(check_session(stack, view, session, local, state="stopped", export=False, picture=picture))
+    one_complete_per_object(stack, [session])
+    last = stack.stop_uploader(uploader)
+    check(last["backlog_segments"] == 0, "the uploader stopped with a backlog")
+    check(last["verified_segments"] == len(local),
+          f"the uploader saw {last['verified_segments']} of {len(local)} segments verified without being restarted")
+    report("storage outage", facts)
 
 
 def scenario_load(stack: Stack) -> None:
@@ -1637,11 +1829,14 @@ SCENARIOS = {
     "kill-server": scenario_kill_server,
     "network-cut": scenario_network_cut,
     "storage-faults": scenario_storage_faults,
+    "db-outage": scenario_db_outage,
+    "storage-outage": scenario_storage_outage,
     "load": scenario_load,
     "soak": scenario_soak,
 }
 # What `all` and `chaos` run. Load and soak are jobs of their own.
-CHAOS = ["kill-recorder", "kill-uploader", "kill-server", "network-cut", "storage-faults"]
+CHAOS = ["kill-recorder", "kill-uploader", "kill-server", "network-cut", "storage-faults",
+         "db-outage", "storage-outage"]
 GROUPS = {"chaos": CHAOS, "all": ["happy", *CHAOS]}
 
 
@@ -1658,6 +1853,14 @@ def main() -> int:
     ap.add_argument("--seconds", type=float, default=20, help="happy: how long to record")
     ap.add_argument("--require-ffmpeg", action="store_true", help="fail instead of skipping the decode checks without ffmpeg")
     ap.add_argument("--dashboard-dir", help="happy: let the server serve this dashboard build at /")
+    ap.add_argument("--max-drain-secs", type=float, default=45,
+                    help="network-cut: the backlog must reach the server within this after the network is back")
+    ap.add_argument("--max-live-lag-secs", type=float, default=10,
+                    help="network-cut: a segment sealed after the network is back must be uploaded within this")
+    ap.add_argument("--outage-secs", type=float, default=12,
+                    help="db-outage, storage-outage: how long the database or the store is away at least")
+    ap.add_argument("--db-stop-cmd", help="db-outage: command that stops Postgres (default: cut connections)")
+    ap.add_argument("--db-start-cmd", help="db-outage: command that starts Postgres again")
     ap.add_argument("--devices", type=int, default=8)
     ap.add_argument("--sessions", type=int, default=3)
     ap.add_argument("--segments", type=int, default=5)
