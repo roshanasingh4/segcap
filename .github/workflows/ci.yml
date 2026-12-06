@@ -54,6 +54,10 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only runs on main save a cache; pull requests restore main's.
+          # This bounds the number of entries (one per lockfile on main).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # ffprobe is the independent judge of every segment the muxer writes.
       - name: Install ffmpeg (Linux)
         if: runner.os == 'Linux'
@@ -152,10 +156,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
-      # Caches ~/.cargo/bin too, so the two tools are built once.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The two tools, cached by their versions alone: a change to
+      # Cargo.lock does not rebuild them or add a cache entry.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          key: supply-chain-tools
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-audit
+          key: supply-chain-tools-${{ runner.os }}-cargo-deny-0.22.3-cargo-audit-0.23.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
@@ -187,6 +195,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: e2e
       - name: Install ffmpeg
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
@@ -276,6 +285,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: release
       - name: Install ffmpeg
         continue-on-error: true
@@ -388,6 +398,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: app/src-tauri
       - name: Build and test UI
         working-directory: app
@@ -423,6 +434,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: app/src-tauri
       - name: Build UI
         working-directory: app
