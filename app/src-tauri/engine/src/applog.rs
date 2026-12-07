@@ -157,6 +157,7 @@ pub const ALLOWED_FIELDS: &[&str] = &[
     "foreground_elevated",
     "fps",
     "frames",
+    "frames_looked_up",
     "freed",
     "from",
     "hardware",

@@ -267,9 +267,15 @@ impl<K: Copy + Eq + Hash> ReadAhead<K> {
 /// A frame's package lookup made ahead of time is used for the frame in
 /// front for this long after the packages were queried. The frame host
 /// shows a frame some tens of milliseconds before it brings it to the
-/// front (50 to 70 ms on a hosted runner); a frame that comes to the front
+/// front (30 to 95 ms on a hosted runner); a frame that comes to the front
 /// later than this is looked up afresh.
-pub const FRAME_ANSWER_FRESH: Duration = Duration::from_secs(2);
+///
+/// Kept short on purpose: the family's package list in the answer is as
+/// old as this at most, so an update of the application that finishes in
+/// between can be judged by the older package's executable until the
+/// application's own window is in the frame. Half a second is several
+/// times the delay measured and still a short window for that.
+pub const FRAME_ANSWER_FRESH: Duration = Duration::from_millis(500);
 
 /// Frames with an answer kept at most; older answers are dropped first.
 const FRAME_ANSWERS_KEPT: usize = 64;

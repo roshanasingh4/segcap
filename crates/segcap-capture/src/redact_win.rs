@@ -36,16 +36,17 @@
 //! The first such lookup in a process is the slow one: it loads the
 //! shell's property store and the package APIs and reads the manifest
 //! from the disk. So a third thread (`segcap-read-ahead`) does that before
-//! a frame is in front: once at the start, and for every frame the frame
-//! host creates or shows (`EVENT_OBJECT_CREATE`, `EVENT_OBJECT_SHOW`) as
-//! soon as it has its AppUserModelID; between frames it reads the manifests
-//! of all the main packages registered for this user (as the package
-//! manager lists them), one at a time at
-//! background priority, so that even a frame that is shown and brought to
-//! the front at the same moment finds its manifest in memory. It fills the
-//! manifests the identify
-//! thread reads from, and keeps what the lookup named for that frame and
-//! that AppUserModelID for two seconds ([`crate::store_app`]). The frame
+//! a frame is in front: once at the start (for the frames that are shown
+//! then), and for every frame the frame host creates or shows
+//! (`EVENT_OBJECT_CREATE`, `EVENT_OBJECT_SHOW`) as soon as it has its
+//! AppUserModelID. Meanwhile it reads the manifests of all the main
+//! packages registered for this user (as the package manager lists them),
+//! one per pass of its loop, also while a frame waits for its id; only
+//! the file read itself is made at background priority. So even a frame
+//! that is shown and brought to the front at the same moment finds its
+//! manifest in memory. It fills the manifests the identify thread reads
+//! from, and keeps what the lookup named for that frame and
+//! that AppUserModelID for half a second ([`crate::store_app`]). The frame
 //! host shows a frame some tens of milliseconds before it is in front, and
 //! a lookup made then does not wait for the package service while that
 //! is busy starting the application. The identify thread reads the
@@ -369,8 +370,8 @@ fn registered_packages() -> Vec<String> {
 
 /// Read the manifest of the package `full_name` ahead of time into the
 /// manifests the lookups use, unless it was read already. True when it
-/// was read now. The thread reads it at background priority (for the CPU
-/// and the disk): nothing waits for it.
+/// was read now. The file is read at background priority (for the CPU and
+/// the disk): nothing waits for it. Finding the package's folder is not.
 fn read_package_ahead(full_name: &str) -> Option<bool> {
     if manifests().package_known(full_name) {
         return Some(false);
@@ -1383,9 +1384,12 @@ pub fn run_focus_probe(shared: Arc<RedactionShared>, kicked: Receiver<()>, stop:
             .ok()
     };
     run_focus_queries(&shared, kicked, &stop);
-    // Both check the stop flag at least every `IDENTIFY_IDLE`, unless a
-    // file system query holds them up (a network drive): then they are
-    // left to end by themselves.
+    // The identify thread checks the stop flag at least every
+    // `IDENTIFY_IDLE`. The read-ahead thread checks it after its warm-up,
+    // after listing the packages and before every frame lookup and
+    // package read, which each take milliseconds. Either can be held up
+    // by a file system query (a network drive) or the package service:
+    // then it is left to end by itself.
     let deadline = Instant::now() + Duration::from_millis(500);
     for h in [identify, read_ahead].into_iter().flatten() {
         while !h.is_finished() && Instant::now() < deadline {
@@ -1409,7 +1413,8 @@ fn is_app_frame_window(hwnd: HWND) -> bool {
     String::from_utf16_lossy(&class[..n]) == APP_FRAME_CLASS
 }
 
-/// The frames of Store applications that exist now.
+/// The frames of Store applications that exist now, shown or hidden (the
+/// frame host keeps hidden frames to use again).
 fn app_frames() -> Vec<HWND> {
     let class = wide(APP_FRAME_CLASS);
     let mut frames = Vec::new();
@@ -1467,7 +1472,7 @@ unsafe extern "system" fn frame_event_proc(
 /// times while the system was starting that application) every time.
 ///
 /// At the start: the property store and the package query are used once,
-/// and the packages of the frames that exist are read. Then every frame
+/// and the packages of the frames that are shown are read. Then every frame
 /// the frame host creates or shows is read as soon as it has its
 /// AppUserModelID, which is usually before it is in front. What is read
 /// goes into the same [`ManifestCache`] the identify thread uses, and what
@@ -1485,51 +1490,75 @@ fn run_read_ahead(stop: Arc<AtomicBool>) {
     let _ = family_packages("segcap.warmup_0000000000000");
     let packages_us = queried.elapsed().as_micros() as u64;
     let mut ahead = ReadAhead::new();
-    let frames = app_frames();
+    // Only the frames that are shown: the frame host keeps hidden frames,
+    // which have no AppUserModelID, to use again. Each would be looked at
+    // for `READ_AHEAD_WAIT` for nothing; a hidden frame that is shown
+    // later is looked up then.
+    let frames: Vec<HWND> = app_frames()
+        .into_iter()
+        // SAFETY: a plain query; a stale handle is not visible.
+        .filter(|&f| unsafe { IsWindowVisible(f) }.as_bool())
+        .collect();
     for &frame in &frames {
         ahead.shown(frame.0 as isize, Instant::now());
     }
-    let seen = look_at_frames(&mut ahead);
+    let seen = look_at_frames(&mut ahead, &stop);
     tracing::debug!(
         app_id_us,
         packages_us,
         frames = frames.len(),
-        read_ahead = seen.frames,
+        frames_looked_up = seen.frames,
         named = seen.named,
         manifests_read = seen.manifests_read,
         took_us = started.elapsed().as_micros() as u64,
         "Store application lookup warmed up"
     );
-    // SAFETY: out-of-context: the callback runs on this thread, while it
-    // pumps messages below; unhooked before the thread ends.
-    let hook = unsafe {
-        SetWinEventHook(
-            EVENT_OBJECT_CREATE,
-            EVENT_OBJECT_SHOW,
-            None,
-            Some(frame_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
-    };
-    if hook.is_invalid() {
-        tracing::debug!("SetWinEventHook(EVENT_OBJECT_CREATE..SHOW) failed; a Store application's frame is looked up when it comes to the front");
+    if stop.load(Relaxed) {
+        return;
     }
+    // One hook per event: a range from EVENT_OBJECT_CREATE to
+    // EVENT_OBJECT_SHOW would also bring EVENT_OBJECT_DESTROY, for every
+    // window of every process.
+    let hooks = [EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW].map(|event| {
+        // SAFETY: out-of-context: the callback runs on this thread, while
+        // it pumps messages below; unhooked before the thread ends.
+        let hook = unsafe {
+            SetWinEventHook(
+                event,
+                event,
+                None,
+                Some(frame_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if hook.is_invalid() {
+            tracing::debug!(event, "SetWinEventHook failed; a Store application's frame may be looked up only when it comes to the front");
+        }
+        hook
+    });
     // Then the manifests of every package registered for this user, one
     // at a time between frames, so that a Store application started later
     // in the recording is named from memory even when its frame comes to
     // the front at the same moment it is shown.
     let read_started = Instant::now();
-    let mut to_read = registered_packages();
+    let mut to_read = if stop.load(Relaxed) {
+        Vec::new()
+    } else {
+        registered_packages()
+    };
     let listed = to_read.len();
     let (mut read, mut failures) = (0u32, 0u32);
     let mut msg = MSG::default();
     while !stop.load(Relaxed) {
-        let wait = if ahead.is_waiting() {
-            IDENTIFY_RETRY
-        } else if !to_read.is_empty() {
+        // Packages left to read: no wait (frames waiting for their id are
+        // looked at between the reads). Otherwise frames waiting: looked
+        // at again soon.
+        let wait = if !to_read.is_empty() {
             Duration::ZERO
+        } else if ahead.is_waiting() {
+            IDENTIFY_RETRY
         } else {
             IDENTIFY_IDLE
         };
@@ -1546,7 +1575,7 @@ fn run_read_ahead(stop: Arc<AtomicBool>) {
             ahead.shown(frame, now);
         }
         if ahead.is_waiting() {
-            let seen = look_at_frames(&mut ahead);
+            let seen = look_at_frames(&mut ahead, &stop);
             if seen.frames > 0 {
                 tracing::debug!(
                     frames = seen.frames,
@@ -1558,7 +1587,16 @@ fn run_read_ahead(stop: Arc<AtomicBool>) {
                     "a Store application's package read ahead"
                 );
             }
-        } else if let Some(name) = to_read.pop() {
+        }
+        // One package per pass, also while frames wait for their id: a
+        // frame that never gets one (created but not shown) would
+        // otherwise hold the reads up for `READ_AHEAD_WAIT`. A read takes
+        // about half a millisecond with a warm disk, and the frames are
+        // looked at first in every pass.
+        if stop.load(Relaxed) {
+            break;
+        }
+        if let Some(name) = to_read.pop() {
             match read_package_ahead(&name) {
                 Some(true) => read += 1,
                 Some(false) => {}
@@ -1575,9 +1613,11 @@ fn run_read_ahead(stop: Arc<AtomicBool>) {
             }
         }
     }
-    if !hook.is_invalid() {
-        // SAFETY: installed above on this thread, removed once.
-        let _ = unsafe { UnhookWinEvent(hook) };
+    for hook in hooks {
+        if !hook.is_invalid() {
+            // SAFETY: installed above on this thread, removed once.
+            let _ = unsafe { UnhookWinEvent(hook) };
+        }
     }
 }
 
@@ -1598,11 +1638,14 @@ struct FramesSeen {
 }
 
 /// Look at the frames that are waiting: look up the package of each one
-/// that has its AppUserModelID now.
-fn look_at_frames(ahead: &mut ReadAhead<isize>) -> FramesSeen {
+/// that has its AppUserModelID now, until `stop` is set.
+fn look_at_frames(ahead: &mut ReadAhead<isize>, stop: &AtomicBool) -> FramesSeen {
     let started = Instant::now();
     let mut seen = FramesSeen::default();
     for frame in ahead.due() {
+        if stop.load(Relaxed) {
+            break;
+        }
         let id = window_app_id(HWND(frame as *mut _));
         if !ahead.looked(frame, id.as_deref(), Instant::now()) {
             // No id yet: looked at again.
@@ -1778,6 +1821,8 @@ fn run_focus_queries(shared: &Arc<RedactionShared>, kicked: Receiver<()>, stop: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
     #[test]
     fn the_shell_window_is_not_a_store_frame() {
@@ -1805,38 +1850,81 @@ mod tests {
             .into_iter()
             .filter(|n| package_path(n).is_some())
             .collect();
-        if candidates.is_empty() {
-            // A system without packages for this user: nothing to read.
-            return;
-        }
+        assert!(
+            !candidates.is_empty(),
+            "the package manager lists no package with a folder for this user; \
+             every Windows user has the system's own applications registered"
+        );
+        // A package this process has not read yet (another test may have
+        // read some of them already), read now.
         let read = candidates
             .iter()
-            .find(|n| read_package_ahead(n).is_some())
-            .expect("the manifest of a registered package can be read");
+            .find(|n| read_package_ahead(n) == Some(true))
+            .expect("the manifest of a registered package that was not read yet can be read");
         assert!(manifests().package_known(read));
         assert_eq!(read_package_ahead(read), Some(false), "read once");
+    }
+
+    /// The frames of Store applications that have an AppUserModelID now.
+    fn frames_with_an_id() -> Vec<(HWND, String)> {
+        app_frames()
+            .into_iter()
+            .filter_map(|f| Some((f, window_app_id(f)?)))
+            .collect()
+    }
+
+    /// Frames this test opened, closed when it ends, also when it fails.
+    struct Opened(Vec<HWND>);
+
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            for &frame in &self.0 {
+                // SAFETY: asks the frame to close; a stale handle fails.
+                let _ = unsafe { PostMessageW(Some(frame), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+        }
     }
 
     #[test]
     fn a_frame_read_ahead_is_named_the_same_way_when_it_is_in_front() {
         let _com = ComGuard::mta();
+        // A Store application's frame to look at: one that is there, or
+        // Settings, which every Windows desktop has, started for this.
+        let mut opened = Opened(Vec::new());
+        let mut frames = frames_with_an_id();
+        if frames.is_empty() {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg("ms-settings:")
+                .spawn();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while frames.is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+                frames = frames_with_an_id();
+            }
+            opened.0 = frames.iter().map(|(f, _)| *f).collect();
+        }
+        assert!(
+            !frames.is_empty(),
+            "no Store application frame with an AppUserModelID within 30 s of \
+             starting Settings: this test needs a desktop session that can run it"
+        );
         let mut ahead = ReadAhead::new();
-        let frames = app_frames();
-        for &frame in &frames {
+        for (frame, _) in &frames {
             ahead.shown(frame.0 as isize, Instant::now());
         }
-        let seen = look_at_frames(&mut ahead);
-        assert!(seen.frames as usize <= frames.len());
-        for frame in frames {
-            let Some(id) = window_app_id(frame) else {
-                continue;
-            };
+        let seen = look_at_frames(&mut ahead, &AtomicBool::new(false));
+        assert!(seen.frames >= 1, "a frame with an id is looked up");
+        assert!(seen.named >= 1, "and named: {} frames", frames.len());
+        let mut named = 0;
+        for (frame, id) in &frames {
             // What a window waits for comes from memory now, and is the
             // same answer.
-            let ahead = packaged_executable(&id, ManifestUse::ReadAhead);
-            let decided = packaged_executable(&id, ManifestUse::Decide);
-            assert_eq!(decided.manifest.exe, ahead.manifest.exe);
-            assert_eq!(decided.manifest.read, 0);
+            let ahead = packaged_executable(id, ManifestUse::ReadAhead);
+            let decided = packaged_executable(id, ManifestUse::Decide);
+            assert_eq!(decided.manifest.exe, ahead.manifest.exe, "{frame:?}");
+            assert_eq!(decided.manifest.read, 0, "{frame:?}");
+            named += usize::from(decided.manifest.exe.is_some());
         }
+        assert!(named >= 1, "a frame is named from its package");
     }
 }

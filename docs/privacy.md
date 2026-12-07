@@ -355,10 +355,10 @@ These are real. Read them before relying on the feature.
   user's packages are read when the recording starts), so that the
   answer is ready when the frame comes to the front. The answer is used
   only for the same frame with the same AppUserModelID, read again when
-  the frame is in front, and only for two seconds; otherwise the frame
+  the frame is in front, and only for half a second; otherwise the frame
   is looked up then, as before. So the list of the family's packages
-  that names a frame may be up to two seconds old: an update of the
-  application that finishes in those two seconds can have the frame
+  that names a frame may be up to half a second old: an update of the
+  application that finishes in that half second can have the frame
   judged by the older package's executable until the application's own
   window is in the frame, and then its process decides. Otherwise the
   decision is the same as without the read-ahead, and it still errs
