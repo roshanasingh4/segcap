@@ -408,7 +408,10 @@ function Assert-Log([string]$label, [string[]]$sessionIds, [string[]]$alsoLines)
 # front: a focus_change to segcap-app after one to something else. The
 # app's other windows count as well (the hidden window that owns the
 # tray menu is in front while the menu is used), and an opening while
-# another window of the app is in front is not counted. Its stall is the
+# another window of the app is in front is not counted. The session's
+# first focus_change is not an opening: it says what was in front when
+# the recording started, whose own start-up gaps are not the window's.
+# Its stall is the
 # largest video_gap that overlaps the time from 3 s before that (the
 # window is created before it is shown) to 5 s after it (the page loads
 # after it is shown). The largest gap anywhere else in the session is the
@@ -420,11 +423,11 @@ function Window-Open-Gaps([string]$sessionId) {
             [pscustomobject]@{ from = $_.start_hns / 1e4; to = ($_.start_hns + $_.duration_hns) / 1e4; ms = $_.duration_hns / 1e4 }
         })
     $opens = New-Object System.Collections.Generic.List[double]
-    $wasOurs = $false
+    $wasOurs = $null
     foreach ($e in $events) {
         if ($e.type -ne "focus_change") { continue }
         $ours = "$($e.app)" -like "segcap-app*"
-        if ($ours -and -not $wasOurs) { $opens.Add($e.t_hns / 1e4) }
+        if ($ours -and $wasOurs -eq $false) { $opens.Add($e.t_hns / 1e4) }
         $wasOurs = $ours
     }
     $near = New-Object System.Collections.Generic.HashSet[int]
