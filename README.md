@@ -25,9 +25,10 @@ recovery and the recorder engine are tested in CI on Linux and Windows;
 the dashboard and recorder UI unit tests run on Linux. The end-to-end and chaos scenarios run on Linux for
 every change and nightly on Windows with the real recorder; native
 capture also runs on a hosted Windows runner with the software encoder
-for every change. Still needing a real Windows machine: recording overhead
-with a hardware encoder (see "Measurements") and the tray app
-behaviours listed in
+for every change. The installed app was also run on a Windows 11 laptop
+(see "Checked on a Windows PC"). Not measured or not run yet: recording
+overhead with a hardware encoder (see "Measurements") and the rest of
+the tray app behaviours listed in
 [app/README.md, "To verify on Windows"](app/README.md#to-verify-on-windows).
 
 ## Interface
@@ -281,16 +282,17 @@ and [`dashboard/README.md`](dashboard/README.md).
 ## Measurements
 
 Only numbers that were measured are here. Recording overhead can only be
-measured on Windows, on the kind of machine the recorder is for; until
-such a run is recorded those rows say so. How to take them:
-[`docs/benchmark.md`](docs/benchmark.md).
+measured on Windows, on the kind of machine the recorder is for. No run
+with a hardware encoder has been recorded, so those rows say "not
+measured"; the CI runner row is the only overhead measurement. How to
+take the others: [`docs/benchmark.md`](docs/benchmark.md).
 
 Recorder overhead (`segcap-bench`):
 
 | Configuration | Recorder CPU | Recorder memory | Video encode engine | Frame rate held | Encode latency p95 |
 | --- | --- | --- | --- | --- | --- |
-| 4K60, hardware encoder (NVENC), during real editing | pending (Windows run) | pending (Windows run) | pending (Windows run) | pending (Windows run) | pending (Windows run) |
-| 4K60, hardware encoder, synthetic UI load | pending (Windows run) | pending (Windows run) | pending (Windows run) | pending (Windows run) | pending (Windows run) |
+| 4K60, hardware encoder (NVENC), during real editing | not measured | not measured | not measured | not measured | not measured |
+| 4K60, hardware encoder, synthetic UI load | not measured | not measured | not measured | not measured | not measured |
 | 1024x768 at 30 fps, software encoder (CI runner, no GPU) | 13.8 % mean (+13.8 % over baseline), 18.7 % p95, of 4 logical processors | +75 MB working set (95 MB recording, 20 MB baseline) | not available | 29.95 of 30 fps | 5.8 ms |
 
 The CI runner row is from the `capture-windows` job's overhead
@@ -320,6 +322,39 @@ both servers, Postgres and the load generator shared four CPUs. The
 server's API answers stayed fast; the time to verified grew with the
 queue, because verification reads and checks every byte (2 workers per
 instance here).
+
+## Checked on a Windows PC
+
+The installed app was run by hand on one laptop: Windows 11 (build
+26200), an Intel Core i7-13620H with 16 logical processors, the
+integrated Intel GPU driving a 1080p 144 Hz panel, recording 1080p at
+60 fps with the Intel hardware encoder. These were builds of `main`
+from before the fixes listed below. What passed:
+
+- Building, the test suites and the NSIS installer; installing a newer
+  build over an older one, with the settings kept.
+- Recording with system audio; the segcap window is left out of the
+  video.
+- Closing and reopening the window while recording, and launching
+  segcap a second time while it runs.
+- A blocked program (Calculator) is blacked out while it is in front.
+- A Windows restart while recording: every segment (15 of 15) was
+  sealed, segcap started by itself after sign-in and resumed recording.
+- Standby while recording: every segment (220 of 220) was sealed with
+  the reason "suspend", and a new session started about two seconds
+  after waking, linked to the one before.
+
+What it found, each fixed since with a test: the restart was recorded
+as a stop by the user; the session after a restart was not linked to
+the one before; short holes in the video timeline (0.03 to 0.1 s) were
+not declared; and the "Record without a server" choice was not kept, so
+a reinstall asked again. Still open: opening the segcap window can stall
+capture for about 2.3 s.
+
+Not run on that laptop: the overhead benchmark, a 4K display, the
+NVIDIA encoder (its GPU drives no display there), and a full shutdown.
+Switching between windows and Store apps is checked by the
+`capture-windows` CI job instead.
 
 ## Scale
 
@@ -355,9 +390,11 @@ instance here).
   Foundation, WASAPI). Other platforms run the server, the dashboard and
   `segcap-sim`, which feeds the same segmenter, journal and recovery from
   a file.
-- **Recording overhead is not measured yet** on a machine with a
+- **Recording overhead is not measured** on a machine with a
   hardware encoder (see "Measurements"). The CI benchmark runs on a
   hosted runner without a GPU and never gates.
+- **Opening the segcap window can stall capture for about 2.3 s** (seen
+  on a laptop; see "Checked on a Windows PC").
 - **Redaction has limits.** A blocked program is hidden only while it
   is the foreground window (the recorder does not mask single windows),
   the audio track is the system mix and cannot leave out one program,

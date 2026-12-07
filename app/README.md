@@ -884,7 +884,12 @@ records loopback only, so there is no microphone to check.
 
 The tests run on any platform with a fake recorder and without the
 window toolkit. What they cannot show, and what has not been run on a
-Windows build for this change:
+Windows build for this change, is listed below. Some of it has since
+been run by hand on one Windows 11 laptop: the window left out of the
+recording, resuming after a Windows restart (with every segment
+sealed), and installing a newer build over an older one. Standby was
+run as well. What passed and what it found is in the top-level
+[README, "Checked on a Windows PC"](../README.md#checked-on-a-windows-pc).
 
 - **A click in a tray menu that was opened before the menu changed.**
   Open the tray menu while recording and leave it open, stop the
@@ -962,8 +967,9 @@ Windows build for this change:
   installer over the existing install. Expected each time: the new
   version opens on the recorder, not on the enrollment page, and
   `%APPDATA%\segcap\settings.json` still has `"local_only": true`.
-  Not run on Windows yet; the engine and UI tests cover the stored
-  choice and the page it leads to.
+  Run by hand once, with builds from before the fix: a reinstall asked
+  again. The fixed build has not been run on Windows yet; the engine and
+  UI tests cover the stored choice and the page it leads to.
 - **Proxies.** With a manual proxy in Windows settings, with a setup
   script, with WPAD, and with `HTTPS_PROXY` set: enrolling and uploading
   work, and requests to object storage take the proxy the script gives
