@@ -484,9 +484,9 @@ On the runner, before and after this change:
 | Surface | Before | After |
 | --- | --- | --- |
 | Settings, first start | 1,466 ms black | no blackout (named from its package in 20 to 118 ms; once 445 ms, 266 ms black) |
-| Settings, first start, read ahead | (as above) | no blackout (named in 0.2 to 10 ms when in front, from the lookup made when the frame was shown; every manifest read when the recording started, about 40 in 18 ms) |
-| Settings, second start | 400 ms black | no blackout (named in 1 to 20 ms; read ahead: 0.2 to 10 ms) |
-| Notification centre | 300 ms black | no blackout (no foreground window for about 220 to 245 ms, the windows on the screen judged in 0.3 to 0.4 ms) |
+| Settings, first start, read ahead | (as above) | no blackout (named in 0.1 to 10 ms when in front, from the lookup made when the frame was shown; every manifest read when the recording started, about 40 in 11 to 30 ms, also with a hidden frame there) |
+| Settings, second start | 400 ms black | no blackout (named in 1 to 20 ms; read ahead: 0.1 to 10 ms) |
+| Notification centre | 300 ms black | no blackout (no foreground window for about 215 to 480 ms, the windows on the screen judged in 0.3 to 0.5 ms) |
 | Every other program and surface | no blackout | no blackout |
 | Settings with `SystemSettings.exe` blocked | (not checked) | black from the first frame it was in front: 0 of about 720 frames show Settings (in the control, without the rule, about 75 of 565 do) |
 
