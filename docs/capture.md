@@ -204,8 +204,8 @@ time: the thread did not get to run, the time went between the calls or
 to a rebuild of the graphics device (which is not one of the timed
 calls), or several calls shared it.
 That line does not replace the declaration; it is what makes a
-`capture_stalled` hole seen on one machine traceable to a call. In the files a hole
-appears like this:
+`capture_stalled` hole seen on one machine traceable to a call. In the
+files a hole appears like this:
 
 - up to 2 seconds without a frame: the last frame before the hole is
   shown for that long. Nothing else changes;
@@ -411,8 +411,8 @@ front:
   the property store and the package query once when the recording
   starts, looks up the frames that are shown (`IsWindowVisible`; a frame
   the frame host keeps hidden is looked up if it is shown later), and
-  then looks up every frame that the frame host creates or shows (`EVENT_OBJECT_CREATE`,
-  `EVENT_OBJECT_SHOW`) as soon as it has its id. The frame is shown some
+  then looks up every frame that the frame host creates or shows
+  (`EVENT_OBJECT_CREATE`, `EVENT_OBJECT_SHOW`) as soon as it has its id. The frame is shown some
   tens of milliseconds before it is in front (25 to 95 ms on the
   runner), and the lookup made then is not held up by the application's
   start. Meanwhile it reads the manifests of every main package
@@ -503,7 +503,7 @@ On the runner, before and after this change:
 | Settings, first start | 1,466 ms black | no blackout (named from its package in 20 to 118 ms; once 445 ms, 266 ms black) |
 | Settings, first start, read ahead | (as above) | no blackout (named in 0.1 to 10 ms when in front, from the lookup made when the frame was shown; every manifest read when the recording started, about 40 in 11 to 30 ms, also with a frame without an id there) |
 | Settings, second start | 400 ms black | no blackout (named in 1 to 20 ms; read ahead: 0.1 to 10 ms) |
-| Notification centre | 300 ms black | no blackout (no foreground window for about 215 to 500 ms, the windows on the screen judged in 0.3 to 0.5 ms) |
+| Notification centre | 300 ms black | no blackout (no foreground window for about 185 to 500 ms, the windows on the screen judged in 0.2 to 0.5 ms) |
 | Every other program and surface | no blackout | no blackout |
 | Settings with `SystemSettings.exe` blocked | (not checked) | black from the first frame it was in front: 0 of about 720 frames show Settings (in the control, without the rule, about 75 of 565 do) |
 
