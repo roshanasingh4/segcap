@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>segcap demo stage</title>
+<!--
+  The frame the demo video is recorded in: title and end cards, captions,
+  and an iframe that shows the real recorder UI or dashboard. Served by
+  record-demo.mjs from the repository root. Styles use design/tokens.css
+  and follow docs/design.md: rack ground, panel tones instead of cards,
+  condensed silkscreen labels, one wide title per screen, amber edge for
+  the "simulated" note (the recorder's sim-bar).
+-->
+<link rel="stylesheet" href="/app/node_modules/@fontsource-variable/archivo/wdth.css">
+<link rel="stylesheet" href="/app/node_modules/@fontsource-variable/martian-mono/wdth.css">
+<link rel="stylesheet" href="/design/tokens.css">
+<style>
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    width: 1280px; height: 800px; overflow: hidden; position: relative;
+    background: var(--rack); color: var(--ink);
+    font-family: var(--font-ui); font-size: var(--step-m); line-height: 1.45;
+  }
+  .lbl {
+    font-size: var(--step-s); font-stretch: var(--label-stretch);
+    font-weight: var(--label-weight); color: var(--ink-muted);
+  }
+  .demo-note {
+    margin: 0; padding: 7px var(--space-4) 7px calc(var(--space-4) - 3px);
+    background: var(--panel-sunk); border-left: 3px solid var(--amber);
+    font-size: var(--step-s); font-weight: 560; max-width: 72ch;
+  }
+
+  /* Cards: title and end. */
+  .card {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    justify-content: center; padding: 0 128px; gap: var(--space-5);
+  }
+  .card .brand { display: flex; align-items: center; gap: var(--space-4); }
+  .card .mark { width: 64px; height: 64px; }
+  .card h1 {
+    margin: 0; font-size: 64px; line-height: 1; letter-spacing: -0.01em;
+    font-stretch: var(--title-stretch); font-weight: var(--title-weight);
+  }
+  .card .lede { margin: 0; font-size: var(--step-xl); line-height: 1.35; max-width: 46ch; }
+  .card .demo-note { font-size: var(--step-m); padding: 10px 16px 10px 13px; max-width: 64ch; }
+  .card .repo { font-family: var(--font-tc); font-size: var(--step-xl); font-stretch: 87%; }
+  .card .body { margin: 0; font-size: var(--step-l); max-width: 60ch; }
+  .card .body code { font-family: var(--font-tc); font-size: 0.9em; font-stretch: 87%; }
+
+  /* Scenes: the real UI in an iframe plus a caption. */
+  .scene { position: absolute; inset: 0; }
+  iframe { position: absolute; border: 0; background: var(--rack); }
+  /* Recorder: its real 420 x 640 window size, caption column beside it. */
+  .window iframe {
+    left: 128px; top: 64px; width: 420px; height: 640px;
+    outline: 1px solid var(--rule-strong);
+    box-shadow: 0 10px 32px rgb(27 33 41 / 0.16);
+  }
+  .window .side {
+    position: absolute; left: 640px; top: 64px; width: 520px; height: 640px;
+    display: flex; flex-direction: column; justify-content: center; gap: var(--space-3);
+  }
+  .window .size { position: absolute; left: 128px; top: 712px; }
+  /* Dashboard: full width, caption band under it. */
+  .full iframe { left: 0; top: 0; width: 1280px; height: 696px; }
+  .full .band {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 104px; box-sizing: border-box;
+    background: var(--panel); border-top: 1px solid var(--rule);
+    display: grid; grid-template-columns: 1fr auto; align-items: center;
+    gap: var(--space-6); padding: 0 var(--space-6);
+  }
+  .full .band .text { display: flex; flex-direction: column; gap: 2px; }
+  .full .band .demo-note { align-self: center; }
+  .cap-title {
+    margin: 0; font-size: var(--step-2xl); line-height: 1.15;
+    font-stretch: var(--title-stretch); font-weight: var(--title-weight);
+  }
+  .full .cap-title { font-size: var(--step-xl); }
+  .cap-body { margin: 0; font-size: var(--step-l); max-width: 46ch; }
+  .full .cap-body { font-size: var(--step-m); max-width: 92ch; }
+  .window .demo-note { margin-top: var(--space-4); align-self: flex-start; }
+
+  /* Pointer: a demo aid, not part of either UI. */
+  #pointer {
+    position: absolute; left: 0; top: 0; width: 22px; height: 22px; margin: -11px 0 0 -11px;
+    border-radius: var(--r-lamp); border: 2px solid var(--ink); background: rgb(255 255 255 / 0.35);
+    box-shadow: 0 0 0 2px rgb(255 255 255 / 0.7);
+    transition: transform 0.6s cubic-bezier(.3,.7,.3,1), opacity 0.3s; opacity: 0; pointer-events: none; z-index: 10;
+  }
+  #pointer.press { background: var(--cobalt-soft); border-color: var(--cobalt); }
+
+  #fade { position: absolute; inset: 0; background: var(--rack); opacity: 0; pointer-events: none; transition: opacity 0.3s; z-index: 20; }
+  #fade.on { opacity: 1; }
+</style>
+</head>
+<body>
+  <section id="title" class="card" hidden>
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#1b2129"/><rect x="9" y="26" width="10" height="20" fill="#7fa2f7"/><rect x="21" y="26" width="10" height="20" fill="#7fa2f7"/><path d="M33 26h10v20H33z" fill="none" stroke="#7fa2f7" stroke-width="2" stroke-dasharray="3 3" opacity=".7"/><rect x="45" y="26" width="10" height="20" fill="#7fa2f7"/><circle cx="50" cy="15" r="5" fill="#ff5a4e"/></svg>
+      <h1>segcap</h1>
+    </div>
+    <p class="lede">A Windows screen recorder that films in segments of about 4 seconds by default, keeps a crash-safe journal and resumes interrupted uploads.</p>
+    <p class="demo-note">Demo on simulated data. This video shows the recorder window and the web dashboard running in a browser on their built-in sample data. It is not a recording of a real Windows session.</p>
+  </section>
+
+  <section id="card" class="card" hidden>
+    <span class="lbl" id="card-label"></span>
+    <h1 id="card-title" style="font-size: var(--step-3xl)"></h1>
+    <p class="body" id="card-body"></p>
+  </section>
+
+  <section id="end" class="card" hidden>
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#1b2129"/><rect x="9" y="26" width="10" height="20" fill="#7fa2f7"/><rect x="21" y="26" width="10" height="20" fill="#7fa2f7"/><path d="M33 26h10v20H33z" fill="none" stroke="#7fa2f7" stroke-width="2" stroke-dasharray="3 3" opacity=".7"/><rect x="45" y="26" width="10" height="20" fill="#7fa2f7"/><circle cx="50" cy="15" r="5" fill="#ff5a4e"/></svg>
+      <h1>segcap</h1>
+    </div>
+    <p class="repo">github.com/roshanasingh4/segcap</p>
+    <p class="demo-note">Shown: the recorder UI and dashboard in a browser on simulated data.</p>
+  </section>
+
+  <section id="window" class="scene window" hidden>
+    <iframe id="win-frame" title="Recorder window"></iframe>
+    <span class="lbl size">Recorder window, 420 x 640, browser preview</span>
+    <div class="side">
+      <span class="lbl" id="win-label"></span>
+      <h2 class="cap-title" id="win-title"></h2>
+      <p class="cap-body" id="win-body"></p>
+      <p class="demo-note">Simulated data in a browser, not a real Windows session.</p>
+    </div>
+  </section>
+
+  <section id="full" class="scene full" hidden>
+    <iframe id="full-frame" title="Dashboard"></iframe>
+    <div class="band">
+      <div class="text">
+        <h2 class="cap-title" id="full-title"></h2>
+        <p class="cap-body" id="full-body"></p>
+      </div>
+      <p class="demo-note">Sample data in a browser</p>
+    </div>
+  </section>
+
+  <div id="pointer"></div>
+  <div id="fade"></div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const scenes = ["title", "card", "end", "window", "full"];
+  window.stage = {
+    show(id, text = {}) {
+      for (const s of scenes) $(s).hidden = s !== id;
+      for (const [k, v] of Object.entries(text)) $(`${id === "window" ? "win" : id}-${k}`).textContent = v;
+      this.pointer(false);
+    },
+    caption(id, text) {
+      for (const [k, v] of Object.entries(text)) $(`${id === "window" ? "win" : id}-${k}`).textContent = v;
+    },
+    load(frameId, url) {
+      return new Promise((resolve) => {
+        const f = $(frameId);
+        f.addEventListener("load", () => resolve(), { once: true });
+        f.src = url;
+      });
+    },
+    fade(on) { $("fade").classList.toggle("on", on); },
+    pointer(on, x, y, press) {
+      const p = $("pointer");
+      p.style.opacity = on ? "1" : "0";
+      if (x !== undefined) p.style.transform = `translate(${x}px, ${y}px)`;
+      p.classList.toggle("press", Boolean(press));
+    },
+  };
+</script>
+</body>
+</html>

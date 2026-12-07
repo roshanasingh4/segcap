@@ -7,7 +7,8 @@ fit 4096x2304 and the H.264 level 5.2 rate (3840x2160 at 60 fps fits),
 at 30 fps by default in the tray app (15, 24, 30 or 60 can be chosen;
 with only a software encoder it limits itself to 1080p30), encodes
 H.264 and AAC, and cuts
-the stream into fragmented MP4 segments of about 4 seconds. A SQLite
+the stream into fragmented MP4 segments of about 4 seconds by default
+(the length is a setting). A SQLite
 journal records every segment's state, so after a crash or power loss
 the unsealed tail is salvaged to its last whole fragment or marked lost,
 never dropped silently. The uploader sends each segment straight to
@@ -32,6 +33,14 @@ the tray app behaviours listed in
 [app/README.md, "To verify on Windows"](app/README.md#to-verify-on-windows).
 
 ## Interface
+
+[![Demo: the recorder window and the dashboard on simulated data](docs/media/segcap-demo.gif)](docs/media/segcap-demo.mp4)
+
+A demo on simulated data: the recorder window and the dashboard running
+in a browser on their built-in sample data, not a recording of a real
+Windows session. The loop above is a highlight; the full walkthrough
+(79 s) is [docs/media/segcap-demo.mp4](docs/media/segcap-demo.mp4), and
+[docs/media/README.md](docs/media/README.md) says how to record it again.
 
 The web dashboard (`dashboard/`) shows every session at true time scale:
 one cell per segment, lost time as a hatched gap, crash recovery marked in
