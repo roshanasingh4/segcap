@@ -404,7 +404,9 @@ function Assert-Log([string]$label, [string[]]$sessionIds, [string[]]$alsoLines)
 # integrated GPU opening it was seen to stall the capture for about 2.3 s
 # every time. An opening is where the recording's own events show the
 # app's window coming to the front: a focus_change to segcap-app after one
-# to something else. Its stall is the largest video_gap that overlaps the
+# to something else. The app's other windows count as well (the hidden
+# window that owns the tray menu is in front while the menu is used), so
+# there are a few more openings than windows opened, never fewer. Its stall is the largest video_gap that overlaps the
 # time from 3 s before that (the window is created before it is shown) to
 # 5 s after it (the page loads after it is shown). The largest gap
 # anywhere else in the session is the baseline.
@@ -557,9 +559,9 @@ try {
         Get-Content -LiteralPath $appLog | Where-Object { $_ -match "frame slot took long|video gap|blocked" } | Select-Object -Last 40
     }
     $script:openReport = New-Object System.Collections.Generic.List[string]
-    foreach ($o in $openGaps.opens) { $script:openReport.Add(("the window came to the front at {0:n0} ms: largest video_gap around it {1:n0} ms" -f $o.at_ms, $o.largest_ms)) }
+    foreach ($o in $openGaps.opens) { $script:openReport.Add(("a window of the app came to the front at {0:n0} ms: largest video_gap around it {1:n0} ms" -f $o.at_ms, $o.largest_ms)) }
     $script:openMax = ($openGaps.opens | Measure-Object -Property largest_ms -Maximum).Maximum
-    $script:openReport.Add(("largest video_gap around an opening of the window: {0:n0} ms over {1} opening(s); anywhere else in the session: {2:n0} ms (limit {3} ms)" -f $script:openMax, @($openGaps.opens).Count, $openGaps.baseline_ms, $MaxOpenGapMs))
+    $script:openReport.Add(("largest video_gap around a window of the app coming to the front: {0:n0} ms over {1} time(s); anywhere else in the session: {2:n0} ms (limit {3} ms)" -f $script:openMax, @($openGaps.opens).Count, $openGaps.baseline_ms, $MaxOpenGapMs))
     $script:openReport | ForEach-Object { "window open while recording: $_" }
     if (@($openGaps.opens).Count -lt 2) { throw "the recording shows the app's window coming to the front $(@($openGaps.opens).Count) time(s) while it recorded, expected at least two (Show segcap, a second launch, the tray icon's left click); the stall around an opening was not measured" }
     Covered ("opening the window while recording: the largest video_gap around an opening was measured ({0:n0} ms)" -f $script:openMax)

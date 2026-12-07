@@ -862,6 +862,15 @@ After every step it checks the journal, the segment files and
   window title other than `[withheld]`, not the name of the user the
   runner runs as and no other folder under `C:\Users`, and the data
   folder as `%LOCALAPPDATA%\segcap-data`.
+- Opening the window while recording does not hold the video up: the
+  largest `video_gap` in the recording from 3 s before to 5 s after
+  each time a window of the app came to the front (from the
+  recording's `focus_change` events) must be at most 250 ms. The
+  numbers, and the largest gap elsewhere in the session, are in the
+  job summary. On the hosted runner (no GPU, software encoder, debug
+  build) the largest was 33 ms over five openings, one frame slot at
+  30 fps: the stall seen on a laptop (below, "To verify on Windows")
+  does not happen there.
 
 The `capture-windows` job runs `scripts/ci-switch.ps1`, which records
 with the built-in list while ordinary programs, Settings (a Store
@@ -871,7 +880,12 @@ once without and twice with `SystemSettings.exe` on the list: the frame
 check must see Settings in the first, and with it on the list every
 decoded frame must be black or the screen as it was before Settings
 started. See "Identifying the window in front" in
-[docs/capture.md](../docs/capture.md).
+[docs/capture.md](../docs/capture.md). It then runs
+`scripts/ci-excluded-window.ps1`: `segcap-rec` records while a window
+with `WDA_EXCLUDEFROMCAPTURE` set before it is shown (as the app does)
+is opened four times, and a plain window as often; a `video_gap` of
+more than 250 ms around an excluded window's opening fails the job. On
+the hosted runner there was none at all.
 
 The `audio-windows` job (`scripts/ci-audio.ps1`) installs a virtual
 audio device (Scream) on the runner, which has none, and records with
@@ -931,6 +945,23 @@ run as well. What passed and what it found is in the top-level
   Duplication). On Windows 10 1909 or older the window is recorded and
   the app says so. Whether the excluded window leaves any trace (a
   shadow, a border) has not been looked at.
+- **Opening the window while recording stalls the video on one
+  laptop.** Seen on Windows 11 with an Intel UHD integrated GPU driving
+  the display, Windows Graphics Capture and the Intel Quick Sync
+  encoder at 1080p60: every opening of the window held the capture up
+  for about 2.3 s, declared as a `video_gap`. The window is created
+  hidden, excluded from capture and only then shown, and nothing the
+  capture loop does waits for the window, its webview or the engine's
+  commands. Neither CI check above sees it (no GPU, software encoder).
+  To find the call that blocks, open the window while recording on such
+  a machine and read `logs\segcap.log`: the line "the work on one frame
+  slot took long and held up the slots after it" names it in `what`
+  (`convert` or `encode`: the graphics driver or the encoder; `poll`:
+  Windows Graphics Capture; `redaction`: the look at the window in
+  front; `elsewhere`: the capture thread did not run) with `took_ms`.
+  Repeating it with Settings, Capture method "Desktop Duplication", and
+  then with Encoder "Software only" (each from the next session) tells
+  the capture path and the encoder apart.
 - **Start with Windows.** Switch the option on, sign out and in: segcap
   is in the tray with no window, and Task Manager's Startup tab lists
   it. Switch it off: the Run value is gone. With the option on, disable

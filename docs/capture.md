@@ -549,6 +549,14 @@ size is kept; only the frame rate is limited then.
   Those builds cannot leave a window out of a capture. The app says so
   while its window is open; closing the window to the tray keeps it out.
   The tray menu is recorded on every build while it is open.
+- **Opening the recorder window can stall the video on some machines.**
+  On one laptop (Intel UHD integrated GPU, Quick Sync encoder, 1080p60)
+  each opening of the app window held the capture up for about 2.3 s, a
+  declared `video_gap`. It does not happen on the CI runners, which
+  measure it (no GPU there), and the call that blocks is not known yet:
+  the log line about a slow frame slot ("Gaps in the video" above) names
+  it on a machine where it happens. See "To verify on Windows" in
+  [app/README.md](../app/README.md).
 - **Pen pressure and tilt are not captured.** Pen and touch input appear
   as the mouse events Windows synthesises from them.
 - **Windows 10 capture border and cursor.** Windows.Graphics.Capture
