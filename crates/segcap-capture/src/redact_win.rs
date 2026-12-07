@@ -1490,10 +1490,11 @@ fn run_read_ahead(stop: Arc<AtomicBool>) {
     let _ = family_packages("segcap.warmup_0000000000000");
     let packages_us = queried.elapsed().as_micros() as u64;
     let mut ahead = ReadAhead::new();
-    // Only the frames that are shown: the frame host keeps hidden frames,
-    // which have no AppUserModelID, to use again. Each would be looked at
-    // for `READ_AHEAD_WAIT` for nothing; a hidden frame that is shown
-    // later is looked up then.
+    // Only the frames that are shown: the frame host keeps hidden frames
+    // to use again, and one that is shown later is looked up then. A
+    // shown frame without an AppUserModelID (the frame host keeps such a
+    // frame visible, probably cloaked) is looked at for up to
+    // `READ_AHEAD_WAIT`; the package reads below go on meanwhile.
     let frames: Vec<HWND> = app_frames()
         .into_iter()
         // SAFETY: a plain query; a stale handle is not visible.
@@ -1578,7 +1579,7 @@ fn run_read_ahead(stop: Arc<AtomicBool>) {
             let seen = look_at_frames(&mut ahead, &stop);
             if seen.frames > 0 {
                 tracing::debug!(
-                    frames = seen.frames,
+                    frames_looked_up = seen.frames,
                     named = seen.named,
                     manifests_read = seen.manifests_read,
                     packages_us = seen.packages_us,
@@ -1830,6 +1831,12 @@ mod tests {
         let shell = unsafe { GetShellWindow() };
         assert!(!is_app_frame_window(shell));
         for frame in app_frames() {
+            let mut class = [0u16; 64];
+            // SAFETY: the buffer and its length go together. A frame
+            // closed since it was listed gives 0: not a frame any more.
+            if unsafe { GetClassNameW(frame, &mut class) } == 0 {
+                continue;
+            }
             assert!(is_app_frame_window(frame));
         }
     }
@@ -1873,14 +1880,23 @@ mod tests {
             .collect()
     }
 
-    /// Frames this test opened, closed when it ends, also when it fails.
-    struct Opened(Vec<HWND>);
+    /// Store frames that this test started: when it ends, also when it
+    /// fails, every shown frame that was not there before it started
+    /// Settings is asked to close, with an AppUserModelID or without one
+    /// (best effort: Settings may still be starting).
+    struct Opened(Option<Vec<HWND>>);
 
     impl Drop for Opened {
         fn drop(&mut self) {
-            for &frame in &self.0 {
-                // SAFETY: asks the frame to close; a stale handle fails.
-                let _ = unsafe { PostMessageW(Some(frame), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            let Some(before) = &self.0 else { return };
+            for frame in app_frames() {
+                // SAFETY: plain queries and a request to close; a stale
+                // handle fails.
+                unsafe {
+                    if !before.contains(&frame) && IsWindowVisible(frame).as_bool() {
+                        let _ = PostMessageW(Some(frame), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
             }
         }
     }
@@ -1890,9 +1906,10 @@ mod tests {
         let _com = ComGuard::mta();
         // A Store application's frame to look at: one that is there, or
         // Settings, which every Windows desktop has, started for this.
-        let mut opened = Opened(Vec::new());
+        let mut opened = Opened(None);
         let mut frames = frames_with_an_id();
         if frames.is_empty() {
+            opened.0 = Some(app_frames());
             let _ = std::process::Command::new("explorer.exe")
                 .arg("ms-settings:")
                 .spawn();
@@ -1901,7 +1918,6 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(100));
                 frames = frames_with_an_id();
             }
-            opened.0 = frames.iter().map(|(f, _)| *f).collect();
         }
         assert!(
             !frames.is_empty(),

@@ -395,23 +395,26 @@ front:
   while the system was starting the very application whose frame had
   just come to the front. So a third thread (`segcap-read-ahead`) uses
   the property store and the package query once when the recording
-  starts, looks up the frames that are shown (the frame host keeps
-  hidden frames without an id to use again; those are looked up if they
-  are shown later), and then looks up every frame
-  that the frame host creates or shows (`EVENT_OBJECT_CREATE`,
+  starts, looks up the frames that are shown (`IsWindowVisible`; a frame
+  the frame host keeps hidden is looked up if it is shown later), and
+  then looks up every frame that the frame host creates or shows (`EVENT_OBJECT_CREATE`,
   `EVENT_OBJECT_SHOW`) as soon as it has its id. The frame is shown some
-  tens of milliseconds before it is in front (30 to 95 ms on the
+  tens of milliseconds before it is in front (25 to 95 ms on the
   runner), and the lookup made then is not held up by the application's
   start. Meanwhile it reads the manifests of every main package
   registered for this user, the system's own applications included (as
   the package manager lists them), one per pass of its loop, also while
-  a frame it looks at has no id yet (a frame that never gets one would
-  otherwise hold the reads up for two seconds). Only the file read is
+  a frame it looks at has no id yet. A frame that never gets one would
+  otherwise hold the reads up for two seconds: on the runner the second
+  and third recordings start with a frame that is visible to
+  `IsWindowVisible` (probably cloaked, as the frame host keeps it for
+  later) and has no id, and before this the reads there took about
+  2 s instead of 11 to 30 ms. Only the file read is
   made at background priority. So the manifest of an application
   started later is already in memory: one run on the runner read the
   Settings manifest from a cold disk in 186 ms. The manifests it reads
   are kept with the others; what it named for the frame is kept for
-  that frame and that id for half a second, several times the 30 to 95
+  that frame and that id for half a second, several times the 25 to 95
   ms between shown and in front, so that the family's package list it
   used is at most that old.
   When the frame comes to the front the identify thread reads its id
@@ -484,9 +487,9 @@ On the runner, before and after this change:
 | Surface | Before | After |
 | --- | --- | --- |
 | Settings, first start | 1,466 ms black | no blackout (named from its package in 20 to 118 ms; once 445 ms, 266 ms black) |
-| Settings, first start, read ahead | (as above) | no blackout (named in 0.1 to 10 ms when in front, from the lookup made when the frame was shown; every manifest read when the recording started, about 40 in 11 to 30 ms, also with a hidden frame there) |
+| Settings, first start, read ahead | (as above) | no blackout (named in 0.1 to 10 ms when in front, from the lookup made when the frame was shown; every manifest read when the recording started, about 40 in 11 to 30 ms, also with a frame without an id there) |
 | Settings, second start | 400 ms black | no blackout (named in 1 to 20 ms; read ahead: 0.1 to 10 ms) |
-| Notification centre | 300 ms black | no blackout (no foreground window for about 215 to 480 ms, the windows on the screen judged in 0.3 to 0.5 ms) |
+| Notification centre | 300 ms black | no blackout (no foreground window for about 215 to 500 ms, the windows on the screen judged in 0.3 to 0.5 ms) |
 | Every other program and surface | no blackout | no blackout |
 | Settings with `SystemSettings.exe` blocked | (not checked) | black from the first frame it was in front: 0 of about 720 frames show Settings (in the control, without the rule, about 75 of 565 do) |
 

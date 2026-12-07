@@ -267,7 +267,7 @@ impl<K: Copy + Eq + Hash> ReadAhead<K> {
 /// A frame's package lookup made ahead of time is used for the frame in
 /// front for this long after the packages were queried. The frame host
 /// shows a frame some tens of milliseconds before it brings it to the
-/// front (30 to 95 ms on a hosted runner); a frame that comes to the front
+/// front (25 to 95 ms on a hosted runner); a frame that comes to the front
 /// later than this is looked up afresh.
 ///
 /// Kept short on purpose: the family's package list in the answer is as
