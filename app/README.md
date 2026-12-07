@@ -868,9 +868,9 @@ After every step it checks the journal, the segment files and
   recording's `focus_change` events) must be at most 250 ms. The
   numbers, and the largest gap elsewhere in the session, are in the
   job summary. On the hosted runner (no GPU, software encoder, debug
-  build) the largest was between 33 and 100 ms (one to three frame
-  slots at 30 fps) over four to six times a window of the app came to
-  the front, in four runs. The window already in front when the
+  build) the largest was at most 100 ms (three frame slots at 30 fps;
+  0 ms in some runs) over four to six times a window of the app came
+  to the front, in five runs. The window already in front when the
   recording starts is no opening and is not counted: a hole of 133 ms
   at the very start of one session was the recorder's start-up. The
   stall seen on a laptop (below, "To verify on Windows") does not
