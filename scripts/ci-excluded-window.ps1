@@ -3,8 +3,11 @@
 # every capture (SetWindowDisplayAffinity with WDA_EXCLUDEFROMCAPTURE, set
 # before the window is first shown; see crates/segcap-capture/src/host/
 # window.rs). On a laptop with an integrated GPU and a hardware encoder,
-# opening that window while recording was seen to stall the capture for
-# about 2.3 s (a capture_stalled video_gap) every time.
+# opening that window while recording was seen to hold the video up for
+# about 2.3 s every time (whether as a declared video_gap or as the same
+# frame repeated is not known). Only a declared video_gap is measured
+# here: a capture source that stops delivering new frames repeats the
+# last one, which declares nothing.
 #
 # This script records with segcap-rec and opens a window of its own the
 # same way, several times: affinity set when the window's handle is
@@ -104,7 +107,7 @@ namespace SegcapExcluded {
       thread.SetApartmentState(ApartmentState.STA);
       thread.IsBackground = true;
       thread.Start();
-      shown.WaitOne(30000);
+      if (!shown.WaitOne(30000)) return new long[] { began, -1 };
       return new long[] { began, at };
     }
     public static bool Applied() { return form != null && form.Applied; }
@@ -138,6 +141,7 @@ try {
     for ($i = 0; $i -lt 2 * $Opens; $i++) {
         $exclude = ($i % 2) -eq 0
         $t = [SegcapExcluded.Windows]::Open($exclude)
+        if ($t[1] -lt 0) { throw "the $(if ($exclude) { 'excluded' } else { 'plain' }) window was not shown within 30 s; nothing was measured" }
         $opened.Add([pscustomobject]@{
                 excluded = $exclude
                 began_ms = $t[0] - $sessionZero
@@ -184,16 +188,18 @@ for ($k = 0; $k -lt $gaps.Count; $k++) { if (-not $near.Contains($k) -and $gaps[
 
 $ex = @($rows | Where-Object excluded)
 $plain = @($rows | Where-Object { -not $_.excluded })
-$exMax = ($ex | Measure-Object -Property largest_ms -Maximum).Maximum
-$plainMax = ($plain | Measure-Object -Property largest_ms -Maximum).Maximum
+$exMax = 0
+if ($ex.Count -gt 0) { $exMax = ($ex | Measure-Object -Property largest_ms -Maximum).Maximum }
+$plainMax = "none (no plain window was opened)"
+if ($plain.Count -gt 0) { $plainMax = "{0:n0} ms" -f ($plain | Measure-Object -Property largest_ms -Maximum).Maximum }
 Summary "### A capture-excluded window opened while recording ($Fps fps, encoder $Encoder)"
 foreach ($r in $rows) {
     $kind = if ($r.excluded) { "excluded (affinity 0x{0:x}, set before show: {1})" -f $r.affinity, $r.applied } else { "plain (control)" }
     Summary ("- {0} window opened at {1:n0} ms (shown after {2} ms): largest video_gap around it {3:n0} ms" -f $kind, $r.at_ms, $r.show_ms, $r.largest_ms)
 }
-Summary ("- largest video_gap around an excluded window's open: {0:n0} ms; around a plain window's: {1:n0} ms; anywhere else: {2:n0} ms (limit {3} ms)" -f $exMax, $plainMax, $baseline, $MaxGapMs)
+Summary ("- largest video_gap around an excluded window's open: {0:n0} ms; around a plain window's: {1}; anywhere else: {2:n0} ms (limit {3} ms)" -f $exMax, $plainMax, $baseline, $MaxGapMs)
 if ($ex.Count -eq 0) { throw "no excluded window was opened" }
 $notApplied = @($ex | Where-Object { -not $_.applied -or $_.affinity -ne 0x11 })
 if ($notApplied.Count -gt 0) { throw "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) did not take on $($notApplied.Count) excluded window(s); nothing was measured" }
-if ($exMax -gt $MaxGapMs) { throw ("opening a capture-excluded window held the video up: a video_gap of {0:n0} ms around an open (limit {1} ms; plain window: {2:n0} ms; elsewhere: {3:n0} ms)" -f $exMax, $MaxGapMs, $plainMax, $baseline) }
+if ($exMax -gt $MaxGapMs) { throw ("opening a capture-excluded window held the video up: a video_gap of {0:n0} ms around an open (limit {1} ms; plain window: {2}; elsewhere: {3:n0} ms)" -f $exMax, $MaxGapMs, $plainMax, $baseline) }
 "excluded window checks passed"

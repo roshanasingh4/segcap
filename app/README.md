@@ -868,9 +868,13 @@ After every step it checks the journal, the segment files and
   recording's `focus_change` events) must be at most 250 ms. The
   numbers, and the largest gap elsewhere in the session, are in the
   job summary. On the hosted runner (no GPU, software encoder, debug
-  build) the largest was 33 ms over five openings, one frame slot at
-  30 fps: the stall seen on a laptop (below, "To verify on Windows")
-  does not happen there.
+  build) the largest was 33 ms (one frame slot at 30 fps) over five or
+  six times a window of the app came to the front (the first is the
+  window already in front when the recording starts): the stall seen on
+  a laptop (below, "To verify on Windows") does not happen there. Only
+  a stall that is declared as a `video_gap` is measured: a capture
+  source that stops delivering new frames repeats the last one, which
+  this check does not see.
 
 The `capture-windows` job runs `scripts/ci-switch.ps1`, which records
 with the built-in list while ordinary programs, Settings (a Store
@@ -948,17 +952,31 @@ run as well. What passed and what it found is in the top-level
 - **Opening the window while recording stalls the video on one
   laptop.** Seen on Windows 11 with an Intel UHD integrated GPU driving
   the display, Windows Graphics Capture and the Intel Quick Sync
-  encoder at 1080p60: every opening of the window held the capture up
-  for about 2.3 s, declared as a `video_gap`. The window is created
-  hidden, excluded from capture and only then shown, and nothing the
-  capture loop does waits for the window, its webview or the engine's
-  commands. Neither CI check above sees it (no GPU, software encoder).
-  To find the call that blocks, open the window while recording on such
-  a machine and read `logs\segcap.log`: the line "the work on one frame
-  slot took long and held up the slots after it" names it in `what`
-  (`convert` or `encode`: the graphics driver or the encoder; `poll`:
-  Windows Graphics Capture; `redaction`: the look at the window in
-  front; `elsewhere`: the capture thread did not run) with `took_ms`.
+  encoder at 1080p60: every opening of the window held the video up
+  for about 2.3 s (whether as a declared `video_gap` or as the same
+  frame repeated is not known). The window is created hidden, excluded
+  from capture and only then shown, and nothing the capture loop does
+  waits for the window, its webview or the engine's commands. Neither
+  CI check above sees it (no GPU, software encoder). Open the window
+  while recording on such a machine, then read the recording's events
+  and `logs\segcap.log`:
+  - If the capture thread's own work blocked, the slots it held up are
+    declared as a `capture_stalled` `video_gap` (or `encoder_dropped`
+    if the encode blocked), and the line "the work on one frame slot
+    took long and held up the slots after it" names the call in `what`
+    with `took_ms`: `convert` (colour conversion on the graphics
+    device), `encode` (the encoder and the hand-over to the writer),
+    `poll` (taking the newest frame from Windows Graphics Capture),
+    `redaction` (the look at the window in front), `topology` (the
+    display layout check), or `elsewhere`: no single call took half the
+    time (the thread did not run, the time went between the calls or to
+    a rebuild of the graphics device, which is not timed, or several
+    calls shared it).
+  - If the capture source simply stopped delivering new frames, the
+    last frame repeats in the video: nothing is declared, no line is
+    logged, and neither CI check would see it. Only the video itself
+    (a picture that stands still while the screen changes) shows it.
+
   Repeating it with Settings, Capture method "Desktop Duplication", and
   then with Encoder "Software only" (each from the next session) tells
   the capture path and the encoder apart.

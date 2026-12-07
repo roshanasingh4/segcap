@@ -200,7 +200,9 @@ it with its `took_ms`: `topology` (the display layout check), `poll`
 look at the window in front), `convert` (colour conversion on the
 graphics device) or `encode` (the encoder and the hand-over to the
 writer). `what=elsewhere` means no one call accounts for half of the
-time: the thread was held up between the calls, or did not get to run.
+time: the thread did not get to run, the time went between the calls or
+to a rebuild of the graphics device (which is not one of the timed
+calls), or several calls shared it.
 That line does not replace the declaration; it is what makes a
 `capture_stalled` hole seen on one machine traceable to a call. In the files a hole
 appears like this:
@@ -551,12 +553,17 @@ size is kept; only the frame rate is limited then.
   The tray menu is recorded on every build while it is open.
 - **Opening the recorder window can stall the video on some machines.**
   On one laptop (Intel UHD integrated GPU, Quick Sync encoder, 1080p60)
-  each opening of the app window held the capture up for about 2.3 s, a
-  declared `video_gap`. It does not happen on the CI runners, which
-  measure it (no GPU there), and the call that blocks is not known yet:
-  the log line about a slow frame slot ("Gaps in the video" above) names
-  it on a machine where it happens. See "To verify on Windows" in
-  [app/README.md](../app/README.md).
+  each opening of the app window held the video up for about 2.3 s
+  (whether as a declared `video_gap` or as the same frame repeated is
+  not known). What blocks is not known yet, and it does not happen on
+  the CI runners, which measure it (no GPU there). If the capture
+  thread's own work blocked, the slots it held up are declared as a
+  `capture_stalled` `video_gap` (or `encoder_dropped` if the encode
+  blocked), and the log line about a slow frame slot ("Gaps in the
+  video" above) names the call. If the capture source simply stopped
+  delivering new frames, the last frame repeats: nothing is declared,
+  no line is logged, and neither CI check would see it. See "To verify
+  on Windows" in [app/README.md](../app/README.md).
 - **Pen pressure and tilt are not captured.** Pen and touch input appear
   as the mouse events Windows synthesises from them.
 - **Windows 10 capture border and cursor.** Windows.Graphics.Capture

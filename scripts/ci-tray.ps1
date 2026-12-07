@@ -401,15 +401,18 @@ function Assert-Log([string]$label, [string[]]$sessionIds, [string[]]$alsoLines)
 # The gaps in the video around each opening of the app's window while
 # it recorded session $sessionId. The window is excluded from the capture
 # (WDA_EXCLUDEFROMCAPTURE) and hosts a WebView2 page; on a laptop with an
-# integrated GPU opening it was seen to stall the capture for about 2.3 s
-# every time. An opening is where the recording's own events show the
-# app's window coming to the front: a focus_change to segcap-app after one
-# to something else. The app's other windows count as well (the hidden
-# window that owns the tray menu is in front while the menu is used), so
-# there are a few more openings than windows opened, never fewer. Its stall is the largest video_gap that overlaps the
-# time from 3 s before that (the window is created before it is shown) to
-# 5 s after it (the page loads after it is shown). The largest gap
-# anywhere else in the session is the baseline.
+# integrated GPU opening it was seen to hold the video up for about 2.3 s
+# every time (whether as a declared video_gap or as the same frame
+# repeated is not known; only the first is measured here). An opening is
+# where the recording's own events show the app's window coming to the
+# front: a focus_change to segcap-app after one to something else. The
+# app's other windows count as well (the hidden window that owns the
+# tray menu is in front while the menu is used), and an opening while
+# another window of the app is in front is not counted. Its stall is the
+# largest video_gap that overlaps the time from 3 s before that (the
+# window is created before it is shown) to 5 s after it (the page loads
+# after it is shown). The largest gap anywhere else in the session is the
+# baseline.
 function Window-Open-Gaps([string]$sessionId) {
     $s = @((Journal).sessions | Where-Object id -eq $sessionId)[0]
     $events = @(Events-Of $s | Sort-Object { [int64]$_.t_hns })
