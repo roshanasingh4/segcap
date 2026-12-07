@@ -63,7 +63,8 @@ use crate::redact_win::RedactionShared;
 use crate::redaction::{VideoGate, VIDEO_RESUME_GRACE};
 use crate::source::{self, CapturedFrame, FrameSource};
 use crate::stall::{
-    after_capture, classify, measured_sleep, AfterCapture, Interval, Phase, Stamp, MAX_BLOCKED,
+    after_capture, classify, hns_since, measured_sleep, AfterCapture, Interval, Phase, SlotStage,
+    SlotTimes, Stamp, MAX_BLOCKED,
 };
 use crate::stats::Counters;
 use crate::stop::{
@@ -352,10 +353,17 @@ struct Session {
     hole_log: LogThrottle,
     /// When the session's video began, for `hole_log`.
     started: Instant,
+    /// Slow frame slots are logged at most this often.
+    slow_log: LogThrottle,
+    /// How long the calls of the current slot's work took.
+    times: SlotTimes,
 }
 
 /// How often a short hole in the video is logged.
 const HOLE_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How often a slow frame slot is logged (with the call that held it up).
+const SLOW_SLOT_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The recorded monitor must be missing in this many consecutive checks
 /// before the session ends: a mode change can make it vanish for a moment.
@@ -415,6 +423,8 @@ impl VideoThread {
             frame_shape: None,
             declarations: HoleDeclarations::new(fixed.fps, 0),
             hole_log: LogThrottle::new(HOLE_LOG_INTERVAL),
+            slow_log: LogThrottle::new(SLOW_SLOT_LOG_INTERVAL),
+            times: SlotTimes::default(),
             started: Instant::now(),
         };
         if let Err(e) = self.capture_loop(stack, &fixed, &mut session) {
@@ -711,9 +721,14 @@ impl VideoThread {
                     behind_logged = true;
                 }
             }
+            session.times = SlotTimes::default();
             if last_topology_poll.elapsed() >= TOPOLOGY_POLL {
                 last_topology_poll = Instant::now();
-                self.check_topology(session)?;
+                let checked = self.check_topology(session);
+                session
+                    .times
+                    .add(SlotStage::Topology, hns_since(last_topology_poll));
+                checked?;
             }
             // Set when the slots that pass during this iteration's work are
             // not owed: after a rebuild, or when a call blocked.
@@ -764,6 +779,7 @@ impl VideoThread {
             // 3. Where did the time go? Slots that passed while we were
             // inside our own calls are not owed, and are no clock jump.
             let done = Stamp::now(&clock);
+            self.note_slow_slot(session, done.wall - woke.wall);
             match classify(woke, done, Phase::Work, self.counters.take_suspend_notice()) {
                 Interval::Normal => {}
                 Interval::Slept { asleep } => {
@@ -900,7 +916,10 @@ impl VideoThread {
         pacer: &mut FramePacer,
         session: &mut Session,
     ) -> Result<()> {
-        let (frame, arrived) = stack.source.poll(clock)?;
+        let polling = Instant::now();
+        let polled = stack.source.poll(clock);
+        session.times.add(SlotStage::Poll, hns_since(polling));
+        let (frame, arrived) = polled?;
         // `tick` was taken before the layout check and this poll. If they
         // blocked, the frame is from now and gets the slot that is due
         // now; the time in between becomes the gap in front of it.
@@ -933,7 +952,10 @@ impl VideoThread {
         // only ever shown when a look made after it was captured found
         // the foreground clear; one that was captured before a blocked
         // window was noticed never is.
-        let (frame, arrived) = match self.redaction_gate(stack, session, frame, arrived, tick.pts) {
+        let looking = Instant::now();
+        let gate = self.redaction_gate(stack, session, frame, arrived, tick.pts);
+        session.times.add(SlotStage::Redaction, hns_since(looking));
+        let (frame, arrived) = match gate {
             Some(shown) => shown,
             None => {
                 // Nothing of the screen in this slot, and nothing of it
@@ -941,6 +963,7 @@ impl VideoThread {
                 *last = None;
                 session.blacked = true;
                 self.counters.frames_redacted.fetch_add(1, Relaxed);
+                let converting = Instant::now();
                 let vf = match stack.converter.black(&stack.d3d, session.frame_shape) {
                     Ok(v) => v,
                     Err(e) if stack.converter.is_gpu() && !is_device_lost(&e) => {
@@ -949,9 +972,11 @@ impl VideoThread {
                     }
                     Err(e) => return Err(e),
                 };
+                session.times.add(SlotStage::Convert, hns_since(converting));
                 return self.submit(stack, clock, session, tick, &vf);
             }
         };
+        let converting = Instant::now();
         let vf = match decide(arrived, last.is_some()) {
             // The slot before was black and nothing new may be shown yet
             // (the foreground is being looked at again): it repeats the
@@ -997,7 +1022,30 @@ impl VideoThread {
                 last.clone().context("duplicate without a previous frame")?
             }
         };
+        session.times.add(SlotStage::Convert, hns_since(converting));
         self.submit(stack, clock, session, tick, &vf)
+    }
+
+    /// Work on one slot took `work` in all: when that is long enough to
+    /// hold up the slots after it, say which call took the time (at most
+    /// once per [`SLOW_SLOT_LOG_INTERVAL`]). The slots it held up are
+    /// declared as `video_gap` all the same; this only says where the
+    /// time went, so that a gap seen on one machine can be traced to the
+    /// call behind it.
+    fn note_slow_slot(&self, session: &mut Session, work: Hns) {
+        let Some((stage, took)) = session.times.slow(work) else {
+            return;
+        };
+        let Some(suppressed) = session.slow_log.check(session.started.elapsed()) else {
+            return;
+        };
+        tracing::warn!(
+            what = stage.map_or("elsewhere", SlotStage::as_str),
+            took_ms = took / segcap_core::model::HNS_PER_MS,
+            blocked_ms = work / segcap_core::model::HNS_PER_MS,
+            suppressed,
+            "the work on one frame slot took long and held up the slots after it"
+        );
     }
 
     /// Whether this slot, at `slot_pts`, may show the screen. `Some`: yes,
@@ -1079,7 +1127,21 @@ impl VideoThread {
             || session
                 .throttle
                 .take_keyframe_request(&session.sink, clock.now());
-        session.submitted.submit(tick.pts, Instant::now());
+        let encoding = Instant::now();
+        session.submitted.submit(tick.pts, encoding);
+        let r = self.encode_and_deliver(stack, session, tick, vf, force);
+        session.times.add(SlotStage::Encode, hns_since(encoding));
+        r
+    }
+
+    fn encode_and_deliver(
+        &self,
+        stack: &mut Stack,
+        session: &mut Session,
+        tick: Tick,
+        vf: &VideoFrame,
+        force: bool,
+    ) -> Result<()> {
         let outs = stack.encoder.encode(vf, tick.pts, tick.duration, force)?;
         session.declarations.submitted(tick.slot);
         session.last_slot = Some(tick.slot);

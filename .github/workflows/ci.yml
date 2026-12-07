@@ -331,6 +331,15 @@ jobs:
         timeout-minutes: 8
         shell: powershell
         run: scripts/ci-switch.ps1 -Out "$env:RUNNER_TEMP\segcap-ci\switch"
+      # A window excluded from capture (WDA_EXCLUDEFROMCAPTURE, set before
+      # it is shown, as the app does with its own window) opened four times
+      # while recording, and a plain window as often for comparison. Fails
+      # when a video_gap around an excluded window's open is longer than
+      # 250 ms. The gaps around each open and elsewhere go to the summary.
+      - name: Excluded window opened while recording
+        timeout-minutes: 5
+        shell: powershell
+        run: scripts/ci-excluded-window.ps1 -Out "$env:RUNNER_TEMP\segcap-ci\excluded"
       # Software-encoder overhead baseline (see docs/benchmark.md). There is no
       # performance threshold, and there will not be one here: shared runners
       # are too noisy for one, and the configuration the product is for (a

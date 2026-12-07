@@ -190,7 +190,19 @@ were since the last one, the slots and the time they lost, the longest,
 and the first and last of them. The holes not yet summarised when the
 session ends are summarised before it ends, whether it ends normally or
 on an error. Short holes are logged at most once a minute, with the
-number not logged; each one is still an event. In the files a hole
+number not logged; each one is still an event. When the work on one
+slot takes 250 ms or more (fifteen slots at 60 fps), the log also says
+where the time went, at most once every 10 seconds: the line "the work
+on one frame slot took long and held up the slots after it" with
+`blocked_ms` (the whole slot), and in `what` the call that took most of
+it with its `took_ms`: `topology` (the display layout check), `poll`
+(taking the newest frame from the capture source), `redaction` (the
+look at the window in front), `convert` (colour conversion on the
+graphics device) or `encode` (the encoder and the hand-over to the
+writer). `what=elsewhere` means no one call accounts for half of the
+time: the thread was held up between the calls, or did not get to run.
+That line does not replace the declaration; it is what makes a
+`capture_stalled` hole seen on one machine traceable to a call. In the files a hole
 appears like this:
 
 - up to 2 seconds without a frame: the last frame before the hole is

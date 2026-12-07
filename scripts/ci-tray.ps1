@@ -23,6 +23,9 @@ param(
     [string]$Sim = "",
     [string]$Out = "$env:TEMP\segcap-tray",
     [string]$Python = "python",
+    # The longest video_gap allowed around an opening of the app's window
+    # while it records (see Window-Open-Gaps).
+    [int]$MaxOpenGapMs = 250,
     [switch]$Fresh
 )
 $ErrorActionPreference = "Stop"
@@ -395,6 +398,44 @@ function Assert-Log([string]$label, [string[]]$sessionIds, [string[]]$alsoLines)
     "${label}: app log $appLog, $($lines.Count) lines, $((Get-Item -LiteralPath $appLog).Length) bytes"
 }
 
+# The gaps in the video around each opening of the app's window while
+# it recorded session $sessionId. The window is excluded from the capture
+# (WDA_EXCLUDEFROMCAPTURE) and hosts a WebView2 page; on a laptop with an
+# integrated GPU opening it was seen to stall the capture for about 2.3 s
+# every time. An opening is where the recording's own events show the
+# app's window coming to the front: a focus_change to segcap-app after one
+# to something else. Its stall is the largest video_gap that overlaps the
+# time from 3 s before that (the window is created before it is shown) to
+# 5 s after it (the page loads after it is shown). The largest gap
+# anywhere else in the session is the baseline.
+function Window-Open-Gaps([string]$sessionId) {
+    $s = @((Journal).sessions | Where-Object id -eq $sessionId)[0]
+    $events = @(Events-Of $s | Sort-Object { [int64]$_.t_hns })
+    $gaps = @($events | Where-Object type -eq "video_gap" | ForEach-Object {
+            [pscustomobject]@{ from = $_.start_hns / 1e4; to = ($_.start_hns + $_.duration_hns) / 1e4; ms = $_.duration_hns / 1e4 }
+        })
+    $opens = New-Object System.Collections.Generic.List[double]
+    $wasOurs = $false
+    foreach ($e in $events) {
+        if ($e.type -ne "focus_change") { continue }
+        $ours = "$($e.app)" -like "segcap-app*"
+        if ($ours -and -not $wasOurs) { $opens.Add($e.t_hns / 1e4) }
+        $wasOurs = $ours
+    }
+    $near = New-Object System.Collections.Generic.HashSet[int]
+    $rows = @(foreach ($t in $opens) {
+            $largest = 0
+            for ($k = 0; $k -lt $gaps.Count; $k++) {
+                $g = $gaps[$k]
+                if ($g.to -ge $t - 3000 -and $g.from -le $t + 5000) { [void]$near.Add($k); if ($g.ms -gt $largest) { $largest = $g.ms } }
+            }
+            [pscustomobject]@{ at_ms = $t; largest_ms = $largest }
+        })
+    $baseline = 0
+    for ($k = 0; $k -lt $gaps.Count; $k++) { if (-not $near.Contains($k) -and $gaps[$k].ms -gt $baseline) { $baseline = $gaps[$k].ms } }
+    [pscustomobject]@{ opens = $rows; gaps = $gaps; baseline_ms = $baseline }
+}
+
 function Assert-AllSealed([string]$label) {
     $j = Journal
     foreach ($s in $j.sessions) {
@@ -508,6 +549,20 @@ try {
     Start-Sleep -Seconds 6
     if ((Segment-Files).Count -ne $files) { throw "segment files keep appearing after Stop" }
     Assert-AllSealed "after Stop"
+    $openGaps = Window-Open-Gaps $session.id
+    "video_gap events in session $($session.id): $($openGaps.gaps.Count)"
+    $openGaps.gaps | ForEach-Object { "{0,9:n0} ms  gap of {1,6:n0} ms" -f $_.from, $_.ms }
+    if (Test-Path -LiteralPath $appLog) {
+        "the app log's slow frame slots and gaps:"
+        Get-Content -LiteralPath $appLog | Where-Object { $_ -match "frame slot took long|video gap|blocked" } | Select-Object -Last 40
+    }
+    $script:openReport = New-Object System.Collections.Generic.List[string]
+    foreach ($o in $openGaps.opens) { $script:openReport.Add(("the window came to the front at {0:n0} ms: largest video_gap around it {1:n0} ms" -f $o.at_ms, $o.largest_ms)) }
+    $script:openMax = ($openGaps.opens | Measure-Object -Property largest_ms -Maximum).Maximum
+    $script:openReport.Add(("largest video_gap around an opening of the window: {0:n0} ms over {1} opening(s); anywhere else in the session: {2:n0} ms (limit {3} ms)" -f $script:openMax, @($openGaps.opens).Count, $openGaps.baseline_ms, $MaxOpenGapMs))
+    $script:openReport | ForEach-Object { "window open while recording: $_" }
+    if (@($openGaps.opens).Count -lt 2) { throw "the recording shows the app's window coming to the front $(@($openGaps.opens).Count) time(s) while it recorded, expected at least two (Show segcap, a second launch, the tray icon's left click); the stall around an opening was not measured" }
+    Covered ("opening the window while recording: the largest video_gap around an opening was measured ({0:n0} ms)" -f $script:openMax)
     Covered "Stop recording in the tray menu stops the session (journal: stopped, every segment sealed and hashed, no new files)"
     Assert-Log "after Stop" @($session.id) @(": segcap started", ": session created", ": segment sealed")
     Covered "the app log (logs\segcap.log in the data folder) says the session started and stopped, and holds no window title and not the user's name"
@@ -561,7 +616,11 @@ try {
     if ($env:GITHUB_STEP_SUMMARY) {
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "### Tray app (UI Automation)"
         $script:covered | ForEach-Object { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "- $_" }
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "#### The window opened while recording"
+        $script:openReport | ForEach-Object { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "- $_" }
     }
+    # Checked last, so that everything above has run and is in the summary.
+    if ($script:openMax -gt $MaxOpenGapMs) { throw ("opening the window while recording held the video up: a video_gap of {0:n0} ms around an opening (limit {1} ms)" -f $script:openMax, $MaxOpenGapMs) }
 } catch {
     "FAILED: $($_.Exception.Message)"
     "at: $($_.InvocationInfo.PositionMessage)"
